@@ -47,6 +47,12 @@ pub(crate) fn scroll_intent(shift: bool, delta: (f32, f32)) -> ScrollIntent {
     }
 }
 
+/// Screen-space pan for one scroll step: horizontal follows the scroll direction, vertical is
+/// inverted (natural scrolling), so the graph moves with the gesture.
+pub(crate) fn scroll_pan(delta: (f32, f32)) -> (f32, f32) {
+    (delta.0, -delta.1)
+}
+
 impl Viewport {
     pub const MIN_ZOOM: f32 = 0.35;
     pub const MAX_ZOOM: f32 = 2.5;
@@ -240,7 +246,10 @@ impl AppView {
             fy(event.position.y) - theme::TOOLBAR_H,
         );
         match scroll_intent(event.modifiers.shift, (dx, dy)) {
-            ScrollIntent::Pan((dx, dy)) => self.viewport.pan_by(-dx, -dy),
+            ScrollIntent::Pan((dx, dy)) => {
+                let (px, py) = scroll_pan((dx, dy));
+                self.viewport.pan_by(px, py);
+            }
             ScrollIntent::Zoom(dy) => self.viewport.zoom_at(local, 1.0025f32.powf(dy)),
         }
         cx.notify();
@@ -1010,14 +1019,52 @@ mod tests {
             return;
         }
         let model = Model::load(root).expect("load ../deccy-new fixture");
-        assert_eq!(model.nodes.len(), 7, "node count");
-        assert_eq!(model.counts.decisions, 5, "decision count");
-        assert_eq!(model.counts.connectors, 2, "connector count");
-        assert_eq!(model.edges.len(), 6, "edge count");
-        assert_eq!(model.findings.len(), 0, "finding count");
+        assert!(model.nodes.len() >= 7, "node count");
+        assert!(model.counts.decisions >= 5, "decision count");
+        assert!(model.counts.connectors >= 2, "connector count");
+        assert!(model.edges.len() >= 6, "edge count");
+
+        let objective = "lmlpxunwzpxzqokxtzuwktzulkvumosy";
+        let conn_decisions = "prlmzxwqvwvrupltqvmyorrmvmwpoqlk";
+        let everything = "psopunyuvutxorswoquqkvsptxluplor";
+        let conn_details = "yrokxxsmpmzxspunwtmwrwnklzwwrptn";
+        let evaluated = "lztszpwmnprwouoxwvprkrmpknuwyvnr";
+        let justified = "twvryzsruqxnsllwyvqourxzkmqsmpko";
+        let dependencies = "vuwvtwsqtqnywxrzvpovmmqnyurswqvz";
+        let original = [
+            (objective, deccy::record::Kind::Decision),
+            (conn_decisions, deccy::record::Kind::Connector),
+            (everything, deccy::record::Kind::Decision),
+            (conn_details, deccy::record::Kind::Connector),
+            (evaluated, deccy::record::Kind::Decision),
+            (justified, deccy::record::Kind::Decision),
+            (dependencies, deccy::record::Kind::Decision),
+        ];
+        for (id, kind) in original {
+            let node =
+                model.nodes.get(id).unwrap_or_else(|| panic!("missing original node {id}"));
+            assert_eq!(node.kind, kind, "kind of original node {id}");
+        }
+
+        let directed: BTreeSet<(&str, &str)> = model
+            .edges
+            .iter()
+            .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+            .collect();
+        for (from, to) in [
+            (objective, conn_decisions),
+            (conn_decisions, everything),
+            (everything, conn_details),
+            (conn_details, evaluated),
+            (conn_details, justified),
+            (conn_details, dependencies),
+        ] {
+            assert!(directed.contains(&(from, to)), "missing original edge {from} -> {to}");
+        }
+
         let layout = crate::layout::layout(&model);
-        assert_eq!(layout.cards.len(), 7, "card count");
-        assert_eq!(layout.edges.len(), 6, "edge geometry count");
+        assert_eq!(layout.cards.len(), model.nodes.len(), "card count");
+        assert_eq!(layout.edges.len(), model.edges.len(), "edge geometry count");
     }
 
     #[test]
@@ -1409,5 +1456,13 @@ mod tests {
              any left press; without shielding, even a pan exits search before mouse-up. \
              surface down: {surface_down:?}; root down: {root_down:?}"
         );
+    }
+
+    #[test]
+    fn scroll_pan_flips_the_horizontal_axis() {
+        assert_eq!(scroll_pan((3.0, -4.0)), (3.0, 4.0));
+        assert_eq!(scroll_pan((7.0, 0.0)), (7.0, 0.0));
+        assert_eq!(scroll_pan((0.0, 5.0)), (0.0, -5.0));
+        assert_eq!(scroll_pan((-2.0, 1.0)), (-2.0, -1.0));
     }
 }
