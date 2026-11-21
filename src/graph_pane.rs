@@ -74,6 +74,19 @@ impl Viewport {
             zoom,
         }
     }
+
+    /// Same zoom, pan chosen so `rect`'s centre lands in the pane's centre.
+    #[allow(dead_code)] // pure centring contract used by step-6 keys and tests
+    pub fn centred_on(&self, rect: &crate::layout::Rect, pane: (f32, f32)) -> Viewport {
+        let centre = rect.centre();
+        Viewport {
+            pan: (
+                pane.0 * 0.5 - centre.0 * self.zoom,
+                pane.1 * 0.5 - centre.1 * self.zoom,
+            ),
+            zoom: self.zoom,
+        }
+    }
 }
 
 /// Topmost card containing the world point; None outside every card.
@@ -968,5 +981,34 @@ mod tests {
         let layout = crate::layout::layout(&model);
         assert_eq!(layout.cards.len(), 7, "card count");
         assert_eq!(layout.edges.len(), 6, "edge geometry count");
+    }
+
+    #[test]
+    fn centred_on_keeps_zoom_and_centres_rect() {
+        let cases = [
+            (
+                Viewport::new(),
+                Rect { x: 10., y: -20., w: 120., h: 40. },
+                (800., 600.),
+            ),
+            (
+                Viewport { pan: (57., -13.), zoom: 0.75 },
+                Rect { x: -30., y: 200., w: 64., h: 18. },
+                (640., 480.),
+            ),
+            (
+                Viewport { pan: (-10., 4.), zoom: 2.5 },
+                Rect { x: 2.5, y: 3.5, w: 1., h: 7. },
+                (0., 0.),
+            ),
+        ];
+        for (viewport, rect, pane) in cases {
+            let result = viewport.centred_on(&rect, pane);
+            assert_eq!(result.zoom, viewport.zoom, "centring must not change zoom");
+            let centre = result.screen(rect.centre());
+            close_point(centre, (pane.0 * 0.5, pane.1 * 0.5), 1e-3, "centred screen centre");
+            assert!(centre.0.is_finite() && centre.1.is_finite(), "finite centred point");
+            assert!(result.pan.0.is_finite() && result.pan.1.is_finite(), "finite pan");
+        }
     }
 }
