@@ -9,7 +9,9 @@ use gpui::*;
 use crate::actions::{self, Action, Run};
 use crate::graph_pane::{self, Viewport};
 use crate::layout::{self, Layout};
-use crate::model::{Level, LoadError, Model};
+use crate::model::{LoadError, Model};
+#[cfg(test)]
+use crate::model::Level;
 use crate::panels::{self, DetailTab, Filters, SearchState};
 use crate::theme;
 use crate::watch::{self, debounce_interval};
@@ -44,8 +46,6 @@ pub struct AppView {
     pub(crate) detail_tab: DetailTab,
     pub(crate) prose: Option<String>,
     pub(crate) prose_error: Option<String>,
-    pub(crate) record_text: Option<String>,
-    pub(crate) record_error: Option<String>,
     pub(crate) notice: Option<String>,
 }
 
@@ -108,8 +108,6 @@ impl AppView {
             detail_tab: DetailTab::default(),
             prose: None,
             prose_error: None,
-            record_text: None,
-            record_error: None,
             notice: None,
         }
     }
@@ -235,7 +233,7 @@ impl AppView {
     fn pane_size(window: &mut Window) -> (f32, f32) {
         let size = window.viewport_size();
         (
-            (f32::from(size.width) - theme::LEFT_W - theme::RIGHT_W).max(1.),
+            (f32::from(size.width) - theme::RIGHT_W).max(1.),
             (f32::from(size.height) - theme::TOOLBAR_H - theme::STATUS_H).max(1.),
         )
     }
@@ -243,8 +241,6 @@ impl AppView {
     pub(crate) fn clear_extras(&mut self) {
         self.prose = None;
         self.prose_error = None;
-        self.record_text = None;
-        self.record_error = None;
     }
 
     /// Read the selected node's per-node extras; never read during reload.
@@ -262,10 +258,6 @@ impl AppView {
         match panels::read_rationale(&model.root, node.rationale.as_deref()) {
             Ok(text) => self.prose = text,
             Err(error) => self.prose_error = Some(error),
-        }
-        match panels::read_record_text(&model.root, id) {
-            Ok(text) => self.record_text = Some(text),
-            Err(error) => self.record_error = Some(error),
         }
     }
 
@@ -394,90 +386,26 @@ impl AppView {
     }
 }
 
-/// Only `validate` problems, not stale/drift/orphan/no-rationale work items.
-fn problem_count(model: &Model) -> usize {
-    model
-        .findings
-        .iter()
-        .filter(|finding| finding.level == Level::Problem)
-        .count()
-}
-
-/// The keys and order `deccy status` prints, mirrored for the debug pane.
-fn count_lines(model: &Model) -> Vec<(String, usize)> {
-    let c = model.counts;
-    vec![
-        ("nodes".into(), c.nodes),
-        ("decisions".into(), c.decisions),
-        ("connectors".into(), c.connectors),
-        ("stale".into(), c.stale),
-        ("drift".into(), c.drift),
-        ("collisions".into(), c.collisions),
-        ("orphans".into(), c.orphans),
-        ("no-rationale".into(), c.no_rationale),
-        ("missing-claims".into(), c.missing_claims),
-        ("missing-rationales".into(), c.missing_rationales),
-        ("unpinned".into(), c.unpinned),
-        ("dangling".into(), c.dangling),
-        ("cycles".into(), c.cycles),
-        ("broken".into(), c.broken),
-        ("conflicted".into(), c.conflicted),
-        ("problems".into(), problem_count(model)),
-    ]
-}
-
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.watch_task.is_none() {
             self.start_watch(cx);
         }
-        let vcs = self
-            .model
-            .as_ref()
-            .map_or("none", |model| model.vcs.as_str());
-        let counts = self.model.as_ref().map(count_lines).unwrap_or_default();
-        let status_color = match &self.model {
-            Some(model)
-                if model.findings.iter().any(|item| item.level == Level::Problem) =>
-            {
-                *theme::DANGER
-            }
-            Some(model) if model.counts.stale > 0 || model.counts.drift > 0 => *theme::WARN,
-            Some(_) => *theme::OK,
-            None => *theme::MUTED,
-        };
-        let problems = counts
-            .iter()
-            .find(|(key, _)| key == "problems")
-            .map_or(0, |(_, value)| *value);
-        let line = self.model.as_ref().map_or_else(
-            || "0 nodes · 0 dec · 0 con · stale 0 · drift 0 · problems 0".to_string(),
-            |model| {
-                format!(
-                    "{} nodes · {} dec · {} con · stale {} · drift {} · problems {}",
-                    model.counts.nodes,
-                    model.counts.decisions,
-                    model.counts.connectors,
-                    model.counts.stale,
-                    model.counts.drift,
-                    problems
-                )
-            },
-        );
-        // End of the `let line = self.model.as_ref().map_or_else(` builder: it uses the
-        // precomputed problems count, never a raw findings length.
-
-        let (right_text, right_color) = if let Some(toast) = &self.toast {
-            (format!("{toast}  ·  vcs {vcs}"), *theme::ACCENT)
+        let (feedback, feedback_color) = if let Some(toast) = &self.toast {
+            (toast.clone(), *theme::ACCENT)
         } else if let Some(label) = &self.running {
-            (format!("running {label}  ·  vcs {vcs}"), *theme::WARN)
+            (format!("running {label}"), *theme::WARN)
         } else if self.deccy_bin.is_none() {
             (
-                format!("deccy binary not found; set DECCY_BIN  ·  vcs {vcs}"),
+                "deccy binary not found; set DECCY_BIN".to_string(),
                 *theme::DANGER,
             )
+        } else if let Some(notice) = &self.notice {
+            (notice.clone(), *theme::DANGER)
+        } else if let Some(error) = &self.error {
+            (error.clone(), *theme::DANGER)
         } else {
-            (format!("vcs {vcs}"), *theme::MUTED)
+            (String::new(), *theme::MUTED)
         };
 
         let center = if self.model.is_some() {
@@ -525,7 +453,6 @@ impl Render for AppView {
                     .flex_1()
                     .flex()
                     .min_h(px(0.))
-                    .child(panels::render_left_rail(self, window, cx))
                     .child(center)
                     .child(panels::render_right_rail(self, window, cx)),
             )
@@ -540,32 +467,45 @@ impl Render for AppView {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .justify_between()
                     .border_t_1()
                     .border_color(*theme::BORDER)
                     .px_3()
+                    .gap_3()
                     .child(
                         div()
+                            .id("drawer-toggle")
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
                             .font_family("Menlo")
                             .text_size(px(theme::TEXT_MONO))
-                            .text_color(status_color)
-                            .child(line),
+                            .text_color(if self.drawer_open {
+                                *theme::ACCENT
+                            } else {
+                                *theme::MUTED
+                            })
+                            .child(if self.drawer_open { "▾" } else { "▴" })
+                            .child(if self.drawer_open {
+                                "close drawer"
+                            } else {
+                                "open drawer"
+                            })
+                            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                                view.drawer_open = !view.drawer_open;
+                                cx.notify();
+                            })),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .px_3()
+                            .flex()
+                            .justify_end()
                             .font_family("Menlo")
                             .text_size(px(theme::TEXT_MONO))
-                            .text_color(*theme::DANGER)
-                            .child(self.notice.clone().unwrap_or_default()),
-                    )
-                    .child(
-                        div()
-                            .font_family("Menlo")
-                            .text_size(px(theme::TEXT_MONO))
-                            .text_color(right_color)
-                            .child(right_text),
+                            .text_color(feedback_color)
+                            .line_clamp(1)
+                            .child(feedback),
                     ),
             )
     }
@@ -643,7 +583,7 @@ mod tests {
 
     // A targeted import: `use super::*` would also import gpui's `test` attribute macro,
     // shadowing the built-in `#[test]` in this binary crate.
-    use super::{count_lines, Level, Model};
+    use super::{Level, Model};
 
     static NEXT_STORE: AtomicUsize = AtomicUsize::new(0);
 
@@ -701,29 +641,110 @@ mod tests {
             .count();
         assert_eq!(problems, 1, "fixture should have one validate problem: {:#?}", model.findings);
         assert!(model.findings.len() > problems, "fixture should include work items");
-        let shown = count_lines(&model)
-            .into_iter()
-            .find(|(key, _)| key == "problems")
-            .map(|(_, value)| value)
-            .expect("debug pane problems row");
         assert_eq!(
-            shown, problems,
-            "debug pane must show validate problems only, not all {} findings",
+            problems, 1,
+            "validate problem count must exclude work items among {} findings",
             model.findings.len()
         );
     }
 
+    /// Source guard: the status bar is a thin feedback line, not a summary rail.
     #[test]
-    fn status_bar_problems_count_is_not_all_findings() {
+    fn render_drops_left_rail_status_counts_and_vcs() {
         let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs"))
             .expect("read view source");
-        let status_line = source
-            .split("let line = self.model.as_ref().map_or_else(")
+        let render = source
+            .split("fn render(")
             .nth(1)
-            .expect("status bar line builder");
+            .expect("render function")
+            .split("fn intent")
+            .next()
+            .expect("end of render");
+        for (forbidden, why) in [
+            ("render_left_rail", "render must not mount a left rail"),
+            ("count_lines(", "render must not compute status summary counts"),
+            (" nodes · ", "status bar must not show node/edge counts"),
+            (" vcs ", "status bar must not show a vcs label"),
+            ("·  vcs", "status bar must not append a vcs label"),
+            ("vcs {vcs}", "status bar must not append a vcs label"),
+        ] {
+            assert!(
+                !render.contains(forbidden),
+                "render must not contain {forbidden:?}: {why}"
+            );
+        }
         assert!(
-            !status_line.contains("model.findings.len()"),
-            "status bar problems must count Level::Problem findings, not every finding"
+            render.contains("drawer-toggle"),
+            "render must render an always-visible drawer toggle with id `drawer-toggle`"
+        );
+    }
+
+    /// The toggle lives after the conditional drawer, so it exists before any action runs.
+    #[test]
+    fn drawer_toggle_is_always_rendered_and_flips_open() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs"))
+            .expect("read view source");
+        let render = source
+            .split("fn render(")
+            .nth(1)
+            .expect("render function")
+            .split("fn intent")
+            .next()
+            .expect("end of render");
+        let drawer = render
+            .find("if self.drawer_open")
+            .expect("conditional action drawer in render");
+        let drawer_close = drawer
+            + render[drawer..]
+                .find("div().into_any_element()")
+                .expect("end of the conditional drawer's else branch");
+        let toggle = render
+            .find("drawer-toggle")
+            .expect("drawer-toggle element in render");
+        assert!(
+            drawer < toggle && drawer_close < toggle,
+            "drawer-toggle must render after the `if self.drawer_open` drawer block \
+             (closes at {drawer_close}); toggle found at {toggle}"
+        );
+        assert!(
+            render[toggle..].contains("drawer_open = !"),
+            "drawer-toggle handler must flip state with `drawer_open = !`"
+        );
+        assert!(
+            render.contains("▴") && render.contains("▾"),
+            "drawer-toggle must show ▴ when closed and ▾ when open"
+        );
+    }
+
+    /// Source guard: the footer leads with the labelled drawer control and ends with feedback.
+    #[test]
+    fn footer_toggle_sits_left_with_open_close_label_and_feedback_on_the_right() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs"))
+            .expect("read view source");
+        let render = source
+            .split("fn render(")
+            .nth(1)
+            .expect("render function")
+            .split("fn intent")
+            .next()
+            .expect("end of render");
+        for needle in ["open drawer", "close drawer", "drawer-toggle"] {
+            assert!(
+                render.contains(needle),
+                "render must contain {needle:?} in the footer drawer control"
+            );
+        }
+        let toggle = render.find("open drawer").expect("open drawer label");
+        let feedback = render
+            .find(".child(feedback)")
+            .expect("feedback line in the footer");
+        assert!(
+            toggle < feedback,
+            "the `open drawer` control at {toggle} must precede `.child(feedback)` at {feedback}"
+        );
+        assert!(
+            render.contains("justify_end"),
+            "the feedback line must be right-aligned with `justify_end`"
         );
     }
 }
@@ -844,4 +865,5 @@ mod keymap_tests {
         assert_eq!(next_in_order(&single, Some("solo"), false), Some("solo".into()));
         assert_eq!(next_in_order(&single, Some("other"), true), Some("solo".into()));
     }
+
 }

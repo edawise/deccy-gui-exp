@@ -229,7 +229,7 @@ impl AppView {
             ScrollDelta::Lines(delta) => (delta.x * LINE_PX, delta.y * LINE_PX),
         };
         let local = (
-            fx(event.position.x) - theme::LEFT_W,
+            fx(event.position.x),
             fy(event.position.y) - theme::TOOLBAR_H,
         );
         match scroll_intent(event.modifiers.shift, (dx, dy)) {
@@ -305,7 +305,7 @@ pub(crate) fn render_pane(
         if let Some(layout) = view.layout.as_ref() {
             let size = window.viewport_size();
             let pane = (
-                (fx(size.width) - theme::LEFT_W - theme::RIGHT_W).max(1.),
+                (fx(size.width) - theme::RIGHT_W).max(1.),
                 (fy(size.height) - theme::TOOLBAR_H - theme::STATUS_H).max(1.),
             );
             view.viewport = Viewport::fit(&layout.bounds, pane, &layout.zoom_to_fit);
@@ -467,7 +467,7 @@ pub(crate) fn render_pane(
         let id = card.id.clone();
         element = element.on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |view, _event, _window, cx| view.select_and_copy(id.clone(), cx)),
+            cx.listener(move |view, _event, _window, cx| view.select(id.clone(), cx)),
         );
         element = element.child(
             div()
@@ -1073,5 +1073,123 @@ mod tests {
             ScrollIntent::Zoom(dy) if dy == 0.0
         ));
         close(1.0025f32.powf(0.0), 1.0, EPS, "zero wheel step is a no-op zoom factor");
+    }
+
+    /// The graph starts at x=0: no fixed left-rail width anywhere in pane geometry.
+    #[test]
+    fn pane_origin_has_no_left_rail_offset() {
+        for (file, source) in [
+            ("theme", include_str!("theme.rs")),
+            ("graph_pane", include_str!("graph_pane.rs")),
+            ("view", include_str!("view.rs")),
+        ] {
+            let production = source
+                .split("\n#[cfg(test)]\nmod tests {")
+                .next()
+                .unwrap_or(source);
+            assert!(
+                production.lines().count() > 20,
+                "src/{file}.rs production prefix is too short: cut did not keep the pane code"
+            );
+            assert!(
+                !production.contains("LEFT_W"),
+                "src/{file}.rs must not reference LEFT_W: the graph pane has no left-rail offset"
+            );
+            match file {
+                "theme" => assert!(
+                    !source.contains("\n#[cfg(test)]\nmod tests {"),
+                    "theme.rs must have no test module: the cut should be a no-op"
+                ),
+                "graph_pane" => assert!(
+                    production.contains("fn on_scroll("),
+                    "graph_pane.rs production prefix must include on_scroll"
+                ),
+                "view" => assert!(
+                    production.contains("fn render(") && production.contains("fn pane_size("),
+                    "view.rs production prefix must include render and pane_size"
+                ),
+                _ => unreachable!("known file"),
+            }
+        }
+        assert!(
+            !include_str!("theme.rs").contains("pub const LEFT_W"),
+            "theme.rs must not define LEFT_W"
+        );
+    }
+
+    /// The generic `#[cfg(test)]` cut above stops at view.rs's test-only import (line 13),
+    /// so it never scans view.rs's real pane geometry. Cover that production code here.
+    #[test]
+    fn view_pane_geometry_has_no_left_rail_offset() {
+        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs"))
+            .expect("read view source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the view test module");
+        assert!(
+            production.contains("fn render(") && production.contains("fn pane_size("),
+            "production prefix must include render and pane_size, not just imports"
+        );
+        let pane_size = production
+            .split("fn pane_size(")
+            .nth(1)
+            .expect("pane_size function")
+            .split("\n    }")
+            .next()
+            .expect("end of pane_size");
+        assert!(
+            !production.contains("LEFT_W") && !pane_size.contains("LEFT_W"),
+            "view.rs production (including pane_size) must not subtract a left-rail width"
+        );
+        assert!(
+            pane_size.contains("- theme::RIGHT_W"),
+            "pane_size must subtract only the right rail"
+        );
+    }
+
+    /// Card clicks change selection only; copying remains an explicit button/shortcut action.
+    #[test]
+    fn card_click_selects_without_copying_the_id() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the graph_pane test module");
+        let pane = production
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_pane");
+        assert!(
+            pane.contains("view.select("),
+            "the card click handler must call `view.select(` only"
+        );
+        assert!(
+            !pane.contains("select_and_copy"),
+            "the card click handler must not copy the id via `select_and_copy`"
+        );
+
+        let actions =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/actions.rs"))
+                .expect("read actions source");
+        let actions_production = actions
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the actions test module");
+        assert!(
+            !actions_production.contains("fn select_and_copy"),
+            "src/actions.rs must not define `select_and_copy` any more"
+        );
+        assert!(
+            actions_production.contains("fn copy_id"),
+            "src/actions.rs must keep `copy_id` for explicit copy actions"
+        );
     }
 }

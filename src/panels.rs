@@ -3,7 +3,7 @@
 //! The helpers at the top are headless (no gpui types) and gated by the tests below; the
 //! rendering section at the bottom consumes them to draw the chrome.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -105,18 +105,6 @@ pub fn search_matches(model: &Model, query: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Findings grouped by code, codes sorted, indices preserved in model order.
-pub fn findings_by_code(model: &Model) -> Vec<(String, Vec<usize>)> {
-    let mut grouped: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (index, finding) in model.findings.iter().enumerate() {
-        grouped
-            .entry(finding.code.clone())
-            .or_default()
-            .push(index);
-    }
-    grouped.into_iter().collect()
-}
-
 /// `.deccy/<pointer>` as lossy UTF-8; `None` pointer -> Ok(None); read error -> Err with the path.
 pub fn read_rationale(root: &Path, pointer: Option<&str>) -> Result<Option<String>, String> {
     let Some(pointer) = pointer else {
@@ -126,14 +114,6 @@ pub fn read_rationale(root: &Path, pointer: Option<&str>) -> Result<Option<Strin
     let bytes = fs::read(&path)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
-}
-
-/// `.deccy/nodes/<id>.json` as lossy UTF-8; error -> Err with the path.
-pub fn read_record_text(root: &Path, id: &str) -> Result<String, String> {
-    let path = root.join(".deccy").join("nodes").join(format!("{id}.json"));
-    let bytes = fs::read(&path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Next/previous id in a match list, wrapping; `None` current starts at the first (forward) or
@@ -159,7 +139,6 @@ pub(crate) enum DetailTab {
     #[default]
     Details,
     Prose,
-    Record,
 }
 
 /// True when a real node should drop to 0.55: search miss, filter miss, or outside the
@@ -304,33 +283,6 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         );
     }
 
-    let drawer_ready = !view.runs.is_empty();
-    let mut drawer_button = div()
-        .id("toolbar-drawer")
-        .px_2()
-        .py_1()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(*theme::BORDER)
-        .text_size(px(theme::TEXT_SMALL))
-        .text_color(if view.drawer_open {
-            *theme::ACCENT
-        } else if drawer_ready {
-            *theme::TEXT
-        } else {
-            *theme::MUTED
-        })
-        .child("drawer");
-    if drawer_ready {
-        drawer_button = drawer_button.on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|view, _, _, cx| {
-                view.drawer_open = !view.drawer_open;
-                cx.notify();
-            }),
-        );
-    }
-
     div()
         .h(px(theme::TOOLBAR_H))
         .flex_none()
@@ -365,7 +317,6 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
                 .gap_3()
                 .child(field)
                 .child(chips)
-                .child(drawer_button)
                 .child(
                     div()
                         .id("reload")
@@ -382,138 +333,6 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
                         })),
                 ),
         )
-        .into_any_element()
-}
-
-pub(crate) fn render_left_rail(
-    view: &mut AppView,
-    _window: &mut Window,
-    cx: &mut Context<AppView>,
-) -> AnyElement {
-    let mut rail = div()
-        .w(px(theme::LEFT_W))
-        .flex_none()
-        .border_r_1()
-        .border_color(*theme::BORDER)
-        .bg(*theme::PANEL)
-        .px_2()
-        .py_2();
-    rail = rail.child(
-        div()
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(*theme::MUTED)
-            .pb_2()
-            .child(format!(
-                "NODES {}",
-                view.model.as_ref().map_or(0, |model| model.order.len())
-            )),
-    );
-    if let Some(model) = view.model.as_ref() {
-        for id in &model.order {
-            let Some(node) = model.nodes.get(id) else {
-                continue;
-            };
-            let decision = node.kind == deccy::record::Kind::Decision;
-            let glyph = if decision { "●" } else { "◇" };
-            let glyph_color = if decision { *theme::ACCENT } else { *theme::MUTED };
-            let mut row = div()
-                .h(px(theme::ROW_H))
-                .flex()
-                .items_center()
-                .gap_2()
-                .border_b_1()
-                .border_color(*theme::BORDER)
-                .child(
-                    div()
-                        .w(px(16.))
-                        .text_color(glyph_color)
-                        .child(glyph),
-                )
-                .child(
-                    div()
-                        .w(px(76.))
-                        .font_family("Menlo")
-                        .text_size(px(theme::TEXT_MONO))
-                        .text_color(*theme::MUTED)
-                        .child(node.short.clone()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .line_clamp(1)
-                        .child(node.title.clone()),
-                );
-            if view.selected.as_deref() == Some(id.as_str()) {
-                row = row.bg(*theme::BACKGROUND);
-            }
-            if node_dimmed(view, model, id) {
-                row = row.opacity(0.55);
-            }
-            let target = id.clone();
-            rail = rail.child(row.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, _, _, cx| view.select(target.clone(), cx)),
-            ));
-        }
-
-        rail = rail.child(div().pt_3().pb_1().text_size(px(theme::TEXT_SMALL)).text_color(*theme::MUTED).child(
-            format!("FINDINGS {}", model.findings.len()),
-        ));
-        for (_code, indices) in findings_by_code(model) {
-            for index in indices {
-                let Some(finding) = model.findings.get(index) else {
-                    continue;
-                };
-                let color = if finding.level == Level::Problem {
-                    *theme::DANGER
-                } else {
-                    *theme::WARN
-                };
-                let mut row = div()
-                    .h(px(theme::ROW_H))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(*theme::BORDER)
-                    .child(
-                        div()
-                            .w(px(76.))
-                            .font_family("Menlo")
-                            .text_size(px(theme::TEXT_MONO))
-                            .text_color(color)
-                            .child(finding.code.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(theme::TEXT_MONO))
-                            .line_clamp(1)
-                            .text_color(color)
-                            .child(finding.line.clone()),
-                    );
-                let dim = match finding.node.as_deref() {
-                    Some(owner) => node_dimmed(view, model, owner),
-                    None => ghost_dimmed(view),
-                };
-                if dim {
-                    row = row.opacity(0.55);
-                }
-                let target = finding.node.clone();
-                rail = rail.child(row.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |view, _, _, cx| {
-                        if let Some(id) = target.clone() {
-                            view.select(id, cx);
-                        }
-                    }),
-                ));
-            }
-        }
-    }
-    rail.id("left-rail")
-        .overflow_y_scroll()
         .into_any_element()
 }
 
@@ -631,6 +450,7 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
         return empty();
     };
 
+    let copy_target = id.to_string();
     body = body
         .child(
             div()
@@ -640,70 +460,35 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
         )
         .child(
             div()
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::MUTED)
-                .child(format!("{} · {}", kind_label(node.kind), node.kind_type)),
-        )
-        .child({
-            let mut id_block = div()
-                .font_family("Menlo")
-                .text_size(px(theme::TEXT_MONO))
-                .text_color(*theme::MUTED);
-            let chars = node.id.chars().collect::<Vec<_>>();
-            for chunk in chars.chunks(16) {
-                id_block = id_block.child(div().child(chunk.iter().collect::<String>()));
-            }
-            id_block
-        })
-        .child(
-            div()
-                .font_family("Menlo")
-                .text_size(px(theme::TEXT_MONO))
-                .text_color(*theme::TEXT)
-                .child(format!(
-                    "digest {}",
-                    node.digest.chars().take(8).collect::<String>()
-                )),
+                .flex()
+                .items_center()
+                .gap_2()
+                .pb_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .font_family("Menlo")
+                        .text_size(px(theme::TEXT_MONO))
+                        .text_color(*theme::MUTED)
+                        .line_clamp(1)
+                        .child(node.id.clone()),
+                )
+                .child(
+                    div()
+                        .id("copy-id")
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(*theme::BORDER)
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::TEXT)
+                        .child("copy id")
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, cx| {
+                            view.copy_id(&copy_target, cx);
+                        })),
+                ),
         );
-
-    let copy_target = id.to_string();
-    let mut header_buttons = div().flex().items_center().gap_2().pb_1();
-    header_buttons = header_buttons.child(
-        div()
-            .id("copy-id")
-            .px_2()
-            .py_1()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(*theme::BORDER)
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(*theme::TEXT)
-            .child("copy id")
-            .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, cx| {
-                view.copy_id(&copy_target, cx);
-            })),
-    );
-    let record_path = model
-        .root
-        .join(".deccy")
-        .join("nodes")
-        .join(format!("{id}.json"));
-    header_buttons = header_buttons.child(
-        div()
-            .id("open-record")
-            .px_2()
-            .py_1()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(*theme::BORDER)
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(*theme::TEXT)
-            .child("open record")
-            .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, _cx| {
-                view.open_in_editor(record_path.clone());
-            })),
-    );
-    body = body.child(header_buttons);
 
     // With a selection, reuse the same row so actions are rendered exactly once.
     body = body.child(section("Actions")).child(action_buttons);
@@ -724,54 +509,51 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 }))
                 .child(claim.path.clone()),
         );
-        let mut meta = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .font_family("Menlo")
-            .text_size(px(theme::TEXT_MONO))
-            .text_color(*theme::MUTED)
-            .child(format!(
-                "recorded {}",
-                claim.at.chars().take(8).collect::<String>()
-            ));
-        if claim.drift.is_some() {
-            meta = meta.child(badge("drift", *theme::WARN));
-        }
-        if claim.missing.is_some() {
-            meta = meta.child(badge("missing", *theme::DANGER));
-        }
-        body = body.child(row.child(meta));
-    }
-
-    for (label, pins) in [
-        ("Head", node.head.as_slice()),
-        ("Tail", node.tail.as_slice()),
-    ] {
-        body = body.child(section(&format!("{label} {}", pins.len())));
-        for line in pin_lines(model, pins) {
-            body = body.child(line);
-        }
-    }
-
-    body = body.child(section(&format!("Findings {}", node.findings.len())));
-    for index in &node.findings {
-        let Some(finding) = model.findings.get(*index) else {
-            continue;
-        };
-        body = body.child(
-            div()
+        if claim.drift.is_some() || claim.missing.is_some() {
+            let mut meta = div()
+                .flex()
+                .items_center()
+                .gap_2()
                 .font_family("Menlo")
                 .text_size(px(theme::TEXT_MONO))
-                .text_color(if finding.level == Level::Problem {
-                    *theme::DANGER
-                } else {
-                    *theme::WARN
-                })
-                .whitespace_normal()
-                .child(format!("[{}] {}", finding.code, finding.line)),
-        );
+                .text_color(*theme::MUTED);
+            if claim.drift.is_some() {
+                meta = meta.child(badge("drift", *theme::WARN));
+            }
+            if claim.missing.is_some() {
+                meta = meta.child(badge("missing", *theme::DANGER));
+            }
+            body = body.child(row.child(meta));
+        } else {
+            body = body.child(row);
+        }
     }
+
+    let is_connector = node.kind == deccy::record::Kind::Connector;
+    if is_connector {
+        for (label, pins) in [
+            ("Head", node.head.as_slice()),
+            ("Tail", node.tail.as_slice()),
+        ] {
+            body = body.child(section(&format!("{label} {}", pins.len())));
+            for line in pin_lines(model, pins) {
+                body = body.child(line);
+            }
+        }
+    }
+    body = body.child(
+        div()
+            .w_full()
+            .flex()
+            .justify_end()
+            .pt_2()
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::MUTED)
+                    .child(format!("{} · {}", kind_label(node.kind), node.kind_type)),
+            ),
+    );
     body.into_any_element()
 }
 
@@ -848,48 +630,6 @@ fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
     body.into_any_element()
 }
 
-fn render_record(view: &AppView) -> AnyElement {
-    let mut body = div()
-        .id("record-scroll")
-        .flex_1()
-        .min_h(px(0.))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .pt_2();
-    if view.selected.is_none() {
-        return body
-            .child(
-                div()
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(*theme::MUTED)
-                    .child("select a node"),
-            )
-            .into_any_element();
-    }
-    if let Some(error) = &view.record_error {
-        body = body.child(
-            div()
-                .font_family("Menlo")
-                .text_size(px(theme::TEXT_BASE))
-                .text_color(*theme::DANGER)
-                .whitespace_normal()
-                .child(error.clone()),
-        );
-    } else if let Some(text) = &view.record_text {
-        body = body.child(
-            div()
-                .font_family("Menlo")
-                .text_size(px(theme::TEXT_MONO))
-                .text_color(*theme::TEXT)
-                .whitespace_normal()
-                .child(text.clone()),
-        );
-    }
-    body.into_any_element()
-}
-
 /// 200px action log above the status bar. Newest run is last.
 pub(crate) fn render_drawer(view: &AppView) -> AnyElement {
     let mut drawer = div()
@@ -957,8 +697,7 @@ pub(crate) fn render_right_rail(
     let mut bar = div().flex().items_center().gap_3().pb_1();
     for (id, label, tab) in [
         ("tab-details", "Details", DetailTab::Details),
-        ("tab-prose", "Prose", DetailTab::Prose),
-        ("tab-record", "Record", DetailTab::Record),
+        ("tab-prose", "Rationale", DetailTab::Prose),
     ] {
         let active = view.detail_tab == tab;
         bar = bar.child(
@@ -980,7 +719,6 @@ pub(crate) fn render_right_rail(
     let body = match view.detail_tab {
         DetailTab::Details => render_details(view, cx),
         DetailTab::Prose => render_prose(view, cx),
-        DetailTab::Record => render_record(view),
     };
     div()
         .w(px(theme::RIGHT_W))
@@ -1094,9 +832,6 @@ mod tests {
             self.root.join(".deccy/rationale").join(name)
         }
 
-        fn record_path(&self, id: &str) -> PathBuf {
-            self.root.join(".deccy/nodes").join(format!("{id}.json"))
-        }
     }
 
     impl Drop for TempStore {
@@ -1292,33 +1027,6 @@ mod tests {
     }
 
     #[test]
-    fn findings_by_code_groups_sorted_and_preserves_indices() {
-        let a = id('z');
-        let b = id('y');
-        let c = id('x');
-        let findings = vec![
-            finding("stale", Level::WorkItem, Some(&a)),    // 0
-            finding("drift", Level::WorkItem, Some(&b)),    // 1
-            finding("stale", Level::WorkItem, Some(&c)),    // 2
-            finding("cycle", Level::Problem, None),         // 3
-            finding("collision", Level::Problem, Some(&a)), // 4
-        ];
-        let input = model(vec![node(&a), node(&b), node(&c)], Vec::new(), findings);
-
-        assert_eq!(
-            findings_by_code(&input),
-            vec![
-                ("collision".to_string(), vec![4]),
-                ("cycle".to_string(), vec![3]),
-                ("drift".to_string(), vec![1]),
-                ("stale".to_string(), vec![0, 2]),
-            ],
-            "codes sorted alphabetically, indices kept in model order"
-        );
-        assert!(findings_by_code(&model(Vec::new(), Vec::new(), Vec::new())).is_empty());
-    }
-
-    #[test]
     fn search_state_editing() {
         let mut search = SearchState::default();
         assert!(search.is_empty());
@@ -1386,29 +1094,6 @@ mod tests {
     }
 
     #[test]
-    fn read_record_text_returns_file_contents_and_errors() {
-        let store = TempStore::new("record");
-        let record_id = id('z');
-        let bytes = b"{\n  \"id\": \"record\"\n}\n";
-        fs::write(store.record_path(&record_id), bytes).expect("write record bytes");
-
-        assert_eq!(
-            read_record_text(store.root.as_path(), &record_id).expect("read record"),
-            String::from_utf8_lossy(bytes).into_owned(),
-            "exact file bytes, lossily decoded"
-        );
-
-        let missing = "missing-id";
-        let error = read_record_text(store.root.as_path(), missing)
-            .expect_err("missing record must be an error");
-        let expected = store.record_path(missing).display().to_string();
-        assert!(
-            error.contains(&expected),
-            "error {error:?} should name {expected:?}"
-        );
-    }
-
-    #[test]
     fn cycle_match_wraps_both_directions() {
         let matches = vec!["a".to_string(), "b".to_string(), "c".to_string()];
         assert_eq!(cycle_match(None, &matches, true).as_deref(), Some("a"));
@@ -1462,12 +1147,10 @@ mod tests {
         };
         let matched = filters.matches(&input, &a);
         let ids = search_matches(&input, "");
-        let grouped = findings_by_code(&input);
 
         assert_eq!(filters.matches(&input, &a), matched);
         assert_eq!(search_matches(&input, ""), ids);
         assert_eq!(search_matches(&input, "alpha"), BTreeSet::from([a.clone()]));
-        assert_eq!(findings_by_code(&input), grouped);
         assert_eq!(
             input, before,
             "pure helpers must not mutate the model, findings or ghosts"
@@ -1596,6 +1279,296 @@ mod tests {
                 || before.contains("repin all"),
             "details pane returns \"select a node\" before rendering any actions: \
              available_actions(model, None)'s RepinAll (src/actions.rs:100-114) is unreachable"
+        );
+    }
+
+    fn render_details_source() -> String {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        source
+            .split("fn render_details(")
+            .nth(1)
+            .expect("render_details function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_details")
+            .to_string()
+    }
+
+    /// The id is one monospace line; digests, open-record and per-node findings are gone.
+    #[test]
+    fn details_show_the_id_on_one_line_without_digest_or_open_record() {
+        let details = render_details_source();
+        for (forbidden, why) in [
+            ("chunks(16)", "node id must not be split into 16-character chunks"),
+            ("\"digest \"", "details must not show a digest row"),
+            ("\"open record\"", "details must not offer an open record button"),
+            ("open-record", "details must not render the open-record element"),
+            ("format!(\"Findings", "details must not render a per-node Findings section"),
+        ] {
+            assert!(
+                !details.contains(forbidden),
+                "render_details must not contain {forbidden:?}: {why}"
+            );
+        }
+        let id_children = [
+            ".child(node.id.clone())",
+            ".child(node.id.to_string())",
+            ".child(id.to_string())",
+            ".child(id)",
+        ]
+        .iter()
+        .map(|needle| details.matches(needle).count())
+        .sum::<usize>();
+        assert_eq!(
+            id_children, 1,
+            "render_details must show the full node id on one line via a single child \
+             (e.g. .child(node.id.clone()))"
+        );
+        assert!(
+            details.contains("copy id"),
+            "render_details must keep the copy id button"
+        );
+    }
+
+    /// Head/Tail pins describe connectors, so decisions must not get those sections.
+    #[test]
+    fn head_and_tail_sections_are_connector_only() {
+        let details = render_details_source();
+        let head = details
+            .find("(\"Head\"")
+            .expect("Head section in render_details");
+        let guard = details
+            .find("Kind::Connector")
+            .expect("Kind::Connector guard for Head/Tail sections");
+        assert!(
+            guard < head,
+            "Kind::Connector guard must come before the (\"Head\" section; guard at {guard}, Head at {head}"
+        );
+        assert!(
+            !details[..guard].contains("(\"Head\""),
+            "no (\"Head\" section may render before the Kind::Connector guard"
+        );
+        let between = &details[guard..head];
+        assert!(
+            between.contains("if ") || between.contains("continue"),
+            "the Kind::Connector guard must gate the Head/Tail loop with an if/continue"
+        );
+        assert!(
+            details[head..].contains("(\"Tail\""),
+            "the Tail section must stay alongside the connector-only Head section"
+        );
+    }
+
+    /// The second detail tab is Rationale; the old Prose label is gone.
+    #[test]
+    fn rationale_tab_replaces_prose_label() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let rail = source
+            .split("fn render_right_rail(")
+            .nth(1)
+            .expect("render_right_rail function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_right_rail");
+        assert!(
+            rail.contains("\"Rationale\""),
+            "right rail tab label must be `Rationale`"
+        );
+        assert!(
+            !rail.contains("\"Prose\""),
+            "right rail must not keep the old `Prose` tab label"
+        );
+    }
+
+    /// Claim metadata keeps drift/missing badges but drops the recorded hash prefix.
+    #[test]
+    fn claim_rows_keep_badges_but_drop_recorded_hashes() {
+        let details = render_details_source();
+        let start = details
+            .find("for claim in &node.claims")
+            .expect("claim-row renderer in render_details");
+        let end = [
+            "for (label, pins)",
+            "Kind::Connector",
+            "node.head",
+            "section(\"Head\"",
+        ]
+        .iter()
+        .filter_map(|marker| details[start..].find(marker))
+        .min()
+        .expect("end of claim-row renderer in render_details");
+        let claims = &details[start..start + end];
+        assert!(
+            claims.contains("badge(\"drift\""),
+            "claim rows must keep the drift badge"
+        );
+        assert!(
+            claims.contains("badge(\"missing\""),
+            "claim rows must keep the missing badge"
+        );
+        assert!(
+            !claims.contains("\"recorded \""),
+            "claim rows must not show the recorded <hash> prefix"
+        );
+    }
+
+    /// The drawer now lives in the footer; the toolbar only keeps search, filters and reload.
+    #[test]
+    fn toolbar_drops_the_drawer_button_but_keeps_reload() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let toolbar = source
+            .split("fn render_toolbar(")
+            .nth(1)
+            .expect("render_toolbar function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_toolbar");
+        for (forbidden, why) in [
+            ("toolbar-drawer", "toolbar must not render a separate drawer button"),
+            ("drawer_ready", "toolbar must not gate a drawer button on runs"),
+        ] {
+            assert!(
+                !toolbar.contains(forbidden),
+                "render_toolbar must not contain {forbidden:?}: {why}"
+            );
+        }
+        assert!(
+            toolbar.contains("\"reload\""),
+            "render_toolbar must keep the reload button"
+        );
+    }
+
+    /// The raw record tab and its file reader are gone from both panels and view state.
+    #[test]
+    fn record_tab_and_reader_are_gone() {
+        let panels = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let production = panels
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the panels test module");
+        let detail_tab = production
+            .split("enum DetailTab {")
+            .nth(1)
+            .expect("DetailTab enum")
+            .split('}')
+            .next()
+            .expect("end of DetailTab");
+        assert!(
+            !detail_tab.contains("Record"),
+            "DetailTab must not have a Record variant: {detail_tab:?}"
+        );
+        for (forbidden, why) in [
+            ("tab-record", "right rail must not render a Record tab"),
+            ("render_record", "raw record renderer must be removed"),
+            ("read_record_text", "record file reader must be removed"),
+        ] {
+            assert!(
+                !production.contains(forbidden),
+                "src/panels.rs must not contain {forbidden:?}: {why}"
+            );
+        }
+
+        let view = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs"))
+            .expect("read view source");
+        let view_production = view
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the view test module");
+        for forbidden in ["record_text", "record_error"] {
+            assert!(
+                !view_production.contains(forbidden),
+                "src/view.rs must not keep {forbidden:?} state after the Record tab was removed"
+            );
+        }
+    }
+
+    /// The full id and its copy button form one flex row directly under the title.
+    #[test]
+    fn details_id_and_copy_button_share_one_row() {
+        let details = render_details_source();
+        assert!(
+            !details.contains("header_buttons"),
+            "render_details must not build a separate `header_buttons` row below the id"
+        );
+        let id = details
+            .find("node.id.clone()")
+            .expect("id child in render_details");
+        let copy = details.find("\"copy id\"").expect("copy id button");
+        let actions = copy
+            + details[copy..]
+                .find("section(\"Actions\")")
+                .expect("Actions section after the copy button");
+        assert!(
+            id < copy && copy < actions,
+            "`copy id` at {copy} must follow the id at {id} and precede Actions at {actions}"
+        );
+        let row_start = details[..id]
+            .rfind("section(\"Actions\")")
+            .map(|pos| pos + "section(\"Actions\")".len())
+            .unwrap_or(0);
+        let row = &details[row_start..copy];
+        assert!(
+            row.contains(".flex()"),
+            "the id/copy row must be a `.flex()` row: {row:?}"
+        );
+        assert!(
+            row.contains(".items_center()"),
+            "the id/copy row must use `.items_center()`: {row:?}"
+        );
+    }
+
+    /// The kind/type line is the last element, right-aligned instead of under the title.
+    #[test]
+    fn kind_line_is_flushed_bottom_right() {
+        let details = render_details_source();
+        let occurrences = details.matches("kind_label(node.kind)").count();
+        assert_eq!(
+            occurrences, 1,
+            "render_details must render the kind line exactly once, at the bottom"
+        );
+        let kind = details
+            .find("kind_label(node.kind)")
+            .expect("kind line in render_details");
+        let claims = details.find("Claims").expect("Claims section");
+        assert!(
+            claims < kind,
+            "the kind line at {kind} must come after the Claims section at {claims}"
+        );
+        let justify = details[..kind]
+            .rfind("justify_end")
+            .expect("justify_end wrapper for the bottom kind line");
+        assert!(
+            claims < justify,
+            "the kind line's justify_end at {justify} must come after Claims at {claims}"
+        );
+        assert!(
+            !details[justify..kind].contains("section("),
+            "the kind line's justify_end block must be its own bottom row"
+        );
+    }
+
+    /// The full id must own the remaining row width so `copy id` stays pinned to the right.
+    #[test]
+    fn details_id_element_fills_the_row_and_clamps_to_one_line() {
+        let details = render_details_source();
+        let id = details
+            .find(".child(node.id.clone())")
+            .expect("full id child in render_details");
+        let start = details[..id]
+            .rfind("div()")
+            .expect("id element in render_details");
+        let style = &details[start..id];
+        assert!(
+            style.contains(".flex_1()"),
+            "the full id element must flex_1() to fill the id/copy row; got {style:?}"
+        );
+        assert!(
+            style.contains(".line_clamp(1)"),
+            "the full id element must line_clamp(1); got {style:?}"
         );
     }
 }

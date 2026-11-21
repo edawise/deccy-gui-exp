@@ -26,9 +26,7 @@ pub const TEXT_LARGE: f32 = 16.;
 
 pub const TOOLBAR_H: f32 = 44.;
 pub const STATUS_H: f32 = 26.;
-pub const LEFT_W: f32 = 300.;
 pub const RIGHT_W: f32 = 380.;
-pub const ROW_H: f32 = 24.;
 
 pub const MIN_ZOOM: f32 = 0.35;
 pub const MAX_ZOOM: f32 = 2.5;
