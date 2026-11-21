@@ -1,3 +1,4 @@
+mod actions;
 mod layout;
 mod graph_pane;
 mod panels;
@@ -15,15 +16,25 @@ use gpui::*;
 
 use crate::view::AppView;
 
-const USAGE: &str = "usage: deccy-vis [PATH] [--help] [--version]\n\n  PATH  store directory (default: .)\n";
+const USAGE: &str = "usage: deccy-vis [PATH] [--deccy-bin PATH] [--help] [--version]\n\n  PATH            store directory (default: .)\n  --deccy-bin     deccy CLI to use for actions (overrides $DECCY_BIN)\n";
 
 fn main() {
     let mut paths = Vec::new();
+    let mut deccy_bin_flag: Option<PathBuf> = None;
     let mut help = false;
     let mut version = false;
     let mut unknown: Option<String> = None;
-    for argument in env::args().skip(1) {
+    let mut arguments = env::args().skip(1);
+    while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--deccy-bin" => match arguments.next() {
+                Some(value) => deccy_bin_flag = Some(PathBuf::from(value)),
+                None => {
+                    eprint!("{USAGE}");
+                    eprintln!("deccy-vis: --deccy-bin needs a PATH");
+                    exit(2);
+                }
+            },
             "--help" | "-h" => help = true,
             "--version" | "-V" => version = true,
             _ if argument.starts_with('-') => {
@@ -66,7 +77,11 @@ fn main() {
                 ))),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| AppView::new(root.clone(), window, cx)),
+            |window, cx| {
+                cx.new(|cx| {
+                    AppView::new(root.clone(), deccy_bin_flag.clone(), window, cx)
+                })
+            },
         )
         .expect("open window");
         cx.activate(true);
