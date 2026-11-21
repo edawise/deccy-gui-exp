@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 use gpui::prelude::*;
 use gpui::*;
 
-use crate::actions::{self, Run};
+use crate::actions::{self, Action, Run};
 use crate::graph_pane::{self, Viewport};
 use crate::layout::{self, Layout};
-use crate::model::{Level, Model};
+use crate::model::{Level, LoadError, Model};
 use crate::panels::{self, DetailTab, Filters, SearchState};
 use crate::theme;
+use crate::watch::{self, debounce_interval};
+
+gpui::actions!(deccy_vis, [Quit]);
 
 pub struct AppView {
     pub(crate) root: PathBuf,
@@ -24,6 +27,12 @@ pub struct AppView {
     pub(crate) toast_task: Option<Task<()>>,
     pub(crate) model: Option<Model>,
     error: Option<String>,
+    pub(crate) watcher: Option<watch::Watcher>,
+    pub(crate) watch_task: Option<Task<()>>,
+    /// Set when the store had no `.deccy/nodes` yet; cleared by a successful reload.
+    pub(crate) watch_failed: bool,
+    pub(crate) reload_state: watch::ReloadState,
+    pub(crate) load_task: Option<Task<()>>,
     focus: FocusHandle,
     pub(crate) layout: Option<Layout>,
     pub(crate) viewport: Viewport,
@@ -68,6 +77,10 @@ impl AppView {
             Path::new(env!("CARGO_MANIFEST_DIR")),
         );
         let layout = model.as_ref().map(layout::layout);
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         Self {
             root,
             deccy_bin,
@@ -79,7 +92,12 @@ impl AppView {
             toast_task: None,
             model,
             error,
-            focus: cx.focus_handle(),
+            watcher: None,
+            watch_task: None,
+            watch_failed: false,
+            reload_state: watch::ReloadState::default(),
+            load_task: None,
+            focus,
             fit_pending: layout.is_some(),
             layout,
             viewport: Viewport::new(),
@@ -120,10 +138,28 @@ impl AppView {
         cx.notify();
     }
 
-    /// Synchronous reload for the toolbar button: keep the viewport, do not refit, and keep the
-    /// selection only when the node still exists. A refusal leaves the old model in place.
+    /// Coalesced background reload. The old model stays on screen until the new one is ready.
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
-        match Model::load(&self.root) {
+        if !self.reload_state.request() {
+            return;
+        }
+        let root = self.root.clone();
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Model::load(&root) })
+                .await;
+            this.update(cx, |view, cx| {
+                view.load_task = None;
+                view.apply_load(result, cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn apply_load(&mut self, result: Result<Model, LoadError>, cx: &mut Context<Self>) {
+        match result {
             Ok(model) => {
                 let keep = self
                     .selected
@@ -136,14 +172,72 @@ impl AppView {
                 self.layout = Some(layout::layout(&model));
                 self.model = Some(model);
                 self.fit_pending = false;
+                self.error = None;
                 self.notice = None;
+                // A watcher that failed while the store was absent gets another chance now.
+                if self.watcher.is_none() {
+                    self.watch_failed = false;
+                }
                 if keep {
                     self.refresh_extras();
                 }
             }
-            Err(refusal) => self.notice = Some(refusal.to_string()),
+            Err(failure) => {
+                let text = failure.to_string();
+                self.error = Some(text.clone());
+                self.notice = Some(text.clone());
+                self.runs.push(Run {
+                    label: "reload".into(),
+                    argv: vec![],
+                    exit: None,
+                    stdout: String::new(),
+                    stderr: text,
+                });
+                self.drawer_open = true;
+            }
         }
-        cx.notify();
+        if self.reload_state.finished() {
+            self.reload(cx);
+        }
+    }
+
+    /// Start the store watcher once the window gives us a task context. If `.deccy/nodes` is
+    /// missing, remember the failure so render does not retry on every frame; a successful load
+    /// clears that flag.
+    fn start_watch(&mut self, cx: &mut Context<Self>) {
+        if self.watcher.is_some() || self.watch_task.is_some() || self.watch_failed {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        match watch::spawn(&self.root, tx) {
+            Ok(watcher) => self.watcher = Some(watcher),
+            Err(_) => {
+                self.watch_failed = true;
+                return;
+            }
+        }
+        self.watch_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(debounce_interval()).await;
+                if rx.try_iter().next().is_none() {
+                    continue;
+                }
+                // Let a save's burst settle, then drain it into one coalesced reload.
+                cx.background_executor().timer(debounce_interval()).await;
+                rx.try_iter().for_each(drop);
+                if this.update(cx, |view, cx| view.reload(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn pane_size(window: &mut Window) -> (f32, f32) {
+        let size = window.viewport_size();
+        (
+            (f32::from(size.width) - theme::LEFT_W - theme::RIGHT_W).max(1.),
+            (f32::from(size.height) - theme::TOOLBAR_H - theme::STATUS_H).max(1.),
+        )
     }
 
     pub(crate) fn clear_extras(&mut self) {
@@ -175,54 +269,128 @@ impl AppView {
         }
     }
 
-    /// Step-4 keys: only the search field consumes input; global shortcuts arrive in step 6.
-    fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.search.active {
-            return;
+    fn cycle_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let matches: Vec<String> = self.model.as_ref().map_or_else(Vec::new, |model| {
+            panels::search_matches(model, &self.search.query)
+                .into_iter()
+                .collect()
+        });
+        if let Some(id) = panels::cycle_match(self.selected.as_deref(), &matches, forward) {
+            self.select(id, cx);
+        } else {
+            cx.notify();
         }
+    }
+
+    /// Mode-aware key handling on the focused root; only cmd-q remains a global action.
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        match key {
-            "backspace" => {
-                self.search.backspace();
-                cx.notify();
-                cx.stop_propagation();
-            }
-            "escape" => {
-                self.search.clear();
-                cx.notify();
-                cx.stop_propagation();
-            }
-            "enter" => {
-                let matches: Vec<String> = self.model.as_ref().map_or_else(Vec::new, |model| {
-                    panels::search_matches(model, &self.search.query)
-                        .into_iter()
-                        .collect()
-                });
-                if let Some(id) =
-                    panels::cycle_match(self.selected.as_deref(), &matches, !modifiers.shift)
-                {
-                    self.select(id, cx);
-                } else {
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }
-            _ if !modifiers.platform && !modifiers.control => {
-                let mut typed = false;
-                if let Some(chars) = event.keystroke.key_char.as_ref() {
-                    for ch in chars.chars() {
-                        self.search.push(ch);
-                        typed = true;
-                    }
-                }
-                if typed {
+
+        // While searching, the field owns backspace/printing keys; Esc and Enter also keep
+        // their search meanings here so the plain-intent path never double-handles them.
+        if self.search.active {
+            match key {
+                "backspace" => {
+                    self.search.backspace();
                     cx.notify();
                     cx.stop_propagation();
+                    return;
+                }
+                "escape" => {
+                    self.search.clear();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" => {
+                    self.cycle_search(!modifiers.shift, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ if !modifiers.platform && !modifiers.control && !modifiers.alt => {
+                    let mut typed = false;
+                    if let Some(chars) = event.keystroke.key_char.as_ref() {
+                        for ch in chars.chars() {
+                            self.search.push(ch);
+                            typed = true;
+                        }
+                    }
+                    if typed {
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let Some(action) = intent(&modifiers, key, self.search.active) else {
+            return;
+        };
+        match action {
+            Intent::Search => {
+                window.focus(&self.focus);
+                self.search.active = true;
+                cx.notify();
+            }
+            Intent::Escape => {
+                if self.search.active {
+                    self.search.clear();
+                } else {
+                    self.selected = None;
+                    self.clear_extras();
+                }
+                cx.notify();
+            }
+            Intent::Next | Intent::Prev => {
+                let forward = action == Intent::Next;
+                let next = self.model.as_ref().and_then(|model| {
+                    next_in_order(&model.order, self.selected.as_deref(), forward)
+                });
+                if let Some(id) = next {
+                    self.select(id, cx);
                 }
             }
-            _ => {}
+            Intent::Enter => {
+                if self.search.active {
+                    self.cycle_search(!modifiers.shift, cx);
+                } else {
+                    let rect = self.selected.as_deref().and_then(|id| {
+                        self.layout.as_ref().and_then(|layout| {
+                            layout
+                                .cards
+                                .iter()
+                                .find(|card| card.id == id)
+                                .map(|card| card.rect)
+                        })
+                    });
+                    if let Some(rect) = rect {
+                        self.viewport = self.viewport.centred_on(&rect, Self::pane_size(window));
+                        cx.notify();
+                    }
+                }
+            }
+            Intent::Fit => {
+                let fitted = self.layout.as_ref().map(|layout| {
+                    Viewport::fit(&layout.bounds, Self::pane_size(window), &layout.zoom_to_fit)
+                });
+                if let Some(viewport) = fitted {
+                    self.viewport = viewport;
+                    cx.notify();
+                }
+            }
+            Intent::Reload => self.reload(cx),
+            Intent::Validate => self.start_actions(vec![Action::Validate], cx),
+            Intent::Copy => {
+                if let Some(id) = self.selected.clone() {
+                    self.copy_id(&id, cx);
+                }
+            }
+            Intent::Quit => cx.quit(),
         }
+        cx.stop_propagation();
     }
 }
 
@@ -260,6 +428,9 @@ fn count_lines(model: &Model) -> Vec<(String, usize)> {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.watch_task.is_none() {
+            self.start_watch(cx);
+        }
         let vcs = self
             .model
             .as_ref()
@@ -330,6 +501,13 @@ impl Render for AppView {
                         .child(error.clone()),
                 );
             }
+            pane = pane.child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(px(theme::TEXT_MONO))
+                    .text_color(*theme::MUTED)
+                    .child("run `deccy init` in this directory to create a store"),
+            );
             pane.into_any_element()
         };
 
@@ -391,6 +569,70 @@ impl Render for AppView {
                     ),
             )
     }
+}
+
+/// Step-6 key meanings, decided before any gpui handler runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    Search,
+    Escape,
+    Next,
+    Prev,
+    Fit,
+    Reload,
+    Validate,
+    Copy,
+    Quit,
+    Enter,
+}
+
+/// The step-6 keymap (PLAN §1 + §9). `platform` is ⌘ on macOS.
+pub fn intent(modifiers: &gpui::Modifiers, key: &str, search_active: bool) -> Option<Intent> {
+    if modifiers.control || modifiers.alt {
+        return None;
+    }
+    if modifiers.platform {
+        return match key {
+            "c" => Some(Intent::Copy),
+            "q" => Some(Intent::Quit),
+            _ => None,
+        };
+    }
+    if search_active {
+        return match key {
+            "escape" => Some(Intent::Escape),
+            "enter" => Some(Intent::Enter),
+            _ => None,
+        };
+    }
+    match key {
+        "/" => Some(Intent::Search),
+        "escape" => Some(Intent::Escape),
+        "j" | "down" => Some(Intent::Next),
+        "k" | "up" => Some(Intent::Prev),
+        "enter" => Some(Intent::Enter),
+        "f" => Some(Intent::Fit),
+        "r" => Some(Intent::Reload),
+        "v" => Some(Intent::Validate),
+        _ => None,
+    }
+}
+
+/// Selection movement in left-rail order, wrapping at the ends; `None` starts at the first
+/// (forward) or last (backward) entry; empty order -> None.
+pub fn next_in_order(order: &[String], selected: Option<&str>, forward: bool) -> Option<String> {
+    if order.is_empty() {
+        return None;
+    }
+    let Some(index) = selected.and_then(|id| order.iter().position(|item| item == id)) else {
+        return order.get(if forward { 0 } else { order.len() - 1 }).cloned();
+    };
+    let next = if forward {
+        (index + 1) % order.len()
+    } else {
+        (index + order.len() - 1) % order.len()
+    };
+    order.get(next).cloned()
 }
 
 #[cfg(test)]
@@ -483,5 +725,123 @@ mod tests {
             !status_line.contains("model.findings.len()"),
             "status bar problems must count Level::Problem findings, not every finding"
         );
+    }
+}
+
+#[cfg(test)]
+mod keymap_tests {
+    use gpui::Modifiers;
+
+    // Deliberately targeted: `use super::*` imports gpui's `test` macro in this binary crate.
+    use super::{intent, next_in_order, Intent};
+
+    fn mods(platform: bool, control: bool, alt: bool, shift: bool) -> Modifiers {
+        Modifiers {
+            control,
+            alt,
+            shift,
+            platform,
+            function: false,
+        }
+    }
+
+    fn order(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn normal_mode_intents_for_every_key() {
+        let plain = mods(false, false, false, false);
+        let cases = [
+            ("/", Some(Intent::Search)),
+            ("escape", Some(Intent::Escape)),
+            ("j", Some(Intent::Next)),
+            ("down", Some(Intent::Next)),
+            ("k", Some(Intent::Prev)),
+            ("up", Some(Intent::Prev)),
+            ("f", Some(Intent::Fit)),
+            ("r", Some(Intent::Reload)),
+            ("v", Some(Intent::Validate)),
+            ("enter", Some(Intent::Enter)),
+            ("c", None),
+            ("x", None),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(
+                intent(&plain, key, false),
+                expected,
+                "normal-mode key {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_mode_only_escape_and_enter_are_intents() {
+        let plain = mods(false, false, false, false);
+        let cases = [
+            ("escape", Some(Intent::Escape)),
+            ("enter", Some(Intent::Enter)),
+            ("j", None),
+            ("k", None),
+            ("down", None),
+            ("up", None),
+            ("/", None),
+            ("f", None),
+            ("r", None),
+            ("v", None),
+            ("backspace", None),
+            ("a", None),
+            ("beta", None),
+            ("space", None),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(
+                intent(&plain, key, true),
+                expected,
+                "search-mode key {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn platform_shortcuts_work_in_both_modes_and_other_mods_are_ignored() {
+        let platform = mods(true, false, false, false);
+        let platform_shift = mods(true, false, false, true);
+        let control = mods(false, true, false, false);
+        let alt = mods(false, false, true, false);
+        for search_active in [false, true] {
+            assert_eq!(intent(&platform, "c", search_active), Some(Intent::Copy));
+            assert_eq!(intent(&platform, "q", search_active), Some(Intent::Quit));
+            assert_eq!(intent(&platform, "x", search_active), None);
+            assert_eq!(
+                intent(&platform_shift, "c", search_active),
+                Some(Intent::Copy),
+                "shift does not cancel cmd-c"
+            );
+            assert_eq!(intent(&control, "j", search_active), None, "ctrl-j is not Next");
+            assert_eq!(intent(&control, "c", search_active), None, "ctrl-c is not Copy");
+            assert_eq!(intent(&alt, "f", search_active), None, "alt-f is not Fit");
+        }
+    }
+
+    #[test]
+    fn next_in_order_wraps_and_handles_empty_or_unknown_selection() {
+        assert_eq!(next_in_order(&[], None, true), None, "empty forward");
+        assert_eq!(next_in_order(&[], Some("a"), false), None, "empty backward");
+
+        let items = order(&["a", "b", "c"]);
+        assert_eq!(next_in_order(&items, None, true), Some("a".into()));
+        assert_eq!(next_in_order(&items, None, false), Some("c".into()));
+        assert_eq!(next_in_order(&items, Some("b"), true), Some("c".into()));
+        assert_eq!(next_in_order(&items, Some("b"), false), Some("a".into()));
+        assert_eq!(next_in_order(&items, Some("c"), true), Some("a".into()), "wrap forward");
+        assert_eq!(next_in_order(&items, Some("a"), false), Some("c".into()), "wrap backward");
+        assert_eq!(next_in_order(&items, Some("missing"), true), Some("a".into()));
+        assert_eq!(next_in_order(&items, Some("missing"), false), Some("c".into()));
+
+        let single = order(&["solo"]);
+        assert_eq!(next_in_order(&single, Some("solo"), true), Some("solo".into()));
+        assert_eq!(next_in_order(&single, Some("solo"), false), Some("solo".into()));
+        assert_eq!(next_in_order(&single, Some("other"), true), Some("solo".into()));
     }
 }
