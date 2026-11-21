@@ -1,0 +1,973 @@
+//! Geometry/interaction contracts and the gpui graph pane.
+//!
+//! The pure helpers apply `screen = world * zoom + pan`; the pane renders screen-space cards
+//! over a canvas of edges. The tests below are the contract for the helpers.
+
+use std::collections::BTreeSet;
+
+use gpui::prelude::*;
+use gpui::{
+    canvas, div, point, px, AnyElement, Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent, Styled, Window,
+};
+
+use crate::layout::{Card, Rect, ZoomToFit};
+use crate::model::{Model, VisEdge};
+use crate::theme;
+use crate::view::AppView;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    pub pan: (f32, f32),
+    pub zoom: f32,
+}
+
+impl Viewport {
+    pub const MIN_ZOOM: f32 = 0.35;
+    pub const MAX_ZOOM: f32 = 2.5;
+
+    pub fn new() -> Viewport {
+        Viewport { pan: (0., 0.), zoom: 1. }
+    }
+
+    pub fn screen(&self, world: (f32, f32)) -> (f32, f32) {
+        (world.0 * self.zoom + self.pan.0, world.1 * self.zoom + self.pan.1)
+    }
+
+    #[allow(dead_code)] // pure inverse used by the contract tests and later hit-testing
+    pub fn world(&self, screen: (f32, f32)) -> (f32, f32) {
+        ((screen.0 - self.pan.0) / self.zoom, (screen.1 - self.pan.1) / self.zoom)
+    }
+
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        self.pan.0 += dx;
+        self.pan.1 += dy;
+    }
+
+    pub fn zoom_at(&mut self, cursor: (f32, f32), factor: f32) {
+        // `f32::clamp` passes NaN through, and a non-finite or non-positive wheel step
+        // would then poison both `zoom` and `pan` through `ratio`. Ignore those steps so
+        // the viewport stays finite and the world point under the cursor keeps its place.
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let old = self.zoom;
+        let new = (old * factor).clamp(Viewport::MIN_ZOOM, Viewport::MAX_ZOOM);
+        let ratio = new / old;
+        self.pan = (
+            cursor.0 - (cursor.0 - self.pan.0) * ratio,
+            cursor.1 - (cursor.1 - self.pan.1) * ratio,
+        );
+        self.zoom = new;
+    }
+
+    pub fn fit(bounds: &Rect, pane: (f32, f32), fit: &ZoomToFit) -> Viewport {
+        let width = bounds.w.max(f32::EPSILON);
+        let height = bounds.h.max(f32::EPSILON);
+        let zoom = (pane.0 / width).min(pane.1 / height).clamp(fit.min_zoom, fit.max_zoom);
+        Viewport {
+            pan: (
+                pane.0 * 0.5 - fit.centre.0 * zoom,
+                pane.1 * 0.5 - fit.centre.1 * zoom,
+            ),
+            zoom,
+        }
+    }
+}
+
+/// Topmost card containing the world point; None outside every card.
+#[allow(dead_code)] // pure picking contract; cards currently select via element handlers
+pub fn hit_test(cards: &[Card], world: (f32, f32)) -> Option<usize> {
+    cards.iter().rposition(|card| {
+        let rect = card.rect;
+        world.0 >= rect.x && world.0 < rect.right() && world.1 >= rect.y && world.1 < rect.bottom()
+    })
+}
+
+/// The ids that stay full strength: `id` plus every node directly connected by an edge,
+/// both directions.
+pub fn neighbours(model: &Model, id: &str) -> BTreeSet<String> {
+    let mut result = BTreeSet::new();
+    result.insert(id.to_string());
+    for edge in &model.edges {
+        if edge.from == id || edge.to == id {
+            result.insert(edge.from.clone());
+            result.insert(edge.to.clone());
+        }
+    }
+    result
+}
+
+/// Filled arrowhead at `end`, pointing from `control` toward `end`; includes the apex `end`.
+pub fn arrowhead(end: (f32, f32), control: (f32, f32), size: f32) -> [(f32, f32); 3] {
+    let dx = end.0 - control.0;
+    let dy = end.1 - control.1;
+    let length = (dx * dx + dy * dy).sqrt();
+    let axis = if length > f32::EPSILON && length.is_finite() {
+        (dx / length, dy / length)
+    } else {
+        (1., 0.)
+    };
+    let normal = (-axis.1, axis.0);
+    let base = (end.0 - size * axis.0, end.1 - size * axis.1);
+    let half = size * 0.5;
+    [
+        end,
+        (base.0 + half * normal.0, base.1 + half * normal.1),
+        (base.0 - half * normal.0, base.1 - half * normal.1),
+    ]
+}
+
+// Everything the canvas needs is owned by the closures; no view or model borrow survives render.
+#[derive(Clone, Debug)]
+struct CanvasDraws {
+    edges: Vec<EdgeDraw>,
+    ghosts: Vec<GhostDraw>,
+    zoom: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EdgeDraw {
+    start: (f32, f32),
+    c1: (f32, f32),
+    c2: (f32, f32),
+    end: (f32, f32),
+    color: Rgba,
+    width: f32,
+    dashed: bool,
+    arrow: Option<[(f32, f32); 3]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GhostDraw {
+    rect: Rect,
+    color: Rgba,
+    width: f32,
+}
+
+fn fx(value: Pixels) -> f32 {
+    f32::from(value)
+}
+
+fn fy(value: Pixels) -> f32 {
+    f32::from(value)
+}
+
+fn at(world: (f32, f32), origin: Point<Pixels>) -> Point<Pixels> {
+    origin + point(px(world.0), px(world.1))
+}
+
+fn screen_rect(rect: &Rect, viewport: &Viewport) -> Rect {
+    let (x, y) = viewport.screen((rect.x, rect.y));
+    Rect {
+        x,
+        y,
+        w: rect.w * viewport.zoom,
+        h: rect.h * viewport.zoom,
+    }
+}
+
+fn edge_color(edge: &VisEdge, dim: bool) -> Rgba {
+    let mut color = if edge.cycle || edge.dangling {
+        *theme::DANGER
+    } else if edge.stale {
+        *theme::WARN
+    } else if edge.unpinned {
+        *theme::MUTED
+    } else {
+        *theme::EDGE
+    };
+    if dim {
+        color.a *= 0.55;
+    }
+    color
+}
+
+impl AppView {
+    pub(crate) fn select(&mut self, id: String, cx: &mut Context<Self>) {
+        self.selected = Some(id);
+        cx.notify();
+    }
+
+    fn on_scroll(&mut self, event: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Pixels(delta) => (fx(delta.x), fy(delta.y)),
+            ScrollDelta::Lines(delta) => (delta.x, delta.y),
+        };
+        let local = (
+            fx(event.position.x) - theme::LEFT_W,
+            fy(event.position.y) - theme::TOOLBAR_H,
+        );
+        if event.modifiers.platform {
+            self.viewport.zoom_at(local, 1.0025f32.powf(dy));
+        } else if event.modifiers.shift {
+            self.viewport.pan_by(-dx, 0.);
+        } else {
+            self.viewport.pan_by(-dx, -dy);
+        }
+        cx.notify();
+    }
+}
+
+fn paint_canvas(bounds: Bounds<Pixels>, draws: CanvasDraws, window: &mut Window) {
+    let origin = bounds.origin;
+    let dash = [px(theme::scale(6., draws.zoom)), px(theme::scale(4., draws.zoom))];
+    for edge in draws.edges {
+        let mut builder = PathBuilder::stroke(px(edge.width));
+        if edge.dashed {
+            builder = builder.dash_array(&dash);
+        }
+        builder.move_to(at(edge.start, origin));
+        builder.cubic_bezier_to(
+            at(edge.end, origin),
+            at(edge.c1, origin),
+            at(edge.c2, origin),
+        );
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, edge.color);
+        }
+        if let Some(triangle) = edge.arrow {
+            let mut arrow = PathBuilder::fill();
+            arrow.move_to(at(triangle[0], origin));
+            arrow.line_to(at(triangle[1], origin));
+            arrow.line_to(at(triangle[2], origin));
+            arrow.close();
+            if let Ok(path) = arrow.build() {
+                window.paint_path(path, edge.color);
+            }
+        }
+    }
+    for ghost in draws.ghosts {
+        let rect = ghost.rect;
+        let radius = theme::scale(4., draws.zoom);
+        let left = rect.x;
+        let top = rect.y;
+        let right = rect.right();
+        let bottom = rect.bottom();
+        let mut builder = PathBuilder::stroke(px(ghost.width)).dash_array(&dash);
+        builder.move_to(at((left + radius, top), origin));
+        builder.line_to(at((right - radius, top), origin));
+        builder.curve_to(at((right, top + radius), origin), at((right, top), origin));
+        builder.line_to(at((right, bottom - radius), origin));
+        builder.curve_to(
+            at((right - radius, bottom), origin),
+            at((right, bottom), origin),
+        );
+        builder.line_to(at((left + radius, bottom), origin));
+        builder.curve_to(at((left, bottom - radius), origin), at((left, bottom), origin));
+        builder.line_to(at((left, top + radius), origin));
+        builder.curve_to(at((left + radius, top), origin), at((left, top), origin));
+        builder.close();
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, ghost.color);
+        }
+    }
+}
+
+/// Render the center pane. The caller keeps refusal/empty states in the same slot.
+pub(crate) fn render_pane(
+    view: &mut AppView,
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    if view.fit_pending {
+        if let Some(layout) = view.layout.as_ref() {
+            let size = window.viewport_size();
+            let pane = (
+                (fx(size.width) - theme::LEFT_W - theme::RIGHT_W).max(1.),
+                (fy(size.height) - theme::TOOLBAR_H - theme::STATUS_H).max(1.),
+            );
+            view.viewport = Viewport::fit(&layout.bounds, pane, &layout.zoom_to_fit);
+            view.fit_pending = false;
+        }
+    }
+
+    let (Some(model), Some(layout)) = (view.model.as_ref(), view.layout.as_ref()) else {
+        return div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(*theme::MUTED)
+            .child("no graph")
+            .into_any_element();
+    };
+
+    let viewport = view.viewport;
+    let zoom = viewport.zoom;
+    let highlighted = view
+        .selected
+        .as_ref()
+        .map(|id| neighbours(model, id));
+    let arrow_size = theme::scale(9., zoom);
+    let edge_width = theme::scale(1.4, zoom);
+    let ghost_width = theme::scale(1., zoom);
+    let mut edges = Vec::new();
+    for geometry in &layout.edges {
+        let Some(edge) = model
+            .edges
+            .iter()
+            .find(|edge| edge.from == geometry.from && edge.to == geometry.to)
+        else {
+            continue;
+        };
+        let dim = highlighted.as_ref().map_or(false, |set| {
+            !set.contains(&geometry.from) && !set.contains(&geometry.to)
+        });
+        edges.push(EdgeDraw {
+            start: viewport.screen(geometry.start),
+            c1: viewport.screen(geometry.c1),
+            c2: viewport.screen(geometry.c2),
+            end: viewport.screen(geometry.end),
+            color: edge_color(edge, dim),
+            width: edge_width,
+            dashed: edge.unpinned || edge.dangling,
+            // Every edge gets a head, including back edges: the c2 -> end tangent is
+            // the local travel direction even where a loop bends backwards.
+            arrow: Some(arrowhead(
+                viewport.screen(geometry.end),
+                viewport.screen(geometry.c2),
+                arrow_size,
+            )),
+        });
+    }
+
+    let mut ghosts = Vec::new();
+    for card in &layout.cards {
+        if card.ghost {
+            let mut color = *theme::DANGER;
+            if highlighted
+                .as_ref()
+                .map_or(false, |set| !set.contains(&card.id))
+            {
+                color.a *= 0.55;
+            }
+            ghosts.push(GhostDraw {
+                rect: screen_rect(&card.rect, &viewport),
+                color,
+                width: ghost_width,
+            });
+        }
+    }
+    let draws = CanvasDraws {
+        edges,
+        ghosts,
+        zoom,
+    };
+    let canvas = canvas(
+        move |_bounds, _window, _cx| draws,
+        move |bounds, draws, window, _cx| paint_canvas(bounds, draws, window),
+    );
+
+    let mut surface = div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .child(canvas.absolute().inset_0());
+
+    for card in &layout.cards {
+        let rect = screen_rect(&card.rect, &viewport);
+        let left = px(rect.x);
+        let top = px(rect.y);
+        let width = px(rect.w);
+        let height = px(rect.h);
+        let padding = px(theme::scale(6., zoom));
+        let gap = px(theme::scale(6., zoom));
+        let mono = px(theme::scale(theme::TEXT_MONO, zoom));
+        let small = px(theme::scale(theme::TEXT_SMALL, zoom));
+        let line = px(theme::scale(theme::TEXT_BASE, zoom));
+        let mut element = div()
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(width)
+            .h(height)
+            .p(padding)
+            .rounded(px(theme::scale(4., zoom)))
+            .bg(*theme::PANEL)
+            .border_1()
+            .border_color(*theme::BORDER)
+            .overflow_hidden();
+
+        if card.ghost {
+            let short = model
+                .ghosts
+                .get(&card.id)
+                .map_or_else(|| card.id.chars().take(8).collect::<String>(), |g| g.short.clone());
+            element = element.child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(mono)
+                    .text_color(*theme::DANGER)
+                    .child(short),
+            );
+            element = element.child(
+                div()
+                    .text_size(small)
+                    .line_height(line)
+                    .text_color(*theme::MUTED)
+                    .child("missing"),
+            );
+            if highlighted
+                .as_ref()
+                .map_or(false, |set| !set.contains(&card.id))
+            {
+                element = element.opacity(0.55);
+            }
+            element = element.hover(|style| style.border_color(*theme::ACCENT));
+            surface = surface.child(element);
+            continue;
+        }
+
+        let Some(node) = model.nodes.get(&card.id) else {
+            continue;
+        };
+        let decision = node.kind == deccy::record::Kind::Decision;
+        let glyph = if decision { "●" } else { "◇" };
+        let glyph_color = if decision { *theme::ACCENT } else { *theme::MUTED };
+        if view.selected.as_deref() == Some(card.id.as_str()) {
+            element = element.border_2().border_color(*theme::ACCENT);
+        }
+        if highlighted
+            .as_ref()
+            .map_or(false, |set| !set.contains(&card.id))
+        {
+            element = element.opacity(0.55);
+        }
+        element = element.hover(|style| style.border_color(*theme::ACCENT));
+        let id = card.id.clone();
+        element = element.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, _event, _window, cx| view.select(id.clone(), cx)),
+        );
+        element = element.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(gap)
+                .child(
+                    div()
+                        .text_size(small)
+                        .text_color(glyph_color)
+                        .child(glyph.to_string()),
+                )
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(mono)
+                        .text_color(*theme::MUTED)
+                        .child(node.short.clone()),
+                ),
+        );
+        element = element.child(
+            div()
+                .text_size(small)
+                .line_height(line)
+                .line_clamp(1)
+                .text_color(*theme::TEXT)
+                .child(node.title.clone()),
+        );
+        surface = surface.child(element);
+    }
+
+    surface
+        .id("graph-pane")
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|view: &mut AppView, event: &MouseDownEvent, _, cx| {
+                view.drag = Some((event.position, view.viewport.pan));
+                cx.notify();
+            }),
+        )
+        .on_mouse_move(cx.listener(
+            |view: &mut AppView, event: &MouseMoveEvent, _, cx| {
+                if view.drag.is_some() && event.pressed_button != Some(MouseButton::Left) {
+                    // The left button was released off-pane, so our mouse-up handler never
+                    // ran; drop the stale drag instead of panning on a button-less move.
+                    view.drag = None;
+                    cx.notify();
+                    return;
+                }
+                if let Some((start, pan)) = view.drag {
+                    view.viewport.pan = (
+                        pan.0 + fx(event.position.x - start.x),
+                        pan.1 + fy(event.position.y - start.y),
+                    );
+                    cx.notify();
+                }
+            },
+        ))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|view: &mut AppView, _: &MouseUpEvent, _, cx| {
+                view.drag = None;
+                cx.notify();
+            }),
+        )
+        .on_scroll_wheel(cx.listener(AppView::on_scroll))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Badness, Counts, End, VisEdge, VisNode};
+
+    const EPS: f32 = 1e-4;
+
+    fn close(actual: f32, expected: f32, tol: f32, what: &str) {
+        assert!(
+            (actual - expected).abs() <= tol,
+            "{what}: expected {expected}, got {actual} (tol {tol})"
+        );
+    }
+
+    fn close_point(actual: (f32, f32), expected: (f32, f32), tol: f32, what: &str) {
+        close(actual.0, expected.0, tol, &format!("{what}.x"));
+        close(actual.1, expected.1, tol, &format!("{what}.y"));
+    }
+
+    fn sub(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+        (a.0 - b.0, a.1 - b.1)
+    }
+
+    fn dot(a: (f32, f32), b: (f32, f32)) -> f32 {
+        a.0 * b.0 + a.1 * b.1
+    }
+
+    fn length(a: (f32, f32)) -> f32 {
+        dot(a, a).sqrt()
+    }
+
+    fn id(letter: char) -> String {
+        letter.to_string().repeat(32)
+    }
+
+    fn card(id: &str, rect: Rect) -> Card {
+        Card {
+            id: id.to_string(),
+            rect,
+            rank: 0,
+            ghost: false,
+        }
+    }
+
+    fn node(id: &str) -> VisNode {
+        VisNode {
+            id: id.to_string(),
+            short: id[..8].to_string(),
+            kind: deccy::record::Kind::Decision,
+            kind_type: "text".to_string(),
+            title: "Decision".to_string(),
+            digest: "0".repeat(64),
+            rationale: None,
+            claims: Vec::new(),
+            head: Vec::new(),
+            tail: Vec::new(),
+            bad: Badness::default(),
+            findings: Vec::new(),
+        }
+    }
+
+    fn edge(from: &str, to: &str) -> VisEdge {
+        VisEdge {
+            from: from.to_string(),
+            to: to.to_string(),
+            ends: vec![End::Head],
+            stale: false,
+            unpinned: false,
+            cycle: false,
+            dangling: false,
+        }
+    }
+
+    fn synthetic_model(ids: &[&str], edges: &[(&str, &str)]) -> Model {
+        Model {
+            root: std::path::PathBuf::from("/unused"),
+            vcs: deccy::vcs::Backend::None,
+            nodes: ids.iter().map(|id| (id.to_string(), node(id))).collect(),
+            order: ids.iter().map(|id| id.to_string()).collect(),
+            edges: edges.iter().map(|(from, to)| edge(from, to)).collect(),
+            ghosts: std::collections::BTreeMap::new(),
+            findings: Vec::new(),
+            counts: Counts::default(),
+        }
+    }
+
+    fn set(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn new_is_identity_and_screen_world_roundtrip() {
+        let identity = Viewport::new();
+        close(identity.zoom, 1., EPS, "new zoom");
+        close_point(identity.pan, (0., 0.), EPS, "new pan");
+        let point = (37.5, -12.25);
+        close_point(identity.screen(point), point, EPS, "identity screen");
+        close_point(identity.world(point), point, EPS, "identity world");
+
+        let views = [
+            Viewport { pan: (0., 0.), zoom: 1. },
+            Viewport { pan: (120.5, -43.25), zoom: 0.7 },
+            Viewport { pan: (-80., 15.), zoom: 2.5 },
+            Viewport { pan: (3., 4.), zoom: 0.35 },
+        ];
+        let points = [(0., 0.), (123.4, 567.8), (-90.125, 40.75), (1000., -1000.)];
+        for (vi, view) in views.iter().enumerate() {
+            for (pi, world) in points.iter().copied().enumerate() {
+                let screen = view.screen(world);
+                close_point(
+                    view.world(screen),
+                    world,
+                    1e-4,
+                    &format!("roundtrip view {vi}, point {pi}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pan_by_translates_screen_space() {
+        let mut view = Viewport { pan: (5., 7.), zoom: 1.3 };
+        let world = (42., -18.);
+        let before = view.screen(world);
+        view.pan_by(10., -5.);
+        let after = view.screen(world);
+        close_point(
+            after,
+            (before.0 + 10., before.1 - 5.),
+            EPS,
+            "screen delta must equal the pan delta",
+        );
+        close_point(view.pan, (15., 2.), EPS, "pan field");
+        close(view.zoom, 1.3, EPS, "pan must not change zoom");
+        close_point(view.world(after), world, EPS, "world point is unchanged");
+    }
+
+    #[test]
+    fn zoom_at_keeps_cursor_world_point_fixed() {
+        let cursor = (300., 200.);
+        let mut view = Viewport::new();
+        for factor in [1.2f32, 0.8, 2.0] {
+            let before_world = view.world(cursor);
+            let before_zoom = view.zoom;
+            view.zoom_at(cursor, factor);
+            close(
+                view.zoom,
+                before_zoom * factor,
+                1e-4,
+                &format!("zoom after factor {factor}"),
+            );
+            close_point(
+                view.world(cursor),
+                before_world,
+                1e-3,
+                &format!("world under cursor after factor {factor}"),
+            );
+        }
+    }
+
+    #[test]
+    fn zoom_clamps_to_min_and_max_and_keeps_anchor() {
+        let cursor = (420., 260.);
+        let mut view = Viewport::new();
+        let anchor = view.world(cursor);
+        for step in 0..50 {
+            view.zoom_at(cursor, 1.2);
+            assert!(
+                view.zoom <= Viewport::MAX_ZOOM + EPS,
+                "zoom {zoom} exceeded max at step {step}",
+                zoom = view.zoom
+            );
+            let tol = if view.zoom == Viewport::MAX_ZOOM { 1e-2 } else { 1e-3 };
+            close_point(
+                view.world(cursor),
+                anchor,
+                tol,
+                &format!("anchor after zoom-in {step}"),
+            );
+        }
+        close(view.zoom, Viewport::MAX_ZOOM, EPS, "50 zoom-ins stop at max");
+        let anchor_at_max = view.world(cursor);
+        for step in 0..50 {
+            view.zoom_at(cursor, 0.8);
+            assert!(
+                view.zoom >= Viewport::MIN_ZOOM - EPS,
+                "zoom {zoom} dropped below min at step {step}",
+                zoom = view.zoom
+            );
+            let tol = if view.zoom == Viewport::MIN_ZOOM { 1e-2 } else { 1e-3 };
+            close_point(
+                view.world(cursor),
+                anchor_at_max,
+                tol,
+                &format!("anchor after zoom-out {step}"),
+            );
+        }
+        close(view.zoom, Viewport::MIN_ZOOM, EPS, "50 zoom-outs stop at min");
+    }
+
+    #[test]
+    fn fit_centres_bounds_and_clamps() {
+        fn check(bounds: Rect, pane: (f32, f32), min: f32, max: f32, expected_zoom: f32, label: &str) {
+            let fit = ZoomToFit {
+                centre: bounds.centre(),
+                min_zoom: min,
+                max_zoom: max,
+            };
+            let view = Viewport::fit(&bounds, pane, &fit);
+            close(view.zoom, expected_zoom, 1e-3, &format!("{label}: zoom"));
+            close_point(
+                view.screen(fit.centre),
+                (pane.0 * 0.5, pane.1 * 0.5),
+                1e-3,
+                &format!("{label}: centre in pane"),
+            );
+        }
+
+        let bounds = Rect { x: 100., y: 80., w: 1000., h: 600. };
+        check(bounds, (800., 500.), 0.35, 2.5, 0.8, "1000x600 in 800x500");
+        check(
+            Rect { x: -5000., y: -5000., w: 20000., h: 20000. },
+            (800., 500.),
+            0.35,
+            2.5,
+            0.35,
+            "huge bounds clamp to min",
+        );
+        check(
+            Rect { x: 10., y: 20., w: 4., h: 2. },
+            (800., 500.),
+            0.35,
+            2.5,
+            2.5,
+            "tiny bounds clamp to max",
+        );
+        check(
+            Rect { x: 0., y: 0., w: 2000., h: 1000. },
+            (800., 500.),
+            0.6,
+            1.1,
+            0.6,
+            "layout's min_zoom, not the constant",
+        );
+        check(
+            Rect { x: -2., y: 6., w: 2., h: 2. },
+            (800., 500.),
+            0.6,
+            1.1,
+            1.1,
+            "layout's max_zoom, not the constant",
+        );
+        check(bounds, (800., 500.), 0.35, 0.7, 0.7, "custom max below raw fit");
+    }
+
+    #[test]
+    fn hit_test_topmost_half_open_boundary() {
+        let first = Rect { x: 10., y: 10., w: 80., h: 40. }; // [10,90) x [10,50)
+        let other = Rect { x: 200., y: 200., w: 100., h: 40. };
+        let overlap = first; // deliberate exact overlap pair
+        let top = Rect { x: 30., y: 20., w: 40., h: 20. }; // [30,70) x [20,40)
+        let cards = [
+            card("a", first),
+            card("b", other),
+            card("c", overlap),
+            card("d", top),
+        ];
+
+        assert_eq!(hit_test(&cards, (50., 30.)), Some(3), "later card wins");
+        assert_eq!(hit_test(&cards[..3], (50., 30.)), Some(2), "overlap pair");
+        assert_eq!(hit_test(&cards, (69.999, 39.999)), Some(3), "just inside");
+        assert_eq!(hit_test(&cards, (30., 20.)), Some(3), "left/top edges are inside");
+        assert_eq!(hit_test(&cards, (70., 30.)), Some(2), "right edge is outside");
+        assert_eq!(hit_test(&cards, (50., 40.)), Some(2), "bottom edge is outside");
+        assert_eq!(hit_test(&cards, (10., 10.)), Some(2), "left/top of overlap pair");
+        assert_eq!(hit_test(&cards, (90., 30.)), None, "exact right edge of last card");
+        assert_eq!(hit_test(&cards, (50., 50.)), None, "exact bottom edge of last card");
+        assert_eq!(hit_test(&cards, (150., 150.)), None, "gap between cards");
+        assert_eq!(hit_test(&cards[1..2], (250., 220.)), Some(0), "index into slice");
+        assert_eq!(hit_test(&[], (0., 0.)), None, "empty slice");
+    }
+
+    #[test]
+    fn neighbours_are_direct_both_directions_and_include_self() {
+        let a = id('a');
+        let x = id('x');
+        let b = id('b');
+        let z = id('z');
+        let model = synthetic_model(
+            &[&a, &x, &b, &z],
+            &[(&a, &x), (&x, &b), (&x, &b), (&b, &x)],
+        );
+
+        assert_eq!(neighbours(&model, &x), set(&[&a, &x, &b]), "both directions, deduped");
+        assert_eq!(neighbours(&model, &a), set(&[&a, &x]));
+        assert_eq!(neighbours(&model, &b), set(&[&b, &x]));
+        assert_eq!(neighbours(&model, &z), set(&[&z]), "unrelated node");
+        assert_eq!(neighbours(&model, "missing"), set(&["missing"]), "self always included");
+    }
+
+    #[test]
+    fn arrowhead_has_apex_at_end_and_scale() {
+        let end = (10., 7.);
+        let control = (4., -1.); // direction (6, 8) -> unit (0.6, 0.8)
+        let size = 6.;
+        let tri = arrowhead(end, control, size);
+        assert_eq!(tri[0], end, "apex is end");
+
+        let axis = (0.6f32, 0.8f32);
+        let normal = (-axis.1, axis.0);
+        for corner in [tri[1], tri[2]] {
+            let from_apex = sub(corner, end);
+            close(dot(from_apex, axis), -size, 1e-3, "base is size behind apex");
+            close(dot(from_apex, normal).abs(), size * 0.5, 1e-3, "half width");
+            assert!(corner.0.is_finite() && corner.1.is_finite(), "finite corner");
+        }
+        close(
+            dot(sub(tri[1], end), normal) + dot(sub(tri[2], end), normal),
+            0.,
+            1e-3,
+            "symmetric about the axis",
+        );
+        let midpoint = ((tri[1].0 + tri[2].0) * 0.5, (tri[1].1 + tri[2].1) * 0.5);
+        close_point(
+            midpoint,
+            (end.0 - size * axis.0, end.1 - size * axis.1),
+            1e-3,
+            "base midpoint",
+        );
+        let base = length(sub(tri[1], tri[2]));
+        close(base, size, 1e-3, "base length equals size");
+        let doubled = arrowhead(end, control, size * 2.);
+        assert_eq!(doubled[0], end, "scaling keeps the apex");
+        close(length(sub(doubled[1], doubled[2])), base * 2., 1e-3, "doubling size");
+
+        let degenerate = arrowhead((1., 2.), (1., 2.), 4.);
+        assert_eq!(degenerate.len(), 3);
+        assert_eq!(degenerate[0], (1., 2.), "degenerate apex");
+        for corner in [degenerate[1], degenerate[2]] {
+            assert!(corner.0.is_finite() && corner.1.is_finite(), "finite fallback corner");
+            close(dot(sub(corner, (1., 2.)), (1., 0.)), -4., 1e-3, "+x fallback");
+            close(dot(sub(corner, (1., 2.)), (0., 1.)).abs(), 2., 1e-3, "+x half width");
+        }
+    }
+
+    #[test]
+    fn empty_store_and_zero_size_pane_fit_to_finite_numbers() {
+        let model = synthetic_model(&[], &[]);
+        assert!(model.nodes.is_empty() && model.edges.is_empty(), "empty fixture");
+        let layout = crate::layout::layout(&model);
+        assert!(layout.cards.is_empty() && layout.edges.is_empty(), "empty layout");
+        for value in [
+            layout.bounds.x,
+            layout.bounds.y,
+            layout.bounds.w,
+            layout.bounds.h,
+            layout.zoom_to_fit.centre.0,
+            layout.zoom_to_fit.centre.1,
+            layout.zoom_to_fit.min_zoom,
+            layout.zoom_to_fit.max_zoom,
+        ] {
+            assert!(value.is_finite(), "layout produced a non-finite number: {value}");
+        }
+
+        for pane in [(0., 0.), (800., 500.), (1., 1.)] {
+            let view = Viewport::fit(&layout.bounds, pane, &layout.zoom_to_fit);
+            assert!(view.pan.0.is_finite() && view.pan.1.is_finite(), "fit pan finite for {pane:?}");
+            assert!(view.zoom.is_finite(), "fit zoom finite for {pane:?}");
+            let screen = view.screen(layout.zoom_to_fit.centre);
+            assert!(screen.0.is_finite() && screen.1.is_finite(), "fit screen finite for {pane:?}");
+            let world = view.world(screen);
+            assert!(world.0.is_finite() && world.1.is_finite(), "fit inverse finite for {pane:?}");
+            assert!(
+                (view.zoom >= layout.zoom_to_fit.min_zoom && view.zoom <= layout.zoom_to_fit.max_zoom),
+                "fit zoom {zoom} inside clamp for {pane:?}",
+                zoom = view.zoom
+            );
+        }
+
+        let one_card = crate::layout::layout(&synthetic_model(&[&id('a')], &[]));
+        let view = Viewport::fit(&one_card.bounds, (0., 0.), &one_card.zoom_to_fit);
+        assert!(
+            view.pan.0.is_finite() && view.pan.1.is_finite() && view.zoom.is_finite(),
+            "a zero-size pane must not produce a non-finite viewport: {view:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_at_non_positive_factors_stay_finite() {
+        for factor in [0.0f32, -1.0, f32::MIN_POSITIVE] {
+            let mut view = Viewport { pan: (120., -30.), zoom: Viewport::MIN_ZOOM };
+            let anchor = view.world((250., 180.));
+            view.zoom_at((250., 180.), factor);
+            assert!(
+                view.zoom.is_finite() && view.pan.0.is_finite() && view.pan.1.is_finite(),
+                "factor {factor} produced a non-finite viewport: {view:?}"
+            );
+            assert!(
+                (Viewport::MIN_ZOOM..=Viewport::MAX_ZOOM).contains(&view.zoom),
+                "factor {factor} left zoom outside clamp: {view:?}"
+            );
+            close_point(
+                view.world((250., 180.)),
+                anchor,
+                1e-2,
+                &format!("anchor is not lost for factor {factor}"),
+            );
+        }
+    }
+
+    #[test]
+    fn zoom_at_nan_factor_must_not_poison_the_viewport() {
+        let mut view = Viewport { pan: (120., -30.), zoom: 1.25 };
+        view.zoom_at((250., 180.), f32::NAN);
+        assert!(
+            view.zoom.is_finite() && view.pan.0.is_finite() && view.pan.1.is_finite(),
+            "a NaN wheel factor must not produce a NaN viewport: {view:?}"
+        );
+    }
+
+    #[test]
+    fn arrowhead_zero_size_and_vertical_axis_are_finite() {
+        let zero = arrowhead((8., 9.), (2., 3.), 0.);
+        for corner in zero {
+            assert_eq!(corner, (8., 9.), "zero-size triangle collapses to the apex");
+        }
+        let vertical = arrowhead((50., 70.), (50., 10.), 8.);
+        assert_eq!(vertical[0], (50., 70.), "vertical apex");
+        close_point(vertical[1], (46., 62.), EPS, "vertical left base corner");
+        close_point(vertical[2], (54., 62.), EPS, "vertical right base corner");
+        for corner in vertical {
+            assert!(corner.0.is_finite() && corner.1.is_finite(), "finite vertical corner");
+        }
+    }
+
+    #[test]
+    fn neighbours_of_a_self_pin_edge_is_just_self() {
+        let a = id('a');
+        let model = synthetic_model(&[&a], &[(&a, &a)]);
+        assert_eq!(neighbours(&model, &a), set(&[&a]), "self edge must not add a phantom neighbour");
+        let layout = crate::layout::layout(&model);
+        assert_eq!(layout.cards.len(), 1, "self edge still yields one card");
+    }
+
+    #[test]
+    fn fixture_deccy_new_matches_the_stored_graph() {
+        let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../deccy-new"));
+        if !root.exists() {
+            println!("skipping fixture_deccy_new_matches_the_stored_graph: {} missing", root.display());
+            return;
+        }
+        let model = Model::load(root).expect("load ../deccy-new fixture");
+        assert_eq!(model.nodes.len(), 7, "node count");
+        assert_eq!(model.counts.decisions, 5, "decision count");
+        assert_eq!(model.counts.connectors, 2, "connector count");
+        assert_eq!(model.edges.len(), 6, "edge count");
+        assert_eq!(model.findings.len(), 0, "finding count");
+        let layout = crate::layout::layout(&model);
+        assert_eq!(layout.cards.len(), 7, "card count");
+        assert_eq!(layout.edges.len(), 6, "edge geometry count");
+    }
+}

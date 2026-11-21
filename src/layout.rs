@@ -44,6 +44,7 @@ impl Rect {
     }
 
     /// Touching edges do not overlap; only a strictly positive area in common does.
+    #[allow(dead_code)] // part of the pure geometry contract, exercised by tests
     pub fn overlaps(&self, other: &Rect) -> bool {
         self.x < other.right() && other.x < self.right() && self.y < other.bottom() && other.y < self.bottom()
     }
