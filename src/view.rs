@@ -1,19 +1,26 @@
-//! The window skeleton: chrome, left rail, a counts debug pane and a refusal empty state.
-//! Graph painting, panels and actions arrive in later steps.
+//! The window skeleton: chrome, rails, the graph pane and a refusal empty state.
+//! Detail panels and actions arrive in later steps.
 
 use std::path::PathBuf;
 
 use gpui::prelude::*;
 use gpui::*;
 
+use crate::graph_pane::{self, Viewport};
+use crate::layout::{self, Layout};
 use crate::model::{Level, Model};
 use crate::theme;
 
 pub struct AppView {
     root: PathBuf,
-    model: Option<Model>,
+    pub(crate) model: Option<Model>,
     error: Option<String>,
     focus: FocusHandle,
+    pub(crate) layout: Option<Layout>,
+    pub(crate) viewport: Viewport,
+    pub(crate) selected: Option<String>,
+    pub(crate) drag: Option<(Point<Pixels>, (f32, f32))>,
+    pub(crate) fit_pending: bool,
 }
 
 impl AppView {
@@ -28,11 +35,17 @@ impl AppView {
             Ok(model) => (Some(model), None),
             Err(failure) => (None, Some(failure.to_string())),
         };
+        let layout = model.as_ref().map(layout::layout);
         Self {
             root,
             model,
             error,
             focus: cx.focus_handle(),
+            fit_pending: layout.is_some(),
+            layout,
+            viewport: Viewport::new(),
+            selected: None,
+            drag: None,
         }
     }
 
@@ -88,7 +101,7 @@ fn count_lines(model: &Model) -> Vec<(String, usize)> {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let label = self.store_label();
         let vcs = self
             .model
@@ -186,15 +199,17 @@ impl Render for AppView {
             }
         }
 
-        let mut pane = div()
-            .flex_1()
-            .id("debug-pane")
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_4();
-        if counts.is_empty() {
+        let center = if self.model.is_some() {
+            graph_pane::render_pane(self, window, cx).into_any_element()
+        } else {
+            let mut pane = div()
+                .flex_1()
+                .id("empty-pane")
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_4();
             if let Some(error) = &self.error {
                 pane = pane.child(
                     div()
@@ -205,23 +220,34 @@ impl Render for AppView {
                         .child(error.clone()),
                 );
             }
-        } else {
-            for (key, value) in counts {
-                pane = pane.child(
-                    div()
-                        .font_family("Menlo")
-                        .text_size(px(theme::TEXT_SMALL))
-                        .child(format!("{key} {value}")),
-                );
-            }
-            pane = pane.child(
+            pane.into_any_element()
+        };
+
+        let mut right = div()
+            .id("right-rail")
+            .w(px(theme::RIGHT_W))
+            .flex_none()
+            .border_l_1()
+            .border_color(*theme::BORDER)
+            .bg(*theme::PANEL)
+            .p_4()
+            .overflow_y_scroll();
+        for (key, value) in &counts {
+            right = right.child(
                 div()
-                    .mt_4()
-                    .text_size(px(theme::TEXT_SMALL))
+                    .font_family("Menlo")
+                    .text_size(px(theme::TEXT_MONO))
                     .text_color(*theme::MUTED)
-                    .child(format!("store {}", self.root.display())),
+                    .child(format!("{key} {value}")),
             );
         }
+        right = right.child(
+            div()
+                .mt_4()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::MUTED)
+                .child("select a node"),
+        );
 
         div()
             .flex()
@@ -271,22 +297,8 @@ impl Render for AppView {
                     .flex()
                     .min_h(px(0.))
                     .child(rail.id("left-rail").overflow_y_scroll())
-                    .child(pane)
-                    .child(
-                        div()
-                            .w(px(theme::RIGHT_W))
-                            .flex_none()
-                            .border_l_1()
-                            .border_color(*theme::BORDER)
-                            .bg(*theme::PANEL)
-                            .p_4()
-                            .child(
-                                div()
-                                    .text_size(px(theme::TEXT_SMALL))
-                                    .text_color(*theme::MUTED)
-                                    .child("select a node"),
-                            ),
-                    ),
+                    .child(center)
+                    .child(right),
             )
             .child(
                 div()
