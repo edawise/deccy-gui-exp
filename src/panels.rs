@@ -710,6 +710,7 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
 
     body = body.child(section(&format!("Claims {}", node.claims.len())));
     for claim in &node.claims {
+        let claim_path = view.root.join(&claim.path);
         let mut row = div().flex().flex_col().gap_1().pb_1();
         row = row.child(
             div()
@@ -717,6 +718,10 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .text_size(px(theme::TEXT_MONO))
                 .text_color(*theme::TEXT)
                 .whitespace_normal()
+                .hover(|s| s.text_color(*theme::ACCENT))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, _cx| {
+                    view.open_in_editor(claim_path.clone());
+                }))
                 .child(claim.path.clone()),
         );
         let mut meta = div()
