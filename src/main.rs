@@ -331,16 +331,48 @@ mod readme_tests {
     #[test]
     fn readme_layout_matches_the_cli() {
         let readme = read();
-        for needle in ["left", "graph", "status bar", "drawer"] {
+        let lower = readme.to_ascii_lowercase();
+        for forbidden in [
+            "left rail",
+            "left-rail",
+            "status bar counts",
+            "nodes ·",
+            "vcs jj",
+        ] {
             assert!(
-                contains_ignore_case(&readme, needle),
-                "README layout must mention {needle}"
+                !lower.contains(forbidden),
+                "README must not claim {forbidden:?} after the UI cleanup"
+            );
+        }
+        let layout = section(&readme, "Layout");
+        for forbidden in ["NODES", "FINDINGS"] {
+            assert!(
+                !layout.contains(forbidden),
+                "README ## Layout must not show a {forbidden} list"
             );
         }
         assert!(
-            contains_ignore_case(&readme, "right") || contains_ignore_case(&readme, "detail"),
-            "README layout must mention the right/detail rail"
+            !contains_ignore_case(&layout, "vcs"),
+            "README ## Layout must not show a vcs summary"
         );
+        for needle in [
+            "graph",
+            "width",
+            "right",
+            "detail",
+            "thin",
+            "feedback",
+            "bar",
+            "drawer",
+            "toggle",
+            "arrow",
+            "Rationale",
+        ] {
+            assert!(
+                contains_ignore_case(&layout, needle),
+                "README ## Layout must mention {needle}"
+            );
+        }
     }
 
     /// The acceptance pass promises a claim row can be clicked to open its file; verify the
