@@ -64,7 +64,8 @@ pub struct PinRow {
     pub dangling: bool,
 }
 
-/// One edge per `(pin target → connector)` pair; both ends are merged when they agree.
+/// One edge per `(from → to)` pair: a tail pin runs `pin target → connector`, a head pin
+/// runs `connector → pin target`. Ends are merged when they draw the same pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisEdge {
     pub from: String,
@@ -76,6 +77,8 @@ pub struct VisEdge {
     pub dangling: bool,
 }
 
+/// Which sort of pin contributed to an edge: `Head` goes `connector → pin target`,
+/// `Tail` goes `pin target → connector`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     Head,
@@ -165,7 +168,7 @@ impl fmt::Display for LoadError {
 /// `(connector, end, pin target)` — the key every end-specific report shares.
 type PinKey = (String, String, String);
 
-type EdgeKey = (String, String); // (pin target, connector)
+type EdgeKey = (String, String); // (from, to): tail (pin target, connector), head (connector, pin target); also (id, path)
 
 fn pin_row(
     connector: &str,
@@ -282,11 +285,15 @@ impl Model {
         let broken: BTreeSet<&str> = graph.broken.iter().map(|entry| entry.name.as_str()).collect();
 
         let mut in_cycle: BTreeSet<&str> = BTreeSet::new();
-        let mut pin_pairs: BTreeSet<EdgeKey> = BTreeSet::new();
+        let mut head_pairs: BTreeSet<EdgeKey> = BTreeSet::new();
+        let mut tail_pairs: BTreeSet<EdgeKey> = BTreeSet::new();
         for (id, info) in &graph.nodes {
             if info.record.kind == deccy::record::Kind::Connector {
-                for pin in info.record.head.iter().chain(info.record.tail.iter()) {
-                    pin_pairs.insert((id.clone(), pin.id.clone()));
+                for pin in &info.record.head {
+                    head_pairs.insert((id.clone(), pin.id.clone()));
+                }
+                for pin in &info.record.tail {
+                    tail_pairs.insert((id.clone(), pin.id.clone()));
                 }
             }
         }
@@ -300,8 +307,12 @@ impl Model {
             }
             for (index, from) in cycle.ids.iter().enumerate() {
                 let to = &cycle.ids[(index + 1) % cycle.ids.len()];
-                if pin_pairs.contains(&(from.clone(), to.clone())) {
-                    // A pin pair is (connector, target); our edge points target → connector.
+                // Cycle steps are (connector, target): a head draws from → to,
+                // while a tail draws the opposite pair to → from.
+                if head_pairs.contains(&(from.clone(), to.clone())) {
+                    cycle_edge_keys.insert((from.clone(), to.clone()));
+                }
+                if tail_pairs.contains(&(from.clone(), to.clone())) {
                     cycle_edge_keys.insert((to.clone(), from.clone()));
                 }
             }
@@ -405,7 +416,12 @@ impl Model {
                     if pin.id == *connector {
                         continue; // self-pins are a flag, not an edge
                     }
-                    let key = (pin.id.clone(), connector.clone());
+                    let (from, to) = if end_name == "head" {
+                        (connector.clone(), pin.id.clone())
+                    } else {
+                        (pin.id.clone(), connector.clone())
+                    };
+                    let key = (from.clone(), to.clone());
                     let pkey = (
                         connector.clone(),
                         end_name.to_string(),
@@ -417,8 +433,8 @@ impl Model {
                         End::Tail
                     };
                     let entry = edge_map.entry(key).or_insert_with(|| VisEdge {
-                        from: pin.id.clone(),
-                        to: connector.clone(),
+                        from,
+                        to,
                         ends: Vec::new(),
                         stale: false,
                         unpinned: false,
@@ -763,8 +779,8 @@ mod tests {
         let model = load(&store);
         assert_eq!(model.edges.len(), 1, "edges: {:#?}", model.edges);
         let edge = &model.edges[0];
-        assert_eq!(edge.from, decision, "edge should leave the pin target");
-        assert_eq!(edge.to, connector, "edge should enter the connector");
+        assert_eq!(edge.from, connector, "a head pin leaves the connector");
+        assert_eq!(edge.to, decision, "a head pin enters the concluded decision");
         assert_eq!(edge.ends, vec![End::Head], "ends: {:?}", edge.ends);
 
         assert_eq!(model.nodes.len(), 2, "nodes: {:?}", model.nodes.keys());
@@ -965,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn head_and_tail_pins_to_one_decision_dedupe_to_a_single_two_end_edge() {
+    fn head_and_tail_pins_to_one_decision_are_two_opposite_edges() {
         let store = Store::new("dedupe");
         let decision = id('z');
         let connector = id('y');
@@ -988,15 +1004,24 @@ mod tests {
         );
 
         let model = load(&store);
-        assert_eq!(model.edges.len(), 1, "duplicate pins must share one edge: {:#?}", model.edges);
-        let edge = &model.edges[0];
-        assert_eq!(edge.from, decision, "edge from: {edge:?}");
-        assert_eq!(edge.to, connector, "edge to: {edge:?}");
-        assert!(
-            edge.ends.contains(&End::Head) && edge.ends.contains(&End::Tail),
-            "both pin ends must be kept: {:?}",
-            edge.ends
+        assert_eq!(
+            model.edges.len(),
+            2,
+            "head and tail pins to the same decision are opposite edges: {:#?}",
+            model.edges
         );
+        let tail = model
+            .edges
+            .iter()
+            .find(|edge| edge.from == decision && edge.to == connector)
+            .unwrap_or_else(|| panic!("missing tail edge {decision} -> {connector}: {:#?}", model.edges));
+        assert_eq!(tail.ends, vec![End::Tail], "tail edge ends: {:?}", tail.ends);
+        let head = model
+            .edges
+            .iter()
+            .find(|edge| edge.from == connector && edge.to == decision)
+            .unwrap_or_else(|| panic!("missing head edge {connector} -> {decision}: {:#?}", model.edges));
+        assert_eq!(head.ends, vec![End::Head], "head edge ends: {:?}", head.ends);
         assert_eq!(model.nodes[&connector].head.len(), 1, "head rows: {:#?}", model.nodes[&connector]);
         assert_eq!(model.nodes[&connector].tail.len(), 1, "tail rows: {:#?}", model.nodes[&connector]);
     }
@@ -1296,6 +1321,191 @@ mod tests {
                 "[]",
             ),
         );
+        // The last -> first step (y -> x) is a tail pin, so it draws x -> y just
+        // like x's head pin to y does; both steps must mark that same drawn pair.
+        store.write_node(
+            &y,
+            &connector_json(
+                &y,
+                Some("rationale/y.md"),
+                "[]",
+                &pins_json(&[pin_json(&x, &zero_digest())]),
+            ),
+        );
+
+        let model = load(&store);
+        assert_eq!(
+            model.edges.len(),
+            1,
+            "head step x -> y and tail step y -> x draw the same pair: {:#?}",
+            model.edges
+        );
+        let edge = &model.edges[0];
+        assert_eq!(edge.from, x, "head step x -> y must draw x -> y: {edge:?}");
+        assert_eq!(edge.to, y, "tail step y -> x must draw x -> y: {edge:?}");
+        assert!(
+            edge.ends.contains(&End::Head) && edge.ends.contains(&End::Tail),
+            "both cycle steps must be represented on the drawn edge: {:?}",
+            edge.ends
+        );
+        assert!(edge.cycle, "the edge for both cycle steps must be marked: {edge:?}");
+        assert!(model.nodes[&x].bad.in_cycle && model.nodes[&y].bad.in_cycle);
+        let cycles: Vec<&Finding> = model
+            .findings
+            .iter()
+            .filter(|finding| finding.code == "cycle")
+            .collect();
+        assert_eq!(cycles.len(), 1, "findings: {:#?}", finding_lines(&model));
+        assert_eq!(cycles[0].level, Level::Problem);
+        assert_eq!(model.counts.cycles, 1, "counts: {:?}", model.counts);
+    }
+
+    #[test]
+    fn tail_and_head_pins_orient_edges_from_premise_through_connector_to_conclusion() {
+        let store = Store::new("orientation");
+        let premise = id('z');
+        let connector = id('y');
+        let conclusion = id('x');
+        store.write_node(&premise, &decision_json(&premise, "{}", None));
+        store.write_node(&conclusion, &decision_json(&conclusion, "{}", None));
+        store.write_node(
+            &connector,
+            &connector_json(
+                &connector,
+                None,
+                &pins_json(&[pin_json(&conclusion, &zero_digest())]),
+                &pins_json(&[pin_json(&premise, &zero_digest())]),
+            ),
+        );
+
+        let model = load(&store);
+        assert_eq!(model.edges.len(), 2, "edges: {:#?}", model.edges);
+        let tail = model
+            .edges
+            .iter()
+            .find(|edge| edge.from == premise && edge.to == connector)
+            .unwrap_or_else(|| panic!("missing premise edge {premise} -> {connector}: {:#?}", model.edges));
+        assert_eq!(tail.ends, vec![End::Tail], "premise edge ends: {:?}", tail.ends);
+        let head = model
+            .edges
+            .iter()
+            .find(|edge| edge.from == connector && edge.to == conclusion)
+            .unwrap_or_else(|| panic!("missing conclusion edge {connector} -> {conclusion}: {:#?}", model.edges));
+        assert_eq!(head.ends, vec![End::Head], "conclusion edge ends: {:?}", head.ends);
+        assert!(
+            !model.edges.iter().any(|edge| edge.from == conclusion && edge.to == connector),
+            "the conclusion must not point back at the connector: {:#?}",
+            model.edges
+        );
+    }
+
+    #[test]
+    fn chain_of_connectors_interleaves_layers() {
+        let store = Store::new("chain");
+        // deccy ids only use the reverse-hex alphabet k..z.
+        let a = id('k');
+        let b = id('m');
+        let c = id('p');
+        let d = id('r');
+        let x = id('x');
+        let y = id('y');
+        for decision in [&a, &b, &c, &d] {
+            store.write_node(decision, &decision_json(decision, "{}", None));
+        }
+        let first = load(&store);
+        let clean_pin = |target: &str| pin_json(target, &digest_of(&first, target));
+        store.write_node(
+            &x,
+            &connector_json(
+                &x,
+                None,
+                &pins_json(&[clean_pin(&b)]),
+                &pins_json(&[clean_pin(&a)]),
+            ),
+        );
+        store.write_node(
+            &y,
+            &connector_json(
+                &y,
+                None,
+                &pins_json(&[clean_pin(&c), clean_pin(&d)]),
+                &pins_json(&[clean_pin(&b)]),
+            ),
+        );
+
+        let model = load(&store);
+        let result = crate::layout::layout(&model);
+        let rank_of = |id: &str| {
+            result
+                .cards
+                .iter()
+                .find(|card| card.id == id)
+                .unwrap_or_else(|| panic!("no card for {id}: {:#?}", result.cards))
+                .rank
+        };
+        for (id, expected) in [(&a, 0), (&x, 1), (&b, 2), (&y, 3), (&c, 4), (&d, 4)] {
+            assert_eq!(rank_of(id), expected, "rank of {id}: {:#?}", result.cards);
+        }
+        assert_eq!(rank_of(&c), rank_of(&d), "sibling conclusions share a layer");
+        for (from, to) in [(&a, &x), (&x, &b), (&b, &y), (&y, &c), (&y, &d)] {
+            assert!(
+                result.edges.iter().any(|edge| edge.from == *from && edge.to == *to),
+                "missing layout edge {from} -> {to}: {:#?}",
+                result.edges
+            );
+        }
+    }
+
+    #[test]
+    fn dangling_head_pin_points_the_connector_at_the_ghost() {
+        let store = Store::new("dangling-head");
+        let connector = id('z');
+        let ghost_id = id('w');
+        store.write_node(
+            &connector,
+            &connector_json(
+                &connector,
+                None,
+                &pins_json(&[pin_json(&ghost_id, &zero_digest())]),
+                "[]",
+            ),
+        );
+
+        let model = load(&store);
+        assert_eq!(model.edges.len(), 1, "edges: {:#?}", model.edges);
+        let edge = &model.edges[0];
+        assert_eq!(edge.from, connector, "a head pin leaves the connector: {edge:?}");
+        assert_eq!(edge.to, ghost_id, "a head pin points at the ghost: {edge:?}");
+        assert_eq!(edge.ends, vec![End::Head], "head edge ends: {:?}", edge.ends);
+        assert!(edge.dangling, "the ghost edge must be dangling: {edge:?}");
+        let ghost = model
+            .ghosts
+            .get(&ghost_id)
+            .unwrap_or_else(|| panic!("missing ghost {ghost_id}: {:#?}", model.ghosts));
+        assert_eq!(ghost.id, ghost_id, "ghost id: {ghost:?}");
+        assert_eq!(
+            ghost.pinned_by,
+            vec![connector.clone()],
+            "the ghost should name its pinner: {ghost:?}"
+        );
+    }
+
+    #[test]
+    fn head_only_two_cycle_marks_both_drawn_edges() {
+        let store = Store::new("head-only-cycle");
+        let x = id('z');
+        let y = id('y');
+        store.write_rationale("x.md", "X reason.\n");
+        store.write_rationale("y.md", "Y reason.\n");
+        store.write_node(
+            &x,
+            &connector_json(
+                &x,
+                Some("rationale/x.md"),
+                &pins_json(&[pin_json(&y, &zero_digest())]),
+                "[]",
+            ),
+        );
         store.write_node(
             &y,
             &connector_json(
@@ -1308,11 +1518,15 @@ mod tests {
 
         let model = load(&store);
         assert_eq!(model.edges.len(), 2, "edges: {:#?}", model.edges);
-        assert!(
-            model.edges.iter().all(|edge| edge.cycle),
-            "both directions of the cycle must be marked: {:#?}",
-            model.edges
-        );
+        for (from, to) in [(&x, &y), (&y, &x)] {
+            let edge = model
+                .edges
+                .iter()
+                .find(|edge| edge.from == *from && edge.to == *to)
+                .unwrap_or_else(|| panic!("missing head edge {from} -> {to}: {:#?}", model.edges));
+            assert_eq!(edge.ends, vec![End::Head], "edge {from} -> {to}: {edge:?}");
+            assert!(edge.cycle, "head-only cycle step {from} -> {to} unmarked: {edge:?}");
+        }
         assert!(model.nodes[&x].bad.in_cycle && model.nodes[&y].bad.in_cycle);
         let cycles: Vec<&Finding> = model
             .findings
@@ -1321,6 +1535,45 @@ mod tests {
             .collect();
         assert_eq!(cycles.len(), 1, "findings: {:#?}", finding_lines(&model));
         assert_eq!(cycles[0].level, Level::Problem);
+        assert_eq!(model.counts.cycles, 1, "counts: {:?}", model.counts);
+    }
+
+    #[test]
+    fn tail_only_two_cycle_marks_both_drawn_edges() {
+        let store = Store::new("tail-only-cycle");
+        let x = id('z');
+        let y = id('y');
+        store.write_node(
+            &x,
+            &connector_json(
+                &x,
+                None,
+                "[]",
+                &pins_json(&[pin_json(&y, &zero_digest())]),
+            ),
+        );
+        store.write_node(
+            &y,
+            &connector_json(
+                &y,
+                None,
+                "[]",
+                &pins_json(&[pin_json(&x, &zero_digest())]),
+            ),
+        );
+
+        let model = load(&store);
+        assert_eq!(model.edges.len(), 2, "edges: {:#?}", model.edges);
+        for (from, to) in [(&x, &y), (&y, &x)] {
+            let edge = model
+                .edges
+                .iter()
+                .find(|edge| edge.from == *from && edge.to == *to)
+                .unwrap_or_else(|| panic!("missing tail edge {from} -> {to}: {:#?}", model.edges));
+            assert_eq!(edge.ends, vec![End::Tail], "edge {from} -> {to}: {edge:?}");
+            assert!(edge.cycle, "tail-only cycle step {from} -> {to} unmarked: {edge:?}");
+        }
+        assert!(model.nodes[&x].bad.in_cycle && model.nodes[&y].bad.in_cycle);
         assert_eq!(model.counts.cycles, 1, "counts: {:?}", model.counts);
     }
 }
