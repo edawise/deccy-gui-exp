@@ -23,6 +23,13 @@ pub struct Viewport {
     pub zoom: f32,
 }
 
+/// A press/release pair is a click when it moved at most 4px (squared distance <= 16).
+pub(crate) fn is_click(start: (f32, f32), end: (f32, f32)) -> bool {
+    let dx = end.0 - start.0;
+    let dy = end.1 - start.1;
+    dx * dx + dy * dy <= 16.0
+}
+
 /// What one scroll step means: zoom by the vertical delta, or pan by both.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ScrollIntent {
@@ -467,7 +474,11 @@ pub(crate) fn render_pane(
         let id = card.id.clone();
         element = element.on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |view, _event, _window, cx| view.select(id.clone(), cx)),
+            cx.listener(move |view, _event, _window, cx| {
+                view.search.active = false;
+                view.select(id.clone(), cx);
+                cx.stop_propagation();
+            }),
         );
         element = element.child(
             div()
@@ -505,6 +516,7 @@ pub(crate) fn render_pane(
             MouseButton::Left,
             cx.listener(|view: &mut AppView, event: &MouseDownEvent, _, cx| {
                 view.drag = Some((event.position, view.viewport.pan));
+                cx.stop_propagation();
                 cx.notify();
             }),
         )
@@ -528,7 +540,16 @@ pub(crate) fn render_pane(
         ))
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|view: &mut AppView, _: &MouseUpEvent, _, cx| {
+            cx.listener(|view: &mut AppView, event: &MouseUpEvent, _, cx| {
+                if let Some((start, _)) = view.drag {
+                    let start = (fx(start.x), fy(start.y));
+                    let end = (fx(event.position.x), fy(event.position.y));
+                    if is_click(start, end) {
+                        view.selected = None;
+                        view.clear_extras();
+                        view.search.active = false;
+                    }
+                }
                 view.drag = None;
                 cx.notify();
             }),
@@ -1190,6 +1211,203 @@ mod tests {
         assert!(
             actions_production.contains("fn copy_id"),
             "src/actions.rs must keep `copy_id` for explicit copy actions"
+        );
+    }
+
+    /// A pure squared-distance classifier: movement <= 4px (16px^2) is a click.
+    #[test]
+    fn is_click_splits_clicks_from_pans() {
+        assert!(is_click((10.0, 20.0), (10.0, 20.0)), "same point is a click");
+        assert!(is_click((0.0, 0.0), (3.0, 0.0)), "3px is a click");
+        assert!(is_click((0.0, 0.0), (4.0, 0.0)), "4px is the boundary click");
+        assert!(!is_click((0.0, 0.0), (5.0, 0.0)), "5px is a pan");
+        assert!(
+            !is_click((0.0, 0.0), (3.0, 3.0)),
+            "squared distance 18 exceeds 16, so this is a pan"
+        );
+
+        assert!(is_click((0.0, 0.0), (-3.0, 0.0)), "-3px is a click");
+        assert!(is_click((0.0, 0.0), (-4.0, 0.0)), "-4px is the boundary click");
+        assert!(!is_click((0.0, 0.0), (-5.0, 0.0)), "-5px is a pan");
+        assert!(
+            !is_click((0.0, 0.0), (-3.0, -3.0)),
+            "negative diagonal squared distance 18 is a pan"
+        );
+        assert_eq!(
+            is_click((10.0, 20.0), (7.0, 17.0)),
+            is_click((0.0, 0.0), (-3.0, -3.0)),
+            "the classifier depends only on the delta"
+        );
+    }
+
+    /// Background mouse-up clears selection/extras and search only on a click; the move path
+    /// pans without clearing either selection or search state.
+    #[test]
+    fn background_mouse_up_clears_selection_and_search_only_for_clicks() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of graph_pane test module");
+        let pane = production
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_pane");
+
+        let move_start = pane.find(".on_mouse_move(").expect("surface on_mouse_move");
+        let move_end = [
+            pane.find(".on_mouse_up("),
+            pane.find(".on_scroll_wheel("),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&index| index > move_start)
+        .min()
+        .unwrap_or(pane.len());
+        let move_handler = &pane[move_start..move_end];
+        let up_start = pane.find(".on_mouse_up(").expect("surface on_mouse_up");
+        let up_end = pane[up_start..]
+            .find(".on_scroll_wheel(")
+            .map(|index| up_start + index)
+            .unwrap_or(pane.len());
+        let up_handler = &pane[up_start..up_end];
+
+        let click_check = up_handler.find("is_click(").expect("is_click call in mouse-up");
+        let selection_clear = up_handler
+            .find("selected = None")
+            .or_else(|| up_handler.find("selected.take()"))
+            .expect("selection clear in mouse-up");
+        assert!(
+            click_check < selection_clear,
+            "the click decision must gate the selection clear: {up_handler:?}"
+        );
+        assert!(
+            up_handler.contains("clear_extras("),
+            "a background click must clear rationale/record extras: {up_handler:?}"
+        );
+        assert!(
+            up_handler.contains("search.active = false"),
+            "a background click must leave search mode: {up_handler:?}"
+        );
+
+        assert!(
+            move_handler.contains("viewport.pan"),
+            "the move handler must still implement panning: {move_handler:?}"
+        );
+        for forbidden in ["selected = None", "selected.take()", "search.active = false"] {
+            assert!(
+                !move_handler.contains(forbidden),
+                "panning must keep selection and search; move handler has {forbidden:?}: \
+                 {move_handler:?}"
+            );
+        }
+    }
+
+    /// Card clicks select and stop propagation so the background click cannot deselect them;
+    /// they also leave search mode and never copy the id.
+    #[test]
+    fn card_click_stops_propagation_and_exits_search() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of graph_pane test module");
+        let pane = production
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_pane");
+
+        let card_start = pane.find(".on_mouse_down(").expect("card on_mouse_down");
+        let surface_start = pane[card_start + 1..]
+            .find(".on_mouse_down(")
+            .map(|index| card_start + 1 + index)
+            .expect("surface on_mouse_down after the card handler");
+        let card_handler = &pane[card_start..surface_start];
+        for needle in ["view.select(", "stop_propagation", "search.active = false"] {
+            assert!(
+                card_handler.contains(needle),
+                "card on_mouse_down must contain {needle:?}: {card_handler:?}"
+            );
+        }
+        assert!(
+            !card_handler.contains("copy_id"),
+            "card clicks must not copy the id: {card_handler:?}"
+        );
+    }
+
+    /// Panning must keep search active: the root mouse-down handler deactivates search for
+    /// any left press that bubbles to it, so graph presses must either stop propagation or
+    /// be excluded by the root handler until the click/pan decision is made on mouse-up.
+    #[test]
+    fn graph_drag_must_not_exit_search_before_click_classification() {
+        let pane_source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        let view_source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/view.rs"
+        ))
+        .expect("read view source");
+        let production = pane_source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of graph_pane test module");
+        let pane = production
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_pane");
+        let card_start = pane.find(".on_mouse_down(").expect("card on_mouse_down");
+        let surface_start = pane[card_start + 1..]
+            .find(".on_mouse_down(")
+            .map(|index| card_start + 1 + index)
+            .expect("surface on_mouse_down after the card handler");
+        let move_start = pane[surface_start..]
+            .find(".on_mouse_move(")
+            .map(|index| surface_start + index)
+            .expect("surface on_mouse_move after mouse-down");
+        let surface_down = &pane[surface_start..move_start];
+
+        let render = view_source
+            .split("fn render(")
+            .nth(1)
+            .expect("render function")
+            .split("fn intent")
+            .next()
+            .expect("end of render");
+        let key_down = render.find(".on_key_down(").expect("root on_key_down");
+        let before_key_down = &render[..key_down];
+        let root_down_start = before_key_down
+            .rfind(".on_mouse_down(")
+            .expect("root on_mouse_down");
+        let root_down = &before_key_down[root_down_start..];
+
+        let surface_shields_drag = surface_down.contains("stop_propagation");
+        let root_skips_drag = root_down.contains("drag.is_none()")
+            || root_down.contains("view.drag.is_none()");
+        assert!(
+            surface_shields_drag || root_skips_drag,
+            "a graph press bubbles to the root mouse-down handler, which exits search on \
+             any left press; without shielding, even a pan exits search before mouse-up. \
+             surface down: {surface_down:?}; root down: {root_down:?}"
         );
     }
 }

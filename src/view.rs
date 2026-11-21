@@ -446,6 +446,12 @@ impl Render for AppView {
             .bg(*theme::BACKGROUND)
             .text_color(*theme::TEXT)
             .track_focus(&self.focus)
+            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                if view.search.active {
+                    view.search.active = false;
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key))
             .child(panels::render_toolbar(self, cx))
             .child(
@@ -746,6 +752,38 @@ mod tests {
             render.contains("justify_end"),
             "the feedback line must be right-aligned with `justify_end`"
         );
+    }
+
+    /// A window-level mouse-down exits search everywhere (the search field stops propagation),
+    /// but must not disturb the selection.
+    #[test]
+    fn root_mouse_down_deactivates_search() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs"))
+            .expect("read view source");
+        let render = source
+            .split("fn render(")
+            .nth(1)
+            .expect("render function")
+            .split("fn intent")
+            .next()
+            .expect("end of render");
+        let key_down = render.find(".on_key_down(").expect("root on_key_down");
+        let before_key_down = &render[..key_down];
+        let mouse_down = before_key_down
+            .rfind(".on_mouse_down(")
+            .expect("root on_mouse_down before on_key_down");
+        let handler = &before_key_down[mouse_down..];
+        assert!(
+            handler.contains("search.active = false"),
+            "root mouse-down must deactivate search: {handler:?}"
+        );
+        for forbidden in ["selected = None", "selected.take()"] {
+            assert!(
+                !handler.contains(forbidden),
+                "root mouse-down must not clear the selection, but found {forbidden:?}: \
+                 {handler:?}"
+            );
+        }
     }
 }
 
