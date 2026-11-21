@@ -1,0 +1,1365 @@
+//! Step-4 panels: pure search/filter/finding helpers plus toolbar and rail rendering.
+//!
+//! The helpers at the top are headless (no gpui types) and gated by the tests below; the
+//! rendering section at the bottom consumes them to draw the chrome.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use gpui::prelude::*;
+use gpui::{div, px, AnyElement, Context, MouseButton, Window};
+
+use crate::graph_pane::neighbours;
+use crate::model::{Level, Model};
+
+#[cfg(test)]
+use crate::model::Finding;
+use crate::theme;
+use crate::view::AppView;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Filters {
+    pub stale: bool,
+    pub drift: bool,
+    pub problems: bool,
+}
+
+impl Filters {
+    pub fn any_active(&self) -> bool {
+        self.stale || self.drift || self.problems
+    }
+
+    /// Spotlight union: when no filter is active everything matches; otherwise a node matches if
+    /// ANY active filter matches it. A node matches `problems` when any finding whose `node` is
+    /// this id has `Level::Problem`; `stale`/`drift` use `VisNode.bad`.
+    pub fn matches(&self, model: &Model, id: &str) -> bool {
+        if !self.any_active() {
+            return true;
+        }
+        let Some(node) = model.nodes.get(id) else {
+            return false;
+        };
+        (self.stale && node.bad.stale > 0)
+            || (self.drift && node.bad.drift > 0)
+            || (self.problems
+                && model.findings.iter().any(|finding| {
+                    finding.level == Level::Problem && finding.node.as_deref() == Some(id)
+                }))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchState {
+    pub query: String,
+    pub active: bool,
+}
+
+impl SearchState {
+    /// Append; no-op when not active.
+    pub fn push(&mut self, ch: char) {
+        if self.active {
+            self.query.push(ch);
+        }
+    }
+
+    /// Remove the last char; no-op on empty.
+    pub fn backspace(&mut self) {
+        if self.active {
+            self.query.pop();
+        }
+    }
+
+    /// Empty the query and leave search mode.
+    pub fn clear(&mut self) {
+        self.query.clear();
+        self.active = false;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.query.is_empty()
+    }
+}
+
+/// Case-insensitive substring over: full id, title, kind_type, and every claim path.
+/// An empty query matches every real node (not ghosts).
+pub fn search_matches(model: &Model, query: &str) -> BTreeSet<String> {
+    let needle = query.to_lowercase();
+    model
+        .order
+        .iter()
+        .filter(|id| {
+            let Some(node) = model.nodes.get(*id) else {
+                return false;
+            };
+            needle.is_empty()
+                || node.id.to_lowercase().contains(&needle)
+                || node.title.to_lowercase().contains(&needle)
+                || node.kind_type.to_lowercase().contains(&needle)
+                || node
+                    .claims
+                    .iter()
+                    .any(|claim| claim.path.to_lowercase().contains(&needle))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Findings grouped by code, codes sorted, indices preserved in model order.
+pub fn findings_by_code(model: &Model) -> Vec<(String, Vec<usize>)> {
+    let mut grouped: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, finding) in model.findings.iter().enumerate() {
+        grouped
+            .entry(finding.code.clone())
+            .or_default()
+            .push(index);
+    }
+    grouped.into_iter().collect()
+}
+
+/// `.deccy/<pointer>` as lossy UTF-8; `None` pointer -> Ok(None); read error -> Err with the path.
+pub fn read_rationale(root: &Path, pointer: Option<&str>) -> Result<Option<String>, String> {
+    let Some(pointer) = pointer else {
+        return Ok(None);
+    };
+    let path = root.join(".deccy").join(pointer);
+    let bytes = fs::read(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// `.deccy/nodes/<id>.json` as lossy UTF-8; error -> Err with the path.
+pub fn read_record_text(root: &Path, id: &str) -> Result<String, String> {
+    let path = root.join(".deccy").join("nodes").join(format!("{id}.json"));
+    let bytes = fs::read(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Next/previous id in a match list, wrapping; `None` current starts at the first (forward) or
+/// last (backward). Empty list -> None. `matches` must be sorted (search_matches returns a set).
+pub fn cycle_match(current: Option<&str>, matches: &[String], forward: bool) -> Option<String> {
+    if matches.is_empty() {
+        return None;
+    }
+    let next = match current.and_then(|id| matches.iter().position(|item| item == id)) {
+        Some(index) if forward => (index + 1) % matches.len(),
+        Some(index) => index.checked_sub(1).unwrap_or(matches.len() - 1),
+        None if forward => 0,
+        None => matches.len() - 1,
+    };
+    matches.get(next).cloned()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rendering (gpui) — the chrome consumes the helpers above; no model or layout code lives here.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DetailTab {
+    #[default]
+    Details,
+    Prose,
+    Record,
+}
+
+/// True when a real node should drop to 0.55: search miss, filter miss, or outside the
+/// selected node's direct neighbourhood.
+pub(crate) fn node_dimmed(view: &AppView, model: &Model, id: &str) -> bool {
+    let search_miss = !view.search.is_empty()
+        && !search_matches(model, &view.search.query).contains(id);
+    let filter_miss = view.filters.any_active() && !view.filters.matches(model, id);
+    let neighbour_miss = match view.selected.as_deref() {
+        Some(selected) => !neighbours(model, selected).contains(id),
+        None => false,
+    };
+    search_miss || filter_miss || neighbour_miss
+}
+
+/// Real (non-ghost) search hits get the accent ring; selection rings are applied by the pane.
+pub(crate) fn search_ring(view: &AppView, model: &Model, id: &str) -> bool {
+    !view.search.is_empty() && search_matches(model, &view.search.query).contains(id)
+}
+
+/// Ghosts have no searchable or filterable fields, so any active query/filter dims them.
+pub(crate) fn ghost_dimmed(view: &AppView) -> bool {
+    !view.search.is_empty() || view.filters.any_active()
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FilterKey {
+    Stale,
+    Drift,
+    Problems,
+}
+
+impl FilterKey {
+    fn get(self, filters: &Filters) -> bool {
+        match self {
+            FilterKey::Stale => filters.stale,
+            FilterKey::Drift => filters.drift,
+            FilterKey::Problems => filters.problems,
+        }
+    }
+
+    fn toggle(self, filters: &mut Filters) {
+        match self {
+            FilterKey::Stale => filters.stale = !filters.stale,
+            FilterKey::Drift => filters.drift = !filters.drift,
+            FilterKey::Problems => filters.problems = !filters.problems,
+        }
+    }
+}
+
+fn badge(text: impl Into<gpui::SharedString>, color: gpui::Rgba) -> AnyElement {
+    let mut background = color;
+    background.a = 0.18;
+    div()
+        .px_1()
+        .rounded(px(3.))
+        .bg(background)
+        .text_color(color)
+        .text_size(px(theme::TEXT_MONO))
+        .child(text.into())
+        .into_any_element()
+}
+
+fn section(text: &str) -> AnyElement {
+    div()
+        .pt_2()
+        .pb_1()
+        .text_size(px(theme::TEXT_SMALL))
+        .text_color(*theme::MUTED)
+        .child(text.to_string())
+        .into_any_element()
+}
+
+pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    let search_text = if view.search.active {
+        div()
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(*theme::TEXT)
+            .child(format!("{}▏", view.search.query))
+    } else if view.search.is_empty() {
+        div()
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(*theme::MUTED)
+            .child("search…")
+    } else {
+        div()
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(*theme::TEXT)
+            .child(view.search.query.clone())
+    };
+    let field = div()
+        .id("search-field")
+        .w(px(180.))
+        .h(px(28.))
+        .flex()
+        .items_center()
+        .px_2()
+        .rounded(px(4.))
+        .bg(*theme::BACKGROUND)
+        .border_1()
+        .border_color(if view.search.active {
+            *theme::ACCENT
+        } else {
+            *theme::BORDER
+        })
+        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
+            view.focus_search(window, cx);
+        }))
+        .child(search_text);
+
+    let mut chips = div().flex().items_center().gap_1();
+    for (id, label, key) in [
+        ("filter-stale", "stale", FilterKey::Stale),
+        ("filter-drift", "drift", FilterKey::Drift),
+        ("filter-problems", "problems", FilterKey::Problems),
+    ] {
+        let active = key.get(&view.filters);
+        chips = chips.child(
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(if active { *theme::ACCENT } else { *theme::BORDER })
+                .bg(if active {
+                    *theme::ACCENT
+                } else {
+                    *theme::BACKGROUND
+                })
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(if active {
+                    *theme::BACKGROUND
+                } else {
+                    *theme::MUTED
+                })
+                .child(label)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, cx| {
+                    key.toggle(&mut view.filters);
+                    cx.notify();
+                })),
+        );
+    }
+
+    div()
+        .h(px(theme::TOOLBAR_H))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_between()
+        .border_b_1()
+        .border_color(*theme::BORDER)
+        .px_4()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_LARGE))
+                        .child("deccy-vis"),
+                )
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::MUTED)
+                        .child(view.store_label()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(field)
+                .child(chips)
+                .child(
+                    div()
+                        .id("reload")
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(*theme::BORDER)
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::TEXT)
+                        .child("reload")
+                        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                            view.reload(cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+pub(crate) fn render_left_rail(
+    view: &mut AppView,
+    _window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let mut rail = div()
+        .w(px(theme::LEFT_W))
+        .flex_none()
+        .border_r_1()
+        .border_color(*theme::BORDER)
+        .bg(*theme::PANEL)
+        .px_2()
+        .py_2();
+    rail = rail.child(
+        div()
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(*theme::MUTED)
+            .pb_2()
+            .child(format!(
+                "NODES {}",
+                view.model.as_ref().map_or(0, |model| model.order.len())
+            )),
+    );
+    if let Some(model) = view.model.as_ref() {
+        for id in &model.order {
+            let Some(node) = model.nodes.get(id) else {
+                continue;
+            };
+            let decision = node.kind == deccy::record::Kind::Decision;
+            let glyph = if decision { "●" } else { "◇" };
+            let glyph_color = if decision { *theme::ACCENT } else { *theme::MUTED };
+            let mut row = div()
+                .h(px(theme::ROW_H))
+                .flex()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(*theme::BORDER)
+                .child(
+                    div()
+                        .w(px(16.))
+                        .text_color(glyph_color)
+                        .child(glyph),
+                )
+                .child(
+                    div()
+                        .w(px(76.))
+                        .font_family("Menlo")
+                        .text_size(px(theme::TEXT_MONO))
+                        .text_color(*theme::MUTED)
+                        .child(node.short.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .line_clamp(1)
+                        .child(node.title.clone()),
+                );
+            if view.selected.as_deref() == Some(id.as_str()) {
+                row = row.bg(*theme::BACKGROUND);
+            }
+            if node_dimmed(view, model, id) {
+                row = row.opacity(0.55);
+            }
+            let target = id.clone();
+            rail = rail.child(row.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _, _, cx| view.select(target.clone(), cx)),
+            ));
+        }
+
+        rail = rail.child(div().pt_3().pb_1().text_size(px(theme::TEXT_SMALL)).text_color(*theme::MUTED).child(
+            format!("FINDINGS {}", model.findings.len()),
+        ));
+        for (_code, indices) in findings_by_code(model) {
+            for index in indices {
+                let Some(finding) = model.findings.get(index) else {
+                    continue;
+                };
+                let color = if finding.level == Level::Problem {
+                    *theme::DANGER
+                } else {
+                    *theme::WARN
+                };
+                let mut row = div()
+                    .h(px(theme::ROW_H))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(*theme::BORDER)
+                    .child(
+                        div()
+                            .w(px(76.))
+                            .font_family("Menlo")
+                            .text_size(px(theme::TEXT_MONO))
+                            .text_color(color)
+                            .child(finding.code.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(theme::TEXT_MONO))
+                            .line_clamp(1)
+                            .text_color(color)
+                            .child(finding.line.clone()),
+                    );
+                let dim = match finding.node.as_deref() {
+                    Some(owner) => node_dimmed(view, model, owner),
+                    None => ghost_dimmed(view),
+                };
+                if dim {
+                    row = row.opacity(0.55);
+                }
+                let target = finding.node.clone();
+                rail = rail.child(row.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, _, _, cx| {
+                        if let Some(id) = target.clone() {
+                            view.select(id, cx);
+                        }
+                    }),
+                ));
+            }
+        }
+    }
+    rail.id("left-rail")
+        .overflow_y_scroll()
+        .into_any_element()
+}
+
+fn kind_label(kind: deccy::record::Kind) -> String {
+    format!("{kind:?}").to_lowercase()
+}
+
+fn pin_lines(model: &Model, pins: &[crate::model::PinRow]) -> Vec<AnyElement> {
+    pins.iter()
+        .map(|pin| {
+            let short = model.nodes.get(&pin.target).map_or_else(
+                || pin.target.chars().take(8).collect::<String>(),
+                |node| node.short.clone(),
+            );
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .font_family("Menlo")
+                .text_size(px(theme::TEXT_MONO))
+                .text_color(*theme::TEXT)
+                .child(short);
+            if pin.stale.is_some() {
+                row = row.child(badge("stale", *theme::WARN));
+            }
+            if pin.unpinned {
+                row = row.child(badge("unpinned", *theme::WARN));
+            }
+            if pin.dangling {
+                row = row.child(badge("dangling", *theme::DANGER));
+            }
+            row.into_any_element()
+        })
+        .collect()
+}
+
+fn render_details(view: &AppView) -> AnyElement {
+    let mut body = div()
+        .id("details-scroll")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .pt_2();
+    let empty = || {
+        div()
+            .id("details-scroll")
+            .flex_1()
+            .pt_2()
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(*theme::MUTED)
+            .child("select a node")
+            .into_any_element()
+    };
+    let Some(model) = view.model.as_ref() else {
+        return empty();
+    };
+    let Some(id) = view.selected.as_deref() else {
+        return empty();
+    };
+    let Some(node) = model.nodes.get(id) else {
+        return empty();
+    };
+
+    body = body
+        .child(
+            div()
+                .text_size(px(theme::TEXT_LARGE))
+                .text_color(*theme::ACCENT)
+                .child(node.title.clone()),
+        )
+        .child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::MUTED)
+                .child(format!("{} · {}", kind_label(node.kind), node.kind_type)),
+        )
+        .child({
+            let mut id_block = div()
+                .font_family("Menlo")
+                .text_size(px(theme::TEXT_MONO))
+                .text_color(*theme::MUTED);
+            let chars = node.id.chars().collect::<Vec<_>>();
+            for chunk in chars.chunks(16) {
+                id_block = id_block.child(div().child(chunk.iter().collect::<String>()));
+            }
+            id_block
+        })
+        .child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(theme::TEXT_MONO))
+                .text_color(*theme::TEXT)
+                .child(format!(
+                    "digest {}",
+                    node.digest.chars().take(8).collect::<String>()
+                )),
+        )
+        .child(section(&format!("Claims {}", node.claims.len())));
+    for claim in &node.claims {
+        let mut row = div().flex().flex_col().gap_1().pb_1();
+        row = row.child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(theme::TEXT_MONO))
+                .text_color(*theme::TEXT)
+                .whitespace_normal()
+                .child(claim.path.clone()),
+        );
+        let mut meta = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .font_family("Menlo")
+            .text_size(px(theme::TEXT_MONO))
+            .text_color(*theme::MUTED)
+            .child(format!(
+                "recorded {}",
+                claim.at.chars().take(8).collect::<String>()
+            ));
+        if claim.drift.is_some() {
+            meta = meta.child(badge("drift", *theme::WARN));
+        }
+        if claim.missing.is_some() {
+            meta = meta.child(badge("missing", *theme::DANGER));
+        }
+        body = body.child(row.child(meta));
+    }
+
+    for (label, pins) in [
+        ("Head", node.head.as_slice()),
+        ("Tail", node.tail.as_slice()),
+    ] {
+        body = body.child(section(&format!("{label} {}", pins.len())));
+        for line in pin_lines(model, pins) {
+            body = body.child(line);
+        }
+    }
+
+    body = body.child(section(&format!("Findings {}", node.findings.len())));
+    for index in &node.findings {
+        let Some(finding) = model.findings.get(*index) else {
+            continue;
+        };
+        body = body.child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(theme::TEXT_MONO))
+                .text_color(if finding.level == Level::Problem {
+                    *theme::DANGER
+                } else {
+                    *theme::WARN
+                })
+                .whitespace_normal()
+                .child(format!("[{}] {}", finding.code, finding.line)),
+        );
+    }
+    body.into_any_element()
+}
+
+fn render_prose(view: &AppView) -> AnyElement {
+    let mut body = div()
+        .id("prose-scroll")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .pt_2();
+    if view.selected.is_none() {
+        return body
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::MUTED)
+                    .child("select a node"),
+            )
+            .into_any_element();
+    }
+    if let Some(error) = &view.prose_error {
+        body = body.child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(theme::TEXT_BASE))
+                .text_color(*theme::DANGER)
+                .whitespace_normal()
+                .child(error.clone()),
+        );
+    } else if let Some(text) = &view.prose {
+        body = body.child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(theme::TEXT_BASE))
+                .text_color(*theme::TEXT)
+                .whitespace_normal()
+                .child(text.clone()),
+        );
+    } else {
+        body = body.child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::MUTED)
+                .child("no rationale"),
+        );
+    }
+    body.into_any_element()
+}
+
+fn render_record(view: &AppView) -> AnyElement {
+    let mut body = div()
+        .id("record-scroll")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .pt_2();
+    if view.selected.is_none() {
+        return body
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::MUTED)
+                    .child("select a node"),
+            )
+            .into_any_element();
+    }
+    if let Some(error) = &view.record_error {
+        body = body.child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(theme::TEXT_BASE))
+                .text_color(*theme::DANGER)
+                .whitespace_normal()
+                .child(error.clone()),
+        );
+    } else if let Some(text) = &view.record_text {
+        body = body.child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(theme::TEXT_MONO))
+                .text_color(*theme::TEXT)
+                .whitespace_normal()
+                .child(text.clone()),
+        );
+    }
+    body.into_any_element()
+}
+
+pub(crate) fn render_right_rail(
+    view: &mut AppView,
+    _window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let mut bar = div().flex().items_center().gap_3().pb_1();
+    for (id, label, tab) in [
+        ("tab-details", "Details", DetailTab::Details),
+        ("tab-prose", "Prose", DetailTab::Prose),
+        ("tab-record", "Record", DetailTab::Record),
+    ] {
+        let active = view.detail_tab == tab;
+        bar = bar.child(
+            div()
+                .id(id)
+                .px_1()
+                .pb_1()
+                .border_b_2()
+                .border_color(if active { *theme::ACCENT } else { *theme::BORDER })
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(if active { *theme::ACCENT } else { *theme::MUTED })
+                .child(label)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, cx| {
+                    view.detail_tab = tab;
+                    cx.notify();
+                })),
+        );
+    }
+    let body = match view.detail_tab {
+        DetailTab::Details => render_details(view),
+        DetailTab::Prose => render_prose(view),
+        DetailTab::Record => render_record(view),
+    };
+    div()
+        .w(px(theme::RIGHT_W))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .min_h(px(0.))
+        .border_l_1()
+        .border_color(*theme::BORDER)
+        .bg(*theme::PANEL)
+        .p_4()
+        .child(bar)
+        .child(body)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::model::{Badness, ClaimRow, Counts, Ghost, VisNode};
+
+    use super::*;
+
+    /// deccy ids are 32 reverse-hex characters (`k..z`), not 0-9a-f.
+    fn id(letter: char) -> String {
+        letter.to_string().repeat(32)
+    }
+
+    fn node(id: &str) -> VisNode {
+        VisNode {
+            id: id.to_string(),
+            short: id[..8].to_string(),
+            kind: deccy::record::Kind::Decision,
+            kind_type: "text".to_string(),
+            title: String::new(),
+            digest: "0".repeat(64),
+            rationale: None,
+            claims: Vec::new(),
+            head: Vec::new(),
+            tail: Vec::new(),
+            bad: Badness::default(),
+            findings: Vec::new(),
+        }
+    }
+
+    fn ghost(id: &str) -> Ghost {
+        Ghost {
+            id: id.to_string(),
+            short: id[..8].to_string(),
+            pinned_by: Vec::new(),
+        }
+    }
+
+    fn finding(code: &str, level: Level, node: Option<&str>) -> Finding {
+        Finding {
+            code: code.to_string(),
+            line: format!("{code} report line"),
+            level,
+            node: node.map(str::to_string),
+        }
+    }
+
+    fn model(nodes: Vec<VisNode>, ghosts: Vec<Ghost>, findings: Vec<Finding>) -> Model {
+        let order = nodes.iter().map(|node| node.id.clone()).collect();
+        Model {
+            root: PathBuf::from("/unused"),
+            vcs: deccy::vcs::Backend::None,
+            nodes: nodes
+                .into_iter()
+                .map(|node| (node.id.clone(), node))
+                .collect(),
+            order,
+            edges: Vec::new(),
+            ghosts: ghosts
+                .into_iter()
+                .map(|ghost| (ghost.id.clone(), ghost))
+                .collect(),
+            findings,
+            counts: Counts::default(),
+        }
+    }
+
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+
+    /// A fresh store under the process temp dir, unique per test, removed on drop.
+    struct TempStore {
+        root: PathBuf,
+    }
+
+    impl TempStore {
+        fn new(name: &str) -> TempStore {
+            let unique = format!(
+                "deccy-vis-panels-{name}-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            );
+            let root = std::env::temp_dir().join(unique);
+            if root.exists() {
+                fs::remove_dir_all(&root).expect("remove stale temp store");
+            }
+            fs::create_dir_all(root.join(".deccy/nodes")).expect("create nodes dir");
+            fs::create_dir_all(root.join(".deccy/rationale")).expect("create rationale dir");
+            TempStore { root }
+        }
+
+        fn rationale_path(&self, name: &str) -> PathBuf {
+            self.root.join(".deccy/rationale").join(name)
+        }
+
+        fn record_path(&self, id: &str) -> PathBuf {
+            self.root.join(".deccy/nodes").join(format!("{id}.json"))
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn search_is_case_insensitive_over_id_title_type_and_claim_paths() {
+        let decision_id = id('z');
+        let connector_id = id('y');
+        let other_id = id('x');
+        let ghost_id = id('w');
+
+        let mut decision = node(&decision_id);
+        decision.title = "Beta Decision".to_string();
+        decision.kind_type = "text".to_string();
+        decision.claims = vec![ClaimRow {
+            path: "src/Shared.rs".to_string(),
+            at: "0".repeat(64),
+            drift: None,
+            missing: None,
+        }];
+        let mut connector = node(&connector_id);
+        connector.kind = deccy::record::Kind::Connector;
+        connector.kind_type = "non-contradiction".to_string();
+        let input = model(
+            vec![decision, connector, node(&other_id)],
+            vec![ghost(&ghost_id)],
+            Vec::new(),
+        );
+
+        for query in ["beta", "BETA", "zzzzzzzz", "shared", "non-contra"] {
+            let found = search_matches(&input, query);
+            assert!(!found.is_empty(), "query {query:?} should match a field");
+            assert!(
+                !found.contains(&ghost_id),
+                "ghosts are never searchable, got {found:?} for {query:?}"
+            );
+        }
+        assert_eq!(
+            search_matches(&input, "beta"),
+            BTreeSet::from([decision_id.clone()])
+        );
+        assert_eq!(
+            search_matches(&input, "BETA"),
+            BTreeSet::from([decision_id.clone()])
+        );
+        assert_eq!(
+            search_matches(&input, "zzzzzzzz"),
+            BTreeSet::from([decision_id.clone()]),
+            "a full-id substring must match"
+        );
+        assert_eq!(
+            search_matches(&input, "SHARED.rs"),
+            BTreeSet::from([decision_id.clone()]),
+            "claim paths are searched case-insensitively"
+        );
+        assert_eq!(
+            search_matches(&input, "non-contra"),
+            BTreeSet::from([connector_id.clone()]),
+            "kind_type is searched"
+        );
+        assert!(
+            search_matches(&input, "no-such-substring-in-this-store").is_empty(),
+            "an unmatched query yields the empty set"
+        );
+
+        let all = search_matches(&input, "");
+        assert_eq!(
+            all,
+            BTreeSet::from([decision_id.clone(), connector_id.clone(), other_id.clone()]),
+            "an empty query returns every real node id"
+        );
+        assert!(
+            !all.contains(&ghost_id),
+            "empty query must not return ghosts"
+        );
+    }
+
+    #[test]
+    fn search_does_not_match_prose_or_digest() {
+        let decision_id = id('z');
+        let mut decision = node(&decision_id);
+        decision.title = "Plain".to_string();
+        decision.digest = "deadbeef".repeat(8);
+        decision.rationale = Some("rationale/onlyprosehere.md".to_string());
+        let input = model(vec![decision], Vec::new(), Vec::new());
+
+        assert!(
+            search_matches(&input, "deadbeef").is_empty(),
+            "the digest is not a searchable field"
+        );
+        assert!(
+            search_matches(&input, "onlyprosehere").is_empty(),
+            "rationale pointer (and therefore prose) is not searchable"
+        );
+        assert_eq!(
+            search_matches(&input, "plain"),
+            BTreeSet::from([decision_id]),
+            "sanity: title search still works"
+        );
+    }
+
+    #[test]
+    fn filters_spotlight_union_and_no_filter_matches_everything() {
+        let a = id('z');
+        let b = id('y');
+        let c = id('x');
+        let d = id('w');
+        let work = id('v');
+        let ghost_id = id('u');
+
+        let mut node_a = node(&a);
+        node_a.bad.stale = 1;
+        let mut node_b = node(&b);
+        node_b.bad.drift = 1;
+        let input = model(
+            vec![node_a, node_b, node(&c), node(&d), node(&work)],
+            vec![ghost(&ghost_id)],
+            vec![
+                finding("collision", Level::Problem, Some(&c)),
+                finding("stale", Level::WorkItem, Some(&work)),
+            ],
+        );
+
+        let none = Filters::default();
+        assert!(!none.any_active());
+        for candidate in [&a, &b, &c, &d, &work, &ghost_id] {
+            assert!(
+                none.matches(&input, candidate),
+                "default matches {candidate}"
+            );
+        }
+
+        let stale = Filters {
+            stale: true,
+            ..Default::default()
+        };
+        assert!(stale.any_active());
+        assert!(stale.matches(&input, &a));
+        for candidate in [&b, &c, &d, &work, &ghost_id] {
+            assert!(
+                !stale.matches(&input, candidate),
+                "stale must not match {candidate}"
+            );
+        }
+
+        let stale_drift = Filters {
+            stale: true,
+            drift: true,
+            ..Default::default()
+        };
+        assert!(stale_drift.matches(&input, &a));
+        assert!(stale_drift.matches(&input, &b));
+        for candidate in [&c, &d, &work, &ghost_id] {
+            assert!(
+                !stale_drift.matches(&input, candidate),
+                "stale|drift must not match {candidate}"
+            );
+        }
+
+        let problems = Filters {
+            problems: true,
+            ..Default::default()
+        };
+        assert!(problems.matches(&input, &c), "Problem finding on {c}");
+        for candidate in [&a, &b, &d, &work, &ghost_id] {
+            assert!(
+                !problems.matches(&input, candidate),
+                "problems must not match {candidate} (WorkItem findings included)"
+            );
+        }
+
+        let all = Filters {
+            stale: true,
+            drift: true,
+            problems: true,
+        };
+        assert!(all.any_active());
+        for candidate in [&a, &b, &c] {
+            assert!(
+                all.matches(&input, candidate),
+                "union must match {candidate}"
+            );
+        }
+        // `work` has no bad.stale/bad.drift and only a WorkItem finding: no single filter
+        // matches it, so the union of those filters cannot match it either.
+        assert!(!all.matches(&input, &work));
+        assert!(!all.matches(&input, &d), "clean node stays out");
+        assert!(!all.matches(&input, &ghost_id), "ghost stays out");
+    }
+
+    #[test]
+    fn findings_by_code_groups_sorted_and_preserves_indices() {
+        let a = id('z');
+        let b = id('y');
+        let c = id('x');
+        let findings = vec![
+            finding("stale", Level::WorkItem, Some(&a)),    // 0
+            finding("drift", Level::WorkItem, Some(&b)),    // 1
+            finding("stale", Level::WorkItem, Some(&c)),    // 2
+            finding("cycle", Level::Problem, None),         // 3
+            finding("collision", Level::Problem, Some(&a)), // 4
+        ];
+        let input = model(vec![node(&a), node(&b), node(&c)], Vec::new(), findings);
+
+        assert_eq!(
+            findings_by_code(&input),
+            vec![
+                ("collision".to_string(), vec![4]),
+                ("cycle".to_string(), vec![3]),
+                ("drift".to_string(), vec![1]),
+                ("stale".to_string(), vec![0, 2]),
+            ],
+            "codes sorted alphabetically, indices kept in model order"
+        );
+        assert!(findings_by_code(&model(Vec::new(), Vec::new(), Vec::new())).is_empty());
+    }
+
+    #[test]
+    fn search_state_editing() {
+        let mut search = SearchState::default();
+        assert!(search.is_empty());
+        assert!(!search.active);
+
+        search.push('a');
+        search.push('é');
+        assert_eq!(search.query, "", "push before activation is a no-op");
+        assert!(search.is_empty());
+
+        search.active = true;
+        search.push('a');
+        search.push('é');
+        assert_eq!(search.query, "aé");
+        assert!(!search.is_empty());
+
+        search.backspace();
+        assert_eq!(search.query, "a");
+        search.backspace();
+        assert_eq!(search.query, "");
+        assert!(search.is_empty());
+        search.backspace();
+        assert_eq!(search.query, "", "backspace on empty is a no-op");
+
+        search.push('é');
+        assert_eq!(search.query, "é", "unicode char round-trips");
+        search.clear();
+        assert_eq!(search.query, "");
+        assert!(!search.active);
+        assert!(search.is_empty());
+        search.push('x');
+        assert_eq!(search.query, "", "clear also leaves the field inactive");
+    }
+
+    #[test]
+    fn read_rationale_reads_lossy_and_reports_missing() {
+        let store = TempStore::new("rationale");
+        fs::write(store.rationale_path("a.md"), [0x66u8, 0x6f, 0xff])
+            .expect("write invalid UTF-8 rationale bytes");
+
+        let text = read_rationale(store.root.as_path(), Some("rationale/a.md"))
+            .expect("read existing rationale")
+            .expect("a pointer should yield prose");
+        assert!(
+            text.contains('f') && text.contains('o'),
+            "lossy text: {text:?}"
+        );
+        assert!(
+            text.contains('\u{fffd}'),
+            "invalid byte should become U+FFFD: {text:?}"
+        );
+
+        assert_eq!(
+            read_rationale(store.root.as_path(), None).expect("None pointer"),
+            None
+        );
+
+        let error = read_rationale(store.root.as_path(), Some("rationale/b.md"))
+            .expect_err("missing rationale must be an error");
+        let expected = store.rationale_path("b.md").display().to_string();
+        assert!(
+            error.contains(&expected),
+            "error {error:?} should name {expected:?}"
+        );
+    }
+
+    #[test]
+    fn read_record_text_returns_file_contents_and_errors() {
+        let store = TempStore::new("record");
+        let record_id = id('z');
+        let bytes = b"{\n  \"id\": \"record\"\n}\n";
+        fs::write(store.record_path(&record_id), bytes).expect("write record bytes");
+
+        assert_eq!(
+            read_record_text(store.root.as_path(), &record_id).expect("read record"),
+            String::from_utf8_lossy(bytes).into_owned(),
+            "exact file bytes, lossily decoded"
+        );
+
+        let missing = "missing-id";
+        let error = read_record_text(store.root.as_path(), missing)
+            .expect_err("missing record must be an error");
+        let expected = store.record_path(missing).display().to_string();
+        assert!(
+            error.contains(&expected),
+            "error {error:?} should name {expected:?}"
+        );
+    }
+
+    #[test]
+    fn cycle_match_wraps_both_directions() {
+        let matches = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(cycle_match(None, &matches, true).as_deref(), Some("a"));
+        assert_eq!(cycle_match(None, &matches, false).as_deref(), Some("c"));
+        assert_eq!(cycle_match(Some("a"), &matches, true).as_deref(), Some("b"));
+        assert_eq!(cycle_match(Some("c"), &matches, true).as_deref(), Some("a"));
+        assert_eq!(
+            cycle_match(Some("a"), &matches, false).as_deref(),
+            Some("c")
+        );
+        assert_eq!(
+            cycle_match(Some("c"), &matches, false).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            cycle_match(Some("unknown"), &matches, true).as_deref(),
+            Some("a"),
+            "unknown current starts at the first match"
+        );
+        assert_eq!(
+            cycle_match(Some("unknown"), &matches, false).as_deref(),
+            Some("c"),
+            "unknown current starts at the last match"
+        );
+        assert_eq!(cycle_match(None, &[], true), None);
+        assert_eq!(cycle_match(Some("a"), &[], false), None);
+        let single = vec!["s".to_string()];
+        assert_eq!(cycle_match(Some("s"), &single, true).as_deref(), Some("s"));
+        assert_eq!(cycle_match(Some("s"), &single, false).as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn filters_and_search_are_independent_of_selection() {
+        let a = id('z');
+        let b = id('y');
+        let ghost_id = id('x');
+        let mut node_a = node(&a);
+        node_a.title = "Alpha".to_string();
+        node_a.bad.stale = 1;
+        let input = model(
+            vec![node_a, node(&b)],
+            vec![ghost(&ghost_id)],
+            vec![finding("cycle", Level::Problem, None)],
+        );
+        let before = input.clone();
+
+        let filters = Filters {
+            stale: true,
+            problems: true,
+            ..Default::default()
+        };
+        let matched = filters.matches(&input, &a);
+        let ids = search_matches(&input, "");
+        let grouped = findings_by_code(&input);
+
+        assert_eq!(filters.matches(&input, &a), matched);
+        assert_eq!(search_matches(&input, ""), ids);
+        assert_eq!(search_matches(&input, "alpha"), BTreeSet::from([a.clone()]));
+        assert_eq!(findings_by_code(&input), grouped);
+        assert_eq!(
+            input, before,
+            "pure helpers must not mutate the model, findings or ghosts"
+        );
+    }
+
+    /// The plan specifies a plain substring, not a tokenised/trimmed query: whitespace is a
+    /// literal character, so a whitespace-only query can leave every node dimmed.
+    #[test]
+    fn search_matches_treats_whitespace_as_a_literal_substring() {
+        let spaced_id = id('z');
+        let plain_id = id('y');
+        let mut spaced = node(&spaced_id);
+        spaced.title = "Two Words".to_string();
+        let mut plain = node(&plain_id);
+        plain.title = "Plain".to_string();
+        let input = model(vec![spaced, plain], Vec::new(), Vec::new());
+
+        assert_eq!(
+            search_matches(&input, " "),
+            BTreeSet::from([spaced_id.clone()]),
+            "a single space matches only fields that literally contain one"
+        );
+        assert_eq!(
+            search_matches(&input, "two words"),
+            BTreeSet::from([spaced_id]),
+            "case-insensitive substring search includes spaces"
+        );
+        assert!(
+            search_matches(&input, "   ").is_empty(),
+            "whitespace is not trimmed: no field contains three spaces"
+        );
+        assert!(
+            search_matches(&model(Vec::new(), Vec::new(), Vec::new()), "anything").is_empty(),
+            "an empty model has no searchable nodes"
+        );
+    }
+
+    /// A Problem finding with no real owner (a cycle, or a collision naming an unloaded id)
+    /// must not spotlight arbitrary nodes.
+    #[test]
+    fn problems_filter_ignores_findings_without_a_real_owner() {
+        let stale_id = id('z');
+        let clean_id = id('y');
+        let ghost_id = id('x');
+        let mut stale_node = node(&stale_id);
+        stale_node.bad.stale = 2;
+        let input = model(
+            vec![stale_node, node(&clean_id)],
+            vec![ghost(&ghost_id)],
+            vec![
+                finding("cycle", Level::Problem, None),
+                finding("collision", Level::Problem, Some(&ghost_id)),
+                finding("stale", Level::WorkItem, Some(&stale_id)),
+            ],
+        );
+
+        let problems = Filters {
+            problems: true,
+            ..Default::default()
+        };
+        for candidate in [&stale_id, &clean_id, &ghost_id] {
+            assert!(
+                !problems.matches(&input, candidate),
+                "unowned Problem findings must not spotlight {candidate}"
+            );
+        }
+
+        let stale = Filters {
+            stale: true,
+            ..Default::default()
+        };
+        let union = Filters {
+            problems: true,
+            ..stale
+        };
+        assert!(stale.matches(&input, &stale_id));
+        assert!(union.matches(&input, &stale_id));
+        assert!(!union.matches(&input, &clean_id));
+        assert!(!union.matches(&input, &ghost_id));
+    }
+
+    /// Enter can be pressed while a non-matching node is selected; cycling must still work.
+    #[test]
+    fn single_match_cycles_from_an_unselected_node() {
+        let matches = vec![id('z')];
+        assert_eq!(
+            cycle_match(None, &matches, true).as_deref(),
+            Some(matches[0].as_str())
+        );
+        assert_eq!(
+            cycle_match(None, &matches, false).as_deref(),
+            Some(matches[0].as_str())
+        );
+        assert_eq!(
+            cycle_match(Some(&id('y')), &matches, true).as_deref(),
+            Some(matches[0].as_str()),
+            "selection outside the match set must not swallow Enter"
+        );
+        assert_eq!(
+            cycle_match(Some(&id('y')), &matches, false).as_deref(),
+            Some(matches[0].as_str())
+        );
+    }
+}

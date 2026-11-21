@@ -1,5 +1,6 @@
 mod layout;
 mod graph_pane;
+mod panels;
 mod model;
 mod theme;
 mod view;
