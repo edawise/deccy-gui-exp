@@ -1,0 +1,39 @@
+//! Dark palette and the few fixed chrome sizes shared by the panes.
+//!
+//! Colors are statics because gpui's `rgb`/`rgba` helpers are not `const fn`; dereference them at
+//! the call site (`.bg(*theme::PANEL)`). The panes apply `scale` to every explicit px value so
+//! zoom needs no element transforms in gpui 0.2.2.
+
+use std::sync::LazyLock;
+
+use gpui::{Rgba, rgb};
+
+pub static BACKGROUND: LazyLock<Rgba> = LazyLock::new(|| rgb(0x11151b));
+pub static PANEL: LazyLock<Rgba> = LazyLock::new(|| rgb(0x171d26));
+pub static BORDER: LazyLock<Rgba> = LazyLock::new(|| rgb(0x2b3442));
+pub static TEXT: LazyLock<Rgba> = LazyLock::new(|| rgb(0xdce4ee));
+pub static MUTED: LazyLock<Rgba> = LazyLock::new(|| rgb(0x8b98ab));
+pub static ACCENT: LazyLock<Rgba> = LazyLock::new(|| rgb(0x6fb6ff));
+pub static WARN: LazyLock<Rgba> = LazyLock::new(|| rgb(0xf0b95c));
+pub static DANGER: LazyLock<Rgba> = LazyLock::new(|| rgb(0xff7070));
+pub static OK: LazyLock<Rgba> = LazyLock::new(|| rgb(0x61d39a));
+
+pub const TEXT_MONO: f32 = 11.;
+pub const TEXT_SMALL: f32 = 12.;
+pub const TEXT_BASE: f32 = 13.;
+pub const TEXT_LARGE: f32 = 16.;
+
+pub const TOOLBAR_H: f32 = 44.;
+pub const STATUS_H: f32 = 26.;
+pub const LEFT_W: f32 = 300.;
+pub const RIGHT_W: f32 = 380.;
+pub const ROW_H: f32 = 24.;
+
+pub const MIN_ZOOM: f32 = 0.35;
+pub const MAX_ZOOM: f32 = 2.5;
+
+/// Scale one explicit px value by a clamped zoom.
+#[allow(dead_code)] // the graph pane starts using this in the next step
+pub fn scale(value: f32, zoom: f32) -> f32 {
+    value * zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+}
