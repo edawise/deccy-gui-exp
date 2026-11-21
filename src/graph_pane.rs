@@ -13,6 +13,7 @@ use gpui::{
 
 use crate::layout::{Card, Rect, ZoomToFit};
 use crate::model::{Model, VisEdge};
+use crate::panels::{ghost_dimmed, node_dimmed, search_ring};
 use crate::theme;
 use crate::view::AppView;
 
@@ -186,6 +187,7 @@ fn edge_color(edge: &VisEdge, dim: bool) -> Rgba {
 impl AppView {
     pub(crate) fn select(&mut self, id: String, cx: &mut Context<Self>) {
         self.selected = Some(id);
+        self.refresh_extras();
         cx.notify();
     }
 
@@ -337,9 +339,10 @@ pub(crate) fn render_pane(
     for card in &layout.cards {
         if card.ghost {
             let mut color = *theme::DANGER;
-            if highlighted
-                .as_ref()
-                .map_or(false, |set| !set.contains(&card.id))
+            if ghost_dimmed(view)
+                || highlighted
+                    .as_ref()
+                    .map_or(false, |set| !set.contains(&card.id))
             {
                 color.a *= 0.55;
             }
@@ -409,10 +412,7 @@ pub(crate) fn render_pane(
                     .text_color(*theme::MUTED)
                     .child("missing"),
             );
-            if highlighted
-                .as_ref()
-                .map_or(false, |set| !set.contains(&card.id))
-            {
+            if node_dimmed(view, model, &card.id) {
                 element = element.opacity(0.55);
             }
             element = element.hover(|style| style.border_color(*theme::ACCENT));
@@ -426,13 +426,12 @@ pub(crate) fn render_pane(
         let decision = node.kind == deccy::record::Kind::Decision;
         let glyph = if decision { "●" } else { "◇" };
         let glyph_color = if decision { *theme::ACCENT } else { *theme::MUTED };
-        if view.selected.as_deref() == Some(card.id.as_str()) {
+        if view.selected.as_deref() == Some(card.id.as_str())
+            || search_ring(view, model, &card.id)
+        {
             element = element.border_2().border_color(*theme::ACCENT);
         }
-        if highlighted
-            .as_ref()
-            .map_or(false, |set| !set.contains(&card.id))
-        {
+        if node_dimmed(view, model, &card.id) {
             element = element.opacity(0.55);
         }
         element = element.hover(|style| style.border_color(*theme::ACCENT));
