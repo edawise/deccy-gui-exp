@@ -1,11 +1,12 @@
 //! The window skeleton: chrome, rails, the graph pane and a refusal empty state.
 //! Detail panels and actions arrive in later steps.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
 use gpui::*;
 
+use crate::actions::{self, Run};
 use crate::graph_pane::{self, Viewport};
 use crate::layout::{self, Layout};
 use crate::model::{Level, Model};
@@ -13,7 +14,14 @@ use crate::panels::{self, DetailTab, Filters, SearchState};
 use crate::theme;
 
 pub struct AppView {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) deccy_bin: Option<PathBuf>,
+    pub(crate) action_task: Option<Task<()>>,
+    pub(crate) running: Option<String>,
+    pub(crate) runs: Vec<Run>,
+    pub(crate) drawer_open: bool,
+    pub(crate) toast: Option<String>,
+    pub(crate) toast_task: Option<Task<()>>,
     pub(crate) model: Option<Model>,
     error: Option<String>,
     focus: FocusHandle,
@@ -33,7 +41,12 @@ pub struct AppView {
 }
 
 impl AppView {
-    pub fn new(root: PathBuf, window: &mut Window, cx: &mut App) -> Self {
+    pub fn new(
+        root: PathBuf,
+        deccy_bin_flag: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
         let name = root
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
@@ -44,9 +57,26 @@ impl AppView {
             Ok(model) => (Some(model), None),
             Err(failure) => (None, Some(failure.to_string())),
         };
+        let path_dirs = std::env::var_os("PATH")
+            .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let env_value = std::env::var_os("DECCY_BIN").map(PathBuf::from);
+        let deccy_bin = actions::discover_binary(
+            deccy_bin_flag,
+            env_value,
+            path_dirs.into_iter(),
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+        );
         let layout = model.as_ref().map(layout::layout);
         Self {
             root,
+            deccy_bin,
+            action_task: None,
+            running: None,
+            runs: Vec::new(),
+            drawer_open: false,
+            toast: None,
+            toast_task: None,
             model,
             error,
             focus: cx.focus_handle(),
@@ -266,6 +296,19 @@ impl Render for AppView {
         // End of the `let line = self.model.as_ref().map_or_else(` builder: it uses the
         // precomputed problems count, never a raw findings length.
 
+        let (right_text, right_color) = if let Some(toast) = &self.toast {
+            (format!("{toast}  ·  vcs {vcs}"), *theme::ACCENT)
+        } else if let Some(label) = &self.running {
+            (format!("running {label}  ·  vcs {vcs}"), *theme::WARN)
+        } else if self.deccy_bin.is_none() {
+            (
+                format!("deccy binary not found; set DECCY_BIN  ·  vcs {vcs}"),
+                *theme::DANGER,
+            )
+        } else {
+            (format!("vcs {vcs}"), *theme::MUTED)
+        };
+
         let center = if self.model.is_some() {
             graph_pane::render_pane(self, window, cx).into_any_element()
         } else {
@@ -308,6 +351,11 @@ impl Render for AppView {
                     .child(center)
                     .child(panels::render_right_rail(self, window, cx)),
             )
+            .child(if self.drawer_open {
+                panels::render_drawer(self)
+            } else {
+                div().into_any_element()
+            })
             .child(
                 div()
                     .h(px(theme::STATUS_H))
@@ -338,8 +386,8 @@ impl Render for AppView {
                         div()
                             .font_family("Menlo")
                             .text_size(px(theme::TEXT_MONO))
-                            .text_color(*theme::MUTED)
-                            .child(format!("vcs {vcs}")),
+                            .text_color(right_color)
+                            .child(right_text),
                     ),
             )
     }
