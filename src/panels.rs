@@ -304,6 +304,33 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         );
     }
 
+    let drawer_ready = !view.runs.is_empty();
+    let mut drawer_button = div()
+        .id("toolbar-drawer")
+        .px_2()
+        .py_1()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(*theme::BORDER)
+        .text_size(px(theme::TEXT_SMALL))
+        .text_color(if view.drawer_open {
+            *theme::ACCENT
+        } else if drawer_ready {
+            *theme::TEXT
+        } else {
+            *theme::MUTED
+        })
+        .child("drawer");
+    if drawer_ready {
+        drawer_button = drawer_button.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|view, _, _, cx| {
+                view.drawer_open = !view.drawer_open;
+                cx.notify();
+            }),
+        );
+    }
+
     div()
         .h(px(theme::TOOLBAR_H))
         .flex_none()
@@ -338,6 +365,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
                 .gap_3()
                 .child(field)
                 .child(chips)
+                .child(drawer_button)
                 .child(
                     div()
                         .id("reload")
@@ -522,7 +550,7 @@ fn pin_lines(model: &Model, pins: &[crate::model::PinRow]) -> Vec<AnyElement> {
         .collect()
 }
 
-fn render_details(view: &AppView) -> AnyElement {
+fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
     let mut body = div()
         .id("details-scroll")
         .flex_1()
@@ -545,8 +573,59 @@ fn render_details(view: &AppView) -> AnyElement {
     let Some(model) = view.model.as_ref() else {
         return empty();
     };
+
+    // Build the action row before the no-selection return: `available_actions(model, None)`
+    // supplies the global validate buttons and `repin all (n)` when connectors are stale.
+    let actions = crate::actions::available_actions(model, view.selected.as_deref());
+    let actions_enabled = view.deccy_bin.is_some() && view.action_task.is_none();
+    let mut action_buttons = div().flex().flex_col().gap_2().pb_1();
+    for (index, action) in actions.iter().enumerate() {
+        let mut button = div()
+            .id(("action", index))
+            .px_2()
+            .py_1()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(*theme::BORDER)
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(if actions_enabled {
+                *theme::ACCENT
+            } else {
+                *theme::MUTED
+            })
+            .child(action.label());
+        if actions_enabled {
+            let click_action = action.clone();
+            button = button.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _, _, cx| {
+                    view.start_actions(vec![click_action.clone()], cx);
+                }),
+            );
+        }
+        action_buttons = action_buttons.child(button);
+    }
+    if view.deccy_bin.is_none() {
+        action_buttons = action_buttons.child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::MUTED)
+                .child("deccy binary not found; set DECCY_BIN"),
+        );
+    }
+    let action_buttons = action_buttons.into_any_element();
+
     let Some(id) = view.selected.as_deref() else {
-        return empty();
+        return body
+            .child(section("Actions"))
+            .child(action_buttons)
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::MUTED)
+                    .child("select a node"),
+            )
+            .into_any_element();
     };
     let Some(node) = model.nodes.get(id) else {
         return empty();
@@ -585,8 +664,51 @@ fn render_details(view: &AppView) -> AnyElement {
                     "digest {}",
                     node.digest.chars().take(8).collect::<String>()
                 )),
-        )
-        .child(section(&format!("Claims {}", node.claims.len())));
+        );
+
+    let copy_target = id.to_string();
+    let mut header_buttons = div().flex().items_center().gap_2().pb_1();
+    header_buttons = header_buttons.child(
+        div()
+            .id("copy-id")
+            .px_2()
+            .py_1()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(*theme::BORDER)
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(*theme::TEXT)
+            .child("copy id")
+            .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, cx| {
+                view.copy_id(&copy_target, cx);
+            })),
+    );
+    let record_path = model
+        .root
+        .join(".deccy")
+        .join("nodes")
+        .join(format!("{id}.json"));
+    header_buttons = header_buttons.child(
+        div()
+            .id("open-record")
+            .px_2()
+            .py_1()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(*theme::BORDER)
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(*theme::TEXT)
+            .child("open record")
+            .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, _cx| {
+                view.open_in_editor(record_path.clone());
+            })),
+    );
+    body = body.child(header_buttons);
+
+    // With a selection, reuse the same row so actions are rendered exactly once.
+    body = body.child(section("Actions")).child(action_buttons);
+
+    body = body.child(section(&format!("Claims {}", node.claims.len())));
     for claim in &node.claims {
         let mut row = div().flex().flex_col().gap_1().pb_1();
         row = row.child(
@@ -648,7 +770,7 @@ fn render_details(view: &AppView) -> AnyElement {
     body.into_any_element()
 }
 
-fn render_prose(view: &AppView) -> AnyElement {
+fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
     let mut body = div()
         .id("prose-scroll")
         .flex_1()
@@ -667,6 +789,30 @@ fn render_prose(view: &AppView) -> AnyElement {
                     .child("select a node"),
             )
             .into_any_element();
+    }
+    let rationale_path = view.model.as_ref().and_then(|model| {
+        view.selected
+            .as_deref()
+            .and_then(|id| model.nodes.get(id))
+            .and_then(|node| node.rationale.as_deref())
+            .map(|pointer| model.root.join(".deccy").join(pointer))
+    });
+    if let Some(path) = rationale_path {
+        body = body.child(
+            div()
+                .id("open-rationale")
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(*theme::BORDER)
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::TEXT)
+                .child("open rationale")
+                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, _cx| {
+                    view.open_in_editor(path.clone());
+                })),
+        );
     }
     if let Some(error) = &view.prose_error {
         body = body.child(
@@ -739,6 +885,65 @@ fn render_record(view: &AppView) -> AnyElement {
     body.into_any_element()
 }
 
+/// 200px action log above the status bar. Newest run is last.
+pub(crate) fn render_drawer(view: &AppView) -> AnyElement {
+    let mut drawer = div()
+        .id("drawer")
+        .h(px(200.))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_4()
+        .py_2()
+        .border_t_1()
+        .border_color(*theme::BORDER)
+        .bg(*theme::BACKGROUND)
+        .font_family("Menlo")
+        .text_size(px(theme::TEXT_MONO))
+        .overflow_y_scroll();
+    if view.runs.is_empty() {
+        drawer = drawer.child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::MUTED)
+                .child("no actions yet"),
+        );
+    }
+    for run in &view.runs {
+        let header_color = if run.failed() {
+            *theme::DANGER
+        } else {
+            *theme::OK
+        };
+        let mut entry = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pb_2()
+            .mb_1()
+            .border_b_1()
+            .border_color(*theme::BORDER)
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_MONO))
+                    .text_color(header_color)
+                    .child(run.header()),
+            );
+        let mut body = div()
+            .font_family("Menlo")
+            .text_size(px(theme::TEXT_MONO))
+            .text_color(*theme::TEXT)
+            .whitespace_normal();
+        for line in run.body().lines() {
+            body = body.child(div().child(line.to_string()));
+        }
+        entry = entry.child(body);
+        drawer = drawer.child(entry);
+    }
+    drawer.into_any_element()
+}
+
 pub(crate) fn render_right_rail(
     view: &mut AppView,
     _window: &mut Window,
@@ -768,8 +973,8 @@ pub(crate) fn render_right_rail(
         );
     }
     let body = match view.detail_tab {
-        DetailTab::Details => render_details(view),
-        DetailTab::Prose => render_prose(view),
+        DetailTab::Details => render_details(view, cx),
+        DetailTab::Prose => render_prose(view, cx),
         DetailTab::Record => render_record(view),
     };
     div()
@@ -1360,6 +1565,32 @@ mod tests {
         assert_eq!(
             cycle_match(Some(&id('y')), &matches, false).as_deref(),
             Some(matches[0].as_str())
+        );
+    }
+
+    /// PLAN §7 lists five buttons, including `repin all (n)` from `available_actions(model,
+    /// None)`. The details pane must render actions before its no-selection early return.
+    #[test]
+    fn details_pane_reaches_repin_all_actions_without_a_selection() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let details = source
+            .split("fn render_details(")
+            .nth(1)
+            .expect("render_details function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_details");
+        let no_selection = details
+            .find("let Some(id) = view.selected.as_deref() else")
+            .expect("no-selection early return");
+        let before = &details[..no_selection];
+        assert!(
+            before.contains("available_actions")
+                || before.contains("RepinAll")
+                || before.contains("repin all"),
+            "details pane returns \"select a node\" before rendering any actions: \
+             available_actions(model, None)'s RepinAll (src/actions.rs:100-114) is unreachable"
         );
     }
 }
