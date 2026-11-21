@@ -438,7 +438,7 @@ pub(crate) fn render_pane(
         let id = card.id.clone();
         element = element.on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |view, _event, _window, cx| view.select(id.clone(), cx)),
+            cx.listener(move |view, _event, _window, cx| view.select_and_copy(id.clone(), cx)),
         );
         element = element.child(
             div()
