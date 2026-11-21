@@ -1,0 +1,15 @@
+[package]
+name = "deccy-vis"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+gpui = "=0.2.2"
+deccy = { package = "deccy-git", path = "../deccy-git-hack" }
+notify = "9"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
