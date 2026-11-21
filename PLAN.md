@@ -49,7 +49,7 @@ Out (deliberately):
 │ …              │          └─────────▷│ is a …       │         │  Claims 0             │
 │                │                     └──────────────┘         │  Head   3             │
 │ FINDINGS 0     │                                             │  Tail   1             │
-│                │        drag to pan · ⌘-wheel to zoom         │  [repin] [open record]│
+│                │        drag to pan · scroll to zoom          │  [repin] [open record]│
 ├────────────────┴─────────────────────────────────────────────┴───────────────────────┤
 │ 7 nodes · 5 dec · 2 con · stale 0 · drift 0 · problems 0 · vcs jj     copied lmlpxunw │  26px
 └──────────────────────────────────────────────────────────────────────────────────────┘
@@ -92,7 +92,9 @@ Keymap (handled by one mode-aware `on_key_down` on the focused root, not by `act
 | `r` | reload store |
 | `v` | run `validate` |
 | `⌘c` | copy selected id |
-| wheel, `shift`+wheel, `⌘`+wheel | pan, pan x, zoom at cursor |
+| wheel, `shift`+wheel | zoom at cursor, pan |
+
+`shift`+scroll pans both axes; a horizontal-only scroll also pans.
 
 While the search field holds text, printable keys append instead of firing shortcuts; `Esc` and
 `Enter` keep their meanings, and `⌘`-shortcuts still work.
@@ -220,7 +222,7 @@ pub struct ClaimRow { pub path: String, pub at: String,
 pub struct PinRow   { pub target: String, pub at: String, pub stale: Option<(String, String)>,
                       pub unpinned: bool, pub dangling: bool }
 
-pub struct VisEdge { pub from: String, pub to: String,      // from = pin target, to = connector
+pub struct VisEdge { pub from: String, pub to: String,      // tail: pin target → connector; head: connector → pin target
                      pub ends: Vec<End>,                    // Head / Tail, both if both pins agree
                      pub stale: bool, pub unpinned: bool, pub cycle: bool, pub dangling: bool }
 
@@ -288,7 +290,8 @@ sizes:   decision 216×64, connector 176×48, ghost 160×40
 gaps:    layer dx 110, row dy 28, margin 60
 ```
 
-1. **Rank.** Longest-path layering on the pin graph, direction `pin_target → connector`, so
+1. **Rank.** Longest-path layering on the pin graph, direction tail `pin target → connector` and
+   head `connector → pin target`, so
    support/premise sits left of the thing it is wired to. Kahn from in-degree 0; `rank[v] =
    max(rank[u] + 1)`. Remaining nodes (in or downstream of a cycle) are then assigned
    `1 + max(rank of already-ranked predecessors, default -1)` in id order, repeating until stable.
@@ -298,7 +301,7 @@ gaps:    layer dx 110, row dy 28, margin 60
    `n-1..0` up): sort each layer by the mean index of its neighbours in the adjacent layer, stable,
    ties by id. Then stack rows: `y = margin + Σ(row + dy)`, and centre each layer vertically on the
    tallest one. `x = margin + Σ(layer width + dx)`.
-3. **Edges.** For each `VisEdge`, source = pin target's right edge, target = connector's left edge,
+3. **Edges.** For each `VisEdge`, source = the from card's right edge, target = the to card's left edge,
    cubic bezier with control points at the horizontal midpoint. If the target starts less than 24px
    right of the source (back edge, cycle, same layer), offset the controls vertically by
    `±(80 + 16·k)` where `k` is the edge's index among same-layer edges, so the loop is visible and
@@ -454,8 +457,9 @@ Confirmed against the vendored source and examples (`~/.cargo/registry/src/*/gpu
   `.line_clamp(1)` on card titles (deccy titles are one line) and no wrapping tricks elsewhere.
   `line_height` must scale with font size.
 - scroll: `.on_scroll_wheel(cx.listener(Self::on_scroll))` on the pane; `ScrollDelta::Pixels(p)` or
-  `Lines(p)`; `ev.modifiers.platform` (or `.secondary()`) is ⌘ on macOS. Cursor-anchored zoom:
-  `pan = cursor - (cursor - pan) * (new / old)`.
+  `Lines(p)`. Plain scroll zooms at the cursor (`1.0025^dy`, with
+  `pan = cursor - (cursor - pan) * (new / old)`); shift or horizontal-only pans;
+  `ScrollDelta::Lines` scales by 12px.
 - element event callbacks receive `&mut App`, not the view context: every handler is
   `cx.listener(Self::…)`, which yields `(&mut Self, &E, &mut Window, &mut Context<Self>)`.
 - pan: `on_mouse_down(MouseButton::Left, …)` sets `dragging`, `on_mouse_move` adds delta while
@@ -572,8 +576,9 @@ the `repin` button should prove.
 
 ### Acceptance script (manual, one pass)
 
-1. `cargo run -- ../deccy-new` — 7 cards, 6 arrows, arrows leave pin targets and point into
-   connectors, status bar equals `deccy status`'s counts, `vcs jj`.
+1. `cargo run -- ../deccy-new` — 7 cards, 6 arrows; tail arrows leave premises and point into
+   connectors, head arrows leave connectors and point into conclusions; status bar equals
+   `deccy status`'s counts, `vcs jj`.
 2. Click "E-decision-details": clipboard has its 32-char id; Prose tab shows the rationale;
    Record tab shows the exact file bytes; all 4 pins listed, all clean.
 3. `cargo run -- /tmp/vis-demo` — stale badge on C, drift badge on A, findings 2. Prose for A and

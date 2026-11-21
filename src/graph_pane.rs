@@ -23,6 +23,23 @@ pub struct Viewport {
     pub zoom: f32,
 }
 
+/// What one scroll step means: zoom by the vertical delta, or pan by both.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ScrollIntent {
+    Zoom(f32),
+    Pan((f32, f32)),
+}
+
+/// Plain and `⌘` scroll zoom; `shift` or a horizontal-only swipe pans.
+pub(crate) fn scroll_intent(shift: bool, delta: (f32, f32)) -> ScrollIntent {
+    let (dx, dy) = delta;
+    if shift || (dx != 0.0 && dy == 0.0) {
+        ScrollIntent::Pan(delta)
+    } else {
+        ScrollIntent::Zoom(dy)
+    }
+}
+
 impl Viewport {
     pub const MIN_ZOOM: f32 = 0.35;
     pub const MAX_ZOOM: f32 = 2.5;
@@ -204,21 +221,20 @@ impl AppView {
         cx.notify();
     }
 
+    /// Plain scroll zooms at the cursor; `shift` or horizontal-only scroll pans.
     fn on_scroll(&mut self, event: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        const LINE_PX: f32 = 12.0;
         let (dx, dy) = match event.delta {
             ScrollDelta::Pixels(delta) => (fx(delta.x), fy(delta.y)),
-            ScrollDelta::Lines(delta) => (delta.x, delta.y),
+            ScrollDelta::Lines(delta) => (delta.x * LINE_PX, delta.y * LINE_PX),
         };
         let local = (
             fx(event.position.x) - theme::LEFT_W,
             fy(event.position.y) - theme::TOOLBAR_H,
         );
-        if event.modifiers.platform {
-            self.viewport.zoom_at(local, 1.0025f32.powf(dy));
-        } else if event.modifiers.shift {
-            self.viewport.pan_by(-dx, 0.);
-        } else {
-            self.viewport.pan_by(-dx, -dy);
+        match scroll_intent(event.modifiers.shift, (dx, dy)) {
+            ScrollIntent::Pan((dx, dy)) => self.viewport.pan_by(-dx, -dy),
+            ScrollIntent::Zoom(dy) => self.viewport.zoom_at(local, 1.0025f32.powf(dy)),
         }
         cx.notify();
     }
@@ -1010,5 +1026,52 @@ mod tests {
             assert!(centre.0.is_finite() && centre.1.is_finite(), "finite centred point");
             assert!(result.pan.0.is_finite() && result.pan.1.is_finite(), "finite pan");
         }
+    }
+
+    /// Wheel mapping: plain/⌘ scroll zooms (factor `1.0025_f32.powf(dy)` at the cursor),
+    /// shift or horizontal-only scroll pans both axes, and dragging also pans.
+    #[test]
+    fn plain_vertical_scroll_zooms_by_vertical_delta() {
+        assert!(matches!(
+            scroll_intent(false, (0.0, 12.5)),
+            ScrollIntent::Zoom(dy) if dy == 12.5
+        ));
+    }
+
+    #[test]
+    fn shift_scroll_pans_both_axes() {
+        assert!(matches!(
+            scroll_intent(true, (3.0, -4.0)),
+            ScrollIntent::Pan((3.0, -4.0))
+        ));
+        assert!(matches!(
+            scroll_intent(true, (0.0, 9.0)),
+            ScrollIntent::Pan((0.0, 9.0))
+        ));
+    }
+
+    #[test]
+    fn horizontal_only_scroll_pans_even_without_shift() {
+        assert!(matches!(
+            scroll_intent(false, (7.0, 0.0)),
+            ScrollIntent::Pan((7.0, 0.0))
+        ));
+    }
+
+    #[test]
+    fn diagonal_plain_scroll_still_zooms() {
+        assert!(matches!(
+            scroll_intent(false, (2.0, 5.0)),
+            ScrollIntent::Zoom(dy) if dy == 5.0
+        ));
+    }
+
+    #[test]
+    fn zero_delta_scroll_is_a_no_op() {
+        assert!(matches!(
+            scroll_intent(false, (0.0, 0.0)),
+            ScrollIntent::Zoom(dy) if dy == 0.0
+        ));
+        close(1.0025f32.powf(0.0), 1.0, EPS, "zero wheel step is a no-op zoom factor");
     }
 }

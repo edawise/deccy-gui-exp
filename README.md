@@ -24,7 +24,7 @@ Screenshot pending: macOS screen-recording permission was unavailable while buil
 │ …              │          └─────────▷│ is a …       │         │  Claims 0             │
 │                │                     └──────────────┘         │  Head   3             │
 │ FINDINGS 0     │                                             │  Tail   1             │
-│                │        drag to pan · ⌘-wheel to zoom         │  [repin] [open record]│
+│                │        drag to pan · scroll to zoom          │  [repin] [open record]│
 ├────────────────┴─────────────────────────────────────────────┴───────────────────────┤
 │ 7 nodes · 5 dec · 2 con · stale 0 · drift 0 · problems 0 · vcs jj     copied lmlpxunw │  26px
 └──────────────────────────────────────────────────────────────────────────────────────┘
@@ -92,8 +92,11 @@ Typing while the search field is active appends to the query instead of firing s
 | `v` | run `deccy validate` |
 | `⌘c` | copy the selected node's full id and show a 2s toast |
 | `⌘q` | quit |
-| wheel / `Shift`-wheel / `⌘`-wheel | pan / pan horizontally / zoom at the cursor |
+| wheel | zoom at the cursor |
+| `Shift`-wheel | pan |
 | drag in the graph | pan |
+
+`Shift`-wheel pans both axes; a horizontal-only scroll pans as well.
 
 Clicking a card or a left-rail row selects it; clicking a card also copies its id.
 
@@ -172,8 +175,9 @@ $DECCY validate                     # expect valid 0 problems
 
 Manual pass, once:
 
-1. `cargo run -- ../deccy-new` — 7 cards, 6 arrows; arrows leave pin targets and point into
-   connectors. Status bar counts equal `deccy status` and show `vcs jj`.
+1. `cargo run -- ../deccy-new` — 7 cards, 6 arrows; tail arrows leave premises and point into
+   connectors, head arrows leave connectors and point into conclusions. Status bar counts equal
+   `deccy status` and show `vcs jj`.
 2. Click `E-decision-details`: the clipboard has its 32-char id; Prose shows the rationale;
    Record shows the exact file bytes; all 4 pins are listed and clean.
 3. `cargo run -- /tmp/vis-demo` — stale badge on C, drift badge on A, 2 findings. Prose for A
