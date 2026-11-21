@@ -1,6 +1,5 @@
-// The graph pane will consume `layout` in step 3; keep its pure contract warning-free now.
-#[allow(dead_code)]
 mod layout;
+mod graph_pane;
 mod model;
 mod theme;
 mod view;

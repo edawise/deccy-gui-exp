@@ -11,6 +11,7 @@ use gpui::{Rgba, rgb};
 pub static BACKGROUND: LazyLock<Rgba> = LazyLock::new(|| rgb(0x11151b));
 pub static PANEL: LazyLock<Rgba> = LazyLock::new(|| rgb(0x171d26));
 pub static BORDER: LazyLock<Rgba> = LazyLock::new(|| rgb(0x2b3442));
+pub static EDGE: LazyLock<Rgba> = LazyLock::new(|| rgb(0x526176));
 pub static TEXT: LazyLock<Rgba> = LazyLock::new(|| rgb(0xdce4ee));
 pub static MUTED: LazyLock<Rgba> = LazyLock::new(|| rgb(0x8b98ab));
 pub static ACCENT: LazyLock<Rgba> = LazyLock::new(|| rgb(0x6fb6ff));
@@ -33,7 +34,6 @@ pub const MIN_ZOOM: f32 = 0.35;
 pub const MAX_ZOOM: f32 = 2.5;
 
 /// Scale one explicit px value by a clamped zoom.
-#[allow(dead_code)] // the graph pane starts using this in the next step
 pub fn scale(value: f32, zoom: f32) -> f32 {
     value * zoom.clamp(MIN_ZOOM, MAX_ZOOM)
 }
