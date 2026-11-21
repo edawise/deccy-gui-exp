@@ -246,6 +246,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         })
         .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
             view.focus_search(window, cx);
+            cx.stop_propagation();
         }))
         .child(search_text);
 
@@ -1569,6 +1570,39 @@ mod tests {
         assert!(
             style.contains(".line_clamp(1)"),
             "the full id element must line_clamp(1); got {style:?}"
+        );
+    }
+
+    /// Clicking the search field refocuses it and stops propagation, so the window-level
+    /// mouse-down cannot immediately deactivate search.
+    #[test]
+    fn search_field_click_stops_propagation() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let toolbar = source
+            .split("fn render_toolbar(")
+            .nth(1)
+            .expect("render_toolbar function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_toolbar");
+        let field = toolbar.find("\"search-field\"").expect("search field id");
+        let mouse_down = toolbar[field..]
+            .find(".on_mouse_down(")
+            .map(|index| field + index)
+            .expect("search field on_mouse_down");
+        let end = toolbar[mouse_down..]
+            .find(".child(")
+            .map(|index| mouse_down + index)
+            .unwrap_or(toolbar.len());
+        let handler = &toolbar[mouse_down..end];
+        assert!(
+            handler.contains("focus_search"),
+            "search field click must refocus the field: {handler:?}"
+        );
+        assert!(
+            handler.contains("stop_propagation"),
+            "search field click must stop propagation: {handler:?}"
         );
     }
 }
