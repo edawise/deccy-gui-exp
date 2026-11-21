@@ -9,6 +9,7 @@ use gpui::*;
 use crate::graph_pane::{self, Viewport};
 use crate::layout::{self, Layout};
 use crate::model::{Level, Model};
+use crate::panels::{self, DetailTab, Filters, SearchState};
 use crate::theme;
 
 pub struct AppView {
@@ -21,6 +22,14 @@ pub struct AppView {
     pub(crate) selected: Option<String>,
     pub(crate) drag: Option<(Point<Pixels>, (f32, f32))>,
     pub(crate) fit_pending: bool,
+    pub(crate) filters: Filters,
+    pub(crate) search: SearchState,
+    pub(crate) detail_tab: DetailTab,
+    pub(crate) prose: Option<String>,
+    pub(crate) prose_error: Option<String>,
+    pub(crate) record_text: Option<String>,
+    pub(crate) record_error: Option<String>,
+    pub(crate) notice: Option<String>,
 }
 
 impl AppView {
@@ -46,11 +55,19 @@ impl AppView {
             viewport: Viewport::new(),
             selected: None,
             drag: None,
+            filters: Filters::default(),
+            search: SearchState::default(),
+            detail_tab: DetailTab::default(),
+            prose: None,
+            prose_error: None,
+            record_text: None,
+            record_error: None,
+            notice: None,
         }
     }
 
     /// Show the store's own name with just enough parent to disambiguate it.
-    fn store_label(&self) -> String {
+    pub(crate) fn store_label(&self) -> String {
         let name = self
             .root
             .file_name()
@@ -64,6 +81,117 @@ impl AppView {
         {
             Some(parent) if parent != name => format!("{parent}/{name}"),
             _ => name,
+        }
+    }
+
+    pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        self.search.active = true;
+        cx.notify();
+    }
+
+    /// Synchronous reload for the toolbar button: keep the viewport, do not refit, and keep the
+    /// selection only when the node still exists. A refusal leaves the old model in place.
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+        match Model::load(&self.root) {
+            Ok(model) => {
+                let keep = self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| model.nodes.contains_key(id));
+                if !keep {
+                    self.selected = None;
+                    self.clear_extras();
+                }
+                self.layout = Some(layout::layout(&model));
+                self.model = Some(model);
+                self.fit_pending = false;
+                self.notice = None;
+                if keep {
+                    self.refresh_extras();
+                }
+            }
+            Err(refusal) => self.notice = Some(refusal.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_extras(&mut self) {
+        self.prose = None;
+        self.prose_error = None;
+        self.record_text = None;
+        self.record_error = None;
+    }
+
+    /// Read the selected node's per-node extras; never read during reload.
+    pub(crate) fn refresh_extras(&mut self) {
+        self.clear_extras();
+        let Some(model) = self.model.as_ref() else {
+            return;
+        };
+        let Some(id) = self.selected.as_deref() else {
+            return;
+        };
+        let Some(node) = model.nodes.get(id) else {
+            return;
+        };
+        match panels::read_rationale(&model.root, node.rationale.as_deref()) {
+            Ok(text) => self.prose = text,
+            Err(error) => self.prose_error = Some(error),
+        }
+        match panels::read_record_text(&model.root, id) {
+            Ok(text) => self.record_text = Some(text),
+            Err(error) => self.record_error = Some(error),
+        }
+    }
+
+    /// Step-4 keys: only the search field consumes input; global shortcuts arrive in step 6.
+    fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search.active {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        match key {
+            "backspace" => {
+                self.search.backspace();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "escape" => {
+                self.search.clear();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "enter" => {
+                let matches: Vec<String> = self.model.as_ref().map_or_else(Vec::new, |model| {
+                    panels::search_matches(model, &self.search.query)
+                        .into_iter()
+                        .collect()
+                });
+                if let Some(id) =
+                    panels::cycle_match(self.selected.as_deref(), &matches, !modifiers.shift)
+                {
+                    self.select(id, cx);
+                } else {
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            _ if !modifiers.platform && !modifiers.control => {
+                let mut typed = false;
+                if let Some(chars) = event.keystroke.key_char.as_ref() {
+                    for ch in chars.chars() {
+                        self.search.push(ch);
+                        typed = true;
+                    }
+                }
+                if typed {
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -102,7 +230,6 @@ fn count_lines(model: &Model) -> Vec<(String, usize)> {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = self.store_label();
         let vcs = self
             .model
             .as_ref()
@@ -118,7 +245,10 @@ impl Render for AppView {
             Some(_) => *theme::OK,
             None => *theme::MUTED,
         };
-        let problems = self.model.as_ref().map_or(0, problem_count);
+        let problems = counts
+            .iter()
+            .find(|(key, _)| key == "problems")
+            .map_or(0, |(_, value)| *value);
         let line = self.model.as_ref().map_or_else(
             || "0 nodes · 0 dec · 0 con · stale 0 · drift 0 · problems 0".to_string(),
             |model| {
@@ -135,69 +265,6 @@ impl Render for AppView {
         );
         // End of the `let line = self.model.as_ref().map_or_else(` builder: it uses the
         // precomputed problems count, never a raw findings length.
-
-        let mut rail = div()
-            .w(px(theme::LEFT_W))
-            .flex_none()
-            .border_r_1()
-            .border_color(*theme::BORDER)
-            .bg(*theme::PANEL)
-            .px_2()
-            .py_2();
-        rail = rail.child(
-            div()
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::MUTED)
-                .pb_2()
-                .child(format!(
-                    "NODES {}",
-                    self.model.as_ref().map_or(0, |model| model.order.len())
-                )),
-        );
-        if let Some(model) = &self.model {
-            for id in &model.order {
-                let Some(node) = model.nodes.get(id) else {
-                    continue;
-                };
-                let decision = node.kind == deccy::record::Kind::Decision;
-                let glyph = if decision { "●" } else { "◇" };
-                let color = if decision {
-                    *theme::ACCENT
-                } else {
-                    *theme::MUTED
-                };
-                rail = rail.child(
-                    div()
-                        .h(px(theme::ROW_H))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(*theme::BORDER)
-                        .child(
-                            div()
-                                .w(px(16.))
-                                .text_color(color)
-                                .child(glyph.to_string()),
-                        )
-                        .child(
-                            div()
-                                .w(px(76.))
-                                .font_family("Menlo")
-                                .text_size(px(theme::TEXT_MONO))
-                                .text_color(*theme::MUTED)
-                                .child(node.short.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(theme::TEXT_SMALL))
-                                .line_clamp(1)
-                                .child(node.title.clone()),
-                        ),
-                );
-            }
-        }
 
         let center = if self.model.is_some() {
             graph_pane::render_pane(self, window, cx).into_any_element()
@@ -223,32 +290,6 @@ impl Render for AppView {
             pane.into_any_element()
         };
 
-        let mut right = div()
-            .id("right-rail")
-            .w(px(theme::RIGHT_W))
-            .flex_none()
-            .border_l_1()
-            .border_color(*theme::BORDER)
-            .bg(*theme::PANEL)
-            .p_4()
-            .overflow_y_scroll();
-        for (key, value) in &counts {
-            right = right.child(
-                div()
-                    .font_family("Menlo")
-                    .text_size(px(theme::TEXT_MONO))
-                    .text_color(*theme::MUTED)
-                    .child(format!("{key} {value}")),
-            );
-        }
-        right = right.child(
-            div()
-                .mt_4()
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::MUTED)
-                .child("select a node"),
-        );
-
         div()
             .flex()
             .flex_col()
@@ -256,49 +297,16 @@ impl Render for AppView {
             .bg(*theme::BACKGROUND)
             .text_color(*theme::TEXT)
             .track_focus(&self.focus)
-            .child(
-                div()
-                    .h(px(theme::TOOLBAR_H))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(*theme::BORDER)
-                    .px_4()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_size(px(theme::TEXT_LARGE))
-                                    .child("deccy-vis"),
-                            )
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_size(px(theme::TEXT_SMALL))
-                                    .text_color(*theme::MUTED)
-                                    .child(label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme::TEXT_SMALL))
-                            .text_color(*theme::MUTED)
-                            .child(format!("vcs: {vcs}")),
-                    ),
-            )
+            .on_key_down(cx.listener(Self::on_key))
+            .child(panels::render_toolbar(self, cx))
             .child(
                 div()
                     .flex_1()
                     .flex()
                     .min_h(px(0.))
-                    .child(rail.id("left-rail").overflow_y_scroll())
+                    .child(panels::render_left_rail(self, window, cx))
                     .child(center)
-                    .child(right),
+                    .child(panels::render_right_rail(self, window, cx)),
             )
             .child(
                 div()
@@ -316,6 +324,15 @@ impl Render for AppView {
                             .text_size(px(theme::TEXT_MONO))
                             .text_color(status_color)
                             .child(line),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .px_3()
+                            .font_family("Menlo")
+                            .text_size(px(theme::TEXT_MONO))
+                            .text_color(*theme::DANGER)
+                            .child(self.notice.clone().unwrap_or_default()),
                     )
                     .child(
                         div()
