@@ -309,13 +309,6 @@ impl AppView {
         }));
     }
 
-    /// Select a graph card and copy its full id, with a two-second status-bar toast.
-    pub(crate) fn select_and_copy(&mut self, id: String, cx: &mut Context<Self>) {
-        self.selected = Some(id.clone());
-        self.refresh_extras();
-        self.copy_id(&id, cx);
-    }
-
     pub(crate) fn copy_id(&mut self, id: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(id.to_string()));
         let toast = self
