@@ -5,6 +5,7 @@ mod panels;
 mod model;
 mod theme;
 mod view;
+mod watch;
 
 use std::env;
 use std::fs;
@@ -87,3 +88,4 @@ fn main() {
         cx.activate(true);
     });
 }
+
