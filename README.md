@@ -1,0 +1,199 @@
+# deccy-vis
+
+A small native gpui viewer for one deccy store. It opens a directory containing `.deccy/`, draws
+every node and pin as a directed graph, and lets you inspect records, claims, rationale and
+findings. The viewer reads the store and never writes it: all mutations (repins, claim refreshes)
+go through the `deccy` CLI, which remains the only writer and the only thing that knows the file
+format. One window, one store, read-mostly.
+
+Screenshot pending: macOS screen-recording permission was unavailable while building.
+
+## Layout
+
+```
+┌──────────────────────────────────────────────────────────────────────────────────────┐
+│ deccy-vis  ../deccy-new   [/ search…      ]  [stale][drift][problems]  [drawer] [reload]│  44px
+├────────────────┬─────────────────────────────────────────────┬───────────────────────┤
+│ NODES 7        │                                             │  E-decision-details   │
+│ ● lmlpxunw…    │    ┌───────────┐         ┌───────────┐      │  connector · non-con  │
+│   objective    │    │ objective │────────▷│ ◇ E-deci… │      │  id  yrokxxsm…qxptn   │
+│ ● lztszpwm…    │    └───────────┘         └───────────┘      │  digest 0eb71e56      │
+│   decisions…   │          │                                   │                       │
+│ ◇ prlmzxwq…    │          ├────────▷ ┌──────────────┐         │  [Details][Prose][Rec]│
+│   E-decisions  │          │          │ everything   │         │                       │
+│ …              │          └─────────▷│ is a …       │         │  Claims 0             │
+│                │                     └──────────────┘         │  Head   3             │
+│ FINDINGS 0     │                                             │  Tail   1             │
+│                │        drag to pan · ⌘-wheel to zoom         │  [repin] [open record]│
+├────────────────┴─────────────────────────────────────────────┴───────────────────────┤
+│ 7 nodes · 5 dec · 2 con · stale 0 · drift 0 · problems 0 · vcs jj     copied lmlpxunw │  26px
+└──────────────────────────────────────────────────────────────────────────────────────┘
+      300px                              flexible                            380px
+```
+
+The left rail is a scrollable node list followed by findings grouped by code; clicking a row
+selects it. The centre graph pans by dragging, with cards in front of edges painted on a canvas.
+The right/detail rail has `Details`, `Prose` and `Record` tabs. A 26px status bar repeats the
+graph counts and shows the vcs and any copy toast. A 200px drawer opens above it after the first
+action. Selection dims non-neighbours; search and the stale/drift/problems filter chips dim
+non-matches without moving the layout.
+
+## Run
+
+Prerequisites:
+
+- Rust (the crate pins gpui to `=0.2.2`) and Xcode 26 on macOS. gpui's build script needs the
+  Metal toolchain; install it once with `xcodebuild -downloadComponent MetalToolchain` and check
+  with `xcrun metal --version`.
+- A built `deccy` binary. If the usual sibling checkout is not built:
+  `cargo build --manifest-path ../deccy-git-hack/Cargo.toml --bin deccy`.
+- The first gpui build compiles roughly 700 crates and takes about 5–10 minutes; later builds
+  are quick. `cargo build` output is otherwise unremarkable.
+
+```sh
+cargo run --                 # open the current directory (default PATH is .)
+cargo run -- /path/to/store  # or: deccy-vis /path/to/store
+cargo run --release --       # release build, same default store
+cargo test                   # headless test suite
+```
+
+Flags (exactly what `deccy-vis --help` prints):
+
+```
+usage: deccy-vis [PATH] [--deccy-bin PATH] [--help] [--version]
+
+  PATH            store directory (default: .)
+  --deccy-bin     deccy CLI to use for actions (overrides $DECCY_BIN)
+```
+
+`-h` and `-V` are aliases for `--help` and `--version`. At most one PATH is accepted; unknown
+flags exit 2 with the usage line. The window title is `deccy-vis — <store basename>`.
+
+The CLI used by action buttons is discovered once at startup in this order: `--deccy-bin PATH`,
+`$DECCY_BIN`, executable `deccy` on `PATH`, then the automatic fallback
+`../deccy-git-hack/target/debug/deccy` followed by `../deccy-git-hack/target/release/deccy`.
+Candidates must be executable files, not directories. If none is found the viewer still opens,
+but the buttons are disabled and the status bar says `deccy binary not found; set DECCY_BIN`.
+
+## Keys
+
+Typing while the search field is active appends to the query instead of firing shortcuts;
+`Esc` and `Enter` keep their search meanings and `⌘`-shortcuts still work there.
+
+| key | action |
+| --- | --- |
+| `/` | focus the search field (case-insensitive substring of id, title, type, claim path) |
+| `Esc` | clear the search; press again to clear the selection |
+| `j` / `↓` | select the next node in left-rail order (wraps) |
+| `k` / `↑` | select the previous node in left-rail order (wraps) |
+| `Enter` | centre the selection; while searching, cycle to the next match (`Shift-Enter` goes back) |
+| `f` | fit the graph to the centre pane at any time |
+| `r` | manually reload the store (a refused load shows the error in the drawer) |
+| `v` | run `deccy validate` |
+| `⌘c` | copy the selected node's full id and show a 2s toast |
+| `⌘q` | quit |
+| wheel / `Shift`-wheel / `⌘`-wheel | pan / pan horizontally / zoom at the cursor |
+| drag in the graph | pan |
+
+Clicking a card or a left-rail row selects it; clicking a card also copies its id.
+
+## Actions
+
+All five buttons run the `deccy` CLI as a subprocess with the store root as its working
+directory. The exact argv is:
+
+| button | where it lives | argv |
+| --- | --- | --- |
+| `validate` | `Details` tab → Actions (also `v`) | `validate` |
+| `validate --merge` | `Details` tab → Actions | `validate --merge` |
+| `repin` (a stale connector) | `Details` tab → Actions when that connector is selected | `link <id> --repin` |
+| `refresh claims` (a drifting node) | `Details` tab → Actions when that node is selected | `claim <id> --refresh` |
+| `repin all (n)` | Details with no selection, when n connectors are stale | `link <id> --repin` once per stale connector, sequentially |
+
+There is a single action slot: clicks while a command is running are ignored, the buttons are
+disabled, and the status bar shows `running <label>`. This keeps two writers away from one store.
+After the last command finishes the graph reloads automatically.
+
+The drawer is a 200px monospace panel (hidden until the first action or a reload failure). Each
+entry shows the exact `$ argv`, the exit code and stdout/stderr as captured (trailing blank lines
+trimmed); the header is red on a non-zero exit. `validate --merge` and `link --repin` output lands
+here, as do CLI refusals. Without a discovered binary the buttons are disabled and an inline hint
+next to the actions row reads `deccy binary not found; set DECCY_BIN`.
+
+`open record` in Details and `open rationale` in the Prose tab launch `$VISUAL`, then `$EDITOR`,
+with the path passed as `$1` via `sh -c 'exec <editor> "$1"'`; the fallback is `open -t` when
+both are unset. The app does not wait for the editor. The `copy id` button and card clicks copy
+the full id via the system clipboard and show a `copied <id8>` toast for 2s.
+
+## Watching
+
+`notify 9` watches `.deccy/nodes` (required) and `.deccy/rationale` (best effort, so prose edits
+reload too) recursively; a failure to watch rationale alone does not stop the viewer. Only
+create/modify/remove events under those two directories trigger a reload; `.deccy/format` writes
+are ignored. The gpui loop polls on a 150ms tick, waits a second 150ms tick to let a save's burst
+settle, then drains the channel and reloads once in the background. The previous model stays on
+screen during the load; selection and viewport survive when the node still exists. Auto-fit runs
+once on the first successful load; `f` fits at any time, while a manual `r` reload keeps the
+viewport and does not refit. On refusal (for example, the store is renamed away) the old model
+is kept and the error is reported in the status bar and drawer; pressing `r` after restoring the
+store recovers.
+
+## Limits
+
+- No in-app authoring or editing: `new`, `describe`, `rationale`, `claim` and `link` ends are CLI
+  commands, and prose is edited in `$EDITOR`/`$VISUAL`.
+- No markdown rendering: rationale is wrapped monospace text, extensions ignored.
+- No VCS log/diff/merge UI; `validate --merge` output is the merge story.
+- macOS only, single window; no persistence of window size or viewport, no themes or settings.
+- The app never writes the store itself; it only reads `.deccy/` and invokes the CLI.
+- gpui is pinned to 0.2.2.
+
+## Acceptance
+
+The happy-path store `deccy-new` (in `/Users/galen/projects/verrific/deccy-new`) has 7 nodes,
+5 decisions, 2 connectors and 6 pins/edges with no findings. Build a store with both work-item
+classes at once (stale and drift, `/tmp/vis-demo`); this script is meant to be pasted as-is in any
+directory:
+
+```sh
+DECCY=/Users/galen/projects/verrific/deccy-git-hack/target/debug/deccy
+rm -rf /tmp/vis-demo && mkdir -p /tmp/vis-demo && cd /tmp/vis-demo
+$DECCY init                         # deccy init: create the store
+printf 'alpha\n' > alpha.md; printf 'beta\n' > beta.md
+A=$(printf 'Alpha reason.\n' | $DECCY new --kind decision --type text --title "Alpha" --claim alpha.md --rationale -)
+B=$(printf 'Beta reason.\n'  | $DECCY new --kind decision --type text --title "Beta"  --claim beta.md  --rationale -)
+C=$(printf 'Why A implies B.\n' | $DECCY new --kind connector --type non-contradiction \
+     --title "A implies B" --tail $A --head $B --rationale -)
+printf 'edited\n' >> alpha.md       # deccy drift on A: claim digest no longer matches
+$DECCY describe $B --title "Beta, renamed"   # deccy describe: stale pin on the connector C
+$DECCY status                       # expect stale 1 and drift 1
+$DECCY validate                     # expect valid 0 problems
+```
+
+Manual pass, once:
+
+1. `cargo run -- ../deccy-new` — 7 cards, 6 arrows; arrows leave pin targets and point into
+   connectors. Status bar counts equal `deccy status` and show `vcs jj`.
+2. Click `E-decision-details`: the clipboard has its 32-char id; Prose shows the rationale;
+   Record shows the exact file bytes; all 4 pins are listed and clean.
+3. `cargo run -- /tmp/vis-demo` — stale badge on C, drift badge on A, 2 findings. Prose for A
+   and C renders; the `alpha.md` claim row shows drift and clicking it opens `$EDITOR`.
+4. Select C → `repin` — drawer shows `id <C>` and exit 0; badges and counts drop to `stale 0`
+   and agree with `deccy status` in the terminal.
+5. Select A → `refresh claims` — drift clears; `deccy status` agrees.
+6. `validate` — drawer reports `valid 0 problems`; `validate --merge` prints either nothing or
+   the real merge report, with its exit code.
+7. With the app open, run `deccy describe <B> --title "Beta the second"` in another terminal:
+   the card title updates within about 300ms, with no manual reload; selection and zoom survive.
+8. Rename `.deccy` away and press `r` — refusal in the pane with the `deccy init` hint, no
+   panic; restore the directory and press `r` again to recover.
+9. Type `/beta` to dim everything else; `Esc` restores; pan or zoom, then `f` refits.
+
+## Testing
+
+`cargo test` runs the full headless suite: model loading and findings, layout invariants, graph-pane
+viewport/culling, panels/search, action argv and binary discovery, pure keymap and watch
+coalescing, the README checks in `src/main.rs`, a real `notify` integration test that writes a
+node file and ignores `.deccy/format`, and a fixture test that loads `../deccy-new` (7 cards,
+6 arrows). No `TestAppContext` or GPU window is needed; rendering is exercised through pure
+geometry and state tests.

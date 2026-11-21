@@ -89,3 +89,283 @@ fn main() {
     });
 }
 
+#[cfg(test)]
+mod readme_tests {
+    const README: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/README.md");
+
+    fn read() -> String {
+        std::fs::read_to_string(README)
+            .unwrap_or_else(|error| panic!("README.md is missing or unreadable at {README}: {error}"))
+    }
+
+    fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+        haystack
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
+    }
+
+    /// A level-two heading's title; `None` for anything else.
+    fn section_title(line: &str) -> Option<&str> {
+        let trimmed = line.trim();
+        let hashes = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+        if hashes != 2 || !trimmed.starts_with("## ") {
+            return None;
+        }
+        Some(trimmed[2..].trim().trim_end_matches('#').trim())
+    }
+
+    fn section(readme: &str, name: &str) -> String {
+        let lines: Vec<&str> = readme.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| {
+                section_title(line).is_some_and(|title| {
+                    let lower = title.to_ascii_lowercase();
+                    let wanted = name.to_ascii_lowercase();
+                    lower == wanted
+                        || lower
+                            .strip_prefix(&wanted)
+                            .is_some_and(|rest| {
+                                rest.is_empty()
+                                    || !rest
+                                        .chars()
+                                        .next()
+                                        .is_some_and(char::is_alphanumeric)
+                            })
+                })
+            })
+            .unwrap_or_else(|| panic!("README missing section ## {name}"));
+        let end = lines
+            .iter()
+            .enumerate()
+            .skip(start + 1)
+            .find(|(_, line)| section_title(line).is_some() || line.trim().starts_with("# "))
+            .map_or(lines.len(), |(index, _)| index);
+        lines[start + 1..end].join("\n")
+    }
+
+    fn table_rows(section: &str) -> Vec<String> {
+        let lines: Vec<&str> = section.lines().collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains('|') && line.contains("---")),
+            "README ## Keys must contain a markdown table"
+        );
+        lines
+            .iter()
+            .filter(|line| line.contains('|') && !line.contains("---"))
+            .map(|line| line.trim().to_string())
+            .collect()
+    }
+
+    /// Single-letter keys must stand alone; longer needles may be substrings of a cell.
+    fn row_mentions_key(row: &str, key: &str) -> bool {
+        let lower = row.to_ascii_lowercase();
+        if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() {
+            let byte = key.as_bytes()[0];
+            return lower.as_bytes().iter().enumerate().any(|(index, found)| {
+                *found == byte
+                    && (index == 0 || !lower.as_bytes()[index - 1].is_ascii_alphanumeric())
+                    && (index + 1 == lower.len()
+                        || !lower.as_bytes()[index + 1].is_ascii_alphanumeric())
+            });
+        }
+        lower.contains(&key.to_ascii_lowercase())
+    }
+
+    fn require_needle(section: &str, name: &str, needle: &str) {
+        assert!(
+            contains_ignore_case(section, needle),
+            "README ## {name} must mention `{needle}`"
+        );
+    }
+
+    #[test]
+    fn readme_exists_and_is_not_a_stub() {
+        assert!(
+            std::path::Path::new(README).exists(),
+            "README.md is missing at {README}"
+        );
+        let readme = read();
+        assert!(
+            readme.len() > 2000,
+            "README.md is a stub: expected more than 2000 bytes, got {}",
+            readme.len()
+        );
+        for line in readme.lines() {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("todo:") || lower.contains("tbd") {
+                assert!(
+                    lower.contains("screenshot pending"),
+                    "README.md has a TODO/TBD marker that is not an explicit screenshot pending note: {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn readme_documents_run_recipe_and_binary_discovery() {
+        let section = section(&read(), "Run");
+        for needle in [
+            "cargo run",
+            "deccy-vis",
+            "--deccy-bin",
+            "DECCY_BIN",
+            "PATH",
+            "cargo test",
+        ] {
+            require_needle(&section, "Run", needle);
+        }
+        assert!(
+            contains_ignore_case(&section, "xcodebuild -downloadComponent MetalToolchain")
+                || contains_ignore_case(&section, "Metal"),
+            "README ## Run must mention the Metal toolchain prerequisite"
+        );
+    }
+
+    #[test]
+    fn readme_documents_the_keymap() {
+        let section = section(&read(), "Keys");
+        let rows = table_rows(&section);
+        for key in ["/", "Esc", "Enter", "j", "k", "f", "r", "v", "⌘c", "⌘q"] {
+            assert!(
+                rows.iter().any(|row| row_mentions_key(row, key)),
+                "Keys table must mention {key}"
+            );
+        }
+        assert!(
+            rows.iter().any(|row| {
+                row_mentions_key(row, "↓") || contains_ignore_case(row, "down")
+            }),
+            "Keys table must mention the down arrow (↓ / down)"
+        );
+        assert!(
+            rows.iter().any(|row| {
+                row_mentions_key(row, "↑") || contains_ignore_case(row, "up")
+            }),
+            "Keys table must mention the up arrow (↑ / up)"
+        );
+        assert!(
+            rows.iter().any(|row| contains_ignore_case(row, "wheel")),
+            "Keys table must mention wheel (pan/zoom)"
+        );
+        for word in [
+            "search",
+            "selection",
+            "fit",
+            "reload",
+            "validate",
+            "copy",
+        ] {
+            require_needle(&section, "Keys", word);
+        }
+    }
+
+    #[test]
+    fn readme_documents_actions_and_editor() {
+        let section = section(&read(), "Actions");
+        for needle in [
+            "validate",
+            "validate --merge",
+            "link",
+            "--repin",
+            "claim",
+            "--refresh",
+            "repin all",
+        ] {
+            require_needle(&section, "Actions", needle);
+        }
+        assert!(
+            contains_ignore_case(&section, "$EDITOR") && contains_ignore_case(&section, "VISUAL"),
+            "README ## Actions must mention $EDITOR/VISUAL"
+        );
+        require_needle(&section, "Actions", "drawer");
+    }
+
+    #[test]
+    fn readme_documents_watching_and_limits() {
+        let readme = read();
+        let watching = section(&readme, "Watching");
+        for needle in ["notify", "150", ".deccy/nodes", ".deccy/rationale"] {
+            require_needle(&watching, "Watching", needle);
+        }
+
+        let limits = section(&readme, "Limits");
+        assert!(
+            (contains_ignore_case(&limits, "no in-app")
+                || contains_ignore_case(&limits, "no in app"))
+                && (contains_ignore_case(&limits, "author") || contains_ignore_case(&limits, "edit")),
+            "README ## Limits must say there is no in-app authoring/editing"
+        );
+        require_needle(&limits, "Limits", "macOS");
+        assert!(
+            (contains_ignore_case(&limits, "never write")
+                || contains_ignore_case(&limits, "does not write"))
+                && contains_ignore_case(&limits, "store"),
+            "README ## Limits must say the app never writes the store"
+        );
+    }
+
+    #[test]
+    fn readme_records_the_acceptance_script() {
+        let section = section(&read(), "Acceptance");
+        for needle in [
+            "deccy-new",
+            "vis-demo",
+            "7 cards",
+            "6 arrows",
+            "stale",
+            "drift",
+            "repin",
+            "validate",
+            "rename",
+            "deccy init",
+            "deccy new",
+            "deccy describe",
+        ] {
+            require_needle(&section, "Acceptance", needle);
+        }
+    }
+
+    #[test]
+    fn readme_layout_matches_the_cli() {
+        let readme = read();
+        for needle in ["left", "graph", "status bar", "drawer"] {
+            assert!(
+                contains_ignore_case(&readme, needle),
+                "README layout must mention {needle}"
+            );
+        }
+        assert!(
+            contains_ignore_case(&readme, "right") || contains_ignore_case(&readme, "detail"),
+            "README layout must mention the right/detail rail"
+        );
+    }
+
+    /// The acceptance pass promises a claim row can be clicked to open its file; verify the
+    /// claim-row renderer actually has an editor click handler (not just the record/prose ones).
+    #[test]
+    fn readme_claim_row_click_matches_editor_handler() {
+        let acceptance = section(&read(), "Acceptance").to_ascii_lowercase();
+        let documents_claim_click = acceptance.contains("claim row")
+            && acceptance.contains("click")
+            && acceptance.contains("opens");
+        let panels = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read src/panels.rs");
+        let start = panels
+            .find("for claim in &node.claims")
+            .expect("claim-row renderer in src/panels.rs");
+        let end = panels[start..]
+            .find("for (label, pins)")
+            .expect("end of claim-row renderer in src/panels.rs");
+        let claim_rows = &panels[start..start + end];
+        assert!(
+            !documents_claim_click
+                || (claim_rows.contains("on_mouse_down") && claim_rows.contains("open_in_editor")),
+            "README ## Acceptance says clicking a drifting claim row opens the editor, but the \
+             claim-row renderer in src/panels.rs has no click-to-open handler; only the \
+             `open record` / `open rationale` buttons call open_in_editor"
+        );
+    }
+}
