@@ -1,8 +1,8 @@
 # deccy-vis
 
 A small native gpui viewer for one deccy store. It opens a directory containing `.deccy/`, draws
-every node and pin as a directed graph, and lets you inspect records, claims, rationale and
-findings. The viewer reads the store and never writes it: all mutations (repins, claim refreshes)
+every node and pin as a directed graph, and lets you inspect nodes, claims, rationale and
+drift/stale badges. The viewer reads the store and never writes it: all mutations (repins, claim refreshes)
 go through the `deccy` CLI, which remains the only writer and the only thing that knows the file
 format. One window, one store, read-mostly.
 
@@ -12,31 +12,36 @@ Screenshot pending: macOS screen-recording permission was unavailable while buil
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────┐
-│ deccy-vis  ../deccy-new   [/ search…      ]  [stale][drift][problems]  [drawer] [reload]│  44px
-├────────────────┬─────────────────────────────────────────────┬───────────────────────┤
-│ NODES 7        │                                             │  E-decision-details   │
-│ ● lmlpxunw…    │    ┌───────────┐         ┌───────────┐      │  connector · non-con  │
-│   objective    │    │ objective │────────▷│ ◇ E-deci… │      │  id  yrokxxsm…qxptn   │
-│ ● lztszpwm…    │    └───────────┘         └───────────┘      │  digest 0eb71e56      │
-│   decisions…   │          │                                   │                       │
-│ ◇ prlmzxwq…    │          ├────────▷ ┌──────────────┐         │  [Details][Prose][Rec]│
-│   E-decisions  │          │          │ everything   │         │                       │
-│ …              │          └─────────▷│ is a …       │         │  Claims 0             │
-│                │                     └──────────────┘         │  Head   3             │
-│ FINDINGS 0     │                                             │  Tail   1             │
-│                │        drag to pan · scroll to zoom          │  [repin] [open record]│
-├────────────────┴─────────────────────────────────────────────┴───────────────────────┤
-│ 7 nodes · 5 dec · 2 con · stale 0 · drift 0 · problems 0 · vcs jj     copied lmlpxunw │  26px
+│ deccy-vis  ../deccy-new   [/ search…      ]  [stale][drift][problems]  [reload]│ 44px
+├──────────────────────────────────────────────────────────────┬───────────────────────┤
+│                                                              │  E-decision-details   │
+│     ┌───────────┐         ┌───────────┐                      │  id yrokxxsm… [copy id]│
+│     │ objective │────────▷│ ◇ E-deci… │                      │  [Details][Rationale] │
+│     └───────────┘         └───────────┘                      │  Actions [repin]      │
+│           │                     ┌──────────────┐             │  Claims 0             │
+│           ├────────▷───────────▷│ everything   │             │  Head 3 / Tail 1      │
+│           └────────▷───────────▷│ is a …       │             │     connector · non-con│
+│                                 └──────────────┘             │                       │
+│              drag to pan · scroll to zoom                    │                       │
+├──────────────────────────────────────────────────────────────┴───────────────────────┤
+│ drawer (when open): $ validate · exit 0 · captured output                           │ 200px
+├──────────────────────────────────────────────────────────────────────────────────────┤
+│ ▾ close drawer                                                        copied lmlpxunw │  26px
 └──────────────────────────────────────────────────────────────────────────────────────┘
-      300px                              flexible                            380px
+      graph fills the window width minus the 380px right/detail rail              380px
 ```
 
-The left rail is a scrollable node list followed by findings grouped by code; clicking a row
-selects it. The centre graph pans by dragging, with cards in front of edges painted on a canvas.
-The right/detail rail has `Details`, `Prose` and `Record` tabs. A 26px status bar repeats the
-graph counts and shows the vcs and any copy toast. A 200px drawer opens above it after the first
-action. Selection dims non-neighbours; search and the stale/drift/problems filter chips dim
-non-matches without moving the layout.
+The graph fills the full window width except for the 380px right/detail rail; it pans by
+dragging, with cards in front of edges painted on a canvas. The right rail has `Details` and
+`Rationale` tabs: Details puts the full id and the `copy id` button on one row under the title,
+claim paths with drift/missing badges, Head/Tail sections only for connectors, and the muted
+`kind · kind_type` line bottom-right. The toolbar keeps search, the filter chips and `reload`;
+it has no drawer button. A thin feedback bar at the bottom shows one line on the right — a copy
+toast, `running …`, a binary-not-found hint, a notice or a reload error — and a drawer toggle on
+the left: a `▴`/`▾` arrow with an `open drawer` / `close drawer` label. The toggle works even with
+zero runs; the drawer panel opens above the bar and says `no actions yet` when empty. Selection
+dims non-neighbours; search and the stale/drift/problems filter chips dim non-matches without
+moving the layout.
 
 ## Run
 
@@ -73,7 +78,7 @@ The CLI used by action buttons is discovered once at startup in this order: `--d
 `$DECCY_BIN`, executable `deccy` on `PATH`, then the automatic fallback
 `../deccy-git-hack/target/debug/deccy` followed by `../deccy-git-hack/target/release/deccy`.
 Candidates must be executable files, not directories. If none is found the viewer still opens,
-but the buttons are disabled and the status bar says `deccy binary not found; set DECCY_BIN`.
+but the buttons are disabled and the feedback bar says `deccy binary not found; set DECCY_BIN`.
 
 ## Keys
 
@@ -84,8 +89,8 @@ Typing while the search field is active appends to the query instead of firing s
 | --- | --- |
 | `/` | focus the search field (case-insensitive substring of id, title, type, claim path) |
 | `Esc` | clear the search; press again to clear the selection |
-| `j` / `↓` | select the next node in left-rail order (wraps) |
-| `k` / `↑` | select the previous node in left-rail order (wraps) |
+| `j` / `↓` | select the next node in store order (wraps) |
+| `k` / `↑` | select the previous node in store order (wraps) |
 | `Enter` | centre the selection; while searching, cycle to the next match (`Shift-Enter` goes back) |
 | `f` | fit the graph to the centre pane at any time |
 | `r` | manually reload the store (a refused load shows the error in the drawer) |
@@ -98,7 +103,9 @@ Typing while the search field is active appends to the query instead of firing s
 
 `Shift`-wheel pans both axes; a horizontal-only scroll pans as well.
 
-Clicking a card or a left-rail row selects it; clicking a card also copies its id.
+Clicking a card only selects it; copy the full id with `⌘c` or the `copy id` button. The labelled
+drawer toggle at the left of the feedback bar opens or closes the action drawer at any time,
+including before the first action.
 
 ## Actions
 
@@ -114,19 +121,20 @@ directory. The exact argv is:
 | `repin all (n)` | Details with no selection, when n connectors are stale | `link <id> --repin` once per stale connector, sequentially |
 
 There is a single action slot: clicks while a command is running are ignored, the buttons are
-disabled, and the status bar shows `running <label>`. This keeps two writers away from one store.
+disabled, and the feedback bar shows `running <label>`. This keeps two writers away from one store.
 After the last command finishes the graph reloads automatically.
 
-The drawer is a 200px monospace panel (hidden until the first action or a reload failure). Each
-entry shows the exact `$ argv`, the exit code and stdout/stderr as captured (trailing blank lines
-trimmed); the header is red on a non-zero exit. `validate --merge` and `link --repin` output lands
-here, as do CLI refusals. Without a discovered binary the buttons are disabled and an inline hint
-next to the actions row reads `deccy binary not found; set DECCY_BIN`.
+The drawer panel is a 200px monospace panel that starts hidden; the feedback-bar toggle can open
+it at any time, and it shows `no actions yet` when there are no entries. Each entry shows the exact
+`$ argv`, the exit code and stdout/stderr as captured (trailing blank lines trimmed); the header is
+red on a non-zero exit. `validate --merge` and `link --repin` output lands here, as do CLI
+refusals. Without a discovered binary the buttons are disabled and an inline hint next to the
+actions row reads `deccy binary not found; set DECCY_BIN`.
 
-`open record` in Details and `open rationale` in the Prose tab launch `$VISUAL`, then `$EDITOR`,
+`open rationale` in the Rationale tab launches `$VISUAL`, then `$EDITOR`,
 with the path passed as `$1` via `sh -c 'exec <editor> "$1"'`; the fallback is `open -t` when
-both are unset. The app does not wait for the editor. The `copy id` button and card clicks copy
-the full id via the system clipboard and show a `copied <id8>` toast for 2s.
+both are unset. The app does not wait for the editor. The `copy id` button and `⌘c` copy the full
+id via the system clipboard and show a `copied <id8>` toast for 2s; card clicks only select.
 
 ## Watching
 
@@ -138,7 +146,7 @@ settle, then drains the channel and reloads once in the background. The previous
 screen during the load; selection and viewport survive when the node still exists. Auto-fit runs
 once on the first successful load; `f` fits at any time, while a manual `r` reload keeps the
 viewport and does not refit. On refusal (for example, the store is renamed away) the old model
-is kept and the error is reported in the status bar and drawer; pressing `r` after restoring the
+is kept and the error is reported in the feedback bar and drawer; pressing `r` after restoring the
 store recovers.
 
 ## Limits
@@ -176,21 +184,20 @@ $DECCY validate                     # expect valid 0 problems
 Manual pass, once:
 
 1. `cargo run -- ../deccy-new` — 7 cards, 6 arrows; tail arrows leave premises and point into
-   connectors, head arrows leave connectors and point into conclusions. Status bar counts equal
-   `deccy status` and show `vcs jj`.
-2. Click `E-decision-details`: the clipboard has its 32-char id; Prose shows the rationale;
-   Record shows the exact file bytes; all 4 pins are listed and clean.
-3. `cargo run -- /tmp/vis-demo` — stale badge on C, drift badge on A, 2 findings. Prose for A
+   connectors, head arrows leave connectors and point into conclusions.
+2. Click `E-decision-details`: the Details row shows its full 32-char id with `copy id`; the
+   Rationale tab shows the rationale; a decision's Details pane has no Head/Tail sections.
+3. `cargo run -- /tmp/vis-demo` — stale badge on C, drift badge on A, 2 findings. Rationale for A
    and C renders; the `alpha.md` claim row shows drift and clicking it opens `$EDITOR`.
-4. Select C → `repin` — drawer shows `id <C>` and exit 0; badges and counts drop to `stale 0`
-   and agree with `deccy status` in the terminal.
+4. Select C → `repin` — drawer shows `id <C>` and exit 0; stale badges clear and `deccy status`
+   agrees in the terminal.
 5. Select A → `refresh claims` — drift clears; `deccy status` agrees.
 6. `validate` — drawer reports `valid 0 problems`; `validate --merge` prints either nothing or
    the real merge report, with its exit code.
 7. With the app open, run `deccy describe <B> --title "Beta the second"` in another terminal:
    the card title updates within about 300ms, with no manual reload; selection and zoom survive.
-8. Rename `.deccy` away and press `r` — refusal in the pane with the `deccy init` hint, no
-   panic; restore the directory and press `r` again to recover.
+8. Rename `.deccy` away and press `r` — refusal in the feedback bar and the pane's `deccy init`
+   hint, no panic; restore the directory and press `r` again to recover.
 9. Type `/beta` to dim everything else; `Esc` restores; pan or zoom, then `f` refits.
 
 ## Testing
