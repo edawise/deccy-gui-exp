@@ -43,6 +43,12 @@ zero runs; the drawer panel opens above the bar and says `no actions yet` when e
 dims non-neighbours; search and the stale/drift/problems filter chips dim non-matches without
 moving the layout.
 
+Mouse behaviour: click a card to select it (this leaves search mode but does not copy the id);
+click empty graph space to deselect and leave search mode. Dragging pans the graph and keeps the
+selection and search unchanged. Clicking anywhere else — toolbar, rails, footer or buttons —
+leaves search mode while keeping the selection; clicking the search field itself focuses it and
+keeps search active.
+
 ## Run
 
 Prerequisites:
