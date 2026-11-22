@@ -39,7 +39,12 @@ centre (Enter on a selection) both account for the current divider position. Car
 painted in front of edges on a canvas. The right rail has `Details` and
 `Rationale` tabs: Details puts the full id and the `copy id` button on one row under the title,
 claim paths with drift/missing badges, Head/Tail sections only for connectors, and the muted
-`kind · kind_type` line bottom-right. The toolbar keeps search, the filters menu and `reload`,
+`kind · kind_type` line bottom-right. A status strip above the tab body lists the selected
+node's warnings — `stale n`, `drift n`, `unpinned n`, `dangling n`, `missing n`,
+`missing rationale`, `no rationale` — so they stay visible on the `Rationale` tab too. On the
+graph, cards with stale pins or drifted claims carry `stale n`/`drift n` chips and a warning
+border, and stale edges draw dashed amber, so the drawer's `repin all (n)` always has a visible
+connector target (the chip counts stale pins; one connector can add several pins to that count). The toolbar keeps search, the filters menu and `reload`,
 plus `reset layout` once any card has been moved; it has no drawer button. A thin feedback bar at
 the bottom shows one line on the right — a copy
 toast, `running …`, a binary-not-found hint, a notice or a reload error — and a drawer toggle on
