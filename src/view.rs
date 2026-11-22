@@ -367,6 +367,10 @@ impl AppView {
                 return;
             }
         };
+        // Cancel the old poll and drop the old session while no new text view exists,
+        // so its Drop restores gpui's first responder before the replacement is built.
+        self.editor_poll = None;
+        self.native_editor = None;
         match crate::editor_native::Session::open(path.clone(), text) {
             Ok(session) => {
                 self.native_editor = Some(session);
@@ -388,10 +392,11 @@ impl AppView {
     }
 
     /// Poll the AppKit key monitor for commands the viewer owns.
-    fn poll_editor(&mut self, cx: &mut Context<Self>) {
+    /// Returns whether a queued command was handled, so the caller can repaint.
+    fn poll_editor(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(command) = self.native_editor.as_ref().and_then(|session| session.take_command())
         else {
-            return;
+            return false;
         };
         match command {
             crate::editor_native::Command::Save => {
@@ -414,7 +419,7 @@ impl AppView {
             }
             crate::editor_native::Command::Close => {
                 let Some(session) = self.native_editor.as_ref() else {
-                    return;
+                    return false;
                 };
                 match crate::editor_native::esc_action(session.is_dirty(), session.warn()) {
                     crate::editor_native::Esc::Warn => {
@@ -429,7 +434,7 @@ impl AppView {
             }
             crate::editor_native::Command::Quit => {
                 let Some(session) = self.native_editor.as_ref() else {
-                    return;
+                    return false;
                 };
                 match crate::editor_native::quit_action(session.is_dirty(), session.warn()) {
                     crate::editor_native::Esc::Warn => {
@@ -444,7 +449,7 @@ impl AppView {
                 }
             }
         }
-        cx.notify();
+        true
     }
 
     /// Drop the AppKit session and hand focus back to gpui on the next render.
@@ -473,7 +478,7 @@ impl AppView {
                         view.editor_poll = None;
                         return false;
                     }
-                    view.poll_editor(cx);
+                    let handled = view.poll_editor(cx);
                     let dirty = view
                         .native_editor
                         .as_ref()
@@ -482,7 +487,9 @@ impl AppView {
                         view.editor_dirty = dirty;
                         cx.notify();
                     }
-                    cx.notify();
+                    if handled {
+                        cx.notify();
+                    }
                     view.native_editor.is_some()
                 });
                 if !matches!(alive, Ok(true)) {
@@ -2389,6 +2396,46 @@ mod tests {
     }
 
     #[test]
+    fn open_editor_drops_the_previous_session_before_opening() {
+        let view = production_source("view.rs");
+        let open = function_source(&view, "fn open_editor(");
+        let direct_drop_at = |source: &str| {
+            ["native_editor.take()", "native_editor = None"]
+                .iter()
+                .filter_map(|needle| source.find(needle))
+                .min()
+        };
+        let drop_at = direct_drop_at(open).or_else(|| {
+            (0..open.len()).find_map(|at| {
+                let rest = open.get(at..)?;
+                let name_len = rest
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                if name_len == 0 || !rest[name_len..].starts_with('(') {
+                    return None;
+                }
+                let signature = format!("fn {}(", &rest[..name_len]);
+                view.find(&signature)?;
+                direct_drop_at(function_source(&view, &signature)).map(|_| at)
+            })
+        });
+        let session_open_at = open.find("Session::open(");
+        assert!(
+            matches!((drop_at, session_open_at), (Some(drop), Some(next)) if drop < next),
+            "the old session must be dropped before Session::open; otherwise its Drop restores the previous first responder over the new text view: {open:?}"
+        );
+        let guard_at = open
+            .find("replace_decision(")
+            .zip(open.find("is_dirty()"))
+            .map(|(decision, dirty)| decision.min(dirty));
+        assert!(
+            matches!((guard_at, drop_at), (Some(guard), Some(drop)) if guard < drop),
+            "the replace_decision/is_dirty guard must run before dropping the old session so dirty buffers are refused: {open:?}"
+        );
+    }
+
+    #[test]
     fn native_editor_poll_saves_and_confirms_discard() {
         let view = production_source("view.rs");
         let poll = function_source(&view, "fn poll_editor(");
@@ -2429,6 +2476,49 @@ mod tests {
         assert!(
             start.contains("break") || start.contains("return"),
             "the poll loop must exit once stopped: {start:?}"
+        );
+    }
+
+    #[test]
+    fn editor_poll_notifies_only_on_change() {
+        let view = production_source("view.rs");
+        let start = function_source(&view, "fn start_editor_poll(");
+
+        // Mechanically track brace scopes: a notify is legal only when an enclosing `if`
+        // mentions the dirty flag or a handled command. A bare notify after
+        // `view.poll_editor(cx);` has no such scope and is reported with its line number.
+        let change_tokens = [
+            "editor_dirty", "take_command", "poll_editor", "handled", "changed", "is_some()", "Some(",
+        ];
+        let mut scopes = vec![false];
+        let mut unguarded = Vec::new();
+        for (number, line) in start.lines().enumerate() {
+            let if_at = line.find("if ");
+            let guard = if_at.is_some()
+                && change_tokens.iter().any(|token| line.contains(token));
+            let notify_at = line.find("cx.notify()");
+            let in_guard = scopes.iter().any(|&guarded| guarded)
+                || notify_at.zip(if_at).is_some_and(|(notify, branch)| branch < notify && guard);
+            if notify_at.is_some() && !in_guard {
+                unguarded.push(number + 1);
+            }
+            for (offset, ch) in line.char_indices() {
+                match ch {
+                    '{' => {
+                        let opens_guard = guard && if_at.is_some_and(|branch| branch < offset);
+                        let inherited = *scopes.last().unwrap_or(&false);
+                        scopes.push(if opens_guard { true } else { inherited });
+                    }
+                    '}' if scopes.len() > 1 => {
+                        scopes.pop();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            unguarded.is_empty(),
+            "every cx.notify() in the timer loop must sit inside an editor_dirty or handled-command check, not fire unconditionally after view.poll_editor(cx); unguarded line(s): {unguarded:?}: {start:?}"
         );
     }
 }
