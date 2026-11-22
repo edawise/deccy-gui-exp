@@ -389,6 +389,30 @@ impl AppView {
 
         // cmd-q must quit even when the terminal owns the rest of the keyboard.
         if modifiers.platform && key == "q" {
+            return;
+        }
+
+        // Ctrl-` (VSCode's terminal toggle) works from every mode: it opens and focuses
+        // the terminal, switches back to the terminal tab, or closes the drawer.
+        let backquote =
+            key == "`" || event.keystroke.key_char.as_deref() == Some("`");
+        if modifiers.control && backquote && !modifiers.platform && !modifiers.alt {
+            if self.drawer_open && self.drawer_tab == DrawerTab::Terminal {
+                self.drawer_open = false;
+                self.terminal_focused = false;
+            } else {
+                self.drawer_open = true;
+                self.drawer_tab = DrawerTab::Terminal;
+                self.terminal_focused = true;
+                window.focus(&self.focus);
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        // cmd-q must quit even when the terminal owns the rest of the keyboard.
+        if modifiers.platform && key == "q" {
             cx.quit();
             cx.stop_propagation();
             return;
@@ -743,8 +767,16 @@ impl Render for AppView {
                             } else {
                                 "open drawer"
                             })
-                            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
                                 view.drawer_open = !view.drawer_open;
+                                if view.drawer_open {
+                                    if view.drawer_tab == DrawerTab::Terminal {
+                                        view.terminal_focused = true;
+                                        window.focus(&view.focus);
+                                    }
+                                } else {
+                                    view.terminal_focused = false;
+                                }
                                 cx.notify();
                             })),
                     )
@@ -1993,6 +2025,108 @@ mod tests {
             offset = call_at + 1;
         }
         assert!(calls >= 3, "the cursor split should still emit styled runs: {code:?}");
+    }
+
+    #[test]
+    fn drawer_autofocuses_terminal_and_ctrl_backquote_toggles() {
+        fn enclosing_block(source: &str, at: usize) -> &str {
+            let open = source[..at].rfind('{').unwrap_or(0);
+            let mut depth = 0i32;
+            for (offset, ch) in source[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &source[open..open + offset + 1];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            &source[open..]
+        }
+
+        let view = production_source("view.rs");
+        let render = function_source(&view, "fn render(");
+        let id_at = render
+            .find(".id(\"drawer-toggle\")")
+            .expect("footer drawer-toggle id in render");
+        let listener_at = id_at
+            + render[id_at..]
+                .find(".on_mouse_down(")
+                .expect("drawer-toggle mouse-down handler");
+        let toggle = call_source(render, listener_at + ".on_mouse_down".len());
+
+        assert!(
+            toggle.contains("DrawerTab::Terminal"),
+            "opening via the footer drawer-toggle must guard on DrawerTab::Terminal"
+        );
+        assert!(
+            toggle.contains("terminal_focused = true"),
+            "opening via the footer drawer-toggle must set terminal_focused = true"
+        );
+        assert!(
+            toggle.contains("window.focus(&view.focus)"),
+            "opening via the footer drawer-toggle must focus the view for terminal input"
+        );
+        assert!(
+            toggle.contains("terminal_focused = false"),
+            "closing via the footer drawer-toggle must set terminal_focused = false"
+        );
+
+        let on_key = function_source(&view, "fn on_key(");
+        let terminal_at = on_key
+            .find("if self.terminal_focused")
+            .expect("terminal-focus branch in on_key");
+        let search_at = on_key
+            .find("if self.search.active")
+            .expect("search branch in on_key");
+        let cut = terminal_at.min(search_at);
+        let prelude = &on_key[..cut];
+        assert!(
+            prelude.contains("modifiers.control"),
+            "on_key must check modifiers.control before terminal and search routing"
+        );
+        assert!(
+            prelude.contains("\"`\"") || prelude.contains("key_char"),
+            "on_key must check the backquote key or key_char before terminal and search routing"
+        );
+
+        let shortcut = &on_key[..cut];
+        let close_at = shortcut
+            .find("drawer_open = false")
+            .expect("ctrl-backquote close branch must set drawer_open = false");
+        let open_at = shortcut
+            .find("drawer_open = true")
+            .expect("ctrl-backquote open branch must set drawer_open = true");
+        let open_branch = enclosing_block(shortcut, open_at);
+        let close_branch = enclosing_block(shortcut, close_at);
+        assert!(
+            open_branch.contains("DrawerTab::Terminal"),
+            "ctrl-backquote opening must switch to DrawerTab::Terminal"
+        );
+        assert!(
+            open_branch.contains("terminal_focused = true") && open_branch.contains("window.focus(&self.focus)"),
+            "ctrl-backquote opening must set terminal_focused = true and focus the view"
+        );
+        assert!(
+            close_branch.contains("terminal_focused = false"),
+            "ctrl-backquote closing must set terminal_focused = false"
+        );
+        let tail = &shortcut[close_at.max(open_at)..];
+        let common_tail = tail.contains("cx.notify()") && tail.contains("cx.stop_propagation()");
+        assert!(
+            (open_branch.contains("cx.notify()") && close_branch.contains("cx.notify()"))
+                || common_tail,
+            "every ctrl-backquote branch must notify"
+        );
+        assert!(
+            (open_branch.contains("cx.stop_propagation()")
+                && close_branch.contains("cx.stop_propagation()"))
+                || common_tail,
+            "every ctrl-backquote branch must stop propagation"
+        );
     }
 }
 
