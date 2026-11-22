@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::*;
@@ -79,8 +80,12 @@ pub struct AppView {
     pub(crate) terminal_error: Option<String>,
     pub(crate) terminal_exited: bool,
     pub(crate) terminal_focused: bool,
+    pub(crate) terminal_scroll: usize,
+    pub(crate) terminal_scroll_rem: f32,
+    pub(crate) terminal_cursor_on: bool,
     pub(crate) terminal_size: Option<terminal::Size>,
     pub(crate) terminal_task: Option<Task<()>>,
+    pub(crate) terminal_blink_task: Option<Task<()>>,
     pub(crate) drawer_tab: DrawerTab,
     pub(crate) drawer_h: f32,
     pub(crate) drawer_drag: Option<(f32, f32)>,
@@ -158,8 +163,12 @@ impl AppView {
             terminal_error: None,
             terminal_exited: false,
             terminal_focused: false,
+            terminal_scroll: 0,
+            terminal_scroll_rem: 0.,
+            terminal_cursor_on: true,
             terminal_size: None,
             terminal_task: None,
+            terminal_blink_task: None,
             drawer_tab: DrawerTab::default(),
             drawer_h: theme::DRAWER_H,
             drawer_drag: None,
@@ -326,6 +335,34 @@ impl AppView {
         }));
     }
 
+    /// Blink the block cursor while the terminal is on screen; a hidden terminal
+    /// only waits, so idle frames never repaint the window.
+    fn start_cursor_blink(&mut self, cx: &mut Context<Self>) {
+        self.terminal_blink_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let live = this.update(cx, |view, cx| {
+                    let cursor_drawn = view.terminal.as_ref().is_some_and(|session| {
+                        !session.screen().hide_cursor()
+                    });
+                    if cursor_drawn
+                        && view.terminal_focused
+                        && view.drawer_open
+                        && view.drawer_tab == DrawerTab::Terminal
+                    {
+                        view.terminal_cursor_on = !view.terminal_cursor_on;
+                        cx.notify();
+                    }
+                });
+                if live.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn pane_size(window: &mut Window, right_w: f32) -> (f32, f32) {
         let size = window.viewport_size();
         let total = f32::from(size.width);
@@ -402,6 +439,9 @@ impl AppView {
                         .and_then(|item| item.text())
                         .map(|text| text.into_bytes());
                     if let (Some(bytes), Some(terminal)) = (pasted, self.terminal.as_mut()) {
+                        self.terminal_scroll = 0;
+                        self.terminal_scroll_rem = 0.;
+                        terminal.scroll_to(0);
                         let _ = terminal.write(&bytes);
                     }
                     cx.stop_propagation();
@@ -417,6 +457,9 @@ impl AppView {
                     modifiers.alt,
                     modifiers.platform,
                 ) {
+                    self.terminal_scroll = 0;
+                    self.terminal_scroll_rem = 0.;
+                    terminal.scroll_to(0);
                     let _ = terminal.write(&bytes);
                 }
             }
@@ -555,6 +598,9 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.watch_task.is_none() {
             self.start_watch(cx);
+        }
+        if self.terminal_blink_task.is_none() {
+            self.start_cursor_blink(cx);
         }
         let (feedback, feedback_color) = if let Some(toast) = &self.toast {
             (toast.clone(), *theme::ACCENT)
@@ -1850,6 +1896,169 @@ mod tests {
                  (missing {needle:?}): {poll:?}"
             );
         }
+    }
+
+    #[test]
+    fn terminal_wheel_scrolls_and_typing_returns_to_the_bottom() {
+        let view = production_source("view.rs");
+        let struct_at = view.find("pub struct AppView {").expect("AppView struct");
+        let struct_end = struct_at + view[struct_at..].find("\n}").expect("end of AppView struct");
+        let fields = &view[struct_at..struct_end];
+        for field in ["terminal_scroll: usize", "terminal_scroll_rem: f32"] {
+            assert!(fields.contains(field), "AppView must own {field:?}");
+        }
+        let new = function_source(&view, "pub fn new(");
+        for needle in ["terminal_scroll: 0", "terminal_scroll_rem: 0."] {
+            assert!(new.contains(needle), "AppView::new must initialise {needle:?}");
+        }
+
+        let on_key = function_source(&view, "fn on_key(");
+        let terminal_at = on_key.find("terminal_focused").expect("terminal routing in on_key");
+        let intent_at = on_key.find("intent(&modifiers").expect("intent parsing in on_key");
+        let block = &on_key[terminal_at..intent_at];
+        for needle in ["terminal_scroll = 0", "terminal_scroll_rem = 0.", "scroll_to(0)"] {
+            assert!(block.contains(needle), "terminal keys must handle {needle:?}: {block:?}");
+        }
+        let mut offset = 0;
+        while let Some(write_at) = block[offset..].find(".write(") {
+            let write_at = offset + write_at;
+            let before = &block[write_at.saturating_sub(900)..write_at];
+            assert!(
+                before.contains("terminal_scroll = 0")
+                    && before.contains("terminal_scroll_rem = 0."),
+                "every terminal write must first return to the bottom: {before:?}"
+            );
+            offset = write_at + 1;
+        }
+
+        let panels = production_source("panels.rs");
+        let drawer = function_source(&panels, "fn render_drawer(");
+        let pane_at = drawer.find("\"terminal-pane\"").expect("terminal pane id");
+        let wheel_at = drawer.find(".on_scroll_wheel(").expect("terminal wheel handler");
+        assert!(wheel_at > pane_at, "wheel handling must be attached to the terminal pane");
+        let wheel = &drawer[wheel_at..(wheel_at + 900).min(drawer.len())];
+        for needle in [
+            "scroll_delta(",
+            "scroll_to(",
+            "terminal_scroll",
+            "terminal_scroll_rem",
+            "cx.stop_propagation()",
+        ] {
+            assert!(wheel.contains(needle), "wheel handler must use {needle:?}: {wheel:?}");
+        }
+
+        let bottom_at = drawer.find("\"terminal-scroll-bottom\"").expect("scroll-bottom button");
+        let button =
+            &drawer[bottom_at.saturating_sub(500)..(bottom_at + 900).min(drawer.len())];
+        assert!(
+            button.contains("terminal_scroll > 0"),
+            "the bottom button must only appear while scrolled back: {button:?}"
+        );
+        assert!(
+            button.contains("terminal_scroll = 0") && button.contains("terminal_scroll_rem = 0."),
+            "the bottom button must clear scroll and remainder: {button:?}"
+        );
+
+        let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))
+            .expect("read README.md");
+        let lower = readme.to_ascii_lowercase();
+        let docs_at = lower.find("`terminal` tab").expect("terminal section in README");
+        let docs = &lower[docs_at..(docs_at + 1200).min(lower.len())];
+        assert!(docs.contains("scroll"), "README terminal docs must mention scrolling: {docs:?}");
+    }
+
+    #[test]
+    fn terminal_cursor_blinks_with_contrasting_cell() {
+        let view = production_source("view.rs");
+        let struct_at = view.find("pub struct AppView {").expect("AppView struct");
+        let struct_end = struct_at + view[struct_at..].find("\n}").expect("end of AppView struct");
+        assert!(
+            view[struct_at..struct_end].contains("terminal_cursor_on: bool"),
+            "AppView must own the blinking cursor flag"
+        );
+        let new = function_source(&view, "pub fn new(");
+        assert!(new.contains("terminal_cursor_on: true"), "the cursor must start visible");
+
+        let panels = production_source("panels.rs");
+        let drawer = function_source(&panels, "fn render_drawer(");
+        let cursor_at = drawer.find("cursor_here").expect("cursor cell rendering");
+        let cursor_end = drawer[cursor_at..]
+            .find("if !line.is_empty()")
+            .map(|offset| cursor_at + offset)
+            .unwrap_or(drawer.len());
+        let code = &drawer[cursor_at..cursor_end];
+        for needle in [
+            "terminal_cursor_on",
+            "hide_cursor()",
+            "theme::BACKGROUND",
+            "theme::ACCENT",
+            "BACKGROUND",
+            "ACCENT",
+            "push_terminal_run(",
+        ] {
+            assert!(code.contains(needle), "cursor runs need {needle:?}: {code:?}");
+        }
+        let mut offset = 0;
+        let mut calls = 0;
+        while let Some(call_at) = code[offset..].find("push_terminal_run(") {
+            let call_at = offset + call_at;
+            let call = call_source(code, call_at);
+            let open = call.find('(').expect("call opening paren");
+            let close = call.rfind(')').expect("call closing paren");
+            let args = &call[open + 1..close];
+            let last = args
+                .trim_end()
+                .trim_end_matches(',')
+                .trim_end()
+                .rsplit(',')
+                .next()
+                .unwrap_or("")
+                .trim();
+            assert!(
+                last != "true",
+                "the inverse-only cursor marker must be replaced by explicit colours: {call:?}"
+            );
+            calls += 1;
+            offset = call_at + 1;
+        }
+        assert!(calls >= 3, "the cursor split should still emit styled runs: {code:?}");
+
+        let mut blink: Option<String> = None;
+        for (name, source) in [("panels.rs", panels.as_str()), ("view.rs", view.as_str())] {
+            let mut offset = 0;
+            while let Some(at) = source[offset..].find("terminal_cursor_on") {
+                let at = offset + at;
+                offset = at + 1;
+                let window = &source[at.saturating_sub(700)..(at + 1800).min(source.len())];
+                if window.contains("from_millis(")
+                    && window.contains("terminal_cursor_on = !")
+                    && window.contains("terminal_focused")
+                    && window.contains("drawer_open")
+                    && window.contains("DrawerTab::Terminal")
+                    && window.contains("cx.notify()")
+                {
+                    blink = Some(format!("{name}:\n{window}"));
+                    break;
+                }
+            }
+            if blink.is_some() {
+                break;
+            }
+        }
+        let blink = blink.unwrap_or_else(|| {
+            panic!("a ~530ms task must toggle terminal_cursor_on only when the terminal is visible")
+        });
+        let timer_at = blink.find("from_millis(").expect("blink timer duration");
+        let digits_at = timer_at + "from_millis(".len();
+        let digits: String = blink[digits_at..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        let period: u32 = digits.parse().expect("numeric blink period");
+        assert!(
+            (450..=650).contains(&period),
+            "cursor blink period should be about 530ms, got {period}: {blink:?}"
+        );
     }
 }
 

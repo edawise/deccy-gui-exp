@@ -11,7 +11,7 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     div, font, px, rgb, AnyElement, Context, CursorStyle, Hsla, MouseButton, MouseDownEvent, Rgba,
-    StyledText, TextRun, Window,
+    ScrollDelta, ScrollWheelEvent, StyledText, TextRun, Window,
 };
 
 use crate::graph_pane::neighbours;
@@ -911,7 +911,12 @@ fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
     body.into_any_element()
 }
 
-/// Append one styled piece to a terminal row; `invert` swaps fg/bg for the cursor cell.
+/// Keep the terminal's explicit cursor colours in the same byte form as ANSI runs.
+fn rgba_bytes(color: Rgba) -> [u8; 3] {
+    [(color.r * 255.) as u8, (color.g * 255.) as u8, (color.b * 255.) as u8]
+}
+
+/// Append one styled piece to a terminal row; `invert` swaps fg/bg for reverse-video cells.
 fn push_terminal_run(
     runs: &mut Vec<TextRun>,
     line: &mut String,
@@ -993,6 +998,28 @@ pub(crate) fn render_drawer(
                 })),
         );
     }
+    tabs = tabs.child(div().flex_1());
+    if view.terminal_scroll > 0 {
+        let count = view.terminal_scroll;
+        tabs = tabs.child(
+            div()
+                .id("terminal-scroll-bottom")
+                .px_2()
+                .py_1()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::ACCENT)
+                .child(format!("↓ bottom ({count})"))
+                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                    view.terminal_scroll = 0;
+                    view.terminal_scroll_rem = 0.;
+                    if let Some(session) = view.terminal.as_mut() {
+                        session.scroll_to(0);
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                })),
+        );
+    }
 
     let body = match view.drawer_tab {
         DrawerTab::Terminal => {
@@ -1024,6 +1051,9 @@ pub(crate) fn render_drawer(
                                         return false;
                                     };
                                     session.drain();
+                                    // vt100 advances its scrollback offset as new lines land;
+                                    // mirror it so the indicator and the next wheel step agree.
+                                    view.terminal_scroll = session.scrollback();
                                     if session.exited() {
                                         session.drain();
                                         view.terminal_exited = true;
@@ -1077,6 +1107,23 @@ pub(crate) fn render_drawer(
                     view.filters_open = false;
                     cx.stop_propagation();
                     cx.notify();
+                }))
+                .on_scroll_wheel(cx.listener(move |view, event: &ScrollWheelEvent, _, cx| {
+                    let dy = match event.delta {
+                        ScrollDelta::Pixels(delta) => f32::from(delta.y),
+                        ScrollDelta::Lines(delta) => delta.y * cell_height,
+                    };
+                    let (steps, next) =
+                        terminal::scroll_delta(view.terminal_scroll_rem, dy, cell_height);
+                    view.terminal_scroll_rem = next;
+                    let target = (view.terminal_scroll as i32 + steps).max(0) as usize;
+                    view.terminal_scroll = view
+                        .terminal
+                        .as_mut()
+                        .map(|session| session.scroll_to(target))
+                        .unwrap_or(0);
+                    cx.notify();
+                    cx.stop_propagation();
                 }));
             if let Some(error) = &view.terminal_error {
                 pane = pane.child(
@@ -1085,11 +1132,14 @@ pub(crate) fn render_drawer(
                         .whitespace_normal()
                         .child(error.clone()),
                 );
-            } else if let Some(session) = view.terminal.as_ref() {
+            }
+            // An unfocused terminal keeps a steady cursor instead of freezing mid-blink.
+            let terminal_cursor_on = view.terminal_cursor_on || !view.terminal_focused;
+            if let Some(session) = view.terminal.as_ref() {
                 let screen = session.screen();
                 let (rows, _) = screen.size();
                 let (cursor_row, cursor_col) = screen.cursor_position();
-                let show_cursor = !screen.hide_cursor();
+                let show_cursor = !screen.hide_cursor() && terminal_cursor_on;
                 for row in 0..rows {
                     let specs = terminal::row_runs(screen, row);
                     let mut runs = Vec::new();
@@ -1101,6 +1151,8 @@ pub(crate) fn render_drawer(
                             && row == cursor_row
                             && usize::from(cursor_col) >= column
                             && usize::from(cursor_col) < column + cells.len();
+                        let terminal_cursor_on_fg = rgba_bytes(*theme::BACKGROUND);
+                        let terminal_cursor_on_bg = rgba_bytes(*theme::ACCENT);
                         if cursor_here {
                             let at = usize::from(cursor_col) - column;
                             push_terminal_run(
@@ -1110,7 +1162,8 @@ pub(crate) fn render_drawer(
                             );
                             push_terminal_run(
                                 &mut runs, &mut line, cells[at].to_string(),
-                                spec.fg, spec.bg, spec.bold, true,
+                                Some(terminal_cursor_on_fg), Some(terminal_cursor_on_bg),
+                                false, false,
                             );
                             push_terminal_run(
                                 &mut runs, &mut line,
@@ -1125,10 +1178,14 @@ pub(crate) fn render_drawer(
                         }
                         column += cells.len();
                     }
-                    if show_cursor && row == cursor_row && usize::from(cursor_col) >= column {
+                    let cursor_visible = show_cursor && !screen.hide_cursor();
+                    if cursor_visible && row == cursor_row && usize::from(cursor_col) >= column {
+                        let terminal_cursor_on_fg = rgba_bytes(*theme::BACKGROUND);
+                        let terminal_cursor_on_bg = rgba_bytes(*theme::ACCENT);
                         push_terminal_run(
                             &mut runs, &mut line, " ".to_string(),
-                            None, None, false, true,
+                            Some(terminal_cursor_on_fg), Some(terminal_cursor_on_bg),
+                            false, false,
                         );
                     }
                     if !line.is_empty() {
