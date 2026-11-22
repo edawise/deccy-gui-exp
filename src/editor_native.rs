@@ -18,7 +18,7 @@ use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
 use objc2::{sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSBorderType, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSFont,
-    NSEventType, NSResponder, NSScrollView, NSTextView, NSView, NSWindow,
+    NSEventType, NSResponder, NSScrollView, NSTextContainer, NSTextView, NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -28,6 +28,7 @@ pub enum Command {
     Save,
     Close,
     Quit,
+    ToggleWrap,
 }
 
 /// What `Esc` does: the first press on a dirty buffer arms the warning, the second discards.
@@ -47,6 +48,12 @@ pub fn command_for(chars: Option<&str>, command: bool) -> Option<Command> {
         Some("q") | Some("Q") => Some(Command::Quit),
         _ => None,
     }
+}
+
+/// Whether `⌥z` (Alt, without Command) was pressed; `charactersIgnoringModifiers` makes
+/// this case-insensitive, including with Shift held.
+pub fn wrap_shortcut(chars: Option<&str>, alt: bool, command: bool) -> bool {
+    alt && !command && chars.is_some_and(|key| key.eq_ignore_ascii_case("z"))
 }
 
 /// Standard AppKit editing shortcuts handled by `NSTextView` rather than the viewer.
@@ -174,6 +181,8 @@ pub struct Session {
     previous_responder: Option<Retained<NSResponder>>,
     monitor: Option<Retained<AnyObject>>,
     pending: Rc<RefCell<Option<Command>>>,
+    wrap: bool,
+    container: Retained<NSTextContainer>,
     pub path: PathBuf,
     saved: String,
     warn: bool,
@@ -244,13 +253,13 @@ impl Session {
         text_view.setTextColor(Some(&foreground));
         text_view.setInsertionPointColor(Some(&foreground));
         text_view.setString(&NSString::from_str(&text));
-        if let Some(container) = unsafe { text_view.textContainer() } {
-            container.setWidthTracksTextView(false);
-            container.setContainerSize(NSSize {
-                width: f64::MAX,
-                height: f64::MAX,
-            });
-        }
+        let container = unsafe { text_view.textContainer() }
+            .ok_or_else(|| "the text view has no text container".to_string())?;
+        container.setWidthTracksTextView(false);
+        container.setContainerSize(NSSize {
+            width: f64::MAX,
+            height: f64::MAX,
+        });
 
         let scroll = NSScrollView::new(mtm);
         scroll.setBorderType(NSBorderType::NoBorder);
@@ -295,6 +304,11 @@ impl Session {
             let chars = event
                 .charactersIgnoringModifiers()
                 .map(|chars| chars.to_string());
+            let alt = event.modifierFlags().contains(NSEventModifierFlags::Option);
+            if wrap_shortcut(chars.as_deref(), alt, command) {
+                *queue.borrow_mut() = Some(Command::ToggleWrap);
+                return std::ptr::null_mut();
+            }
             let queued = if event.keyCode() == ESC_KEY_CODE && !command {
                 Some(Command::Close)
             } else {
@@ -335,6 +349,8 @@ impl Session {
             previous_responder,
             monitor,
             pending,
+            wrap: false,
+            container,
             path,
             saved: text,
             warn: false,
@@ -351,6 +367,47 @@ impl Session {
             frame_rect(content_h, x, top, width, height, flipped);
         let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
         self.scroll.setFrame(frame);
+        if self.wrap {
+            self.container.setContainerSize(NSSize {
+                width: self.scroll.contentSize().width,
+                height: f64::MAX,
+            });
+        }
+    }
+
+    /// Flip soft wrapping and reconfigure the text view, container and horizontal scroller.
+    pub fn toggle_wrap(&mut self) {
+        self.wrap = !self.wrap;
+        if self.wrap {
+            let width = self.scroll.contentSize().width;
+            self.container.setWidthTracksTextView(true);
+            self.text.setHorizontallyResizable(false);
+            self.text.setMaxSize(NSSize {
+                width,
+                height: f64::MAX,
+            });
+            self.scroll.setHasHorizontalScroller(false);
+            self.container.setContainerSize(NSSize {
+                width,
+                height: f64::MAX,
+            });
+        } else {
+            self.container.setWidthTracksTextView(false);
+            self.text.setHorizontallyResizable(true);
+            self.text.setMaxSize(NSSize {
+                width: f64::MAX,
+                height: f64::MAX,
+            });
+            self.container.setContainerSize(NSSize {
+                width: f64::MAX,
+                height: f64::MAX,
+            });
+            self.scroll.setHasHorizontalScroller(true);
+        }
+    }
+
+    pub fn wrap_enabled(&self) -> bool {
+        self.wrap
     }
 
     pub fn current_text(&self) -> String {
@@ -418,6 +475,19 @@ mod tests {
         assert_eq!(command_for(Some("s"), false), None);
         assert_eq!(command_for(Some("a"), true), None);
         assert_eq!(command_for(None, true), None);
+    }
+
+    #[test]
+    fn wrap_shortcut_is_option_z_only() {
+        assert!(wrap_shortcut(Some("z"), true, false), "⌥z toggles wrap");
+        assert!(wrap_shortcut(Some("Z"), true, false), "⌥Z toggles wrap case-insensitively");
+        assert!(!wrap_shortcut(Some("z"), false, true), "⌘z still belongs to undo");
+        assert!(!wrap_shortcut(Some("z"), false, false), "plain z must remain typing");
+        // Shift is not a parameter: with charactersIgnoringModifiers, ⇧⌥Z still yields "Z".
+        assert!(wrap_shortcut(Some("Z"), true, false), "⇧⌥Z toggles wrap");
+        assert!(!wrap_shortcut(Some("z"), true, true), "⌥⌘z must not toggle wrap");
+        assert!(!wrap_shortcut(Some("s"), true, false), "⌥s is not the wrap shortcut");
+        assert!(!wrap_shortcut(None, true, false), "keyless option events have no action");
     }
 
     #[test]
@@ -542,6 +612,109 @@ mod tests {
             .unwrap_or_else(|| panic!("call parenthesis after offset {at}"));
         let call = hover_region_after(source, paren_at, '(', ')');
         &source[at..paren_at + call.len()]
+    }
+
+    #[test]
+    fn toggle_wrap_switches_the_text_container() {
+        let production = hover_production_source();
+
+        let session_at = production
+            .find("pub struct Session {")
+            .expect("Session struct");
+        let session = hover_region_after(production, session_at, '{', '}');
+        assert!(
+            session.lines().any(|line| line.trim().starts_with("wrap:")
+                && line.contains("bool")),
+            "Session must own the wrap flag: {session:?}"
+        );
+        let container_field = session
+            .lines()
+            .find(|line| line.contains("Retained<NSTextContainer>"))
+            .unwrap_or_else(|| panic!("Session must retain its NSTextContainer: {session:?}"));
+        let container_name = container_field
+            .trim()
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim();
+        assert!(
+            !container_name.is_empty(),
+            "name the retained text container field: {container_field:?}"
+        );
+
+        let open_at = production.find("pub fn open(").expect("Session::open");
+        let open = hover_region_after(production, open_at, '{', '}');
+        let init_at = open.find("Ok(Self {").expect("Session initializer");
+        let init = hover_region_after(open, init_at, '{', '}');
+        assert!(init.contains("wrap: false"), "wrap must default to false: {init:?}");
+        assert!(
+            init.lines().any(|line| {
+                let line = line.trim().trim_end_matches(',');
+                line == container_name || line.starts_with(&format!("{container_name}:"))
+            }),
+            "open must store the text container on the session: {init:?}"
+        );
+
+        let toggle_at = production
+            .find("pub fn toggle_wrap(")
+            .expect("Session::toggle_wrap");
+        let toggle = hover_region_after(production, toggle_at, '{', '}');
+        assert!(
+            toggle.contains("!self.wrap"),
+            "toggle_wrap must flip the wrap flag: {toggle:?}"
+        );
+        let wrap_at = toggle.find("if self.wrap").expect("wrap on/off branches: {toggle:?}");
+        let off_at = toggle
+            .find("setWidthTracksTextView(false)")
+            .expect("wrap off branch: {toggle:?}");
+        assert!(wrap_at < off_at, "wrap on branch must come first: {toggle:?}");
+        let on = &toggle[wrap_at..off_at];
+        let off = &toggle[off_at..];
+        for needle in [
+            "setWidthTracksTextView(true)",
+            "setHorizontallyResizable(false)",
+            "setMaxSize(",
+            "setHasHorizontalScroller(false)",
+        ] {
+            assert!(on.contains(needle), "wrap on must do {needle:?}: {on:?}");
+        }
+        let max_at = on.find("setMaxSize(").expect("text maxSize in wrap on branch");
+        let max = &on[max_at..(max_at + 180).min(on.len())];
+        assert!(
+            on.contains("contentSize(") && max.contains("width"),
+            "maxSize width must come from the scroll view's content width: {on:?}"
+        );
+        for needle in [
+            "setWidthTracksTextView(false)",
+            "setHorizontallyResizable(true)",
+            "setContainerSize(",
+            "setHasHorizontalScroller(true)",
+        ] {
+            assert!(off.contains(needle), "wrap off must do {needle:?}: {off:?}");
+        }
+        let size_at = off.find("setContainerSize(").expect("container size in wrap off branch");
+        let size = &off[size_at..(size_at + 180).min(off.len())];
+        assert!(
+            size.contains("f64::MAX") && size.contains("width"),
+            "wrap off must restore an unbounded container width: {size:?}"
+        );
+
+        let layout_at = production.find("pub fn layout(").expect("Session::layout");
+        let layout = hover_region_after(production, layout_at, '{', '}');
+        assert!(layout.contains("if self.wrap"), "layout must branch on wrap: {layout:?}");
+        let frame_at = layout.find("setFrame(").expect("layout resizes the scroll view");
+        let width_at = layout
+            .find("setContainerSize(")
+            .expect("layout must reapply the tracked container width: {layout:?}");
+        assert!(frame_at < width_at, "reapply container width after resizing: {layout:?}");
+
+        let drop_at = production
+            .find("impl Drop for Session")
+            .expect("Drop for Session");
+        let drop = hover_region_after(production, drop_at, '{', '}');
+        for needle in ["removeMonitor(", "makeFirstResponder(", "removeFromSuperview()"] {
+            assert!(drop.contains(needle), "wrap must not change Drop: {drop:?}");
+        }
     }
 
     #[test]

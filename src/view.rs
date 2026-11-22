@@ -448,6 +448,14 @@ impl AppView {
                     crate::editor_native::Esc::Close => cx.quit(),
                 }
             }
+            crate::editor_native::Command::ToggleWrap => {
+                let Some(session) = self.native_editor.as_mut() else {
+                    return false;
+                };
+                session.toggle_wrap();
+                let state = if session.wrap_enabled() { "on" } else { "off" };
+                self.toast = Some(format!("wrap {state}"));
+            }
         }
         true
     }
@@ -2519,6 +2527,76 @@ mod tests {
         assert!(
             unguarded.is_empty(),
             "every cx.notify() in the timer loop must sit inside an editor_dirty or handled-command check, not fire unconditionally after view.poll_editor(cx); unguarded line(s): {unguarded:?}: {start:?}"
+        );
+    }
+
+    #[test]
+    fn editor_poll_handles_the_wrap_toggle() {
+        let view = production_source("view.rs");
+        let poll = function_source(&view, "fn poll_editor(");
+        let wrap_at = poll
+            .find("Command::ToggleWrap")
+            .expect("poll_editor must match Command::ToggleWrap");
+        let next_arm = poll[wrap_at + "Command::ToggleWrap".len()..]
+            .find("Command::")
+            .map(|offset| wrap_at + "Command::ToggleWrap".len() + offset)
+            .unwrap_or(poll.len());
+        let arm = &poll[wrap_at..next_arm];
+        assert!(arm.contains("toggle_wrap()"), "ToggleWrap must toggle the session: {arm:?}");
+        let toast_at = arm
+            .find("self.toast = Some(")
+            .expect("ToggleWrap must show a toast: {arm:?}");
+        let toast = &arm[toast_at..];
+        assert!(toast.contains("wrap"), "the toast must mention wrap: {toast:?}");
+        assert!(
+            arm.contains("\"on\"") && arm.contains("\"off\""),
+            "the toast must say wrap on/wrap off: {arm:?}"
+        );
+        let tail = poll.trim_end().trim_end_matches('}').trim_end();
+        assert!(tail.ends_with("true"), "ToggleWrap must count as handled: {poll:?}");
+
+        let editor = production_source("editor_native.rs");
+        assert!(
+            editor.contains("pub fn wrap_shortcut("),
+            "the native editor must expose the wrap shortcut helper"
+        );
+        let open = function_source(&editor, "pub fn open(");
+        let focused_at = open.find("firstResponder()").expect("focus check in the monitor");
+        let wrap_at = open.find("wrap_shortcut(").expect("the monitor must use wrap_shortcut");
+        let queue_at = open
+            .find("Command::ToggleWrap")
+            .expect("the monitor must queue Command::ToggleWrap");
+        let editing_at = open.find("editing_action(").expect("editing selector fallback");
+        let keydown_at = open.find("keyDown(").expect("keyDown fallback");
+        assert!(
+            focused_at < wrap_at
+                && wrap_at < queue_at
+                && queue_at < editing_at
+                && editing_at < keydown_at,
+            "queue ToggleWrap while focused, before editing selectors and keyDown: {open:?}"
+        );
+        let wrap_call = call_source(&open, wrap_at);
+        assert_eq!(
+            wrap_call.matches(',').count(),
+            2,
+            "wrap_shortcut must receive chars, Alt and Command: {wrap_call:?}"
+        );
+        assert!(
+            wrap_call.to_ascii_lowercase().contains("alt"),
+            "wrap_shortcut must receive the Alt flag: {wrap_call:?}"
+        );
+        assert!(
+            open.contains("NSEventModifierFlags::Option"),
+            "the monitor must read the Alt/Option modifier: {open:?}"
+        );
+        let queued = &open[queue_at..editing_at];
+        assert!(
+            queued.contains("borrow_mut()") || queued.contains("queue("),
+            "ToggleWrap must be queued for the poll: {queued:?}"
+        );
+        assert!(
+            queued.contains("null_mut()"),
+            "a consumed ⌥Z must not fall through to typing: {queued:?}"
         );
     }
 }
