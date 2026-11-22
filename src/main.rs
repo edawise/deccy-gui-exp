@@ -381,7 +381,10 @@ mod readme_tests {
         let acceptance = section(&read(), "Acceptance").to_ascii_lowercase();
         let documents_claim_click = acceptance.contains("claim row")
             && acceptance.contains("click")
-            && acceptance.contains("opens");
+            && ["built-in", "in-app", "embedded"]
+                .iter()
+                .any(|word| acceptance.contains(word))
+            && acceptance.contains("editor");
         let panels = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
             .expect("read src/panels.rs");
         let start = panels
@@ -392,11 +395,15 @@ mod readme_tests {
             .expect("end of claim-row renderer in src/panels.rs");
         let claim_rows = &panels[start..start + end];
         assert!(
-            !documents_claim_click
-                || (claim_rows.contains("on_mouse_down") && claim_rows.contains("open_in_editor")),
-            "README ## Acceptance says clicking a drifting claim row opens the editor, but the \
-             claim-row renderer in src/panels.rs has no click-to-open handler; only the \
-             `open record` / `open rationale` buttons call open_in_editor"
+            claim_rows.contains("on_mouse_down")
+                && claim_rows.contains("open_editor")
+                && claim_rows.contains("window"),
+            "claim rows in src/panels.rs must call the built-in editor via \
+             `open_editor(path, window, cx)`: {claim_rows:?}"
+        );
+        assert!(
+            documents_claim_click,
+            "README ## Acceptance must say clicking a claim row opens the built-in editor"
         );
     }
 

@@ -5,7 +5,7 @@ every node and pin as a directed graph that flows top to bottom (premises above 
 conclusion below), and lets you inspect nodes, claims, rationale and
 drift/stale badges. The viewer reads the store; structural mutations (repins, claim refreshes) go
 through the `deccy` CLI, which remains the writer of record structure and the only thing that knows
-the file format. A record or rationale file can also be opened in an embedded native editor and
+the file format. A claim or rationale file can also be opened in an embedded native editor and
 saved back to disk explicitly. One window, one store, read-mostly.
 
 Screenshot pending: macOS screen-recording permission was unavailable while building.
@@ -208,8 +208,8 @@ id via the system clipboard and show a `copied <id8>` toast for 2s; card clicks 
 
 ## Editor
 
-`edit record` in the Details tab opens `.deccy/nodes/<id>.json`; `edit rationale` in the
-Rationale tab opens the record's rationale pointer when it has one. The graph pane is replaced by
+Clicking a claim row in the Details tab opens that claim file in the built-in editor; `edit
+rationale` in the Rationale tab opens the record's rationale pointer when it has one. The graph pane is replaced by
 a native AppKit `NSTextView` inside a scroll view, so selection, mouse placement, clipboard,
 undo/redo, IME/dead keys, spell-check and the standard macOS editing keys behave exactly as in any
 other text control. The header shows the path, a `saved`/`dirty` marker and `save` / `close`
@@ -218,7 +218,7 @@ buttons.
 `⌘s` (or `save`) writes the buffer straight back to the file and shows `saved <path>`; a failed
 write keeps the buffer dirty and shows the error. `Esc` (or `close`) leaves immediately when the
 buffer is clean; when dirty, the first `Esc` shows `unsaved — esc again to discard` and the second
-discards. The editor writes only the file you opened: editing a record JSON can break its digest,
+discards. The editor writes only the file you opened: editing a claim file can break its digest,
 and the watcher will then surface the resulting findings — the `deccy` CLI is still the tool that
 repairs record structure. Closing the editor returns focus to the viewer.
 
@@ -242,7 +242,7 @@ store recovers.
 ## Limits
 
 - Structural authoring (`new`, `describe`, `rationale`, `claim`, `link`) stays in the CLI; the
-  embedded editor only saves the raw file you opened, so a hand-edited record can break its digest
+  embedded editor only saves the raw file you opened, so a hand-edited claim can break its digest
   until `deccy` repairs it. `$EDITOR`/`$VISUAL` still work through `open rationale`.
 - No markdown rendering: rationale is wrapped monospace text, extensions ignored.
 - No VCS log/diff/merge UI; `validate --merge` output is the merge story.
@@ -282,7 +282,7 @@ Manual pass, once:
 2. Click `E-decision-details`: the Details row shows its full 32-char id with `copy id`; the
    Rationale tab shows the rationale; a decision's Details pane has no Head/Tail sections.
 3. `cargo run -- /tmp/vis-demo` — stale badge on C, drift badge on A, 2 findings. Rationale for A
-   and C renders; the `alpha.md` claim row shows drift and clicking it opens `$EDITOR`.
+   and C renders; the `alpha.md` claim row shows drift and clicking it opens the built-in editor.
 4. Select C → `repin` — drawer shows `id <C>` and exit 0; stale badges clear and `deccy status`
    agrees in the terminal.
 5. Select A → `refresh claims` — drift clears; `deccy status` agrees.
