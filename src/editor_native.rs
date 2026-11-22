@@ -18,7 +18,7 @@ use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSBorderType, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSFont,
-    NSScrollView, NSTextView, NSView,
+    NSResponder, NSScrollView, NSTextView, NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -129,6 +129,8 @@ pub struct Session {
     scroll: Retained<NSScrollView>,
     text: Retained<NSTextView>,
     content: Retained<NSView>,
+    window: Retained<NSWindow>,
+    previous_responder: Option<Retained<NSResponder>>,
     monitor: Option<Retained<AnyObject>>,
     pending: Rc<RefCell<Option<Command>>>,
     pub path: PathBuf,
@@ -212,6 +214,7 @@ impl Session {
         scroll.setDocumentView(Some(&text_view));
         scroll.setFrame(frame);
         content.addSubview(&scroll);
+        let previous_responder = window.firstResponder();
         let _ = window.makeFirstResponder(Some(&text_view));
 
         let pending: Rc<RefCell<Option<Command>>> = Rc::new(RefCell::new(None));
@@ -257,6 +260,8 @@ impl Session {
             scroll,
             text: text_view,
             content,
+            window,
+            previous_responder,
             monitor,
             pending,
             path,
@@ -323,6 +328,8 @@ impl Drop for Session {
             // SAFETY: the token comes from addLocalMonitor... and is removed exactly once.
             unsafe { NSEvent::removeMonitor(&monitor) };
         }
+        self.window
+            .makeFirstResponder(self.previous_responder.as_deref());
         self.scroll.removeFromSuperview();
     }
 }
@@ -374,6 +381,58 @@ mod tests {
     fn replace_decision_refuses_to_discard_a_dirty_buffer() {
         assert_eq!(replace_decision(false), ReplaceDecision::Replace);
         assert_eq!(replace_decision(true), ReplaceDecision::Refuse);
+    }
+
+    #[test]
+    fn drop_restores_the_previous_first_responder() {
+        let source = include_str!("editor_native.rs");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("test-module marker");
+
+        let struct_at = production.find("pub struct Session {").expect("Session struct");
+        let session = &production[struct_at..];
+        let session = &session[..session.find("\n}").expect("end of Session struct")];
+        assert!(
+            session.contains("previous_responder: Option<Retained<NSResponder>>"),
+            "Session must retain the first responder it displaced: {session:?}"
+        );
+
+        let open_at = production.find("pub fn open(").expect("Session::open");
+        let open = &production[open_at..];
+        let open = &open[..open.find("\n    /// Move and resize").expect("end of Session::open")];
+        let made_at = open.find("makeFirstResponder(").expect("open must focus the text view");
+        let before_focus = &open[..made_at];
+        assert!(
+            before_focus.contains("window.firstResponder()"),
+            "open must capture window.firstResponder() before focusing the text view: {before_focus:?}"
+        );
+        assert!(
+            open.contains("previous_responder"),
+            "open must store the captured responder on the session: {open:?}"
+        );
+
+        let drop_at = production.find("impl Drop for Session").expect("Drop for Session");
+        let drop = &production[drop_at..];
+        let restore_at = drop
+            .find("makeFirstResponder(")
+            .expect("Drop must restore the previous responder");
+        let remove_at = drop
+            .find("removeFromSuperview()")
+            .expect("Drop removes the subview");
+        assert!(
+            restore_at < remove_at,
+            "restore the previous responder before removeFromSuperview: {drop:?}"
+        );
+        assert!(
+            drop[restore_at..].contains("previous"),
+            "Drop must pass the captured responder to makeFirstResponder: {drop:?}"
+        );
+        assert!(
+            !production.contains("msg_send!"),
+            "use the typed first-responder API, not raw msg_send!: {production:?}"
+        );
     }
 
     #[test]
