@@ -167,6 +167,27 @@ pub(crate) fn grid_size(width: f32, height: f32, font_size: f32) -> Size {
     )
 }
 
+/// Turn a wheel delta into whole scrollback rows and the leftover pixels.
+///
+/// `remainder` is the signed, unspent travel from earlier deltas; negative `delta_y`
+/// (a wheel up) scrolls back, so it produces positive row steps and the remainder
+/// carries the opposite sign. An invalid line height cannot be divided by, so it
+/// resets the accumulator.
+pub(crate) fn scroll_delta(remainder: f32, delta_y: f32, line_height: f32) -> (i32, f32) {
+    if !line_height.is_finite()
+        || line_height <= 0.
+        || !remainder.is_finite()
+        || !delta_y.is_finite()
+    {
+        return (0, 0.);
+    }
+    let accum = remainder - delta_y;
+    let steps = (accum / line_height)
+        .trunc()
+        .clamp(i32::MIN as f32, i32::MAX as f32);
+    (steps as i32, accum - steps * line_height)
+}
+
 /// Collapse a row of cells into styled runs, skipping wide-character continuation cells.
 pub(crate) fn row_runs(screen: &Screen, row: u16) -> Vec<RunSpec> {
     let (_, cols) = screen.size();
@@ -313,6 +334,16 @@ impl Session {
             .map_err(|error| format!("resize terminal: {error:#}"))?;
         self.parser.set_size(size.rows, size.cols);
         Ok(())
+    }
+
+    /// Move the visible screen into the scrollback and report the applied offset.
+    pub(crate) fn scroll_to(&mut self, offset: usize) -> usize {
+        self.parser.set_scrollback(offset);
+        self.scrollback()
+    }
+
+    pub(crate) fn scrollback(&self) -> usize {
+        self.screen().scrollback()
     }
 
     pub(crate) fn kill(&mut self) {
@@ -530,6 +561,117 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+        session.kill();
+    }
+
+    use super::scroll_delta;
+
+    #[test]
+    fn scroll_delta_accumulates_and_directions_are_inverted() {
+        let h = 20.;
+        assert_eq!(scroll_delta(0., -h, h), (1, 0.), "wheel up must scroll back");
+        assert_eq!(scroll_delta(0., h, h), (-1, 0.), "wheel down must scroll forward");
+
+        let (steps, rem) = scroll_delta(0., -h / 2., h);
+        assert_eq!((steps, rem), (0, h / 2.), "a partial wheel step must be retained");
+        assert_eq!(scroll_delta(rem, -h / 2., h), (1, 0.), "two halves make one step");
+        assert_eq!(scroll_delta(rem, 0., h), (0, rem), "zero dy must keep the remainder");
+
+        assert_eq!(scroll_delta(0., h / 2., h), (0, -h / 2.));
+        assert_eq!(scroll_delta(-h / 2., -h / 2., h), (0, 0.), "mixed deltas must cancel");
+
+        let mut remainder: f32 = 0.;
+        let mut total = 0;
+        for _ in 0..100 {
+            let (steps, next) = scroll_delta(remainder, -3., 10.);
+            total += steps;
+            remainder = next;
+        }
+        assert_eq!(total, 30, "small repeated wheel deltas must not lose movement");
+        assert!(remainder.abs() < 1e-5, "leftover remainder: {remainder}");
+    }
+
+    #[test]
+    fn scrolling_back_shows_older_lines() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut session = Session::spawn("/bin/sh", root, Size::new(24, 80))
+            .expect("spawn /bin/sh for scrollback");
+        session.write(b"for i in $(seq 1 60); do echo line$i; done\r")
+            .expect("write scrollback command");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            session.drain();
+            if session.screen().contents().contains("line60") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "scrollback output never arrived: {:?}",
+                session.screen().contents()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let bottom = session.screen().contents();
+        let first_line = |text: &str| {
+            text.lines()
+                .filter_map(|line| {
+                    line.trim()
+                        .strip_prefix("line")
+                        .and_then(|digits| digits.parse::<usize>().ok())
+                })
+                .min()
+                .unwrap_or(usize::MAX)
+        };
+        let bottom_first = first_line(&bottom);
+        assert!(bottom_first < usize::MAX, "bottom screen has no numbered lines: {bottom:?}");
+
+        let applied = session.scroll_to(10);
+        assert!(applied > 0, "scroll_to(10) must apply a non-zero offset");
+        assert_eq!(session.scrollback(), applied, "scrollback() must report the applied offset");
+        let back = session.screen().contents();
+        assert_ne!(back, bottom, "scrolling back must change the visible screen");
+        let back_first = first_line(&back);
+        assert!(
+            back_first < bottom_first,
+            "scrolled view must show older lines ({back_first} < {bottom_first})"
+        );
+
+        assert_eq!(session.scroll_to(0), 0, "returning to the bottom clamps to zero");
+        assert_eq!(session.scrollback(), 0);
+        let restored = session.screen().contents();
+        assert!(restored.contains("line60"), "bottom must be restored: {restored:?}");
+        session.kill();
+    }
+
+    /// The view keeps its own `terminal_scroll`; new output must not move the
+    /// parser's offset away from that value while the user is scrolled back.
+    #[test]
+    fn scrollback_offset_survives_new_output() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut session = Session::spawn("/bin/sh", root, Size::new(24, 80))
+            .expect("spawn /bin/sh for scrollback");
+        session.write(b"for i in $(seq 1 60); do echo line$i; done\r").expect("write lines");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !session.screen().contents().contains("line60") {
+            session.drain();
+            assert!(Instant::now() < deadline, "initial output never arrived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(session.scroll_to(10), 10);
+        session.write(b"echo newer\r").expect("write newer line");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if session.drain() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "new output never arrived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let offset = session.scrollback();
+        assert!(
+            offset >= 10,
+            "vt100 must keep the viewport on the same lines and advance its offset; got {offset}"
+        );
         session.kill();
     }
 }
