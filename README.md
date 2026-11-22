@@ -181,8 +181,8 @@ The drawer's `Terminal` tab spawns a real shell in a pseudo-terminal the first t
 shown: the program comes from `$SHELL` (fallback `/bin/zsh`), its working directory is the store
 root, and `TERM=xterm-256color` plus `COLORTERM=truecolor` are set. `portable-pty 0.9` owns the
 PTY and child process; `vt100 0.15` parses the output stream into a screen, so ANSI colours (16,
-256 and true-colour), bold/inverse, alternate-screen programs and a blinking block cursor render
-in gpui text runs; the cursor blinks about every 530ms while the terminal is focused. Output is
+256 and true-colour), bold/inverse, alternate-screen programs and a steady block cursor render
+in gpui text runs; the cursor stays solid and visible whenever the child has not hidden it. Output is
 polled about every 30ms, the PTY is resized with the drawer, and an exited shell is marked
 `[process exited]`. Focus the pane to type; `Esc` releases the keys, `⌘v` pastes clipboard text,
 and `⌘q` still quits. Wheel-up scrolls back through the captured 1000-line scrollback and
