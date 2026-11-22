@@ -3,9 +3,10 @@
 A small native gpui viewer for one deccy store. It opens a directory containing `.deccy/`, draws
 every node and pin as a directed graph that flows top to bottom (premises above the connector,
 conclusion below), and lets you inspect nodes, claims, rationale and
-drift/stale badges. The viewer reads the store and never writes it: all mutations (repins, claim refreshes)
-go through the `deccy` CLI, which remains the only writer and the only thing that knows the file
-format. One window, one store, read-mostly.
+drift/stale badges. The viewer reads the store; structural mutations (repins, claim refreshes) go
+through the `deccy` CLI, which remains the writer of record structure and the only thing that knows
+the file format. A record or rationale file can also be opened in an embedded native editor and
+saved back to disk explicitly. One window, one store, read-mostly.
 
 Screenshot pending: macOS screen-recording permission was unavailable while building.
 
@@ -136,6 +137,8 @@ Typing while the search field is active appends to the query instead of firing s
 | `f` | fit the graph to the centre pane at any time |
 | `r` | manually reload the store (a refused load shows the error in the drawer) |
 | `v` | run `deccy validate` |
+| `⌘s` (editor open) | save the open file back to disk |
+| `Esc` (editor open) | close the editor; on a dirty buffer, the first press warns and the second discards |
 | `⌘c` | copy the selected node's full id and show a 2s toast |
 | `⌘v` (terminal focused) | paste clipboard text into the shell |
 | `⌘←` / `⌘→` (terminal focused) | start / end of the shell line (Ctrl-A / Ctrl-E) |
@@ -203,6 +206,22 @@ with the path passed as `$1` via `sh -c 'exec <editor> "$1"'`; the fallback is `
 both are unset. The app does not wait for the editor. The `copy id` button and `⌘c` copy the full
 id via the system clipboard and show a `copied <id8>` toast for 2s; card clicks only select.
 
+## Editor
+
+`edit record` in the Details tab opens `.deccy/nodes/<id>.json`; `edit rationale` in the
+Rationale tab opens the record's rationale pointer when it has one. The graph pane is replaced by
+a native AppKit `NSTextView` inside a scroll view, so selection, mouse placement, clipboard,
+undo/redo, IME/dead keys, spell-check and the standard macOS editing keys behave exactly as in any
+other text control. The header shows the path, a `saved`/`dirty` marker and `save` / `close`
+buttons.
+
+`⌘s` (or `save`) writes the buffer straight back to the file and shows `saved <path>`; a failed
+write keeps the buffer dirty and shows the error. `Esc` (or `close`) leaves immediately when the
+buffer is clean; when dirty, the first `Esc` shows `unsaved — esc again to discard` and the second
+discards. The editor writes only the file you opened: editing a record JSON can break its digest,
+and the watcher will then surface the resulting findings — the `deccy` CLI is still the tool that
+repairs record structure. Closing the editor returns focus to the viewer.
+
 ## Watching
 
 `notify 9` watches `.deccy/nodes` (required) and `.deccy/rationale` (best effort, so prose edits
@@ -222,13 +241,15 @@ store recovers.
 
 ## Limits
 
-- No in-app authoring or editing: `new`, `describe`, `rationale`, `claim` and `link` ends are CLI
-  commands, and prose is edited in `$EDITOR`/`$VISUAL`.
+- Structural authoring (`new`, `describe`, `rationale`, `claim`, `link`) stays in the CLI; the
+  embedded editor only saves the raw file you opened, so a hand-edited record can break its digest
+  until `deccy` repairs it. `$EDITOR`/`$VISUAL` still work through `open rationale`.
 - No markdown rendering: rationale is wrapped monospace text, extensions ignored.
 - No VCS log/diff/merge UI; `validate --merge` output is the merge story.
 - macOS only, single window; no persistence of window size or viewport, no themes or settings.
 - Manual card positions are memory-only and lost on restart; the store is never changed by them.
-- The app never writes the store itself; it only reads `.deccy/` and invokes the CLI.
+- The app writes the store only through the editor's explicit `save` (⌘s or the button); it never
+  rewrites records on its own, and all structural edits still go through the `deccy` CLI.
 - gpui is pinned to 0.2.2; the embedded terminal additionally depends on `portable-pty 0.9` and
   `vt100 0.15`. Terminal mouse text selection is not implemented yet.
 

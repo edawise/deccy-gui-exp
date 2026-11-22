@@ -295,17 +295,14 @@ mod readme_tests {
 
         let limits = section(&readme, "Limits");
         assert!(
-            (contains_ignore_case(&limits, "no in-app")
-                || contains_ignore_case(&limits, "no in app"))
-                && (contains_ignore_case(&limits, "author") || contains_ignore_case(&limits, "edit")),
-            "README ## Limits must say there is no in-app authoring/editing"
+            contains_ignore_case(&limits, "editor") && contains_ignore_case(&limits, "save"),
+            "README ## Limits must describe the editor and its explicit save"
         );
         require_needle(&limits, "Limits", "macOS");
         assert!(
-            (contains_ignore_case(&limits, "never write")
-                || contains_ignore_case(&limits, "does not write"))
-                && contains_ignore_case(&limits, "store"),
-            "README ## Limits must say the app never writes the store"
+            (contains_ignore_case(&limits, "cli") || contains_ignore_case(&limits, "deccy"))
+                && contains_ignore_case(&limits, "write"),
+            "README ## Limits must keep the CLI as the writer of record structure"
         );
     }
 
