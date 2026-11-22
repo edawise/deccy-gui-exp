@@ -28,11 +28,14 @@ Screenshot pending: macOS screen-recording permission was unavailable while buil
 ├──────────────────────────────────────────────────────────────────────────────────────┤
 │ ▾ close drawer                                                        copied lmlpxunw │  26px
 └──────────────────────────────────────────────────────────────────────────────────────┘
-      graph fills the window width minus the 380px right/detail rail              380px
+    graph fills the window minus the default 380px rail and 6px divider              380px
 ```
 
-The graph fills the full window width except for the 380px right/detail rail; it pans by
-dragging empty space, while dragging a card moves the card and its edges follow. Cards are
+The graph fills the full window width except for the right/detail rail (default 380px) and the
+6px divider beside it; it pans by dragging empty space, while dragging a card moves the card and
+its edges follow. Drag the divider to resize the detail panel: the panel stops at 240px and the
+graph keeps at least 320px. The chosen width is session-only and is not saved. Fit (`f`) and
+centre (Enter on a selection) both account for the current divider position. Cards are
 painted in front of edges on a canvas. The right rail has `Details` and
 `Rationale` tabs: Details puts the full id and the `copy id` button on one row under the title,
 claim paths with drift/missing badges, Head/Tail sections only for connectors, and the muted
