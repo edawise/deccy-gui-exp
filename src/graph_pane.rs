@@ -531,6 +531,7 @@ pub(crate) fn render_pane(
                 let rect = drag_rect;
                 let start_centre = rect.centre();
                 view.search.active = false;
+                view.filters_open = false;
                 view.select(id.clone(), cx);
                 view.card_drag = Some(CardDrag {
                     id: id.clone(),
@@ -580,6 +581,7 @@ pub(crate) fn render_pane(
                 // A fresh primary press starts a pan, never a continuation of a card drag
                 // whose release happened outside the pane.
                 view.card_drag = None;
+                view.filters_open = false;
                 view.drag = Some((event.position, view.viewport.pan));
                 cx.stop_propagation();
                 cx.notify();
