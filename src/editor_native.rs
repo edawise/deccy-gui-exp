@@ -1,0 +1,385 @@
+//! A native macOS text editor embedded over the graph pane.
+//!
+//! `NSTextView` inside an `NSScrollView` is added as a subview of gpui's content view, so
+//! selection, mouse placement, clipboard, undo/redo, IME, spell checking and the standard
+//! AppKit key bindings come from AppKit instead of being re-implemented here. A local key
+//! monitor intercepts only the commands the viewer owns (`⌘s`, `Esc`, `⌘q`) and queues them
+//! for the gpui poll, which then saves the file or closes the editor on the app loop.
+//!
+//! The session owns the subview; dropping it removes the view and the monitor.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::rc::Rc;
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObjectProtocol};
+use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSBorderType, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSFont,
+    NSScrollView, NSTextView, NSView,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+/// Commands the viewer owns while the native editor has the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Save,
+    Close,
+    Quit,
+}
+
+/// What `Esc` does: the first press on a dirty buffer arms the warning, the second discards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Esc {
+    Warn,
+    Close,
+}
+
+/// `⌘s` saves, `⌘q` quits; plain typing is never intercepted.
+pub fn command_for(chars: Option<&str>, command: bool) -> Option<Command> {
+    if !command {
+        return None;
+    }
+    match chars {
+        Some("s") | Some("S") => Some(Command::Save),
+        Some("q") | Some("Q") => Some(Command::Quit),
+        _ => None,
+    }
+}
+
+/// A dirty buffer needs two Escape presses; a clean one closes immediately.
+pub fn esc_action(dirty: bool, warn: bool) -> Esc {
+    if dirty && !warn {
+        Esc::Warn
+    } else {
+        Esc::Close
+    }
+}
+
+/// `⌘q` follows the same confirm-then-proceed rule as `Esc`.
+pub fn quit_action(dirty: bool, warn: bool) -> Esc {
+    esc_action(dirty, warn)
+}
+
+/// Whether a second file may replace the current editor session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceDecision {
+    Replace,
+    Refuse,
+}
+
+/// A dirty buffer must never be silently discarded by switching files.
+pub fn replace_decision(dirty: bool) -> ReplaceDecision {
+    if dirty {
+        ReplaceDecision::Refuse
+    } else {
+        ReplaceDecision::Replace
+    }
+}
+
+pub fn dirty(current: &str, saved: &str) -> bool {
+    current != saved
+}
+
+/// Frame for the native view in AppKit coordinates (`y` from the bottom unless flipped).
+///
+/// `x`/`top`/`width`/`height` are in the same points gpui uses; `content_h` is the content
+/// view's height. Values are clamped to non-negative sizes and finite numbers so a degenerate
+/// window cannot produce a NaN frame.
+pub fn frame_rect(
+    content_h: f32,
+    x: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    flipped: bool,
+) -> (f64, f64, f64, f64) {
+    let finite = |value: f32, fallback: f32| {
+        if value.is_finite() {
+            value
+        } else {
+            fallback
+        }
+    };
+    let height = finite(height, 0.).max(0.);
+    let content_h = finite(content_h, 0.);
+    let x = finite(x, 0.);
+    let top = finite(top, 0.);
+    let width = finite(width, 0.).max(0.);
+    let y = if flipped {
+        top
+    } else {
+        content_h - top - height
+    };
+    (
+        f64::from(x),
+        f64::from(y),
+        f64::from(width),
+        f64::from(height),
+    )
+}
+
+const ESC_KEY_CODE: u16 = 53;
+const FONT_SIZE: f64 = 12.;
+
+/// Live AppKit editor attached to the window.
+pub struct Session {
+    scroll: Retained<NSScrollView>,
+    text: Retained<NSTextView>,
+    content: Retained<NSView>,
+    monitor: Option<Retained<AnyObject>>,
+    pending: Rc<RefCell<Option<Command>>>,
+    pub path: PathBuf,
+    saved: String,
+    warn: bool,
+}
+
+impl Session {
+    /// Attach an editor over the pane for `path`, loading `text` into it.
+    ///
+    /// The frame is set later by [`Session::layout`] once the render knows the pane size.
+    pub fn open(path: PathBuf, text: String) -> Result<Self, String> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| "editor needs the main thread".to_string())?;
+        let app = NSApplication::sharedApplication(mtm);
+        // gpui's window is not always key/main yet on the first render, so fall back to the
+        // first visible application window.
+        let window = app
+            .keyWindow()
+            .or_else(|| app.mainWindow())
+            .or_else(|| {
+                app.windows()
+                    .iter()
+                    .find(|window| window.isVisible())
+            })
+            .ok_or_else(|| "no window for the editor".to_string())?;
+        let content = window
+            .contentView()
+            .ok_or_else(|| "the window has no content view".to_string())?;
+
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize { width: 0., height: 0. });
+        let text_view = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
+
+        text_view.setRichText(false);
+        text_view.setAllowsUndo(true);
+        text_view.setEditable(true);
+        text_view.setSelectable(true);
+        text_view.setDrawsBackground(true);
+        text_view.setContinuousSpellCheckingEnabled(false);
+        text_view.setSmartInsertDeleteEnabled(false);
+        text_view.setAutomaticQuoteSubstitutionEnabled(false);
+        text_view.setAutomaticDashSubstitutionEnabled(false);
+        text_view.setAutomaticTextReplacementEnabled(false);
+        text_view.setHorizontallyResizable(true);
+        text_view.setVerticallyResizable(true);
+        text_view.setMinSize(NSSize {
+            width: 0.,
+            height: 0.,
+        });
+        text_view.setMaxSize(NSSize {
+            width: f64::MAX,
+            height: f64::MAX,
+        });
+        text_view.setTextContainerInset(NSSize {
+            width: 6.,
+            height: 6.,
+        });
+        if let Some(font) = NSFont::userFixedPitchFontOfSize(FONT_SIZE) {
+            text_view.setFont(Some(&font));
+        }
+        let background = NSColor::colorWithSRGBRed_green_blue_alpha(0.09, 0.09, 0.11, 1.0);
+        let foreground = NSColor::colorWithSRGBRed_green_blue_alpha(0.88, 0.88, 0.90, 1.0);
+        text_view.setBackgroundColor(&background);
+        text_view.setTextColor(Some(&foreground));
+        text_view.setInsertionPointColor(Some(&foreground));
+        text_view.setString(&NSString::from_str(&text));
+        if let Some(container) = unsafe { text_view.textContainer() } {
+            container.setWidthTracksTextView(false);
+            container.setContainerSize(NSSize {
+                width: f64::MAX,
+                height: f64::MAX,
+            });
+        }
+
+        let scroll = NSScrollView::new(mtm);
+        scroll.setBorderType(NSBorderType::NoBorder);
+        scroll.setDrawsBackground(true);
+        scroll.setBackgroundColor(&background);
+        scroll.setHasVerticalScroller(true);
+        scroll.setHasHorizontalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        scroll.setDocumentView(Some(&text_view));
+        scroll.setFrame(frame);
+        content.addSubview(&scroll);
+        let _ = window.makeFirstResponder(Some(&text_view));
+
+        let pending: Rc<RefCell<Option<Command>>> = Rc::new(RefCell::new(None));
+        let queue = pending.clone();
+        // Keep the responder and its window alive for the monitor's lifetime; the monitor is
+        // removed when this session drops, which also releases these captures.
+        let editor_window = window.clone();
+        let editor_text = text_view.clone();
+        let block = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            // SAFETY: AppKit passes a valid event for the lifetime of the call.
+            let event = unsafe { event.as_ref() };
+            let focused = editor_window.firstResponder().is_some_and(|first| {
+                first.isEqual(Some(&*editor_text as &AnyObject))
+            });
+            if !focused {
+                return event as *const NSEvent as *mut NSEvent;
+            }
+            let command = event
+                .modifierFlags()
+                .contains(NSEventModifierFlags::Command);
+            let chars = event
+                .charactersIgnoringModifiers()
+                .map(|chars| chars.to_string());
+            let queued = if event.keyCode() == ESC_KEY_CODE && !command {
+                Some(Command::Close)
+            } else {
+                command_for(chars.as_deref(), command)
+            };
+            match queued {
+                Some(item) => {
+                    *queue.borrow_mut() = Some(item);
+                    std::ptr::null_mut()
+                }
+                None => event as *const NSEvent as *mut NSEvent,
+            }
+        });
+        // SAFETY: the block returns either the original event or null, as AppKit requires.
+        let monitor = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
+        };
+
+        Ok(Self {
+            scroll,
+            text: text_view,
+            content,
+            monitor,
+            pending,
+            path,
+            saved: text,
+            warn: false,
+        })
+    }
+
+    /// Move and resize the subview for a pane whose top-left corner is `(x, top)` in gpui points.
+    pub fn layout(&self, x: f32, top: f32, width: f32, height: f32) {
+        let bounds = self.content.bounds();
+        let content_h = bounds.size.height as f32;
+        // The content view is normally not flipped, but AppKit may hand us a flipped one.
+        let flipped = self.content.isFlipped();
+        let (x, y, width, height) =
+            frame_rect(content_h, x, top, width, height, flipped);
+        let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+        self.scroll.setFrame(frame);
+    }
+
+    pub fn current_text(&self) -> String {
+        self.text.string().to_string()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        dirty(&self.current_text(), &self.saved)
+    }
+
+    pub fn warn(&self) -> bool {
+        self.warn
+    }
+
+    pub fn arm_warning(&mut self) {
+        self.warn = true;
+    }
+
+    pub fn take_command(&self) -> Option<Command> {
+        self.pending.borrow_mut().take()
+    }
+
+    /// Queue a command from a gpui button; the poll handles it on the next tick.
+    pub fn queue(&self, command: Command) {
+        *self.pending.borrow_mut() = Some(command);
+    }
+
+    /// Write the buffer back to its file; only a successful write clears the dirty state.
+    pub fn save(&mut self) -> Result<(), String> {
+        let text = self.current_text();
+        std::fs::write(&self.path, text.as_bytes())
+            .map_err(|error| format!("save {} failed: {error}", self.path.display()))?;
+        self.saved = text;
+        self.warn = false;
+        Ok(())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(monitor) = self.monitor.take() {
+            // SAFETY: the token comes from addLocalMonitor... and is removed exactly once.
+            unsafe { NSEvent::removeMonitor(&monitor) };
+        }
+        self.scroll.removeFromSuperview();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_for_maps_only_viewer_commands() {
+        assert_eq!(command_for(Some("s"), true), Some(Command::Save));
+        assert_eq!(command_for(Some("q"), true), Some(Command::Quit));
+        assert_eq!(command_for(Some("s"), false), None);
+        assert_eq!(command_for(Some("a"), true), None);
+        assert_eq!(command_for(None, true), None);
+    }
+
+    #[test]
+    fn esc_needs_two_presses_only_for_dirty_buffers() {
+        assert_eq!(esc_action(true, false), Esc::Warn);
+        assert_eq!(esc_action(true, true), Esc::Close);
+        assert_eq!(esc_action(false, false), Esc::Close);
+        assert_eq!(esc_action(false, true), Esc::Close);
+    }
+
+    #[test]
+    fn frame_rect_flips_and_clamps() {
+        // Unflipped content: y counts from the bottom.
+        assert_eq!(frame_rect(600., 0., 80., 800., 400., false), (0., 120., 800., 400.));
+        // Flipped content: y counts from the top.
+        assert_eq!(frame_rect(600., 0., 80., 800., 400., true), (0., 80., 800., 400.));
+        // Degenerate values never produce NaN or negative sizes.
+        let (x, y, w, h) = frame_rect(f32::NAN, f32::NAN, f32::NAN, -4., f32::NAN, false);
+        assert!(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite());
+        assert_eq!((w, h), (0., 0.));
+    }
+
+    #[test]
+    fn quit_action_uses_the_same_confirmation_rule_as_esc() {
+        for (dirty, warn) in [(true, false), (true, true), (false, false), (false, true)] {
+            assert_eq!(quit_action(dirty, warn), esc_action(dirty, warn));
+        }
+        assert_eq!(quit_action(true, false), Esc::Warn);
+        assert_eq!(quit_action(true, true), Esc::Close);
+        assert_eq!(quit_action(false, false), Esc::Close);
+    }
+
+    #[test]
+    fn replace_decision_refuses_to_discard_a_dirty_buffer() {
+        assert_eq!(replace_decision(false), ReplaceDecision::Replace);
+        assert_eq!(replace_decision(true), ReplaceDecision::Refuse);
+    }
+
+    #[test]
+    fn dirty_tracks_text_differences() {
+        assert!(!dirty("same", "same"));
+        assert!(dirty("edited", "same"));
+        assert!(dirty("same\n", "same"));
+    }
+}

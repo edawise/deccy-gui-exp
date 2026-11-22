@@ -1,4 +1,5 @@
 mod actions;
+mod editor_native;
 mod layout;
 mod graph_pane;
 mod panels;

@@ -25,6 +25,7 @@ pub const TEXT_BASE: f32 = 13.;
 pub const TEXT_LARGE: f32 = 16.;
 
 pub const TOOLBAR_H: f32 = 44.;
+pub const EDITOR_HEADER_H: f32 = 30.;
 pub const STATUS_H: f32 = 26.;
 pub const DRAWER_H: f32 = 240.;
 pub const RIGHT_W: f32 = 380.;

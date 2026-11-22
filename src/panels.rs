@@ -771,6 +771,43 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 ),
         );
 
+    let record_path = view
+        .root
+        .join(".deccy")
+        .join("nodes")
+        .join(format!("{id}") + ".json");
+    let record_label = id.to_string();
+    body = body.child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .pb_1()
+            .child(
+                div()
+                    .id("edit-record")
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(*theme::BORDER)
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::TEXT)
+                    .child("edit record")
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
+                        view.open_editor(record_path.clone(), window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(px(theme::TEXT_MONO))
+                    .text_color(*theme::MUTED)
+                    .line_clamp(1)
+                    .child(record_label),
+            ),
+    );
+
     // With a selection, reuse the same row so actions are rendered exactly once.
     body = body.child(section("Actions")).child(action_buttons);
 
@@ -866,6 +903,23 @@ fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
             .map(|pointer| model.root.join(".deccy").join(pointer))
     });
     if let Some(path) = rationale_path {
+        let edit_path = path.clone();
+        let editor_path = path.clone();
+        body = body.child(
+            div()
+                .id("edit-rationale")
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(*theme::BORDER)
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::TEXT)
+                .child("edit rationale")
+                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
+                    view.open_editor(edit_path.clone(), window, cx);
+                })),
+        );
         body = body.child(
             div()
                 .id("open-rationale")
@@ -878,7 +932,7 @@ fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .text_color(*theme::TEXT)
                 .child("open rationale")
                 .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, _cx| {
-                    view.open_in_editor(path.clone());
+                    view.open_in_editor(editor_path.clone());
                 })),
         );
     }
@@ -1265,6 +1319,99 @@ pub(crate) fn render_drawer(
         .child(resize)
         .child(tabs)
         .child(body)
+        .into_any_element()
+}
+
+/// Header and body placeholder for the native editor; AppKit draws the text view over the body.
+pub(crate) fn render_editor(
+    view: &AppView,
+    _window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let Some(session) = view.native_editor.as_ref() else {
+        return div().into_any_element();
+    };
+    let dirty = session.is_dirty();
+    let warn = session.warn();
+    let path = session.path().display().to_string();
+    let mut header = div()
+        .id("editor-header")
+        .h(px(theme::EDITOR_HEADER_H))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .border_b_1()
+        .border_color(*theme::BORDER)
+        .font_family("Menlo")
+        .text_size(px(theme::TEXT_MONO));
+    header = header.child(
+        div()
+            .text_color(if dirty { *theme::ACCENT } else { *theme::MUTED })
+            .child(if dirty { "dirty" } else { "saved" }),
+    );
+    header = header.child(
+        div()
+            .flex_1()
+            .text_color(*theme::MUTED)
+            .line_clamp(1)
+            .child(path),
+    );
+    if warn {
+        header = header.child(
+            div()
+                .id("editor-warn")
+                .text_color(*theme::WARN)
+                .child("unsaved — esc again to discard"),
+        );
+    }
+    header = header
+        .child(
+            div()
+                .id("editor-save")
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(if dirty { *theme::ACCENT } else { *theme::BORDER })
+                .text_color(*theme::TEXT)
+                .child("save")
+                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, _cx| {
+                    if let Some(session) = view.native_editor.as_ref() {
+                        session.queue(crate::editor_native::Command::Save);
+                    }
+                })),
+        )
+        .child(
+            div()
+                .id("editor-close")
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(*theme::BORDER)
+                .text_color(*theme::TEXT)
+                .child("close")
+                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, _cx| {
+                    if let Some(session) = view.native_editor.as_ref() {
+                        session.queue(crate::editor_native::Command::Close);
+                    }
+                })),
+        );
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(
+            div()
+                .id("editor-body")
+                .flex_1()
+                .min_h(px(0.))
+                .bg(*theme::BACKGROUND),
+        )
         .into_any_element()
 }
 
@@ -2806,6 +2953,113 @@ mod tests {
         assert!(
             production.contains("run.header()") && production.contains("run.body()"),
             "the outputs body must still render existing run entries"
+        );
+    }
+
+    #[test]
+    fn render_editor_has_save_close_warn_and_dirty() {
+        fn production_source(name: &str) -> String {
+            let source = fs::read_to_string(format!("{}/src/{name}", env!("CARGO_MANIFEST_DIR")))
+                .unwrap_or_else(|error| panic!("read src/{name}: {error}"));
+            let cut = source
+                .find("\n#[cfg(test)]\nmod tests {")
+                .unwrap_or_else(|| panic!("src/{name} must have a test-module marker"));
+            source[..cut]
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn function_source<'a>(source: &'a str, signature: &str) -> &'a str {
+            let start = source.find(signature).unwrap_or_else(|| panic!("missing {signature}"));
+            let rest = &source[start..];
+            let end = [
+                "\nfn ", "\npub fn ", "\npub(crate) fn ",
+                "\n    fn ", "\n    pub fn ", "\n    pub(crate) fn ",
+            ]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+            &rest[..end]
+        }
+
+        let production = production_source("panels.rs");
+        let editor = function_source(&production, "fn render_editor(");
+        assert!(
+            editor.contains("window: &mut Window")
+                && editor.contains("cx: &mut Context<AppView>")
+                && editor.contains("-> AnyElement"),
+            "render_editor must take the view/window/context and return AnyElement: {editor:?}"
+        );
+        for needle in [
+            "\"editor-save\"", "\"editor-close\"", "\"editor-warn\"",
+            "warn()", "is_dirty()", "\"dirty\"", ".flex_1()", "min_h(px(0.))",
+        ] {
+            assert!(
+                editor.contains(needle),
+                "render_editor must contain {needle:?} for the header/body: {editor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rail_has_edit_record_and_edit_rationale_buttons() {
+        fn production_source(name: &str) -> String {
+            let source = fs::read_to_string(format!("{}/src/{name}", env!("CARGO_MANIFEST_DIR")))
+                .unwrap_or_else(|error| panic!("read src/{name}: {error}"));
+            let cut = source
+                .find("\n#[cfg(test)]\nmod tests {")
+                .unwrap_or_else(|| panic!("src/{name} must have a test-module marker"));
+            source[..cut]
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn function_source<'a>(source: &'a str, signature: &str) -> &'a str {
+            let start = source.find(signature).unwrap_or_else(|| panic!("missing {signature}"));
+            let rest = &source[start..];
+            let end = [
+                "\nfn ", "\npub fn ", "\npub(crate) fn ",
+                "\n    fn ", "\n    pub fn ", "\n    pub(crate) fn ",
+            ]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+            &rest[..end]
+        }
+
+        let production = production_source("panels.rs");
+        let details = function_source(&production, "fn render_details(");
+        for needle in [
+            "\"edit-record\"", "\"edit record\"", "on_mouse_down(",
+            "open_editor(", "view.root", "\".deccy\"", "\"nodes\"", "\".json\"",
+        ] {
+            assert!(
+                details.contains(needle),
+                "Details tab must open .deccy/nodes/<id>.json via {needle:?}: {details:?}"
+            );
+        }
+
+        let rationale = function_source(&production, "fn render_prose(");
+        for needle in [
+            "\"edit-rationale\"", "\"edit rationale\"", "on_mouse_down(",
+            "open_editor(", "if let Some(", "rationale", "\".deccy\"",
+        ] {
+            assert!(
+                rationale.contains(needle),
+                "Rationale tab must edit the pointer path via {needle:?}: {rationale:?}"
+            );
+        }
+        let pointer_at = rationale.find("if let Some(").expect("pointer guard");
+        let button_at = rationale.find("\"edit-rationale\"").expect("edit-rationale id");
+        assert!(
+            pointer_at < button_at,
+            "edit-rationale must render only when the node has a rationale pointer"
         );
     }
 }

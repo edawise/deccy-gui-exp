@@ -9,6 +9,10 @@ deccy = { package = "deccy-git", path = "../deccy-git-hack" }
 notify = "9"
 portable-pty = "0.9"
 vt100 = "0.15"
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"
+block2 = "0.6.2"
 
 [profile.dev]
 opt-level = 1

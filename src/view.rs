@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::*;
@@ -79,6 +80,12 @@ pub struct AppView {
     pub(crate) terminal_error: Option<String>,
     pub(crate) terminal_exited: bool,
     pub(crate) terminal_focused: bool,
+    /// Native AppKit editor over the graph pane; `None` shows the graph.
+    pub(crate) native_editor: Option<crate::editor_native::Session>,
+    pub(crate) editor_poll: Option<Task<()>>,
+    /// Set when focus should return to gpui (closed editor) or just before one opens.
+    pub(crate) editor_focus: bool,
+    pub(crate) editor_dirty: bool,
     pub(crate) terminal_scroll: usize,
     pub(crate) terminal_scroll_rem: f32,
     pub(crate) terminal_size: Option<terminal::Size>,
@@ -160,6 +167,10 @@ impl AppView {
             terminal_error: None,
             terminal_exited: false,
             terminal_focused: false,
+            native_editor: None,
+            editor_poll: None,
+            editor_focus: false,
+            editor_dirty: false,
             terminal_scroll: 0,
             terminal_scroll_rem: 0.,
             terminal_size: None,
@@ -331,6 +342,170 @@ impl AppView {
     }
 
 
+    /// Open `path` in the embedded AppKit editor, replacing the graph pane.
+    pub(crate) fn open_editor(
+        &mut self,
+        path: PathBuf,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.native_editor.as_ref() {
+            if crate::editor_native::replace_decision(session.is_dirty())
+                == crate::editor_native::ReplaceDecision::Refuse
+            {
+                self.notice = Some("unsaved changes: save or close the editor first".into());
+                self.toast = None;
+                cx.notify();
+                return;
+            }
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.notice = Some(format!("could not read {}: {error}", path.display()));
+                cx.notify();
+                return;
+            }
+        };
+        match crate::editor_native::Session::open(path.clone(), text) {
+            Ok(session) => {
+                self.native_editor = Some(session);
+                self.editor_focus = true;
+                self.editor_dirty = false;
+                self.notice = None;
+                self.search.active = false;
+                self.filters_open = false;
+                self.settings_open = false;
+                self.terminal_focused = false;
+                self.toast = Some(format!("editing {}", path.display()));
+                self.start_editor_poll(cx);
+            }
+            Err(error) => {
+                self.notice = Some(error);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Poll the AppKit key monitor for commands the viewer owns.
+    fn poll_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(command) = self.native_editor.as_ref().and_then(|session| session.take_command())
+        else {
+            return;
+        };
+        match command {
+            crate::editor_native::Command::Save => {
+                let saved = self.native_editor.as_mut().map(|session| session.save());
+                match saved {
+                    Some(Ok(())) => {
+                        let label = self
+                            .native_editor
+                            .as_ref()
+                            .map(|session| session.path().display().to_string())
+                            .unwrap_or_default();
+                        self.editor_dirty = false;
+                        self.notice = None;
+                        self.toast = Some(format!("saved {label}"));
+                        self.reload(cx);
+                    }
+                    Some(Err(error)) => self.notice = Some(error),
+                    None => {}
+                }
+            }
+            crate::editor_native::Command::Close => {
+                let Some(session) = self.native_editor.as_ref() else {
+                    return;
+                };
+                match crate::editor_native::esc_action(session.is_dirty(), session.warn()) {
+                    crate::editor_native::Esc::Warn => {
+                        if let Some(session) = self.native_editor.as_mut() {
+                            session.arm_warning();
+                        }
+                        self.notice = Some("unsaved — esc again to discard".into());
+                        self.toast = None;
+                    }
+                    crate::editor_native::Esc::Close => self.close_editor(cx),
+                }
+            }
+            crate::editor_native::Command::Quit => {
+                let Some(session) = self.native_editor.as_ref() else {
+                    return;
+                };
+                match crate::editor_native::quit_action(session.is_dirty(), session.warn()) {
+                    crate::editor_native::Esc::Warn => {
+                        if let Some(session) = self.native_editor.as_mut() {
+                            session.arm_warning();
+                        }
+                        self.notice =
+                            Some("unsaved — ⌘q again to quit (esc again to discard)".into());
+                        self.toast = None;
+                    }
+                    crate::editor_native::Esc::Close => cx.quit(),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Drop the AppKit session and hand focus back to gpui on the next render.
+    fn close_editor(&mut self, cx: &mut Context<Self>) {
+        // Dropping the task handle cancels the poll, so a later open starts a fresh one.
+        self.editor_poll = None;
+        self.native_editor = None;
+        self.editor_dirty = false;
+        self.editor_focus = true;
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// Poll for `⌘s`/`Esc` from the native key monitor about every 90ms.
+    fn start_editor_poll(&mut self, cx: &mut Context<Self>) {
+        if self.editor_poll.is_some() {
+            return;
+        }
+        self.editor_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(90))
+                    .await;
+                let alive = this.update(cx, |view, cx| {
+                    if view.native_editor.is_none() {
+                        view.editor_poll = None;
+                        return false;
+                    }
+                    view.poll_editor(cx);
+                    let dirty = view
+                        .native_editor
+                        .as_ref()
+                        .is_some_and(|session| session.is_dirty());
+                    if dirty != view.editor_dirty {
+                        view.editor_dirty = dirty;
+                        cx.notify();
+                    }
+                    cx.notify();
+                    view.native_editor.is_some()
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Place the AppKit subview over the pane area (below the editor header).
+    fn layout_editor(&self, window: &mut Window) {
+        let size = window.viewport_size();
+        let total = f32::from(size.width);
+        let content_h = f32::from(size.height);
+        let top = theme::TOOLBAR_H + theme::EDITOR_HEADER_H;
+        let drawer = if self.drawer_open { self.drawer_h } else { 0. };
+        let height = (content_h - top - theme::STATUS_H - drawer).max(1.);
+        let width = (total - rail_width(total, self.right_w) - theme::SPLIT_W).max(1.);
+        if let Some(session) = self.native_editor.as_ref() {
+            session.layout(0., top, width, height);
+        }
+    }
+
     fn pane_size(window: &mut Window, right_w: f32) -> (f32, f32) {
         let size = window.viewport_size();
         let total = f32::from(size.width);
@@ -417,6 +592,13 @@ impl AppView {
             cx.stop_propagation();
             return;
         }
+
+        // With the native editor open AppKit owns typing, selection and navigation; the
+        // monitor forwards only save/close/quit, so gpui must not interpret the keys too.
+        if self.native_editor.is_some() {
+            return;
+        }
+
         if self.terminal_focused {
             match key {
                 "escape" => {
@@ -608,7 +790,9 @@ impl Render for AppView {
             (String::new(), *theme::MUTED)
         };
 
-        let center = if self.model.is_some() {
+        let center = if self.native_editor.is_some() {
+            panels::render_editor(self, window, cx)
+        } else if self.model.is_some() {
             graph_pane::render_pane(self, window, cx).into_any_element()
         } else {
             let mut pane = div()
@@ -640,6 +824,11 @@ impl Render for AppView {
         };
 
         let total = fx(window.viewport_size().width);
+        self.layout_editor(window);
+        if self.editor_focus && self.native_editor.is_none() {
+            window.focus(&self.focus);
+            self.editor_focus = false;
+        }
 
         div()
             .relative()
@@ -2126,6 +2315,126 @@ mod tests {
                 && close_branch.contains("cx.stop_propagation()"))
                 || common_tail,
             "every ctrl-backquote branch must stop propagation"
+        );
+    }
+
+    #[test]
+    fn native_editor_opens_replaces_the_pane_and_owns_the_keys() {
+        let header = theme::EDITOR_HEADER_H;
+        assert!(
+            (28.0..=34.0).contains(&header),
+            "theme::EDITOR_HEADER_H must be a 28-34px header row, got {header}"
+        );
+
+        let view = production_source("view.rs");
+        let struct_at = view.find("pub struct AppView {").expect("AppView struct");
+        let struct_end = struct_at + view[struct_at..].find("\n}").expect("end of AppView struct");
+        let fields = &view[struct_at..struct_end];
+        for field in [
+            "native_editor: Option<crate::editor_native::Session>",
+            "editor_poll: Option<Task<()>>",
+            "editor_focus: bool",
+        ] {
+            assert!(fields.contains(field), "AppView must own {field:?}");
+        }
+        let new = function_source(&view, "pub fn new(");
+        for needle in ["native_editor: None", "editor_poll: None", "editor_focus: false"] {
+            assert!(new.contains(needle), "AppView::new must initialise {needle:?}");
+        }
+
+        let open = function_source(&view, "fn open_editor(");
+        for needle in [
+            "path: PathBuf", "window: &mut Window", "cx: &mut Context<Self>",
+            "read_to_string(", "self.notice", "Session::open(",
+            "self.native_editor = ", "editor_focus = true",
+            "search.active = false", "start_editor_poll(",
+        ] {
+            assert!(open.contains(needle), "open_editor must do {needle:?}: {open:?}");
+        }
+
+        let render = function_source(&view, "fn render(");
+        let editor_at = render.find("if self.native_editor.is_some()").expect("editor pane choice");
+        let panel_at = render.find("panels::render_editor(").expect("editor header in render");
+        let graph_at = render.find("graph_pane::render_pane(").expect("graph fallback");
+        assert!(
+            editor_at < panel_at && panel_at < graph_at,
+            "render must choose the native editor pane before the model/graph pane"
+        );
+        assert!(render.contains("layout_editor(window)"), "render must place the AppKit view");
+        let focus_at = render.find("if self.editor_focus").expect("editor focus handoff in render");
+        let handoff = &render[focus_at..(focus_at + 400).min(render.len())];
+        assert!(
+            handoff.contains("window.focus(&self.focus)") && handoff.contains("editor_focus = false"),
+            "a pending editor_focus must focus gpui once and clear the flag: {handoff:?}"
+        );
+
+        let layout = function_source(&view, "fn layout_editor(");
+        let toolbar_at = layout.find("theme::TOOLBAR_H").expect("toolbar offset");
+        let header_at = layout[toolbar_at..].find("theme::EDITOR_HEADER_H").expect("header offset");
+        assert!(
+            layout[toolbar_at..].contains("+") && header_at > 0,
+            "editor frame top must be TOOLBAR_H + EDITOR_HEADER_H: {layout:?}"
+        );
+        assert!(layout.contains("session.layout("), "layout_editor must set the AppKit frame");
+
+        let on_key = function_source(&view, "fn on_key(");
+        let quit_at = on_key.find("key == \"q\"").expect("cmd-q guard in on_key");
+        let editor_at = on_key.find("if self.native_editor.is_some()").expect("editor key guard");
+        let terminal_at = on_key.find("if self.terminal_focused").expect("terminal key routing");
+        let search_at = on_key.find("if self.search.active").expect("search key routing");
+        let intent_at = on_key.find("intent(&modifiers").expect("gpui intent parsing");
+        let handoff_end = terminal_at.min(search_at).min(intent_at);
+        assert!(
+            quit_at < editor_at && editor_at < handoff_end,
+            "AppKit must own typing after the cmd-q guard, before gpui routing"
+        );
+        assert!(
+            on_key[editor_at..handoff_end].contains("return;"),
+            "an open native editor must early-return from on_key"
+        );
+    }
+
+    #[test]
+    fn native_editor_poll_saves_and_confirms_discard() {
+        let view = production_source("view.rs");
+        let poll = function_source(&view, "fn poll_editor(");
+        for needle in [
+            "take_command()", "Command::Save", ".save()", "self.reload(cx)",
+            "self.notice", "Command::Close", "esc_action(", "is_dirty()",
+            "warn()", "Esc::Warn", "arm_warning()", "Esc::Close",
+            "close_editor(", "Command::Quit", "cx.quit()",
+        ] {
+            assert!(poll.contains(needle), "poll_editor must handle {needle:?}: {poll:?}");
+        }
+        let save_at = poll.find(".save()").expect("session save");
+        let reload_at = poll.find("self.reload(cx)").expect("reload after save");
+        let notice_at = poll.find("self.notice").expect("save failure notice");
+        assert!(
+            save_at < reload_at && save_at < notice_at,
+            "save must happen before reload/notice: {poll:?}"
+        );
+
+        let close = function_source(&view, "fn close_editor(");
+        assert!(
+            close.contains("native_editor = None") || close.contains("native_editor.take()"),
+            "close_editor must drop the AppKit session: {close:?}"
+        );
+        assert!(
+            close.contains("editor_focus = true"),
+            "close_editor must hand focus back to gpui: {close:?}"
+        );
+
+        let start = function_source(&view, "fn start_editor_poll(");
+        for needle in ["editor_poll = Some(", "cx.spawn(", "timer(", "90", "cx.notify()"] {
+            assert!(start.contains(needle), "start_editor_poll must do {needle:?}: {start:?}");
+        }
+        assert!(
+            start.contains("native_editor.is_none()") || start.contains("native_editor.is_some()"),
+            "the poll must stop when the session is gone: {start:?}"
+        );
+        assert!(
+            start.contains("break") || start.contains("return"),
+            "the poll loop must exit once stopped: {start:?}"
         );
     }
 }
