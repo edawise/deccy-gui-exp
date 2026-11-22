@@ -112,8 +112,9 @@ Typing while the search field is active appends to the query instead of firing s
 | drag in the graph | pan when over empty space |
 | drag a card | move the card; edges follow |
 
-`Shift`-wheel pans both axes; a horizontal-only scroll pans as well. `reset layout` in the
-toolbar restores the automatic layout and refits the graph.
+Scroll away from you (up) zooms in; scroll toward you (down) zooms out. `Shift`-wheel still
+pans both axes, and a horizontal-only scroll pans as well. `reset layout` in the toolbar
+restores the automatic layout and refits the graph.
 
 Clicking a card only selects it; copy the full id with `⌘c` or the `copy id` button. The labelled
 drawer toggle at the left of the feedback bar opens or closes the action drawer at any time,

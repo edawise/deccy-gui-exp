@@ -81,6 +81,12 @@ pub(crate) fn scroll_pan(delta: (f32, f32)) -> (f32, f32) {
     (delta.0, -delta.1)
 }
 
+/// Zoom factor for one wheel step. AppKit reports deltas in "content movement" sign, so a
+/// scroll away from the viewer arrives negative and must zoom in; negate before the exponent.
+pub(crate) fn zoom_factor(dy: f32) -> f32 {
+    1.0025f32.powf(-dy)
+}
+
 impl Viewport {
     pub const MIN_ZOOM: f32 = 0.35;
     pub const MAX_ZOOM: f32 = 2.5;
@@ -278,7 +284,7 @@ impl AppView {
                 let (px, py) = scroll_pan((dx, dy));
                 self.viewport.pan_by(px, py);
             }
-            ScrollIntent::Zoom(dy) => self.viewport.zoom_at(local, 1.0025f32.powf(dy)),
+            ScrollIntent::Zoom(dy) => self.viewport.zoom_at(local, zoom_factor(dy)),
         }
         cx.notify();
     }
@@ -1174,8 +1180,8 @@ mod tests {
         }
     }
 
-    /// Wheel mapping: plain/⌘ scroll zooms (factor `1.0025_f32.powf(dy)` at the cursor),
-    /// shift or horizontal-only scroll pans both axes, and dragging also pans.
+    /// Wheel mapping: plain/⌘ scroll zooms (factor `zoom_factor(dy)` at the cursor; scroll-up
+    /// zooms in), shift or horizontal-only scroll pans both axes, and dragging also pans.
     #[test]
     fn plain_vertical_scroll_zooms_by_vertical_delta() {
         assert!(matches!(
@@ -1741,5 +1747,14 @@ mod tests {
             pane[ordered..].contains("for card in "),
             "render_pane must iterate the ordered cards, not the raw layout.cards"
         );
+    }
+
+    #[test]
+    fn zoom_factor_makes_scroll_up_zoom_in() {
+        assert_eq!(zoom_factor(0.0), 1.0);
+        assert!(zoom_factor(-10.0) > 1.0);
+        assert!(zoom_factor(10.0) < 1.0);
+        assert!((zoom_factor(-40.0) * zoom_factor(40.0) - 1.0).abs() < 1e-4);
+        assert!(zoom_factor(-100.0) > 1.2);
     }
 }
