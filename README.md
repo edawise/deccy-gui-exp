@@ -24,7 +24,7 @@ Screenshot pending: macOS screen-recording permission was unavailable while buil
 │                                 └──────────────┘             │                       │
 │       drag a card to move · drag space to pan · scroll zoom  │                       │
 ├──────────────────────────────────────────────────────────────┴───────────────────────┤
-│ drawer (when open): $ validate · exit 0 · captured output                           │ 200px
+│ drawer (when open): [Terminal][Outputs]  shell prompt / $ validate · exit 0         │ 240px
 ├──────────────────────────────────────────────────────────────────────────────────────┤
 │ ▾ close drawer                                                        copied lmlpxunw │  26px
 └──────────────────────────────────────────────────────────────────────────────────────┘
@@ -49,7 +49,10 @@ plus `reset layout` once any card has been moved; it has no drawer button. A thi
 the bottom shows one line on the right — a copy
 toast, `running …`, a binary-not-found hint, a notice or a reload error — and a drawer toggle on
 the left: a `▴`/`▾` arrow with an `open drawer` / `close drawer` label. The toggle works even with
-zero runs; the drawer panel opens above the bar and says `no actions yet` when empty. Selection
+zero runs; the drawer panel opens above the bar. Its tab row selects `Terminal` (a live shell) or
+`Outputs` (the action log, which says `no actions yet` when empty). A 4px handle on the drawer's
+top edge resizes it by dragging: the height defaults to 240px, has a 120px minimum and never
+exceeds 60% of the window. Selection
 dims non-neighbours; search and the filters dim non-matches without moving the layout. The
 `filters ▾` button opens a dropdown with the `stale`, `drift` and `problems` toggles; several can
 be active at once, and the button shows the count and turns accent when any is on. Clicking
@@ -73,6 +76,8 @@ else — toolbar, rails, footer or buttons —
 leaves search mode while keeping the selection and closes the filters menu; clicking the search
 field itself focuses it, keeps search active and closes the filters menu. Clicking a card or empty
 graph space also closes the filters menu; pressing a menu row toggles its filter without closing it.
+Clicking the terminal pane captures typing; clicking any other pane or control releases it (as does
+`Esc` inside the terminal).
 
 ## Run
 
@@ -127,7 +132,8 @@ Typing while the search field is active appends to the query instead of firing s
 | `r` | manually reload the store (a refused load shows the error in the drawer) |
 | `v` | run `deccy validate` |
 | `⌘c` | copy the selected node's full id and show a 2s toast |
-| `⌘q` | quit |
+| `⌘v` (terminal focused) | paste clipboard text into the shell |
+| `⌘q` | quit (also while the terminal is focused) |
 | wheel | zoom at the cursor |
 | `Shift`-wheel | pan |
 | drag in the graph | pan when over empty space |
@@ -138,8 +144,10 @@ pans both axes, and a horizontal-only scroll pans as well. `reset layout` in the
 restores the automatic layout and refits the graph.
 
 Clicking a card only selects it; copy the full id with `⌘c` or the `copy id` button. The labelled
-drawer toggle at the left of the feedback bar opens or closes the action drawer at any time,
-including before the first action.
+drawer toggle at the left of the feedback bar opens or closes the drawer at any time,
+including before the first action. With the terminal focused, plain keys, arrows, `Ctrl` keys and
+`Alt` keys go to the shell, `⌘v` pastes, and `Esc` releases the keys back to the viewer; `⌘c` and
+`⌘q` stay global.
 
 ## Actions
 
@@ -158,12 +166,23 @@ There is a single action slot: clicks while a command is running are ignored, th
 disabled, and the feedback bar shows `running <label>`. This keeps two writers away from one store.
 After the last command finishes the graph reloads automatically.
 
-The drawer panel is a 200px monospace panel that starts hidden; the feedback-bar toggle can open
-it at any time, and it shows `no actions yet` when there are no entries. Each entry shows the exact
+The drawer starts hidden; the feedback-bar toggle can open it at any time. Its `Outputs` tab is a
+scrollable monospace action log (240px tall by default, resizable via the top-edge handle), and it
+shows `no actions yet` when there are no entries. Each entry shows the exact
 `$ argv`, the exit code and stdout/stderr as captured (trailing blank lines trimmed); the header is
 red on a non-zero exit. `validate --merge` and `link --repin` output lands here, as do CLI
 refusals. Without a discovered binary the buttons are disabled and an inline hint next to the
 actions row reads `deccy binary not found; set DECCY_BIN`.
+
+The drawer's `Terminal` tab spawns a real shell in a pseudo-terminal the first time the tab is
+shown: the program comes from `$SHELL` (fallback `/bin/zsh`), its working directory is the store
+root, and `TERM=xterm-256color` plus `COLORTERM=truecolor` are set. `portable-pty 0.9` owns the
+PTY and child process; `vt100 0.15` parses the output stream into a screen, so ANSI colours (16,
+256 and true-colour), bold/inverse, the visible cursor and alternate-screen programs render in
+gpui text runs. Output is polled about every 30ms, the PTY is resized with the drawer, and an
+exited shell is marked `[process exited]`. Focus the pane to type; `Esc` releases the keys,
+`⌘v` pastes clipboard text, and `⌘q` still quits. Scrollback scrolling and mouse text selection
+are not implemented yet.
 
 `open rationale` in the Rationale tab launches `$VISUAL`, then `$EDITOR`,
 with the path passed as `$1` via `sh -c 'exec <editor> "$1"'`; the fallback is `open -t` when
@@ -196,7 +215,8 @@ store recovers.
 - macOS only, single window; no persistence of window size or viewport, no themes or settings.
 - Manual card positions are memory-only and lost on restart; the store is never changed by them.
 - The app never writes the store itself; it only reads `.deccy/` and invokes the CLI.
-- gpui is pinned to 0.2.2.
+- gpui is pinned to 0.2.2; the embedded terminal additionally depends on `portable-pty 0.9` and
+  `vt100 0.15`. Terminal scrollback scrolling and paste selection are not implemented yet.
 
 ## Acceptance
 
