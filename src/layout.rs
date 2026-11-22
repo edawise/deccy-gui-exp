@@ -58,6 +58,34 @@ pub struct Card {
     pub ghost: bool,
 }
 
+/// Styling facts carried by one arrow. Condensed arrows OR the flags of every hop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EdgeFlags {
+    pub stale: bool,
+    pub unpinned: bool,
+    pub dangling: bool,
+    pub cycle: bool,
+}
+
+impl std::ops::BitOr for EdgeFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self {
+            stale: self.stale || rhs.stale,
+            unpinned: self.unpinned || rhs.unpinned,
+            dangling: self.dangling || rhs.dangling,
+            cycle: self.cycle || rhs.cycle,
+        }
+    }
+}
+
+impl std::ops::BitOrAssign for EdgeFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = *self | rhs;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EdgeGeom {
     pub from: String,
@@ -68,6 +96,8 @@ pub struct EdgeGeom {
     pub end: (f32, f32),
     /// A back edge (target not to the right of its source, or a cycle) loops visibly.
     pub back: bool,
+    /// Styling flags for this arrow, OR'd across hops when connectors are hidden.
+    pub flags: EdgeFlags,
 }
 
 /// Pure data for the pane's `f` key: the centre of the graph bounds and the zoom clamp.
@@ -221,22 +251,138 @@ fn reorder_layer(
     );
 }
 
-fn route_edges(
+/// One planned arrow, before world coordinates are assigned.
+struct Plan {
+    from: String,
+    to: String,
+    flags: EdgeFlags,
+}
+
+fn flags_of(edge: &crate::model::VisEdge) -> EdgeFlags {
+    EdgeFlags {
+        stale: edge.stale,
+        unpinned: edge.unpinned,
+        dangling: edge.dangling,
+        cycle: edge.cycle,
+    }
+}
+
+fn plain_plans(model: &Model) -> Vec<Plan> {
+    model
+        .edges
+        .iter()
+        .map(|edge| Plan {
+            from: edge.from.clone(),
+            to: edge.to.clone(),
+            flags: flags_of(edge),
+        })
+        .collect()
+}
+
+fn is_connector(model: &Model, id: &str) -> bool {
+    model.nodes.get(id).is_some_and(|node| {
+        node.kind == deccy::record::Kind::Connector
+    })
+}
+
+/// Walk forward through connector-only hops. Each branch keeps its own copy of `visited`, so
+/// a diamond shares a connector without losing either route.
+fn expand_forward(
     model: &Model,
+    connector: &str,
+    mut visited: BTreeSet<String>,
+    acc: EdgeFlags,
+) -> Vec<(String, EdgeFlags)> {
+    let mut ends = Vec::new();
+    for edge in model.edges.iter().filter(|edge| edge.from == connector) {
+        let flags = acc | flags_of(edge);
+        if is_connector(model, &edge.to) {
+            if visited.insert(edge.to.clone()) {
+                ends.extend(expand_forward(model, &edge.to, visited.clone(), flags));
+            }
+        } else {
+            ends.push((edge.to.clone(), flags));
+        }
+    }
+    ends
+}
+
+/// Mirror of `expand_forward` over the connector's premises.
+fn expand_backward(
+    model: &Model,
+    connector: &str,
+    mut visited: BTreeSet<String>,
+    acc: EdgeFlags,
+) -> Vec<(String, EdgeFlags)> {
+    let mut starts = Vec::new();
+    for edge in model.edges.iter().filter(|edge| edge.to == connector) {
+        let flags = acc | flags_of(edge);
+        if is_connector(model, &edge.from) {
+            if visited.insert(edge.from.clone()) {
+                starts.extend(expand_backward(model, &edge.from, visited.clone(), flags));
+            }
+        } else {
+            starts.push((edge.from.clone(), flags));
+        }
+    }
+    starts
+}
+
+/// Replace each connector chain with one premise-to-conclusion arrow, OR'ing flags across hops.
+fn condensed_plans(model: &Model) -> Vec<Plan> {
+    let mut merged: BTreeMap<(String, String), EdgeFlags> = BTreeMap::new();
+    for edge in &model.edges {
+        let starts = if is_connector(model, &edge.from) {
+            expand_backward(
+                model,
+                &edge.from,
+                BTreeSet::from([edge.from.clone()]),
+                EdgeFlags::default(),
+            )
+        } else {
+            vec![(edge.from.clone(), EdgeFlags::default())]
+        };
+        let ends = if is_connector(model, &edge.to) {
+            expand_forward(
+                model,
+                &edge.to,
+                BTreeSet::from([edge.to.clone()]),
+                EdgeFlags::default(),
+            )
+        } else {
+            vec![(edge.to.clone(), EdgeFlags::default())]
+        };
+        for (from, start_flags) in starts {
+            for (to, end_flags) in &ends {
+                if from != *to {
+                    let flags = start_flags | *end_flags | flags_of(edge);
+                    *merged.entry((from.clone(), to.clone())).or_default() |= flags;
+                }
+            }
+        }
+    }
+    merged
+        .into_iter()
+        .map(|((from, to), flags)| Plan { from, to, flags })
+        .collect()
+}
+
+fn route_edges(
+    plans: &[Plan],
     rects: &BTreeMap<String, Rect>,
     ranks: &BTreeMap<String, usize>,
 ) -> Vec<EdgeGeom> {
     let mut sibling: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     let mut edges = Vec::new();
-    for edge in &model.edges {
-        let (Some(from), Some(to)) = (rects.get(&edge.from), rects.get(&edge.to)) else {
+    for plan in plans {
+        let (Some(from), Some(to)) = (rects.get(&plan.from), rects.get(&plan.to)) else {
             continue;
         };
         let start = (from.right(), from.y + from.h * 0.5);
         let end = (to.x, to.y + to.h * 0.5);
-        let from_rank = ranks[&edge.from];
-        let to_rank = ranks[&edge.to];
-        let back = edge.cycle || to_rank <= from_rank || to.x < from.right() + BACK_THRESHOLD;
+        let from_rank = ranks[&plan.from];
+        let to_rank = ranks[&plan.to];
+        let back = plan.flags.cycle || to_rank <= from_rank || to.x < from.right() + BACK_THRESHOLD;
         let index = sibling.entry((from_rank, to_rank)).or_default();
         let k = *index;
         *index += 1;
@@ -250,13 +396,14 @@ fn route_edges(
             c2.1 += offset;
         }
         edges.push(EdgeGeom {
-            from: edge.from.clone(),
-            to: edge.to.clone(),
+            from: plan.from.clone(),
+            to: plan.to.clone(),
             start,
             c1,
             c2,
             end,
             back,
+            flags: plan.flags,
         });
     }
     edges
@@ -284,28 +431,44 @@ fn bounds_of(cards: &[Card]) -> Rect {
     }
 }
 
+/// Plain projection without overrides; kept as part of the pure layout contract.
+#[allow(dead_code)]
 pub fn layout(model: &Model) -> Layout {
-    let mut ids: BTreeSet<String> = model.nodes.keys().cloned().collect();
+    build(model, &BTreeMap::new(), false)
+}
+
+fn build(model: &Model, positions: &BTreeMap<String, (f32, f32)>, hide: bool) -> Layout {
+    let mut ids: BTreeSet<String> = model
+        .nodes
+        .iter()
+        .filter(|(_, node)| !hide || node.kind != deccy::record::Kind::Connector)
+        .map(|(id, _)| id.clone())
+        .collect();
     ids.extend(model.ghosts.keys().cloned());
+    let plans = if hide {
+        condensed_plans(model)
+    } else {
+        plain_plans(model)
+    };
 
     let mut predecessors: BTreeMap<String, BTreeSet<String>> =
         ids.iter().map(|id| (id.clone(), BTreeSet::new())).collect();
     let mut successors: BTreeMap<String, BTreeSet<String>> =
         ids.iter().map(|id| (id.clone(), BTreeSet::new())).collect();
     let mut pairs: Vec<(String, String)> = Vec::new();
-    for edge in &model.edges {
-        if edge.from == edge.to || !ids.contains(&edge.from) || !ids.contains(&edge.to) {
+    for plan in &plans {
+        if plan.from == plan.to || !ids.contains(&plan.from) || !ids.contains(&plan.to) {
             continue;
         }
-        pairs.push((edge.from.clone(), edge.to.clone()));
+        pairs.push((plan.from.clone(), plan.to.clone()));
         successors
-            .get_mut(&edge.from)
+            .get_mut(&plan.from)
             .expect("edge source was initialised")
-            .insert(edge.to.clone());
+            .insert(plan.to.clone());
         predecessors
-            .get_mut(&edge.to)
+            .get_mut(&plan.to)
             .expect("edge target was initialised")
-            .insert(edge.from.clone());
+            .insert(plan.from.clone());
     }
     let ranks = rank(&ids, &pairs, &predecessors, &successors);
 
@@ -388,10 +551,10 @@ pub fn layout(model: &Model) -> Layout {
         layer_x += width + LAYER_DX;
     }
 
-    let edges = route_edges(model, &rects, &ranks);
+    let edges = route_edges(&plans, &rects, &ranks);
     let bounds = bounds_of(&cards);
     let (cx, cy) = bounds.centre();
-    Layout {
+    let mut result = Layout {
         cards,
         edges,
         bounds,
@@ -400,36 +563,45 @@ pub fn layout(model: &Model) -> Layout {
             min_zoom: MIN_ZOOM,
             max_zoom: MAX_ZOOM,
         },
+    };
+    if !positions.is_empty() {
+        for card in &mut result.cards {
+            if let Some(&(cx, cy)) = positions.get(&card.id) {
+                card.rect.x = cx - card.rect.w * 0.5;
+                card.rect.y = cy - card.rect.h * 0.5;
+            }
+        }
+        let rects = result
+            .cards
+            .iter()
+            .map(|card| (card.id.clone(), card.rect))
+            .collect();
+        let ranks = result
+            .cards
+            .iter()
+            .map(|card| (card.id.clone(), card.rank))
+            .collect();
+        result.edges = route_edges(&plans, &rects, &ranks);
+        result.bounds = bounds_of(&result.cards);
+        result.zoom_to_fit.centre = result.bounds.centre();
     }
+    result
 }
 
 /// Automatic layout with per-card world-centre overrides. Unknown ids are ignored; an empty
 /// map returns the automatic layout unchanged.
+#[allow(dead_code)] // part of the pure layout contract, exercised by tests
 pub fn layout_with(model: &Model, positions: &BTreeMap<String, (f32, f32)>) -> Layout {
-    let mut result = layout(model);
-    if positions.is_empty() {
-        return result;
-    }
-    for card in &mut result.cards {
-        if let Some(&(cx, cy)) = positions.get(&card.id) {
-            card.rect.x = cx - card.rect.w * 0.5;
-            card.rect.y = cy - card.rect.h * 0.5;
-        }
-    }
-    let rects = result
-        .cards
-        .iter()
-        .map(|card| (card.id.clone(), card.rect))
-        .collect();
-    let ranks = result
-        .cards
-        .iter()
-        .map(|card| (card.id.clone(), card.rank))
-        .collect();
-    result.edges = route_edges(model, &rects, &ranks);
-    result.bounds = bounds_of(&result.cards);
-    result.zoom_to_fit.centre = result.bounds.centre();
-    result
+    build(model, positions, false)
+}
+
+/// Like `layout_with`, but optionally condenses connector chains away.
+pub fn layout_visible(
+    model: &Model,
+    positions: &BTreeMap<String, (f32, f32)>,
+    hide: bool,
+) -> Layout {
+    build(model, positions, hide)
 }
 
 #[cfg(test)]
@@ -1115,5 +1287,197 @@ mod tests {
             moved.bounds.centre(),
             "zoom-to-fit centre must follow the new bounds"
         );
+    }
+
+    #[test]
+    fn layout_visible_condenses_connector_chains() {
+        let a = id('z');
+        let connector = id('y');
+        let b = id('x');
+        let mut stale_hop = edge(&connector, &b);
+        stale_hop.stale = true;
+        let input = model(
+            vec![
+                decision_card(&a),
+                connector_card(&connector, &[&b], &[&a]),
+                decision_card(&b),
+            ],
+            vec![edge(&a, &connector), stale_hop],
+            Vec::new(),
+        );
+
+        let hidden = layout_visible(&input, &BTreeMap::new(), true);
+        let cards: std::collections::BTreeSet<String> =
+            hidden.cards.iter().map(|card| card.id.clone()).collect();
+        assert_eq!(
+            cards,
+            std::collections::BTreeSet::from([a.clone(), b.clone()]),
+            "only the two decisions may remain: {:#?}",
+            hidden.cards
+        );
+        assert_eq!(hidden.edges.len(), 1, "one condensed arrow: {:#?}", hidden.edges);
+        let line = &hidden.edges[0];
+        assert_eq!((line.from.as_str(), line.to.as_str()), (a.as_str(), b.as_str()));
+        let from = rect_of(&hidden, &a);
+        let to = rect_of(&hidden, &b);
+        assert_eq!(line.start, (right(&from), from.y + from.h * 0.5), "start on A.right");
+        assert_eq!(line.end, (to.x, to.y + to.h * 0.5), "end on B.x");
+        assert!(line.flags.stale, "the stale hop's flag must survive: {line:?}");
+    }
+
+    #[test]
+    fn layout_visible_fans_out_through_shared_connectors() {
+        let a1 = id('z');
+        let a2 = id('y');
+        let connector = id('x');
+        let b = id('w');
+        let input = model(
+            vec![
+                decision_card(&a1),
+                decision_card(&a2),
+                connector_card(&connector, &[&b], &[&a1, &a2]),
+                decision_card(&b),
+            ],
+            vec![edge(&a1, &connector), edge(&a2, &connector), edge(&connector, &b)],
+            Vec::new(),
+        );
+
+        let hidden = layout_visible(&input, &BTreeMap::new(), true);
+        assert!(hidden.cards.iter().all(|card| card.id != connector));
+        assert_eq!(hidden.edges.len(), 2, "two premises, two arrows: {:#?}", hidden.edges);
+        let pairs: std::collections::BTreeSet<(String, String)> = hidden
+            .edges
+            .iter()
+            .map(|line| (line.from.clone(), line.to.clone()))
+            .collect();
+        assert_eq!(
+            pairs,
+            std::collections::BTreeSet::from([
+                (a1.clone(), b.clone()),
+                (a2.clone(), b.clone()),
+            ]),
+            "shared connector must fan out without collapsing distinct premises"
+        );
+        assert_eq!(pairs.len(), hidden.edges.len(), "no duplicate pairs");
+    }
+
+    #[test]
+    fn layout_visible_keeps_direct_edges_ghosts_and_ignores_dangling_connectors() {
+        let a = id('z');
+        let b = id('y');
+        let premise = id('x');
+        let connector = id('w');
+        let no_tail = id('v');
+        let ghost_id = id('u');
+        let input = model(
+            vec![
+                decision_card(&a),
+                decision_card(&b),
+                decision_card(&premise),
+                connector_card(&connector, &[&ghost_id], &[&premise]),
+                connector_card(&no_tail, &[&b], &[]),
+            ],
+            vec![
+                edge(&a, &b),
+                edge(&premise, &connector),
+                edge(&connector, &ghost_id),
+                edge(&no_tail, &b),
+            ],
+            vec![Ghost {
+                id: ghost_id.clone(),
+                short: ghost_id[..8].to_string(),
+                pinned_by: vec![connector.clone()],
+            }],
+        );
+
+        let hidden = layout_visible(&input, &BTreeMap::new(), true);
+        let cards: std::collections::BTreeSet<String> =
+            hidden.cards.iter().map(|card| card.id.clone()).collect();
+        assert_eq!(
+            cards,
+            std::collections::BTreeSet::from([
+                a.clone(),
+                b.clone(),
+                premise.clone(),
+                ghost_id.clone(),
+            ]),
+            "connectors go; the ghost stays: {:#?}",
+            hidden.cards
+        );
+        assert!(
+            hidden.cards.iter().any(|card| card.id == ghost_id && card.ghost),
+            "the ghost card must be kept"
+        );
+        let pairs: std::collections::BTreeSet<(String, String)> = hidden
+            .edges
+            .iter()
+            .map(|line| (line.from.clone(), line.to.clone()))
+            .collect();
+        assert_eq!(
+            pairs,
+            std::collections::BTreeSet::from([
+                (a.clone(), b.clone()),
+                (premise.clone(), ghost_id.clone()),
+            ]),
+            "direct and premise-to-ghost arrows only: {:#?}",
+            hidden.edges
+        );
+        assert!(
+            pairs.iter().all(|(from, to)| from != &no_tail && to != &no_tail),
+            "a connector with no tail has no premise to condense from"
+        );
+    }
+
+    #[test]
+    fn layout_visible_dedupes_multi_hop_connector_paths() {
+        let a = id('z');
+        let c1 = id('y');
+        let c2 = id('x');
+        let b = id('w');
+        let mut first = edge(&a, &c1);
+        first.stale = true;
+        let mut second = edge(&c1, &c2);
+        second.unpinned = true;
+        let mut third = edge(&c2, &b);
+        third.dangling = true;
+        third.cycle = true;
+        let input = model(
+            vec![decision_card(&a), connector_card(&c1, &[], &[]), connector_card(&c2, &[&b], &[]), decision_card(&b)],
+            vec![first, second, third],
+            Vec::new(),
+        );
+
+        let hidden = layout_visible(&input, &BTreeMap::new(), true);
+        assert_eq!(hidden.edges.len(), 1, "three hops collapse to one: {:#?}", hidden.edges);
+        let line = &hidden.edges[0];
+        assert_eq!((line.from.as_str(), line.to.as_str()), (a.as_str(), b.as_str()));
+        let expected = EdgeFlags {
+            stale: true,
+            unpinned: true,
+            dangling: true,
+            cycle: true,
+        };
+        assert_eq!(line.flags, expected, "flags must OR across every hop: {line:?}");
+        assert_eq!(line.flags, line.flags | EdgeFlags::default(), "BitOr with Default is identity");
+        let union = EdgeFlags { stale: true, ..Default::default() }
+            | EdgeFlags { cycle: true, ..Default::default() };
+        assert_eq!(union, EdgeFlags { stale: true, cycle: true, ..Default::default() });
+    }
+
+    #[test]
+    fn layout_visible_off_is_layout_with() {
+        let a = id('z');
+        let connector = id('y');
+        let b = id('x');
+        let input = model(
+            vec![decision_card(&a), connector_card(&connector, &[&b], &[&a]), decision_card(&b)],
+            vec![edge(&a, &connector), edge(&connector, &b)],
+            Vec::new(),
+        );
+        let mut positions = BTreeMap::new();
+        positions.insert(connector.clone(), (700.0, 120.0));
+        positions.insert(a.clone(), (240.0, 80.0));
+        assert!(!positions.is_empty(), "the fixture needs real overrides");
+        assert_eq!(layout_visible(&input, &positions, false), layout_with(&input, &positions));
     }
 }

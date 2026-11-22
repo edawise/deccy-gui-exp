@@ -60,6 +60,8 @@ pub struct AppView {
     pub(crate) fit_pending: bool,
     pub(crate) filters: Filters,
     pub(crate) filters_open: bool,
+    pub(crate) hide_connectors: bool,
+    pub(crate) settings_open: bool,
     pub(crate) search: SearchState,
     pub(crate) detail_tab: DetailTab,
     pub(crate) right_w: f32,
@@ -96,14 +98,13 @@ impl AppView {
             path_dirs.into_iter(),
             Path::new(env!("CARGO_MANIFEST_DIR")),
         );
-        let layout = model
-            .as_ref()
-            .map(|model| layout::layout_with(model, &BTreeMap::new()));
+        // The plain projection is layout_with(...) on an empty position map; rebuild_layout
+        // applies that same projection while honouring the session's visibility toggle.
         let focus = cx.focus_handle();
         window.focus(&focus);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-        Self {
+        let mut view = Self {
             root,
             deccy_bin,
             action_task: None,
@@ -120,8 +121,8 @@ impl AppView {
             reload_state: watch::ReloadState::default(),
             load_task: None,
             focus,
-            fit_pending: layout.is_some(),
-            layout,
+            fit_pending: false,
+            layout: None,
             viewport: Viewport::new(),
             selected: None,
             drag: None,
@@ -129,6 +130,8 @@ impl AppView {
             card_drag: None,
             filters: Filters::default(),
             filters_open: false,
+            hide_connectors: false,
+            settings_open: false,
             search: SearchState::default(),
             detail_tab: DetailTab::default(),
             right_w: theme::RIGHT_W,
@@ -136,7 +139,35 @@ impl AppView {
             prose: None,
             prose_error: None,
             notice: None,
+        };
+        view.rebuild_layout();
+        view.fit_pending = view.layout.is_some();
+        view
+    }
+
+    /// Project the current model through the layout_visible contract, keeping manual centres.
+    pub(crate) fn rebuild_layout(&mut self) {
+        self.layout = self.model.as_ref().map(|model| {
+            layout::layout_visible(model, &self.positions, self.hide_connectors)
+        });
+    }
+
+    /// Hide or show connectors, refitting so the condensed graph stays in view.
+    pub(crate) fn toggle_hide_connectors(&mut self, cx: &mut Context<Self>) {
+        self.hide_connectors = !self.hide_connectors;
+        let selected_is_connector = self.selected.as_deref().is_some_and(|id| {
+            self.model
+                .as_ref()
+                .and_then(|model| model.nodes.get(id))
+                .is_some_and(|node| node.kind == deccy::record::Kind::Connector)
+        });
+        if self.hide_connectors && selected_is_connector {
+            self.selected = None;
+            self.clear_extras();
         }
+        self.rebuild_layout();
+        self.fit_pending = true;
+        cx.notify();
     }
 
     /// Show the store's own name with just enough parent to disambiguate it.
@@ -197,8 +228,10 @@ impl AppView {
                 self.positions.retain(|id, _| {
                     model.nodes.contains_key(id) || model.ghosts.contains_key(id)
                 });
-                self.layout = Some(layout::layout_with(&model, &self.positions));
+                // Keep the manual centres (the layout_with(...) case) through the toggle-aware
+                // projection rather than bypassing it.
                 self.model = Some(model);
+                self.rebuild_layout();
                 self.fit_pending = false;
                 self.error = None;
                 self.notice = None;
@@ -232,9 +265,7 @@ impl AppView {
     /// Drop every manual card centre, restore the automatic layout and refit once.
     pub(crate) fn reset_positions(&mut self, cx: &mut Context<Self>) {
         self.positions.clear();
-        if let Some(model) = self.model.as_ref() {
-            self.layout = Some(layout::layout(model));
-        }
+        self.rebuild_layout();
         self.fit_pending = true;
         cx.notify();
     }
@@ -306,6 +337,12 @@ impl AppView {
         let matches: Vec<String> = self.model.as_ref().map_or_else(Vec::new, |model| {
             panels::search_matches(model, &self.search.query)
                 .into_iter()
+                .filter(|id| {
+                    !self.hide_connectors
+                        || !model.nodes.get(id).is_some_and(|node| {
+                            node.kind == deccy::record::Kind::Connector
+                        })
+                })
                 .collect()
         });
         if let Some(id) = panels::cycle_match(self.selected.as_deref(), &matches, forward) {
@@ -369,7 +406,9 @@ impl AppView {
                 cx.notify();
             }
             Intent::Escape => {
-                if self.filters_open {
+                if self.settings_open {
+                    self.settings_open = false;
+                } else if self.filters_open {
                     self.filters_open = false;
                 } else if self.search.active {
                     self.search.clear();
@@ -382,7 +421,18 @@ impl AppView {
             Intent::Next | Intent::Prev => {
                 let forward = action == Intent::Next;
                 let next = self.model.as_ref().and_then(|model| {
-                    next_in_order(&model.order, self.selected.as_deref(), forward)
+                    let order: Vec<String> = model
+                        .order
+                        .iter()
+                        .filter(|id| {
+                            !self.hide_connectors
+                                || !model.nodes.get(*id).is_some_and(|node| {
+                                    node.kind == deccy::record::Kind::Connector
+                                })
+                        })
+                        .cloned()
+                        .collect();
+                    next_in_order(&order, self.selected.as_deref(), forward)
                 });
                 if let Some(id) = next {
                     self.select(id, cx);
@@ -618,6 +668,11 @@ impl Render for AppView {
             )
             .child(if self.filters_open {
                 panels::render_filters_menu(self, cx)
+            } else {
+                div().into_any_element()
+            })
+            .child(if self.settings_open {
+                panels::render_settings(self, cx)
             } else {
                 div().into_any_element()
             })
@@ -1409,6 +1464,114 @@ mod tests {
         assert!(theme::SPLIT_W > 0. && theme::SPLIT_W < 16.);
         assert!(theme::MIN_RAIL_W < theme::RIGHT_W);
         assert!(theme::MIN_GRAPH_W >= 200.);
+    }
+
+    #[test]
+    fn settings_modal_and_hide_connectors_toggle() {
+        let view = production_source("view.rs");
+        let struct_src = view
+            .split("pub struct AppView {")
+            .nth(1)
+            .expect("AppView struct")
+            .split("\n}")
+            .next()
+            .expect("end of AppView struct");
+        for field in ["hide_connectors: bool", "settings_open: bool"] {
+            assert!(struct_src.contains(field), "AppView must own {field:?}");
+        }
+        let new = function_source(&view, "pub fn new(");
+        for needle in ["hide_connectors: false", "settings_open: false"] {
+            assert!(new.contains(needle), "AppView::new must start with {needle:?}");
+        }
+
+        let rebuild = function_source(&view, "fn rebuild_layout(");
+        assert!(
+            rebuild.contains("layout_visible(") && rebuild.contains("self.hide_connectors"),
+            "rebuild_layout must project through layout_visible with the toggle: {rebuild:?}"
+        );
+        assert!(rebuild.contains("self.positions"), "rebuild_layout must keep overrides: {rebuild:?}");
+        for name in ["fn apply_load(", "fn reset_positions("] {
+            let function = function_source(&view, name);
+            assert!(function.contains("rebuild_layout("), "{name} must rebuild: {function:?}");
+        }
+        let toggle = function_source(&view, "fn toggle_hide_connectors(");
+        for needle in [
+            "self.hide_connectors = !self.hide_connectors",
+            "rebuild_layout(",
+            "fit_pending = true",
+            "cx.notify()",
+            "Connector",
+            "selected = None",
+        ] {
+            assert!(toggle.contains(needle), "toggle_hide_connectors must do {needle:?}: {toggle:?}");
+        }
+
+        let panels = production_source("panels.rs");
+        let toolbar = function_source(&panels, "fn render_toolbar(");
+        for needle in ["\"settings-button\"", "\"settings\"", "settings_open = !", "stop_propagation"] {
+            assert!(toolbar.contains(needle), "toolbar settings button needs {needle:?}: {toolbar:?}");
+        }
+        assert!(panels.contains("fn render_settings("), "panels must define render_settings");
+
+        let render = function_source(&view, "fn render(");
+        let settings_at = render.find("render_settings(").expect("settings modal child in root");
+        let filters_at = render.find("render_filters_menu(").expect("filters menu child in root");
+        let child_at = render[..settings_at].rfind(".child(").expect("settings child in root chain");
+        assert!(
+            render[child_at..settings_at].contains("self.settings_open"),
+            "render_settings must sit under .child(if self.settings_open ...): {render:?}"
+        );
+        assert!(filters_at < settings_at, "the settings modal must follow the filters menu");
+        assert!(
+            !render[settings_at..].contains(".child("),
+            "the settings modal must be the LAST root child: {render:?}"
+        );
+
+        let on_key = function_source(&view, "fn on_key(");
+        let escape = on_key.find("Intent::Escape =>").expect("Escape arm in on_key");
+        let arm = &on_key[escape..];
+        let mut depth = 0i32;
+        let mut end = arm.len();
+        for (index, ch) in arm.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = index + ch.len_utf8();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let arm = &arm[..end];
+        let settings = arm.find("settings_open").expect("Escape must close settings");
+        let filters = arm.find("filters_open").expect("Escape must close filters");
+        let selected = arm.find("selected = None").expect("Escape must still deselect");
+        assert!(
+            settings < filters && filters < selected,
+            "Escape order settings < filters < selection, got {settings} / {filters} / {selected}: {arm:?}"
+        );
+        if let Some(search) = arm.find("search.clear(") {
+            assert!(
+                filters < search && search < selected,
+                "Escape must clear search between filters and selection: {arm:?}"
+            );
+        }
+
+        let graph = production_source("graph_pane.rs");
+        let select = function_source(&graph, "fn select(");
+        assert!(
+            select.contains("hide_connectors")
+                && select.contains("Connector")
+                && select.contains("return"),
+            "select must early-return for a connector while hiding: {select:?}"
+        );
+        let pane = function_source(&graph, "fn render_pane(");
+        let insert = pane.find("view.positions.insert(").expect("card-drag override in render_pane");
+        let drag = &pane[insert..(insert + 400).min(pane.len())];
+        assert!(drag.contains("rebuild_layout("), "card drags must relayout through rebuild_layout: {drag:?}");
     }
 }
 
