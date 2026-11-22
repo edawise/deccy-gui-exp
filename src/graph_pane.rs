@@ -536,6 +536,7 @@ pub(crate) fn render_pane(
                 let start_centre = rect.centre();
                 view.search.active = false;
                 view.filters_open = false;
+                view.terminal_focused = false;
                 view.select(id.clone(), cx);
                 view.card_drag = Some(CardDrag {
                     id: id.clone(),
@@ -601,6 +602,7 @@ pub(crate) fn render_pane(
                 // whose release happened outside the pane.
                 view.card_drag = None;
                 view.filters_open = false;
+                view.terminal_focused = false;
                 view.drag = Some((event.position, view.viewport.pan));
                 cx.stop_propagation();
                 cx.notify();

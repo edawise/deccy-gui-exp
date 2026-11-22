@@ -14,7 +14,8 @@ use crate::layout::{self, Layout};
 use crate::model::{LoadError, Model};
 #[cfg(test)]
 use crate::model::Level;
-use crate::panels::{self, DetailTab, Filters, SearchState};
+use crate::panels::{self, DetailTab, DrawerTab, Filters, SearchState};
+use crate::terminal;
 use crate::theme;
 use crate::watch::{self, debounce_interval};
 
@@ -30,6 +31,12 @@ pub(crate) fn rail_width(total: f32, desired: f32) -> f32 {
         theme::MIN_RAIL_W,
         (total - theme::SPLIT_W - theme::MIN_GRAPH_W).max(theme::MIN_RAIL_W),
     )
+}
+
+/// Clamp the drawer height to a usable minimum and at most 60% of the window.
+pub(crate) fn drawer_height(window_h: f32, desired: f32) -> f32 {
+    let max = (window_h * 0.6).max(120.);
+    desired.clamp(120., max)
 }
 
 pub struct AppView {
@@ -49,7 +56,6 @@ pub struct AppView {
     pub(crate) watch_failed: bool,
     pub(crate) reload_state: watch::ReloadState,
     pub(crate) load_task: Option<Task<()>>,
-    focus: FocusHandle,
     pub(crate) layout: Option<Layout>,
     pub(crate) viewport: Viewport,
     pub(crate) selected: Option<String>,
@@ -69,6 +75,16 @@ pub struct AppView {
     pub(crate) prose: Option<String>,
     pub(crate) prose_error: Option<String>,
     pub(crate) notice: Option<String>,
+    pub(crate) terminal: Option<terminal::Session>,
+    pub(crate) terminal_error: Option<String>,
+    pub(crate) terminal_exited: bool,
+    pub(crate) terminal_focused: bool,
+    pub(crate) terminal_size: Option<terminal::Size>,
+    pub(crate) terminal_task: Option<Task<()>>,
+    pub(crate) drawer_tab: DrawerTab,
+    pub(crate) drawer_h: f32,
+    pub(crate) drawer_drag: Option<(f32, f32)>,
+    pub(crate) focus: FocusHandle,
 }
 
 impl AppView {
@@ -120,7 +136,6 @@ impl AppView {
             watch_failed: false,
             reload_state: watch::ReloadState::default(),
             load_task: None,
-            focus,
             fit_pending: false,
             layout: None,
             viewport: Viewport::new(),
@@ -139,6 +154,16 @@ impl AppView {
             prose: None,
             prose_error: None,
             notice: None,
+            terminal: None,
+            terminal_error: None,
+            terminal_exited: false,
+            terminal_focused: false,
+            terminal_size: None,
+            terminal_task: None,
+            drawer_tab: DrawerTab::default(),
+            drawer_h: theme::DRAWER_H,
+            drawer_drag: None,
+            focus,
         };
         view.rebuild_layout();
         view.fit_pending = view.layout.is_some();
@@ -357,6 +382,48 @@ impl AppView {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
 
+        // cmd-q must quit even when the terminal owns the rest of the keyboard.
+        if modifiers.platform && key == "q" {
+            cx.quit();
+            cx.stop_propagation();
+            return;
+        }
+        if self.terminal_focused {
+            match key {
+                "escape" => {
+                    self.terminal_focused = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" if modifiers.platform => {
+                    let pasted = cx
+                        .read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .map(|text| text.into_bytes());
+                    if let (Some(bytes), Some(terminal)) = (pasted, self.terminal.as_mut()) {
+                        let _ = terminal.write(&bytes);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+            if let Some(terminal) = self.terminal.as_mut() {
+                if let Some(bytes) = terminal::encode_key(
+                    key,
+                    event.keystroke.key_char.as_deref(),
+                    modifiers.control,
+                    modifiers.alt,
+                    modifiers.platform,
+                ) {
+                    let _ = terminal.write(&bytes);
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         // While searching, the field owns backspace/printing keys; Esc and Enter also keep
         // their search meanings here so the plain-intent path never double-handles them.
         if self.search.active {
@@ -550,6 +617,11 @@ impl Render for AppView {
             .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
                 // Toolbar/rail/footer presses stop any card drag whose release missed the pane.
                 view.card_drag = None;
+                view.drawer_drag = None;
+                if view.terminal_focused {
+                    view.terminal_focused = false;
+                    cx.notify();
+                }
                 if view.filters_open {
                     view.filters_open = false;
                     cx.notify();
@@ -572,10 +644,21 @@ impl Render for AppView {
                         view.right_w = rail_width(total, start_w - (fx(event.position.x) - start_x));
                         cx.notify();
                     }
+                    if let Some((start_y, start_h)) = view.drawer_drag {
+                        if event.pressed_button != Some(Left) {
+                            view.drawer_drag = None;
+                            cx.notify();
+                            return;
+                        }
+                        let window_h = fx(window.viewport_size().height);
+                        let desired = start_h - (fx(event.position.y) - start_y);
+                        view.drawer_h = drawer_height(window_h, desired);
+                        cx.notify();
+                    }
                 },
             ))
             .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| {
-                if view.rail_drag.take().is_some() {
+                if view.rail_drag.take().is_some() || view.drawer_drag.take().is_some() {
                     cx.notify();
                 }
             }))
@@ -615,7 +698,7 @@ impl Render for AppView {
                     }),
             )
             .child(if self.drawer_open {
-                panels::render_drawer(self)
+                panels::render_drawer(self, window, cx)
             } else {
                 div().into_any_element()
             })
@@ -1572,6 +1655,201 @@ mod tests {
         let insert = pane.find("view.positions.insert(").expect("card-drag override in render_pane");
         let drag = &pane[insert..(insert + 400).min(pane.len())];
         assert!(drag.contains("rebuild_layout("), "card drags must relayout through rebuild_layout: {drag:?}");
+    }
+
+    #[test]
+    fn drawer_tabs_and_terminal_default() {
+        assert_eq!(super::DrawerTab::default(), super::DrawerTab::Terminal);
+
+        let view = production_source("view.rs");
+        let struct_at = view.find("pub struct AppView {").expect("AppView struct");
+        let struct_end = struct_at + view[struct_at..].find("\n}").expect("end of AppView struct");
+        let fields = &view[struct_at..struct_end];
+        for field in [
+            "terminal: Option<terminal::Session>",
+            "terminal_error: Option<String>",
+            "terminal_focused: bool",
+            "drawer_tab: DrawerTab",
+            "drawer_h: f32",
+            "drawer_drag: Option<(f32, f32)>",
+        ] {
+            assert!(fields.contains(field), "AppView must own {field:?}");
+        }
+        let new = function_source(&view, "pub fn new(");
+        for needle in [
+            "terminal: None",
+            "terminal_error: None",
+            "terminal_focused: false",
+            "drawer_h: theme::DRAWER_H",
+            "drawer_drag: None",
+        ] {
+            assert!(new.contains(needle), "AppView::new must initialise {needle:?}");
+        }
+        assert!(
+            new.contains("drawer_tab: DrawerTab::default()")
+                || new.contains("drawer_tab: DrawerTab::Terminal"),
+            "the drawer must start on the terminal tab"
+        );
+        let render = function_source(&view, "fn render(");
+        let call_at = render.find("render_drawer(").expect("drawer child in render");
+        let call = &render[call_at..(call_at + 160).min(render.len())];
+        for argument in ["self", "window", "cx"] {
+            assert!(call.contains(argument), "render_drawer must receive {argument:?}: {call:?}");
+        }
+
+        let panels = production_source("panels.rs");
+        let drawer = function_source(&panels, "fn render_drawer(");
+        for needle in [
+            "\"drawer-tab-terminal\"",
+            "\"drawer-tab-outputs\"",
+            "match view.drawer_tab",
+        ] {
+            assert!(drawer.contains(needle), "render_drawer must contain {needle:?}");
+        }
+        let terminal_at = drawer.find("DrawerTab::Terminal").expect("terminal match arm");
+        let outputs_at = drawer.find("DrawerTab::Outputs").expect("outputs match arm");
+        assert!(terminal_at < outputs_at, "terminal tab must precede outputs tab");
+        let terminal_arm = &drawer[terminal_at..outputs_at];
+        let outputs_arm = &drawer[outputs_at..];
+        assert!(
+            terminal_arm.contains("\"terminal-pane\"") || terminal_arm.contains("terminal_pane"),
+            "only the terminal tab may mount the terminal pane: {terminal_arm:?}"
+        );
+        assert!(
+            !outputs_arm.contains("\"terminal-pane\""),
+            "the outputs tab must not mount the terminal pane: {outputs_arm:?}"
+        );
+        assert!(
+            outputs_arm.contains("for run in &view.runs") || outputs_arm.contains("render_outputs("),
+            "the outputs tab must keep the run log: {outputs_arm:?}"
+        );
+        assert!(
+            panels.contains("for run in &view.runs") || panels.contains("view.runs.iter()"),
+            "run log must still iterate view.runs"
+        );
+        assert!(
+            panels.contains("run.header()") && panels.contains("run.body()"),
+            "outputs must render the existing run entries"
+        );
+    }
+
+    #[test]
+    fn terminal_focus_routing_and_escape() {
+        let view = production_source("view.rs");
+        let on_key = function_source(&view, "fn on_key(");
+        let terminal_at = on_key.find("terminal_focused").expect("terminal routing in on_key");
+        let intent_at = on_key.find("intent(&modifiers").expect("intent parsing in on_key");
+        let quit_at = [on_key.find("\"q\""), on_key.find("Intent::Quit")]
+            .into_iter()
+            .flatten()
+            .filter(|index| *index < terminal_at)
+            .min()
+            .expect("cmd-q guard before terminal routing");
+        assert!(quit_at < terminal_at, "cmd-q must quit even while the terminal is focused");
+        assert!(terminal_at < intent_at, "terminal keys must be routed before Intent parsing");
+        let block = &on_key[terminal_at..intent_at];
+        for needle in ["\"v\"", "read_from_clipboard", "encode_key(", "write("] {
+            assert!(block.contains(needle), "terminal key handling must contain {needle:?}: {block:?}");
+        }
+        let escape_at = block.find("\"escape\"").expect("Escape release in terminal routing");
+        let escape_arm = &block[escape_at..];
+        let unfocus_at = escape_arm
+            .find("terminal_focused = false")
+            .expect("Escape must release terminal focus");
+        let write_at = [escape_arm.find("encode_key("), escape_arm.find("write(")]
+            .into_iter()
+            .flatten()
+            .min();
+        assert!(
+            write_at.is_none_or(|index| unfocus_at < index),
+            "Escape must not be written to the PTY: {escape_arm:?}"
+        );
+
+        let panels = production_source("panels.rs");
+        let drawer = function_source(&panels, "fn render_drawer(");
+        let pane_at = drawer.find("\"terminal-pane\"").expect("terminal pane id");
+        let handler = &drawer[pane_at..(pane_at + 600).min(drawer.len())];
+        assert!(handler.contains(".on_mouse_down("), "terminal pane must focus on press");
+        for needle in ["terminal_focused = true", "search.active = false", "filters_open = false"] {
+            assert!(handler.contains(needle), "terminal press must do {needle:?}: {handler:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_spawns_lazily_and_resizes_with_the_drawer() {
+        assert_eq!(super::drawer_height(900., 240.), 240.);
+        assert_eq!(super::drawer_height(900., 10.), 120.);
+        let clamped = super::drawer_height(900., 10_000.);
+        assert!((clamped - 540.).abs() < 1e-4, "drawer height must cap at 60% of the window");
+        let tiny = super::drawer_height(100., 500.);
+        assert!(tiny.is_finite() && tiny >= 0. && tiny <= 120., "tiny windows must not panic");
+
+        let view = production_source("view.rs");
+        let render = function_source(&view, "fn render(");
+        let move_at = render.find(".on_mouse_move(").expect("root on_mouse_move");
+        let up_at = render.find(".on_mouse_up(").expect("root on_mouse_up");
+        let key_at = render.find(".on_key_down(").expect("root on_key_down");
+        assert!(move_at < up_at && up_at < key_at, "root mouse handlers must precede on_key_down");
+        let move_handler = &render[move_at..up_at];
+        for needle in ["drawer_height(", "drawer_drag", "pressed_button", "Some(Left)", "!="] {
+            assert!(
+                move_handler.contains(needle),
+                "root mouse move must contain {needle:?}: {move_handler:?}"
+            );
+        }
+        assert!(
+            move_handler.contains("drawer_drag = None") || move_handler.contains("drawer_drag.take("),
+            "a released drawer drag must be cleared: {move_handler:?}"
+        );
+        let up_handler = &render[up_at..key_at];
+        assert!(
+            up_handler.contains("drawer_drag = None") || up_handler.contains("drawer_drag.take("),
+            "root mouse up must clear drawer_drag: {up_handler:?}"
+        );
+
+        let panels = production_source("panels.rs");
+        let drawer = function_source(&panels, "fn render_drawer(");
+        assert!(
+            drawer.contains("window: &mut Window") && drawer.contains("cx: &mut Context<AppView>"),
+            "render_drawer must take window and cx for lazy spawn and polling"
+        );
+        let terminal_at = drawer.find("DrawerTab::Terminal").expect("terminal match arm");
+        let outputs_at = drawer.find("DrawerTab::Outputs").expect("outputs match arm");
+        let terminal_arm = &drawer[terminal_at..outputs_at];
+        for needle in ["terminal.is_none()", "Session::spawn(", "grid_size(", "resize("] {
+            assert!(terminal_arm.contains(needle), "lazy terminal setup needs {needle:?}: {terminal_arm:?}");
+        }
+        assert!(
+            panels.contains("cx.spawn(") && panels.contains("drain(") && panels.contains("cx.notify()"),
+            "the terminal poll task must drain PTY bytes and notify the view"
+        );
+        assert!(panels.contains("30"), "the terminal poll interval must be about 30ms");
+        let resize_source = if drawer.contains("\"drawer-resize\"") { drawer } else { render };
+        let resize_at = resize_source
+            .find("\"drawer-resize\"")
+            .expect("drawer-resize handle");
+        let resize_handler = &resize_source[resize_at..(resize_at + 600).min(resize_source.len())];
+        assert!(
+            resize_handler.contains("drawer_drag = Some(("),
+            "pressing drawer-resize must start a drag: {resize_handler:?}"
+        );
+    }
+
+    /// The PTY task keeps running after the drawer closes; it must not repaint the whole
+    /// window every 30ms while neither the drawer nor the terminal tab is visible.
+    #[test]
+    fn terminal_poll_stops_notifying_when_hidden() {
+        let panels = production_source("panels.rs");
+        let drawer = function_source(&panels, "fn render_drawer(");
+        let spawn_at = drawer.find("cx.spawn(async move").expect("terminal poll task in render_drawer");
+        let poll = &drawer[spawn_at..(spawn_at + 1400).min(drawer.len())];
+        for needle in ["cx.notify()", "drawer_open", "drawer_tab"] {
+            assert!(
+                poll.contains(needle),
+                "terminal poll task must check terminal visibility before notifying \
+                 (missing {needle:?}): {poll:?}"
+            );
+        }
     }
 }
 

@@ -4,6 +4,7 @@ mod graph_pane;
 mod panels;
 mod model;
 mod theme;
+mod terminal;
 mod view;
 mod watch;
 
@@ -399,5 +400,16 @@ mod readme_tests {
              claim-row renderer in src/panels.rs has no click-to-open handler; only the \
              `open record` / `open rationale` buttons call open_in_editor"
         );
+    }
+
+    #[test]
+    fn readme_documents_the_terminal() {
+        let readme = read();
+        for needle in ["terminal", "pty", "outputs"] {
+            assert!(
+                contains_ignore_case(&readme, needle),
+                "README must document the embedded terminal: missing `{needle}`"
+            );
+        }
     }
 }
