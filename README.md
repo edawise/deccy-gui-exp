@@ -12,7 +12,7 @@ Screenshot pending: macOS screen-recording permission was unavailable while buil
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────┐
-│ deccy-vis  ../deccy-new  [/ search…  ][stale][drift][problems] [reload][reset layout]│ 44px
+│ deccy-vis  ../deccy-new  [/ search… ][filters ▾][reload][reset layout]│ 44px
 ├──────────────────────────────────────────────────────────────┬───────────────────────┤
 │                                                              │  E-decision-details   │
 │     ┌───────────┐         ┌───────────┐                      │  id yrokxxsm… [copy id]│
@@ -36,22 +36,25 @@ dragging empty space, while dragging a card moves the card and its edges follow.
 painted in front of edges on a canvas. The right rail has `Details` and
 `Rationale` tabs: Details puts the full id and the `copy id` button on one row under the title,
 claim paths with drift/missing badges, Head/Tail sections only for connectors, and the muted
-`kind · kind_type` line bottom-right. The toolbar keeps search, the filter chips and `reload`,
+`kind · kind_type` line bottom-right. The toolbar keeps search, the filters menu and `reload`,
 plus `reset layout` once any card has been moved; it has no drawer button. A thin feedback bar at
 the bottom shows one line on the right — a copy
 toast, `running …`, a binary-not-found hint, a notice or a reload error — and a drawer toggle on
 the left: a `▴`/`▾` arrow with an `open drawer` / `close drawer` label. The toggle works even with
 zero runs; the drawer panel opens above the bar and says `no actions yet` when empty. Selection
-dims non-neighbours; search and the stale/drift/problems filter chips dim non-matches without
-moving the layout.
+dims non-neighbours; search and the filters dim non-matches without moving the layout. The
+`filters ▾` button opens a dropdown with the `stale`, `drift` and `problems` toggles; several can
+be active at once, and the button shows the count and turns accent when any is on. Clicking
+outside the dropdown closes it, as does `Esc` when the search field is not active.
 
 Mouse behaviour: click a card to select it (this leaves search mode but does not copy the id);
 click empty graph space to deselect and leave search mode. Drag a card to move it — edges follow
 to its new position — and the moved card paints above its neighbours; dragging empty graph space
 pans the graph. Card drags and pans keep the selection and search unchanged. Clicking anywhere
 else — toolbar, rails, footer or buttons —
-leaves search mode while keeping the selection; clicking the search field itself focuses it and
-keeps search active.
+leaves search mode while keeping the selection and closes the filters menu; clicking the search
+field itself focuses it, keeps search active and closes the filters menu. Clicking a card or empty
+graph space also closes the filters menu; pressing a menu row toggles its filter without closing it.
 
 ## Run
 
@@ -98,7 +101,7 @@ Typing while the search field is active appends to the query instead of firing s
 | key | action |
 | --- | --- |
 | `/` | focus the search field (case-insensitive substring of id, title, type, claim path) |
-| `Esc` | clear the search; press again to clear the selection |
+| `Esc` | close the filters menu, else clear the search, else clear the selection (during search, clear the query) |
 | `j` / `↓` | select the next node in store order (wraps) |
 | `k` / `↑` | select the previous node in store order (wraps) |
 | `Enter` | centre the selection; while searching, cycle to the next match (`Shift-Enter` goes back) |
