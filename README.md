@@ -1,7 +1,8 @@
 # deccy-vis
 
 A small native gpui viewer for one deccy store. It opens a directory containing `.deccy/`, draws
-every node and pin as a directed graph, and lets you inspect nodes, claims, rationale and
+every node and pin as a directed graph that flows top to bottom (premises above the connector,
+conclusion below), and lets you inspect nodes, claims, rationale and
 drift/stale badges. The viewer reads the store and never writes it: all mutations (repins, claim refreshes)
 go through the `deccy` CLI, which remains the only writer and the only thing that knows the file
 format. One window, one store, read-mostly.
@@ -15,13 +16,16 @@ Screenshot pending: macOS screen-recording permission was unavailable while buil
 │ deccy-vis  ../deccy-new  [/ search… ][filters ▾][settings][reload][reset layout]│ 44px
 ├──────────────────────────────────────────────────────────────┬───────────────────────┤
 │                                                              │  E-decision-details   │
-│     ┌───────────┐         ┌───────────┐                      │  id yrokxxsm… [copy id]│
-│     │ objective │────────▷│ ◇ E-deci… │                      │  [Details][Rationale] │
-│     └───────────┘         └───────────┘                      │  Actions [repin]      │
-│           │                     ┌──────────────┐             │  Claims 0             │
-│           ├────────▷───────────▷│ everything   │             │  Head 3 / Tail 1      │
-│           └────────▷───────────▷│ is a …       │             │     connector · non-con│
-│                                 └──────────────┘             │                       │
+│                    ┌───────────┐                             │
+│                    │ objective │                             │
+│                    └─────┬─────┘                             │
+│                          │                                   │
+│                    ┌─────▽─────┐                             │
+│                    │ ◇ E-deci… │                             │
+│                    └──┬─────┬──┘                             │
+│            ┌──────────▽┐   ┌▽───────────┐                    │
+│            │everything │   │ is a …     │                    │
+│            └───────────┘   └────────────┘                    │
 │       drag a card to move · drag space to pan · scroll zoom  │                       │
 ├──────────────────────────────────────────────────────────────┴───────────────────────┤
 │ drawer (when open): [Terminal][Outputs]  shell prompt / $ validate · exit 0         │ 240px
@@ -143,7 +147,8 @@ Typing while the search field is active appends to the query instead of firing s
 | drag in the graph | pan when over empty space |
 | drag a card | move the card; edges follow |
 
-Scroll away from you (up) zooms in; scroll toward you (down) zooms out. `Shift`-wheel still
+Ranks flow top to bottom; a manual drag keeps the card wherever you drop it and re-routes its
+edges. Scroll away from you (up) zooms in; scroll toward you (down) zooms out. `Shift`-wheel still
 pans both axes, and a horizontal-only scroll pans as well. `reset layout` in the toolbar
 restores the automatic layout and refits the graph.
 
