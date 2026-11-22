@@ -14,8 +14,8 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol};
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
+use objc2::{sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSBorderType, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSFont,
     NSEventType, NSResponder, NSScrollView, NSTextView, NSView, NSWindow,
@@ -46,6 +46,46 @@ pub fn command_for(chars: Option<&str>, command: bool) -> Option<Command> {
         Some("s") | Some("S") => Some(Command::Save),
         Some("q") | Some("Q") => Some(Command::Quit),
         _ => None,
+    }
+}
+
+/// Standard AppKit editing shortcuts handled by `NSTextView` rather than the viewer.
+pub fn editing_action(chars: Option<&str>, command: bool, shift: bool) -> Option<&'static str> {
+    if !command {
+        return None;
+    }
+    let key = chars?;
+    if key.eq_ignore_ascii_case("s") || key.eq_ignore_ascii_case("q") {
+        return None;
+    }
+    if shift {
+        return key.eq_ignore_ascii_case("z").then_some("redo:");
+    }
+    if key.eq_ignore_ascii_case("v") {
+        Some("paste:")
+    } else if key.eq_ignore_ascii_case("c") {
+        Some("copy:")
+    } else if key.eq_ignore_ascii_case("x") {
+        Some("cut:")
+    } else if key.eq_ignore_ascii_case("a") {
+        Some("selectAll:")
+    } else if key.eq_ignore_ascii_case("z") {
+        Some("undo:")
+    } else {
+        None
+    }
+}
+
+/// Registered selectors for the actions returned by [`editing_action`].
+fn editing_selector(action: &str) -> Sel {
+    match action {
+        "paste:" => sel!(paste:),
+        "copy:" => sel!(copy:),
+        "cut:" => sel!(cut:),
+        "selectAll:" => sel!(selectAll:),
+        "undo:" => sel!(undo:),
+        "redo:" => sel!(redo:),
+        _ => unreachable!("unknown editing action: {action}"),
     }
 }
 
@@ -246,6 +286,9 @@ impl Session {
                 gpui_view_for_events.mouseMoved(event);
                 return event as *const NSEvent as *mut NSEvent;
             }
+            if event.r#type() != NSEventType::KeyDown {
+                return event as *const NSEvent as *mut NSEvent;
+            }
             let command = event
                 .modifierFlags()
                 .contains(NSEventModifierFlags::Command);
@@ -257,13 +300,23 @@ impl Session {
             } else {
                 command_for(chars.as_deref(), command)
             };
-            match queued {
-                Some(item) => {
-                    *queue.borrow_mut() = Some(item);
-                    std::ptr::null_mut()
-                }
-                None => event as *const NSEvent as *mut NSEvent,
+            if let Some(item) = queued {
+                *queue.borrow_mut() = Some(item);
+                return std::ptr::null_mut();
             }
+            let shift = event.modifierFlags().contains(NSEventModifierFlags::Shift);
+            if let Some(action) = editing_action(chars.as_deref(), command, shift) {
+                // Send the action to nil so NSApp dispatches it to the first responder.
+                let app = NSApplication::sharedApplication(mtm);
+                let selector = editing_selector(action);
+                // SAFETY: `selector` is registered, and nil target/sender let AppKit
+                // dispatch to the first responder on this main thread.
+                unsafe { app.sendAction_to_from(selector, None, None) };
+                return std::ptr::null_mut();
+            }
+            // Bypass window key equivalents: type directly into the focused text view.
+            editor_text.keyDown(event);
+            std::ptr::null_mut()
         });
         // SAFETY: the block returns either the original event or null, as AppKit requires.
         let monitor = unsafe {
@@ -650,5 +703,251 @@ mod tests {
         assert!(!dirty("same", "same"));
         assert!(dirty("edited", "same"));
         assert!(dirty("same\n", "same"));
+    }
+
+    #[test]
+    fn editing_action_maps_standard_shortcuts() {
+        for (chars, action) in [
+            ("v", "paste:"),
+            ("V", "paste:"),
+            ("c", "copy:"),
+            ("C", "copy:"),
+            ("x", "cut:"),
+            ("X", "cut:"),
+            ("a", "selectAll:"),
+            ("A", "selectAll:"),
+            ("z", "undo:"),
+            ("Z", "undo:"),
+        ] {
+            assert_eq!(
+                editing_action(Some(chars), true, false),
+                Some(action),
+                "⌘{chars} must map to {action:?} (case-insensitively)"
+            );
+        }
+        for chars in ["z", "Z"] {
+            assert_eq!(
+                editing_action(Some(chars), true, true),
+                Some("redo:"),
+                "⇧⌘{chars} must map to redo: (case-insensitively)"
+            );
+        }
+        assert_eq!(
+            editing_action(Some("v"), false, false),
+            None,
+            "keys without ⌘ must stay plain typing"
+        );
+        assert_eq!(
+            editing_action(None, true, false),
+            None,
+            "keyless ⌘ events have no editing action"
+        );
+        for chars in ["s", "S", "q", "Q"] {
+            assert_eq!(
+                editing_action(Some(chars), true, false),
+                None,
+                "⌘{chars} belongs to the viewer, not NSTextView"
+            );
+        }
+        assert_eq!(
+            editing_action(Some("s"), true, true),
+            None,
+            "⇧⌘S must stay viewer-owned too"
+        );
+        assert_eq!(
+            editing_action(Some("q"), true, true),
+            None,
+            "⇧⌘Q must stay viewer-owned too"
+        );
+    }
+
+    #[test]
+    fn monitor_forwards_keys_and_edits_to_the_text_view() {
+        let production = hover_production_source();
+
+        let helper_at = production
+            .find("pub fn editing_action(")
+            .expect("editing_action must be a production helper above #[cfg(test)]");
+        let helper_end = production[helper_at..]
+            .find('{')
+            .map(|at| helper_at + at)
+            .expect("editing_action signature");
+        assert!(
+            production[helper_at..helper_end].contains("Option<&'static str>"),
+            "editing_action must return Option<&'static str>: {:?}",
+            &production[helper_at..helper_end]
+        );
+
+        let block = production
+            .match_indices("RcBlock::new(")
+            .map(|(at, _)| hover_region_after(production, at, '{', '}'))
+            .find(|block| block.contains("firstResponder()") && block.contains("MouseMoved"))
+            .unwrap_or_else(|| {
+                panic!("the local NSEvent monitor block must check focus and handle MouseMoved: {production:?}")
+            });
+
+        let focused_at = block
+            .find("firstResponder()")
+            .expect("the monitor must ask the window for its first responder");
+        let focus_context =
+            &block[focused_at.saturating_sub(64)..(focused_at + 220).min(block.len())];
+        assert!(
+            focus_context.to_ascii_lowercase().contains("window"),
+            "the focus check must use the window's first responder: {focus_context:?}"
+        );
+
+        let open_at = production
+            .find("pub fn open(")
+            .expect("Session::open");
+        let open = hover_region_after(production, open_at, '{', '}');
+        assert!(
+            production.contains("text: Retained<NSTextView>"),
+            "Session must retain the NSTextView backing the editor"
+        );
+        let capture_line = open
+            .lines()
+            .find(|line| line.contains(".clone()") && line.to_ascii_lowercase().contains("text"))
+            .unwrap_or_else(|| {
+                panic!("open must capture a Retained<NSTextView> clone for the monitor: {open:?}")
+            });
+        let text_name = capture_line
+            .trim()
+            .trim_start_matches("let ")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim();
+        assert!(
+            !text_name.is_empty(),
+            "name the captured NSTextView clone for the monitor: {capture_line:?}"
+        );
+        assert!(
+            focus_context.contains(text_name),
+            "the focus check must compare the first responder against captured NSTextView `{text_name}`: {focus_context:?}"
+        );
+        assert!(
+            block.contains("return event"),
+            "events outside the editor must pass through untouched: {block:?}"
+        );
+
+        let queue_at = block
+            .find("Command::")
+            .expect("the monitor must queue viewer-owned commands");
+        let store_at = block
+            .find("borrow_mut()")
+            .or_else(|| block.find("queue("))
+            .or_else(|| block.find("replace("))
+            .expect("the monitor must queue the command for the gpui poll");
+        assert!(
+            block.contains("Command::Close"),
+            "Escape must queue Command::Close: {block:?}"
+        );
+        assert!(
+            block.contains("command_for(")
+                || (block.contains("Command::Save") && block.contains("Command::Quit")),
+            "⌘S/⌘Q must queue Save/Quit (via command_for or explicit arms): {block:?}"
+        );
+        assert!(
+            focused_at < queue_at && focused_at < store_at,
+            "the first-responder check must happen before queuing any command: {block:?}"
+        );
+
+        let editing_at = block
+            .find("editing_action(")
+            .expect("the monitor must call the editing_action helper");
+        let editing_call = hover_call_from(block, editing_at);
+        let editing_lower = editing_call.to_ascii_lowercase();
+        assert_eq!(
+            editing_call.matches(',').count(),
+            2,
+            "editing_action must receive chars, ⌘ and Shift: {editing_call:?}"
+        );
+        assert!(
+            editing_lower.contains("shift"),
+            "editing_action must receive the Shift flag for redo: {editing_call:?}"
+        );
+        assert!(
+            block.to_ascii_lowercase().contains("shift"),
+            "the monitor must read the Shift modifier for redo: {block:?}"
+        );
+        assert!(
+            store_at < editing_at,
+            "viewer-owned Close/Save/Quit must be queued before editing actions: {block:?}"
+        );
+
+        let send_at = block
+            .find("sendAction_to_from(")
+            .or_else(|| block.find("sendAction("))
+            .expect("the monitor must dispatch editing selectors with NSApplication sendAction:to:from:");
+        let send_call = hover_call_from(block, send_at);
+        let send_args = send_call
+            .split_once('(')
+            .map(|(_, args)| args)
+            .unwrap_or(send_call);
+        let send_lower = send_args.to_ascii_lowercase();
+        let block_lower = block.to_ascii_lowercase();
+        assert!(
+            block_lower.contains("nsapplication")
+                || block_lower.contains("sharedapplication")
+                || block_lower.contains("app.")
+                || block_lower.contains("nsapp"),
+            "editing selectors must go through NSApplication: {block:?}"
+        );
+        assert!(
+            send_lower.contains("sel") || send_lower.contains("action") || send_lower.contains("selector"),
+            "sendAction must receive the selector returned by editing_action: {send_call:?}"
+        );
+        assert!(
+            editing_at < send_at && send_at < block.len(),
+            "sendAction must be driven by editing_action: {block:?}"
+        );
+        let after_send = &block[send_at + send_call.len()..];
+        assert!(
+            after_send.contains("null_mut()"),
+            "a handled editing shortcut must be consumed with null: {after_send:?}"
+        );
+
+        let keydown_at = block
+            .find("keyDown(")
+            .expect("remaining keyDown events must be forwarded directly to NSTextView");
+        let keydown_call = hover_call_from(block, keydown_at);
+        let keydown_context = &block[keydown_at.saturating_sub(96)..keydown_at + keydown_call.len()];
+        assert!(
+            keydown_context.contains(text_name),
+            "keyDown must target the captured NSTextView `{text_name}`, not the gpui view: {keydown_context:?}"
+        );
+        assert!(
+            !keydown_context.to_ascii_lowercase().contains("gpui"),
+            "keyDown must not be sent to gpui's host view: {keydown_context:?}"
+        );
+        let registrations: Vec<&str> = production
+            .match_indices("addLocalMonitorForEventsMatchingMask_handler(")
+            .map(|(at, _)| hover_call_from(production, at))
+            .collect();
+        assert!(
+            registrations.iter().any(|call| call.contains("KeyDown")),
+            "the local monitor mask must include KeyDown: {registrations:?}"
+        );
+        assert!(
+            send_at < keydown_at,
+            "editing_action shortcuts must be consumed before keyDown forwarding: {block:?}"
+        );
+        let after_keydown = &block[keydown_at + keydown_call.len()..];
+        assert!(
+            after_keydown.contains("null_mut()"),
+            "a forwarded keyDown must be consumed with null: {after_keydown:?}"
+        );
+
+        let mouse_at = block
+            .find("MouseMoved")
+            .expect("the monitor must still handle MouseMoved");
+        assert!(
+            block[mouse_at..].contains("mouseMoved(")
+                && block[mouse_at..].contains("event"),
+            "MouseMoved must still be forwarded to gpui with the original event: {block:?}"
+        );
     }
 }
