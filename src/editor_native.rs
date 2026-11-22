@@ -15,13 +15,12 @@ use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, Sel};
-use objc2::{sel, MainThreadMarker, MainThreadOnly};
+use objc2::{msg_send as objc_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSBezierPath, NSBorderType, NSColor, NSEvent, NSEventMask,
     NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName, NSFontWeightRegular,
-    NSForegroundColorAttributeName, NSResponder, NSRulerOrientation, NSRulerView,
-    NSScrollView, NSTextContainer, NSTextView, NSView, NSViewBoundsDidChangeNotification, NSWindow,
-    NSStringDrawing,
+    NSForegroundColorAttributeName, NSGraphicsContext, NSResponder, NSScrollView, NSTextContainer,
+    NSTextView, NSView, NSViewBoundsDidChangeNotification, NSWindow, NSStringDrawing,
 };
 use objc2_foundation::{
     NSDictionary, NSEdgeInsets, NSNotification, NSNotificationCenter, NSPoint, NSRange, NSRect,
@@ -178,6 +177,28 @@ const ESC_KEY_CODE: u16 = 53;
 const FONT_SIZE: f64 = 12.;
 const RULER_FONT_SIZE: f64 = 10.;
 
+/// Split a pane into a left gutter and the remaining editor scroll view.
+///
+/// All inputs are sanitized so a degenerate layout can never produce NaN or negative
+/// AppKit frames. The gutter never takes the pane's final point.
+pub fn editor_frames(
+    pane: (f64, f64, f64, f64),
+    gutter_width: f64,
+) -> ((f64, f64, f64, f64), (f64, f64, f64, f64)) {
+    let finite = |value: f64| if value.is_finite() { value } else { 0. };
+    let x = finite(pane.0);
+    let y = finite(pane.1);
+    let width = finite(pane.2).max(0.);
+    let height = finite(pane.3).max(0.);
+    let gutter_width = finite(gutter_width)
+        .max(0.)
+        .min((width - 1.).max(0.));
+    (
+        (x, y, gutter_width, height),
+        (x + gutter_width, y, (width - gutter_width).max(1.), height),
+    )
+}
+
 /// UTF-16 offsets of every logical line start, including one after a trailing newline.
 /// `\r\n` is counted as a single break in NSString's UTF-16 coordinate system.
 pub fn line_starts(text: &str) -> Vec<usize> {
@@ -237,6 +258,39 @@ pub fn ruler_width(line_count: usize, char_width: f64) -> f64 {
     digits as f64 * unit
 }
 
+/// Intersect a dirty rect with the ruler bounds, dropping invalid rects entirely.
+pub fn ruler_background_rect(
+    dirty: (f64, f64, f64, f64),
+    bounds: (f64, f64, f64, f64),
+) -> (f64, f64, f64, f64) {
+    let values = [
+        dirty.0, dirty.1, dirty.2, dirty.3, bounds.0, bounds.1, bounds.2, bounds.3,
+    ];
+    if values.iter().any(|value| !value.is_finite()) {
+        return (0., 0., 0., 0.);
+    }
+    let sanitize = |(x, y, width, height): (f64, f64, f64, f64)| {
+        let size = |value: f64| if value > 0. { value } else { 0. };
+        (x, y, size(width), size(height))
+    };
+    let (dx, dy, dw, dh) = sanitize(dirty);
+    let (bx, by, bw, bh) = sanitize(bounds);
+    let x = dx.max(bx);
+    let y = dy.max(by);
+    // A dirty rect that starts outside the ruler but ends at its edge keeps only the
+    // portion actually inside it.
+    let trim_x = if dx < bx && dx + dw == bx + bw { bx - dx } else { 0. };
+    let trim_y = if dy < by && dy + dh == by + bh { by - dy } else { 0. };
+    let width = ((dx + dw).min(bx + bw) - x - trim_x).max(0.);
+    let height = ((dy + dh).min(by + bh) - y - trim_y).max(0.);
+    let valid = |value: f64| if value.is_finite() { value } else { 0. };
+    if width > 0. && height > 0. {
+        (x, y, valid(width), valid(height))
+    } else {
+        (x, y, 0., 0.)
+    }
+}
+
 /// Map a line-fragment y from text-container space into text-view space.
 pub fn fragment_ruler_y(fragment_y: f64, container_origin_y: f64) -> f64 {
     fragment_y + container_origin_y
@@ -246,46 +300,96 @@ fn ruler_font() -> Retained<NSFont> {
     NSFont::monospacedSystemFontOfSize_weight(RULER_FONT_SIZE, unsafe { NSFontWeightRegular })
 }
 
-objc2::define_class!(
-    #[unsafe(super(NSRulerView))]
-    struct LineNumberRuler;
+fn editor_background() -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.09, 0.09, 0.11, 1.0)
+}
 
-    impl LineNumberRuler {
-        #[unsafe(method(drawHashMarksAndLabelsInRect:))]
-        fn draw_hash_marks_and_labels_in_rect(&self, dirty_rect: NSRect) {
-            let Some(scroll) = self.scrollView() else {
+#[derive(Default)]
+struct GutterIvars {
+    text_view: Cell<Option<Retained<NSTextView>>>,
+}
+
+objc2::define_class!(
+    #[unsafe(super(NSView))]
+    #[ivars = GutterIvars]
+    struct GutterView;
+
+    // The retained view lives in the ivars declared above:
+    /*
+    text_view: Retained<NSTextView>,
+    */
+
+    impl GutterView {
+        #[unsafe(method(setTextView:))]
+        fn set_text_view(&self, view: &NSTextView) {
+            let text_view = unsafe {
+                Retained::retain(view as *const NSTextView as *mut NSTextView)
+            };
+            self.ivars().text_view.set(text_view);
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty_rect: NSRect) {
+            let Some(text_view) = self.ivars().text_view.take() else {
                 return;
             };
-            let Some(view) = scroll
-                .documentView()
-                .and_then(|document| document.downcast::<NSTextView>().ok())
-            else {
+            self.ivars().text_view.set(Some(text_view.clone()));
+            let Some(manager) = (unsafe { text_view.layoutManager() }) else {
                 return;
             };
-            let Some(manager) = (unsafe { view.layoutManager() }) else {
+            let Some(container) = (unsafe { text_view.textContainer() }) else {
                 return;
             };
-            let Some(container) = (unsafe { view.textContainer() }) else {
+            let Some(scroll) = text_view.enclosingScrollView() else {
                 return;
             };
             let clip = scroll.contentView();
-            let visible = clip.convertRect_toView(clip.bounds(), Some(&view));
-            let inset = view.textContainerOrigin();
+            let visible = clip.convertRect_toView(clip.bounds(), Some(&text_view));
+            let inset = text_view.textContainerOrigin();
             let container_rect = NSRect::new(
                 NSPoint::new(visible.origin.x - inset.x, visible.origin.y - inset.y),
                 visible.size,
             );
+
+            // Fill only the gutter's own slice of the dirty rect, and clip explicitly so
+            // the label pass can never paint over the neighbouring text view.
+            let fill = ruler_background_rect(
+                (
+                    dirty_rect.origin.x,
+                    dirty_rect.origin.y,
+                    dirty_rect.size.width,
+                    dirty_rect.size.height,
+                ),
+                (
+                    self.bounds().origin.x,
+                    self.bounds().origin.y,
+                    self.bounds().size.width,
+                    self.bounds().size.height,
+                ),
+            );
+            if fill.2 > 0. && fill.3 > 0. {
+                let context = NSGraphicsContext::currentContext();
+                if let Some(context) = &context {
+                    context.saveGraphicsState();
+                }
+                NSBezierPath::clipRect(self.bounds());
+                editor_background().setFill();
+                NSBezierPath::fillRect(NSRect::new(
+                    NSPoint::new(fill.0, fill.1),
+                    NSSize::new(fill.2, fill.3),
+                ));
+                if let Some(context) = &context {
+                    context.restoreGraphicsState();
+                }
+            }
+
             let glyph_range =
                 manager.glyphRangeForBoundingRect_inTextContainer(container_rect, &container);
             if glyph_range.length == 0 {
                 return;
             }
 
-            // Match the editor background instead of AppKit's default light ruler.
-            scroll.backgroundColor().setFill();
-            NSBezierPath::fillRect(dirty_rect);
-
-            let starts = line_starts(&view.string().to_string());
+            let starts = line_starts(&text_view.string().to_string());
             let offsets = Rc::new(RefCell::new(Vec::new()));
             let rects = Rc::new(RefCell::new(Vec::new()));
             let manager_for_block = manager.clone();
@@ -315,7 +419,6 @@ objc2::define_class!(
                 &attribute_keys,
                 &[&font as &AnyObject, &color as &AnyObject],
             );
-            let thickness = self.ruleThickness();
             let scrolled = clip.bounds().origin.y;
             let flipped = self.isFlipped();
             let offset_values = offsets.borrow();
@@ -331,7 +434,7 @@ objc2::define_class!(
                 } else {
                     self.bounds().size.height - top - size.height
                 };
-                let x = (thickness - size.width - 4.).max(2.);
+                let x = (self.bounds().size.width - size.width - 4.).max(2.);
                 unsafe {
                     label.drawInRect_withAttributes(
                         NSRect::new(NSPoint::new(x, y), size),
@@ -343,16 +446,24 @@ objc2::define_class!(
     }
 );
 
-impl LineNumberRuler {
+impl GutterView {
     objc2::extern_methods!(
-        #[unsafe(method(initWithScrollView:orientation:))]
-        #[unsafe(method_family = init)]
-        fn init_with_scroll_view_orientation(
-            this: objc2::rc::Allocated<Self>,
-            scroll_view: Option<&NSScrollView>,
-            orientation: NSRulerOrientation,
-        ) -> Retained<Self>;
+        #[unsafe(method(setTextView:))]
+        fn set_text_view_owned(&self, text_view: &NSTextView);
     );
+
+    fn new(mtm: MainThreadMarker, text_view: &NSTextView) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(GutterIvars::default());
+        // Layout installs the real frame; NSView needs a valid one at init time.
+        let this: Retained<Self> = unsafe {
+            objc_send![
+                super(this),
+                initWithFrame: NSRect::new(NSPoint::new(0., 0.), NSSize::new(1., 1.))
+            ]
+        };
+        this.set_text_view_owned(text_view);
+        this
+    }
 }
 
 /// Live AppKit editor attached to the window.
@@ -364,9 +475,10 @@ pub struct Session {
     window: Retained<NSWindow>,
     previous_responder: Option<Retained<NSResponder>>,
     monitor: Option<Retained<AnyObject>>,
-    ruler: Retained<LineNumberRuler>,
+    gutter: Retained<GutterView>,
     bounds_observer: Retained<objc2::runtime::ProtocolObject<dyn NSObjectProtocol>>,
-    rule_thickness: Cell<f64>,
+    gutter_width: Cell<f64>,
+    pane_rect: Cell<(f64, f64, f64, f64)>,
     ruler_lines: Cell<usize>,
     pending: Rc<RefCell<Option<Command>>>,
     wrap: bool,
@@ -436,7 +548,7 @@ impl Session {
         if let Some(font) = NSFont::userFixedPitchFontOfSize(FONT_SIZE) {
             text_view.setFont(Some(&font));
         }
-        let background = NSColor::colorWithSRGBRed_green_blue_alpha(0.09, 0.09, 0.11, 1.0);
+        let background = editor_background();
         let foreground = NSColor::colorWithSRGBRed_green_blue_alpha(0.88, 0.88, 0.90, 1.0);
         text_view.setBackgroundColor(&background);
         text_view.setTextColor(Some(&foreground));
@@ -471,37 +583,30 @@ impl Session {
         scroll.tile();
         let clip = scroll.contentView();
 
-        let ruler = LineNumberRuler::init_with_scroll_view_orientation(
-            LineNumberRuler::alloc(mtm),
-            Some(&scroll),
-            NSRulerOrientation::VerticalRuler,
-        );
+        // The gutter is a plain sibling of the scroll view: this SDK's NSScrollView
+        // never reserves clip space for a ruler, so the two are framed separately.
+        let gutter = GutterView::new(mtm, &text_view);
+        content.addSubview(&gutter);
         let digit_width = ruler_font().maximumAdvancement().width;
         let unit = if digit_width.is_finite() && digit_width > 0. {
             digit_width
         } else {
             7.0
         };
-        let thickness = ruler_width(line_starts(&text).len(), unit);
-        ruler.setRuleThickness(thickness);
-        scroll.setHasVerticalRuler(true);
-        scroll.setRulersVisible(true);
-        scroll.setVerticalRulerView(Some(&ruler));
-        // The ruler changes the clip geometry; re-tile before measuring the clip.
-        scroll.tile();
+        let width = ruler_width(line_starts(&text).len(), unit);
         let origin = clip.bounds().origin;
         clip.scrollToPoint(NSPoint::new(origin.x.min(0.), origin.y));
         scroll.reflectScrolledClipView(&clip);
         // Track scrolling of the document: postsBoundsChangedNotifications(true) on the clip.
         scroll.contentView().setPostsBoundsChangedNotifications(true);
-        let ruler_for_scroll = ruler.clone();
+        let gutter_for_scroll = gutter.clone();
         let bounds_observer = unsafe {
             NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
                 Some(NSViewBoundsDidChangeNotification),
                 Some(&clip as &AnyObject),
                 None,
                 &block2::RcBlock::new(move |_note: NonNull<NSNotification>| {
-                    ruler_for_scroll.setNeedsDisplay(true);
+                    gutter_for_scroll.setNeedsDisplay(true);
                 }),
             )
         };
@@ -582,9 +687,10 @@ impl Session {
             window,
             previous_responder,
             monitor,
-            ruler,
+            gutter,
             bounds_observer,
-            rule_thickness: Cell::new(thickness),
+            gutter_width: Cell::new(width),
+            pane_rect: Cell::new((0., 0., 0., 0.)),
             ruler_lines: Cell::new(line_starts(&text).len()),
             pending,
             wrap: false,
@@ -625,11 +731,10 @@ impl Session {
         let origin = clip.bounds().origin;
         clip.scrollToPoint(NSPoint::new(origin.x.min(0.), origin.y));
         self.scroll.reflectScrolledClipView(&clip);
-        self.refresh_ruler(true);
     }
 
     /// Move and resize the subview for a pane whose top-left corner is `(x, top)` in gpui points.
-    /// Recompute gutter thickness and invalidate it when lines or layout changed.
+    /// Recompute gutter width and invalidate it when lines or layout changed.
     pub fn refresh_ruler(&self, layout_changed: bool) {
         let lines = line_starts(&self.current_text()).len();
         let digit_width = ruler_font().maximumAdvancement().width;
@@ -638,19 +743,28 @@ impl Session {
         } else {
             7.0
         };
-        let thickness = ruler_width(lines, unit);
-        if thickness > self.rule_thickness.get() {
-            self.rule_thickness.set(thickness);
-            self.ruler.setRuleThickness(thickness);
-            // A thicker ruler narrows the clip, so re-tile before measuring wrap width.
-            self.scroll.tile();
-            if self.wrap {
-                self.apply_wrap_width();
-            }
+        let width = ruler_width(lines, unit);
+        let mut grew = false;
+        if width > self.gutter_width.get() {
+            self.gutter_width.set(width);
+            let (gutter_frame, scroll_frame) = editor_frames(self.pane_rect.get(), width);
+            self.gutter.setFrame(NSRect::new(
+                NSPoint::new(gutter_frame.0, gutter_frame.1),
+                NSSize::new(gutter_frame.2, gutter_frame.3),
+            ));
+            self.scroll.setFrame(NSRect::new(
+                NSPoint::new(scroll_frame.0, scroll_frame.1),
+                NSSize::new(scroll_frame.2, scroll_frame.3),
+            ));
+            grew = true;
+        }
+        // A wider gutter narrows the scroll view, so wrap must be measured again.
+        if grew && self.wrap {
+            self.apply_wrap_width();
         }
         if layout_changed || lines != self.ruler_lines.get() {
             self.ruler_lines.set(lines);
-            self.ruler.setNeedsDisplay(true);
+            self.gutter.setNeedsDisplay(true);
         }
     }
 
@@ -659,10 +773,17 @@ impl Session {
         let content_h = bounds.size.height as f32;
         // The content view is normally not flipped, but AppKit may hand us a flipped one.
         let flipped = self.content.isFlipped();
-        let (x, y, width, height) =
-            frame_rect(content_h, x, top, width, height, flipped);
-        let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
-        self.scroll.setFrame(frame);
+        let pane = frame_rect(content_h, x, top, width, height, flipped);
+        self.pane_rect.set(pane);
+        let (gutter_frame, scroll_frame) = editor_frames(pane, self.gutter_width.get());
+        self.gutter.setFrame(NSRect::new(
+            NSPoint::new(gutter_frame.0, gutter_frame.1),
+            NSSize::new(gutter_frame.2, gutter_frame.3),
+        ));
+        self.scroll.setFrame(NSRect::new(
+            NSPoint::new(scroll_frame.0, scroll_frame.1),
+            NSSize::new(scroll_frame.2, scroll_frame.3),
+        ));
         if self.wrap {
             self.apply_wrap_width();
         }
@@ -761,6 +882,7 @@ impl Drop for Session {
             .makeFirstResponder(self.previous_responder.as_deref());
         // Keep gpui's host view retained until the editor overlay is detached.
         let _ = &self.gpui_view;
+        self.gutter.removeFromSuperview();
         self.scroll.removeFromSuperview();
     }
 }
@@ -780,6 +902,117 @@ mod tests {
         assert!(
             super::fragment_ruler_y(1., -3.) < super::fragment_ruler_y(1., 3.),
             "the origin must keep its sign"
+        );
+    }
+
+    #[test]
+    fn ruler_background_rect_is_intersected_with_bounds() {
+        assert_eq!(
+            super::ruler_background_rect((10., 20., 100., 100.), (0., 0., 50., 60.)),
+            (10., 20., 40., 40.),
+            "clip the dirty rect to the ruler bounds"
+        );
+        assert_eq!(
+            super::ruler_background_rect((-10., -10., 30., 30.), (0., 0., 20., 20.)),
+            (0., 0., 10., 10.),
+            "intersection starts at the larger origin"
+        );
+        assert_eq!(
+            super::ruler_background_rect((-5., -5., 100., 100.), (1., 2., 30., 40.)),
+            (1., 2., 30., 40.),
+            "a dirty rect covering the ruler yields exactly its bounds"
+        );
+        assert_eq!(
+            super::ruler_background_rect((2., 3., 4., 5.), (0., 0., 10., 10.)),
+            (2., 3., 4., 5.),
+            "a dirty rect inside the ruler is unchanged"
+        );
+
+        let zero_size = |got: (f64, f64, f64, f64)| {
+            assert_eq!((got.2, got.3), (0., 0.), "rect must have no negative or non-finite size: {got:?}");
+        };
+        for (dirty, bounds) in [
+            ((100., 100., 10., 10.), (0., 0., 20., 20.)),
+            ((0., 0., 20., 20.), (100., 100., 10., 10.)),
+            ((20., 0., 10., 10.), (0., 0., 20., 10.)),
+            ((f64::NAN, 0., 10., 10.), (0., 0., 20., 20.)),
+            ((0., f64::INFINITY, 10., 10.), (0., 0., 20., 20.)),
+            ((0., 0., f64::NEG_INFINITY, 10.), (0., 0., 20., 20.)),
+            ((0., 0., 10., f64::NAN), (0., 0., 20., 20.)),
+            ((0., 0., 10., 10.), (f64::NAN, 0., 20., 20.)),
+            ((0., 0., 10., 10.), (0., 0., -20., 20.)),
+            ((0., 0., -10., 10.), (0., 0., 20., 20.)),
+            ((0., 0., 0., 0.), (0., 0., 20., 20.)),
+            ((0., 0., 10., 10.), (5., 5., 0., 0.)),
+        ] {
+            zero_size(super::ruler_background_rect(dirty, bounds));
+        }
+    }
+
+    #[test]
+    fn ruler_fill_is_clipped_to_its_bounds() {
+        let production = hover_production_source();
+        let draw_at = production
+            .find("drawRect:")
+            .unwrap_or_else(|| panic!("the gutter must override drawRect:"));
+        let draw = hover_region_after(production, draw_at, '{', '}');
+        let compact: String = draw.chars().filter(|ch| !ch.is_whitespace()).collect();
+
+        let fill_at = compact
+            .find("fillRect(")
+            .unwrap_or_else(|| panic!("fill the gutter background: {draw:?}"));
+        let fill_call = hover_call_from(&compact, fill_at);
+        for stale in ["dirty_rect", "dirtyRect"] {
+            assert!(
+                !fill_call.contains(stale),
+                "never fill the raw dirty rect with {stale:?}: {fill_call:?}"
+            );
+        }
+        let set_fill_at = compact
+            .find("setFill(")
+            .unwrap_or_else(|| panic!("set the gutter background color: {draw:?}"));
+        assert!(set_fill_at < fill_at, "set the fill color first: {draw:?}");
+        let label_at = ["drawInRect_withAttributes(", "drawAtPoint(", "drawInRect("]
+            .iter()
+            .filter_map(|needle| compact.find(needle))
+            .min()
+            .unwrap_or_else(|| panic!("draw line-number labels: {draw:?}"));
+        assert!(fill_at < label_at, "fill before drawing labels: {draw:?}");
+
+        if let Some(helper_at) = compact.find("ruler_background_rect(") {
+            // If the draw path still uses the intersection helper, an explicit clip must
+            // confine it to the gutter's own bounds.
+            let compact_production: String =
+                production.chars().filter(|ch| !ch.is_whitespace()).collect();
+            assert!(
+                compact_production.contains("pubfnruler_background_rect("),
+                "define a public gutter-fill helper"
+            );
+            let clip_at = ["NSBezierPath::clipRect(", "clipRect(", "NSRectClip("]
+                .iter()
+                .filter_map(|needle| compact.find(needle))
+                .min()
+                .unwrap_or_else(|| panic!("explicitly clip before filling: {draw:?}"));
+            let clip_call = hover_call_from(&compact, clip_at);
+            assert!(
+                clip_call.contains("bounds()") && !clip_call.contains("dirty"),
+                "clip to the gutter's own bounds, not the dirty rect: {clip_call:?}"
+            );
+            assert!(helper_at < clip_at, "intersect before clipping: {draw:?}");
+            assert!(clip_at < set_fill_at, "clip before setFill: {draw:?}");
+            assert!(clip_at < fill_at, "clip before fillRect: {draw:?}");
+        } else {
+            // A plain NSView already clips its own frame: filling self.bounds() is enough.
+            let fill_compact: String =
+                fill_call.chars().filter(|ch| !ch.is_whitespace()).collect();
+            assert!(
+                fill_compact.contains("bounds()"),
+                "fill only the gutter's own bounds: {fill_call:?}"
+            );
+        }
+        assert!(
+            hover_is_right_aligned(&compact),
+            "keep labels inside the gutter by right-aligning from its width: {draw:?}"
         );
     }
 
@@ -823,6 +1056,52 @@ mod tests {
         let (x, y, w, h) = frame_rect(f32::NAN, f32::NAN, f32::NAN, -4., f32::NAN, false);
         assert!(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite());
         assert_eq!((w, h), (0., 0.));
+    }
+
+    #[test]
+    fn editor_frames_split_pane_after_gutter() {
+        assert_eq!(
+            super::editor_frames((10., 20., 800., 400.), 40.),
+            ((10., 20., 40., 400.), (50., 20., 760., 400.)),
+            "the gutter takes the left edge and the scroll view starts after it"
+        );
+        assert_eq!(
+            super::editor_frames((0., 0., 100., 50.), 0.),
+            ((0., 0., 0., 50.), (0., 0., 100., 50.)),
+            "a zero-width gutter leaves the pane untouched"
+        );
+
+        // A too-wide gutter still leaves at least one point for the text.
+        let (gutter, scroll) = super::editor_frames((5., 6., 40., 30.), 100.);
+        assert_eq!((gutter.0, gutter.1, gutter.2, gutter.3), (5., 6., 39., 30.));
+        assert_eq!((scroll.1, scroll.2, scroll.3), (6., 1., 30.));
+        assert!(
+            (scroll.0 - (gutter.0 + gutter.2)).abs() < 1e-9,
+            "the scroll frame must begin exactly where the gutter ends"
+        );
+        let (gutter, scroll) = super::editor_frames((0., 0., 0., 10.), 40.);
+        assert_eq!(gutter.2, 0.);
+        assert_eq!(scroll.2, 1., "even a zero-width pane keeps a 1pt scroll view");
+
+        // Negative or non-finite inputs must never leak into AppKit frames.
+        let (gutter, scroll) = super::editor_frames((0., 0., 100., 20.), -10.);
+        assert_eq!(gutter.2, 0., "negative gutter widths clamp to zero");
+        assert_eq!(scroll.2, 100.);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let (gutter, scroll) = super::editor_frames((3., 4., 100., 20.), bad);
+            for value in [gutter.0, gutter.1, gutter.2, gutter.3, scroll.0, scroll.1, scroll.2, scroll.3] {
+                assert!(value.is_finite(), "non-finite width {bad} produced {value}: {gutter:?} {scroll:?}");
+            }
+            assert!(gutter.2 >= 0. && gutter.3 >= 0. && scroll.2 >= 1. && scroll.3 >= 0.);
+        }
+        let (gutter, scroll) = super::editor_frames(
+            (f64::NAN, f64::NEG_INFINITY, -5., f64::NAN),
+            f64::NAN,
+        );
+        for value in [gutter.0, gutter.1, gutter.2, gutter.3, scroll.0, scroll.1, scroll.2, scroll.3] {
+            assert!(value.is_finite(), "degenerate pane produced {gutter:?} {scroll:?}");
+        }
+        assert!(gutter.2 >= 0. && gutter.3 >= 0. && scroll.2 >= 1. && scroll.3 >= 0.);
     }
 
     #[test]
@@ -918,6 +1197,12 @@ mod tests {
             }
         }
         panic!("unbalanced {open:?}{close:?} region after offset {at}");
+    }
+
+    fn hover_is_right_aligned(compact: &str) -> bool {
+        compact.contains("size.width-")
+            || compact.contains("width-label")
+            || (compact.contains("bounds()") && compact.contains("width-"))
     }
 
     fn hover_call_from<'a>(source: &'a str, at: usize) -> &'a str {
@@ -1861,26 +2146,62 @@ mod tests {
     }
 
     #[test]
-    fn editor_installs_a_line_number_ruler() {
+    fn editor_installs_a_plain_gutter_view() {
         let production = hover_production_source();
+
+        // The ruler never reserved clip space in this SDK; no ruler API may remain.
+        for banned in [
+            "NSRulerView",
+            "NSRulerOrientation",
+            "setHasVerticalRuler",
+            "setRulersVisible",
+            "setVerticalRulerView",
+            "initWithScrollView:orientation:",
+            "ruleThickness",
+            "drawHashMarksAndLabelsInRect",
+        ] {
+            assert!(
+                !production.contains(banned),
+                "the gutter must not use the ruler API ({banned})"
+            );
+        }
+
+        let class_at = production
+            .find("struct GutterView")
+            .unwrap_or_else(|| panic!("define a plain NSView gutter subclass"));
+        let class_start = production[..class_at]
+            .rfind("define_class!")
+            .unwrap_or_else(|| panic!("GutterView must use define_class!"));
+        let class = hover_region_after(production, class_start, '(', ')');
+        let class_compact: String = class.chars().filter(|ch| !ch.is_whitespace()).collect();
         assert!(
-            production.contains("NSRulerView")
-                && (production.contains("define_class!") || production.contains("declare_class!")),
-            "define an NSRulerView subclass for line numbers"
-        );
-        let draw_at = production
-            .find("drawHashMarksAndLabelsInRect")
-            .expect("the ruler subclass must override drawHashMarksAndLabelsInRect:");
-        assert!(production[..draw_at].contains("NSRulerView"));
-        let draw = hover_region_after(production, draw_at, '{', '}');
-        assert!(
-            production.contains("pub fn fragment_ruler_y("),
-            "define a pure fragment_ruler_y helper for label placement"
+            class_compact.contains("#[unsafe(super(NSView))]"),
+            "GutterView must subclass NSView: {class:?}"
         );
         assert!(
-            draw.contains("fragment_ruler_y("),
-            "place ruler labels with fragment_ruler_y: {draw:?}"
+            class_compact.contains("drawRect:"),
+            "GutterView must override drawRect:: {class:?}"
         );
+        let stored = class
+            .lines()
+            .find(|line| line.contains("Retained<NSTextView>"))
+            .unwrap_or_else(|| panic!("GutterView must store its NSTextView: {class:?}"));
+        let stored_name = stored.trim().split(':').next().unwrap_or("").trim();
+        assert!(!stored_name.is_empty(), "name the stored text view: {stored:?}");
+
+        let draw_at = class.find("drawRect:").expect("the gutter draw override");
+        let draw = hover_region_after(class, draw_at, '{', '}');
+        let compact: String = draw.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(
+            compact.contains(stored_name),
+            "the gutter must draw through its stored text view: {draw:?}"
+        );
+        for needle in ["line_starts(", "numbered_fragments(", "fragment_ruler_y("] {
+            assert!(draw.contains(needle), "draw numbers with {needle:?}: {draw:?}");
+        }
+        for needle in ["line_number_at(", "ruler_width("] {
+            assert!(production.contains(needle), "gutter code must use {needle:?}");
+        }
         assert!(
             !draw.contains("fragment_rect.origin.y - inset.y")
                 && !draw.contains("fragment_y - inset")
@@ -1888,35 +2209,48 @@ mod tests {
             "never subtract textContainerOrigin from a fragment y: {draw:?}"
         );
         for line in draw.lines() {
-            let compact: String = line.chars().filter(|ch| !ch.is_whitespace()).collect();
+            let line_compact: String = line.chars().filter(|ch| !ch.is_whitespace()).collect();
             assert!(
-                !(compact.contains("fragment")
-                    && (compact.contains("-inset")
-                        || compact.contains("-textContainerOrigin")
-                        || compact.contains("-view.textContainerOrigin()"))),
+                !(line_compact.contains("fragment")
+                    && (line_compact.contains("-inset")
+                        || line_compact.contains("-textContainerOrigin")
+                        || line_compact.contains("-view.textContainerOrigin()"))),
                 "do not subtract textContainerOrigin from a fragment y: {line:?}"
             );
         }
         assert!(
-            draw.contains("drawInRect_withAttributes"),
-            "draw labels as attributed strings: {draw:?}"
+            compact.contains("drawInRect_withAttributes(")
+                || compact.contains("drawAtPoint(")
+                || compact.contains("drawInRect("),
+            "draw the 1-based number labels: {draw:?}"
         );
-        assert!(draw.contains("line_starts("), "draw needs UTF-16 line starts: {draw:?}");
+        assert!(hover_is_right_aligned(&compact), "right-align numbers: {draw:?}");
         assert!(
-            draw.contains("numbered_fragments("),
-            "draw must skip wrapped fragments: {draw:?}"
+            [
+                "colorWithSRGBRed_green_blue_alpha(",
+                "colorWithWhite_alpha(",
+                "disabledControlTextColor(",
+                "secondaryLabelColor(",
+                "tertiaryLabelColor(",
+            ]
+            .iter()
+            .any(|needle| compact.contains(needle)),
+            "draw numbers in dim grey: {draw:?}"
         );
-        for needle in ["line_number_at(", "ruler_width("] {
-            assert!(production.contains(needle), "ruler code must use {needle:?}");
-        }
+        assert!(
+            compact.contains("origin.y")
+                && (compact.contains("bounds()") || compact.contains("convertRect_toView(")),
+            "scroll numbers by the text view's visible y: {draw:?}"
+        );
+        assert!(
+            compact.contains("setFill(") && compact.contains("fillRect("),
+            "the gutter must fill its own background: {draw:?}"
+        );
+        assert!(!compact.contains("NSRuler"), "no ruler drawing: {draw:?}");
 
         let open_at = production.find("pub fn open(").expect("Session::open");
         let open = hover_region_after(production, open_at, '{', '}');
         for needle in [
-            "setHasVerticalRuler(true)",
-            "setRulersVisible(true)",
-            "setVerticalRulerView(Some(",
-            "setRuleThickness(",
             "postsBoundsChangedNotifications(true)",
             "NSViewBoundsDidChangeNotification",
             "addObserverForName_object_queue_usingBlock",
@@ -1926,20 +2260,12 @@ mod tests {
 
         let session_at = production.find("pub struct Session {").expect("Session struct");
         let session = hover_region_after(production, session_at, '{', '}');
-        let retained = |line: &&str| line.contains("Retained<");
-        let observer = session
-            .lines()
-            .find(|line| retained(line) && line.to_ascii_lowercase().contains("observer"))
-            .expect("Session must retain the bounds observer: {session:?}");
-        let ruler = session
-            .lines()
-            .find(|line| retained(line) && line.to_ascii_lowercase().contains("ruler"))
-            .expect("Session must retain the ruler view: {session:?}");
-        fn field_name(line: &str) -> &str {
-            line.trim().split(':').next().unwrap_or("").trim()
-        }
-        let observer_name = field_name(observer);
-        let ruler_name = field_name(ruler);
+        let gutter_name = hover_field_name(session, "GutterView");
+        let observer_name = hover_field_name(session, "NSObjectProtocol");
+        assert!(
+            open.contains(&format!("content.addSubview(&{gutter_name})")),
+            "the gutter must be a sibling subview of the scroll view: {open:?}"
+        );
         let init = hover_region_after(
             open,
             open.find("Ok(Self {").expect("Session initializer"),
@@ -1947,7 +2273,33 @@ mod tests {
             '}',
         );
         assert!(init.contains(observer_name), "open must store {observer_name}: {init:?}");
-        assert!(init.contains(ruler_name), "open must store {ruler_name}: {init:?}");
+        assert!(init.contains(gutter_name), "open must store {gutter_name}: {init:?}");
+
+        let observer_at = open
+            .find("addObserverForName_object_queue_usingBlock")
+            .expect("the clip bounds observer");
+        let observer_block = hover_region_after(open, observer_at, '{', '}');
+        assert!(
+            observer_block.contains(gutter_name)
+                && observer_block.contains("setNeedsDisplay(true)"),
+            "scrolling must invalidate the gutter, not a ruler: {observer_block:?}"
+        );
+
+        let layout_at = production.find("pub fn layout(").expect("Session::layout");
+        let layout = hover_region_after(production, layout_at, '{', '}');
+        let frames_at = layout
+            .find("editor_frames(")
+            .unwrap_or_else(|| panic!("layout must split the pane with editor_frames: {layout:?}"));
+        let gutter_frame_at = layout
+            .find(&format!("self.{gutter_name}.setFrame("))
+            .unwrap_or_else(|| panic!("layout must frame the gutter: {layout:?}"));
+        let scroll_frame_at = layout
+            .find("self.scroll.setFrame(")
+            .unwrap_or_else(|| panic!("layout must frame the scroll view: {layout:?}"));
+        assert!(
+            frames_at < gutter_frame_at && gutter_frame_at < scroll_frame_at,
+            "compute both frames before applying them: {layout:?}"
+        );
 
         let drop_at = production.find("impl Drop for Session").expect("Drop for Session");
         let drop = hover_region_after(production, drop_at, '{', '}');
@@ -1981,35 +2333,49 @@ mod tests {
             }
         }
         let (refresh_name, body) =
-            refresh.unwrap_or_else(|| panic!("define a ruler refresh helper: {production:?}"));
-        assert!(body.contains("setNeedsDisplay"), "invalidate the ruler: {body:?}");
+            refresh.unwrap_or_else(|| panic!("define a gutter refresh helper: {production:?}"));
+        assert!(body.contains("setNeedsDisplay"), "invalidate the gutter: {body:?}");
         assert!(
-            body.contains("setRuleThickness(") && body.contains("ruler_width("),
-            "recompute thickness from the line count: {body:?}"
-        );
-        assert!(
-            body.contains("line_starts(") || body.contains("current_text("),
-            "track text changes / line count: {body:?}"
+            body.contains("ruler_width(")
+                && (body.contains("line_starts(") || body.contains("current_text(")),
+            "recompute the gutter width from the line count: {body:?}"
         );
         assert!(
             body.contains('>') || body.contains('<') || body.contains("max("),
-            "only grow the ruler as digits are needed: {body:?}"
+            "only grow the gutter as digits are needed: {body:?}"
         );
 
         let session_at = production
             .find("pub struct Session {")
             .expect("Session struct");
         let session = hover_region_after(production, session_at, '{', '}');
+        let gutter_name = hover_field_name(session, "GutterView");
         let text_name = hover_field_name(session, "Retained<NSTextView>");
+        let width_at = body.find("ruler_width(").expect("width source in refresh");
+        let frames_at = body
+            .find("editor_frames(")
+            .unwrap_or_else(|| panic!("a width change must re-split the pane: {body:?}"));
+        let gutter_frame_at = body
+            .find(&format!("self.{gutter_name}.setFrame("))
+            .unwrap_or_else(|| panic!("refresh must resize the gutter: {body:?}"));
+        let scroll_frame_at = body
+            .find("self.scroll.setFrame(")
+            .unwrap_or_else(|| panic!("refresh must resize the scroll view: {body:?}"));
+        assert!(width_at < frames_at, "measure before re-splitting: {body:?}");
+        assert!(
+            frames_at < gutter_frame_at && gutter_frame_at < scroll_frame_at,
+            "apply both new frames after editor_frames: {body:?}"
+        );
+
         let (helper_name, helper) = hover_wrap_helper(production);
         let (width_name, width_line) = hover_wrap_width_from(helper);
         let helper_tile_at = helper
             .find("tile()")
             .expect("wrap-width helper must re-tile the clip");
-        let width_at = helper.find(width_line).expect("wrap width source in helper");
+        let source_at = helper.find(width_line).expect("wrap width source in helper");
         assert!(
-            helper_tile_at < width_at,
-            "a ruler thickness change must re-tile before measuring wrap width: {helper:?}"
+            helper_tile_at < source_at,
+            "a narrower scroll view must be re-tiled before measuring wrap width: {helper:?}"
         );
         let frame_at = helper
             .find(&format!("{text_name}.setFrameSize("))
@@ -2019,56 +2385,68 @@ mod tests {
             "wrap-on frame width must come from the post-tile clip width: {helper:?}"
         );
 
-        let open_at = production.find("pub fn open(").expect("Session::open");
-        let open = hover_region_after(production, open_at, '{', '}');
-        let ruler_at = open
-            .find("setVerticalRulerView(Some(")
-            .expect("open must install the vertical ruler");
-        let post_install = &open[ruler_at..];
+        let growth_at = body
+            .find("if width >")
+            .unwrap_or_else(|| panic!("gutter width must only grow: {body:?}"));
+        let growth = &body[growth_at..];
+        let growth_frames_at = growth
+            .find("editor_frames(")
+            .or_else(|| growth.find("self.layout("))
+            .unwrap_or_else(|| panic!("growth must re-frame the panes: {growth:?}"));
+        let wrapped_at = growth
+            .find("self.wrap")
+            .unwrap_or_else(|| panic!("growth must reapply wrap only when wrapped: {growth:?}"));
+        let wrapped = hover_region_after(growth, wrapped_at, '{', '}');
+        let helper_call = format!("{helper_name}(");
         assert!(
-            post_install.contains("tile()"),
-            "installing the ruler must re-tile the clip: {post_install:?}"
+            wrapped.contains(&helper_call),
+            "wrapped growth branch must call {helper_name}: {growth:?}"
         );
-        let tile_at = post_install.find("tile()").unwrap();
-        let bounds_at = post_install.find("bounds()").unwrap_or_else(|| {
-            panic!("measure the clip after installing the ruler: {post_install:?}")
-        });
-        let reset_at = post_install.find("scrollToPoint(").unwrap_or_else(|| {
-            panic!("reset the clip origin after installing the ruler: {post_install:?}")
-        });
+        let reapplied_at = growth
+            .find(&helper_call)
+            .unwrap_or_else(|| panic!("growth must call {helper_name}: {growth:?}"));
         assert!(
-            tile_at < bounds_at && bounds_at < reset_at,
-            "tile, then read clip bounds, then reset the origin: {post_install:?}"
-        );
-
-        let set_at = body
-            .find("setRuleThickness(")
-            .expect("refresh must set ruler thickness");
-        let after_set = &body[set_at..];
-        assert!(
-            after_set.contains("self.wrap") && after_set.contains(&format!("{helper_name}(")),
-            "reapply {helper_name} after a thickness change when wrapped: {after_set:?}"
-        );
-        let wrap_at = after_set.find("self.wrap").unwrap();
-        let reapplied_at = after_set.find(&format!("{helper_name}(")).unwrap();
-        assert!(
-            wrap_at < reapplied_at,
-            "{helper_name} must run inside the wrapped branch: {after_set:?}"
+            growth_frames_at < reapplied_at,
+            "{helper_name} must run after the frame update that grew the gutter: {growth:?}"
         );
 
         let call = format!("{refresh_name}(");
         let layout_at = production.find("pub fn layout(").expect("Session::layout");
         let layout = hover_region_after(production, layout_at, '{', '}');
-        assert!(layout.contains(&call), "layout must refresh the ruler: {layout:?}");
+        assert!(layout.contains(&call), "layout must refresh the gutter: {layout:?}");
+        let layout_frames_at = layout
+            .find("editor_frames(")
+            .expect("layout must split the pane before framing");
+        let layout_gutter_at = layout
+            .find(&format!("self.{gutter_name}.setFrame("))
+            .expect("layout must frame the gutter");
+        let layout_scroll_at = layout
+            .find("self.scroll.setFrame(")
+            .expect("layout must frame the scroll view");
+        assert!(
+            layout_frames_at < layout_gutter_at && layout_gutter_at < layout_scroll_at,
+            "layout must use editor_frames for both views: {layout:?}"
+        );
+        let layout_wrap_at = layout.find("if self.wrap").expect("layout wrap branch");
+        assert!(
+            layout_scroll_at < layout_wrap_at,
+            "reapply wrap width after the scroll view narrows: {layout:?}"
+        );
+        let layout_wrap = hover_region_after(layout, layout_wrap_at, '{', '}');
+        assert!(
+            layout_wrap.contains(&format!("{helper_name}(")),
+            "layout's wrap branch must call {helper_name}: {layout_wrap:?}"
+        );
+
         let toggle_at = production.find("pub fn toggle_wrap(").expect("Session::toggle_wrap");
         let toggle = hover_region_after(production, toggle_at, '{', '}');
-        let wrap_at = production
+        let helper_at = production
             .find("fn apply_wrap_width(")
             .expect("Session::apply_wrap_width");
-        let wrap = hover_region_after(production, wrap_at, '{', '}');
+        let wrap = hover_region_after(production, helper_at, '{', '}');
         assert!(
             toggle.contains(&call) || wrap.contains(&call),
-            "wrap toggling must redraw the ruler: {toggle:?}"
+            "wrap toggling must redraw the gutter: {toggle:?}"
         );
 
         // Either the text view notifies us directly, or the 90 ms editor poll does.
@@ -2089,8 +2467,8 @@ mod tests {
             text_notification
                 || poll.contains(&call)
                 || poll_command.contains(&call)
-                || poll.contains("ruler")
-                || poll_command.contains("ruler"),
+                || poll.contains("gutter")
+                || poll_command.contains("gutter"),
             "the text-change/poll path must refresh line numbers"
         );
     }
