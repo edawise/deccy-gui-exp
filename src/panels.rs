@@ -771,43 +771,6 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 ),
         );
 
-    let record_path = view
-        .root
-        .join(".deccy")
-        .join("nodes")
-        .join(format!("{id}") + ".json");
-    let record_label = id.to_string();
-    body = body.child(
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .pb_1()
-            .child(
-                div()
-                    .id("edit-record")
-                    .px_2()
-                    .py_1()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(*theme::BORDER)
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(*theme::TEXT)
-                    .child("edit record")
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
-                        view.open_editor(record_path.clone(), window, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .font_family("Menlo")
-                    .text_size(px(theme::TEXT_MONO))
-                    .text_color(*theme::MUTED)
-                    .line_clamp(1)
-                    .child(record_label),
-            ),
-    );
-
     // With a selection, reuse the same row so actions are rendered exactly once.
     body = body.child(section("Actions")).child(action_buttons);
 
@@ -822,8 +785,8 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .text_color(*theme::TEXT)
                 .whitespace_normal()
                 .hover(|s| s.text_color(*theme::ACCENT))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, _cx| {
-                    view.open_in_editor(claim_path.clone());
+                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
+                    view.open_editor(claim_path.clone(), window, cx);
                 }))
                 .child(claim.path.clone()),
         );
@@ -3005,7 +2968,7 @@ mod tests {
     }
 
     #[test]
-    fn rail_has_edit_record_and_edit_rationale_buttons() {
+    fn rail_has_no_edit_record_and_claims_use_the_builtin_editor() {
         fn production_source(name: &str) -> String {
             let source = fs::read_to_string(format!("{}/src/{name}", env!("CARGO_MANIFEST_DIR")))
                 .unwrap_or_else(|error| panic!("read src/{name}: {error}"));
@@ -3035,15 +2998,30 @@ mod tests {
 
         let production = production_source("panels.rs");
         let details = function_source(&production, "fn render_details(");
-        for needle in [
-            "\"edit-record\"", "\"edit record\"", "on_mouse_down(",
-            "open_editor(", "view.root", "\".deccy\"", "\"nodes\"", "\".json\"",
-        ] {
+        for forbidden in ["\"edit-record\"", "\"edit record\""] {
             assert!(
-                details.contains(needle),
-                "Details tab must open .deccy/nodes/<id>.json via {needle:?}: {details:?}"
+                !details.contains(forbidden),
+                "Details tab must not contain an edit record button: {forbidden:?}"
             );
         }
+
+        let claim_start = details
+            .find("for claim in &node.claims")
+            .expect("claim-row renderer in render_details");
+        let claim_end = details[claim_start..]
+            .find("for (label, pins)")
+            .expect("end of claim-row renderer in render_details");
+        let claims = &details[claim_start..claim_start + claim_end];
+        for needle in ["on_mouse_down(", "open_editor("] {
+            assert!(
+                claims.contains(needle),
+                "claim rows must open the built-in editor via {needle:?}: {claims:?}"
+            );
+        }
+        assert!(
+            !claims.contains("open_in_editor("),
+            "claim rows must not use the external $EDITOR handler: {claims:?}"
+        );
 
         let rationale = function_source(&production, "fn render_prose(");
         for needle in [
