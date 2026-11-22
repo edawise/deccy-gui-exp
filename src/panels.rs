@@ -1387,6 +1387,7 @@ pub(crate) fn render_editor(
                 .id("editor-body")
                 .flex_1()
                 .min_h(px(0.))
+                .cursor(CursorStyle::IBeam)
                 .bg(*theme::BACKGROUND),
         )
         .into_any_element()
@@ -2980,6 +2981,36 @@ mod tests {
                 "render_editor must contain {needle:?} for the header/body: {editor:?}"
             );
         }
+    }
+
+    #[test]
+    fn editor_body_uses_the_ibeam_cursor() {
+        let production = hover_production_source("panels.rs");
+        let imports = production.lines().take(30).collect::<Vec<_>>().join("\n");
+        assert!(
+            imports.contains("CursorStyle"),
+            "panels.rs must import CursorStyle: {imports:?}"
+        );
+
+        let editor = hover_function_source(&production, "fn render_editor(");
+        let body_at = editor
+            .find(".id(\"editor-body\")")
+            .unwrap_or_else(|| panic!("render_editor must render an editor-body: {editor:?}"));
+        let body_chain = &editor[body_at..];
+        let cursor = hover_call_source(body_chain, ".cursor(")
+            .unwrap_or_else(|| panic!("editor-body must set a cursor: {body_chain:?}"));
+        assert!(
+            cursor.contains("CursorStyle::IBeam"),
+            "editor-body must use the I-beam cursor so gpui sets it over the editor: {cursor:?}"
+        );
+        assert!(
+            !body_chain.contains("mouseDown") && !body_chain.contains("on_mouse_down"),
+            "editor-body must not intercept mouse down; gpui hit-testing owns buttons: {body_chain:?}"
+        );
+        assert!(
+            !production.contains("mouseDown:"),
+            "do not add a custom mouseDown: override; let AppKit and gpui handle clicks"
+        );
     }
 
     #[test]

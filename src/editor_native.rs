@@ -20,7 +20,7 @@ use objc2_app_kit::{
     NSApplication, NSBorderType, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSFont,
     NSEventType, NSResponder, NSScrollView, NSTextContainer, NSTextView, NSView, NSWindow,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSEdgeInsets, NSPoint, NSRect, NSSize, NSString};
 
 /// Commands the viewer owns while the native editor has the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,15 +263,28 @@ impl Session {
         });
 
         let scroll = NSScrollView::new(mtm);
+        // Keep the document's left edge fixed: no automatic (scroller-driven) insets.
+        scroll.setAutomaticallyAdjustsContentInsets(false);
+        scroll.setContentInsets(NSEdgeInsets {
+            top: 0.,
+            left: 0.,
+            bottom: 0.,
+            right: 0.,
+        });
         scroll.setBorderType(NSBorderType::NoBorder);
         scroll.setDrawsBackground(true);
         scroll.setBackgroundColor(&background);
         scroll.setHasVerticalScroller(true);
-        scroll.setHasHorizontalScroller(true);
         scroll.setAutohidesScrollers(true);
         scroll.setFrame(frame);
         scroll.setDocumentView(Some(&text_view));
         content.addSubview(&scroll);
+        scroll.setHasHorizontalScroller(true);
+        scroll.tile();
+        let clip = scroll.contentView();
+        let origin = clip.bounds().origin;
+        clip.scrollToPoint(NSPoint::new(0., origin.y));
+        scroll.reflectScrolledClipView(&clip);
         let previous_responder = window.firstResponder();
         let _ = window.makeFirstResponder(Some(&text_view));
 
@@ -292,7 +305,6 @@ impl Session {
                 return event as *const NSEvent as *mut NSEvent;
             }
             if event.r#type() == NSEventType::MouseMoved {
-                // Give gpui the same event for hover hit-testing, then let AppKit keep it.
                 gpui_view_for_events.mouseMoved(event);
                 return event as *const NSEvent as *mut NSEvent;
             }
@@ -383,6 +395,11 @@ impl Session {
             height: f64::MAX,
         });
         self.scroll.setHasHorizontalScroller(false);
+        self.scroll.tile();
+        let clip = self.scroll.contentView();
+        let origin = clip.bounds().origin;
+        clip.scrollToPoint(NSPoint::new(0., origin.y));
+        self.scroll.reflectScrolledClipView(&clip);
     }
 
     /// Move and resize the subview for a pane whose top-left corner is `(x, top)` in gpui points.
@@ -417,6 +434,18 @@ impl Session {
                 height: f64::MAX,
             });
             self.scroll.setHasHorizontalScroller(true);
+            self.scroll.tile();
+            let clip = self.scroll.contentView();
+            let origin = clip.bounds().origin;
+            clip.scrollToPoint(NSPoint::new(0., origin.y));
+            self.scroll.reflectScrolledClipView(&clip);
+            // A concrete width keeps the document view usable without wrapping; it can
+            // still grow with the longest line because it stays horizontally resizable.
+            let height = self.text.frame().size.height;
+            self.text.setFrameSize(NSSize {
+                width: self.scroll.frame().size.width.max(1.),
+                height,
+            });
         }
     }
 
@@ -694,6 +723,32 @@ mod tests {
         panic!("define one shared wrap-width helper used by toggle_wrap and layout");
     }
 
+    fn hover_assert_clip_origin_reset(path: &str, label: &str) {
+        let tile_at = path
+            .find("tile()")
+            .unwrap_or_else(|| panic!("{label} must tile after toggling the scroller: {path:?}"));
+        let point_at = path[tile_at..]
+            .find("scrollToPoint(")
+            .map(|at| tile_at + at)
+            .unwrap_or_else(|| {
+                panic!("{label} must reset the clip origin with scrollToPoint: {path:?}")
+            });
+        let _reflect_at = path[point_at..]
+            .find("reflectScrolledClipView(")
+            .map(|at| point_at + at)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{label} must sync the clip view with reflectScrolledClipView: {path:?}"
+                )
+            });
+        let reset = hover_call_from(path, point_at);
+        let compact: String = reset.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(
+            compact.contains("x:0") || compact.contains("NSPoint::new(0."),
+            "{label} must reset the clip origin x to 0: {reset:?}"
+        );
+    }
+
     #[test]
     fn toggle_wrap_switches_the_text_container() {
         let production = hover_production_source();
@@ -911,6 +966,66 @@ mod tests {
     }
 
     #[test]
+    fn wrap_toggle_keeps_insets_and_clip_origin_stable() {
+        let production = hover_production_source();
+
+        let open_at = production.find("pub fn open(").expect("Session::open");
+        let open = hover_region_after(production, open_at, '{', '}');
+        assert!(
+            open.contains("setAutomaticallyAdjustsContentInsets(false)"),
+            "open must disable automatic content insets so left padding cannot shift: {open:?}"
+        );
+        let insets_at = open
+            .find("setContentInsets(")
+            .unwrap_or_else(|| panic!("open must zero the scroll view contentInsets: {open:?}"));
+        let insets = hover_call_from(open, insets_at);
+        assert!(
+            insets.contains("NSEdgeInsets"),
+            "contentInsets must be zeroed with an explicit NSEdgeInsets: {insets:?}"
+        );
+        let compact: String = insets.chars().filter(|ch| !ch.is_whitespace()).collect();
+        for edge in ["top", "left", "bottom", "right"] {
+            assert!(
+                compact.contains(&format!("{edge}:0")),
+                "contentInsets.{edge} must be 0: {insets:?}"
+            );
+        }
+
+        let (helper_name, helper) = hover_wrap_helper(production);
+        hover_assert_clip_origin_reset(helper, helper_name);
+
+        let toggle_at = production
+            .find("pub fn toggle_wrap(")
+            .expect("Session::toggle_wrap");
+        let toggle = hover_region_after(production, toggle_at, '{', '}');
+        let off_at = toggle
+            .find("setWidthTracksTextView(false)")
+            .expect("wrap off branch: {toggle:?}");
+        let off = &toggle[off_at..];
+        hover_assert_clip_origin_reset(off, "wrap off");
+
+        let frame_at = off
+            .find("setFrameSize(")
+            .unwrap_or_else(|| panic!("wrap off must restore the text frame: {off:?}"));
+        let frame_call = hover_call_from(off, frame_at);
+        let frame_compact: String =
+            frame_call.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let width_expr = frame_compact
+            .split("width:")
+            .nth(1)
+            .unwrap_or("")
+            .split(|ch| ch == ',' || ch == '}')
+            .next()
+            .unwrap_or("");
+        assert!(
+            !width_expr.is_empty()
+                && !width_expr.contains("contentView")
+                && !width_expr.contains("bounds"),
+            "wrap off must restore a usable text frame width, not the clip-view width: {frame_call:?}"
+        );
+    }
+
+    #[test]
     fn mouse_moved_is_forwarded_to_gpui_while_the_editor_is_focused() {
         let production = hover_production_source();
 
@@ -973,6 +1088,26 @@ mod tests {
             "MouseMoved branch must not consume the event with null: {branch:?}"
         );
 
+        let branch_forward_at = branch
+            .find("mouseMoved(")
+            .or_else(|| branch.find("mouseMoved:"))
+            .expect("mouseMoved call in MouseMoved branch");
+        for gating in ["convertPoint_fromView", "bounds(", "NSPointInRect"] {
+            assert!(
+                !branch.contains(gating),
+                "MouseMoved must be forwarded to gpui unconditionally, without {gating} hit-testing: {branch:?}"
+            );
+        }
+        let before_forward = &branch[..branch_forward_at];
+        assert!(
+            !before_forward.contains("if ") && !before_forward.contains("if("),
+            "gpui must receive every MouseMoved event, not just a guarded subset: {branch:?}"
+        );
+        assert!(
+            !before_forward.contains("return"),
+            "the forward must precede any early return in the MouseMoved branch: {branch:?}"
+        );
+
         let session_at = production
             .find("pub struct Session {")
             .expect("Session struct");
@@ -1027,20 +1162,28 @@ mod tests {
             "Session::open must store the captured gpui view in `{view_name}`: {init:?}"
         );
 
-        let context_start = forward_at.saturating_sub(160);
-        let context_end = (forward_at + 80).min(block.len());
-        let forward_context = &block[context_start..context_end];
+        let prefix = block[..forward_at]
+            .trim_end()
+            .trim_end_matches('.')
+            .trim_end();
+        let receiver_start = prefix
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| !(ch.is_alphanumeric() || *ch == '_'))
+            .map(|(at, ch)| at + ch.len_utf8())
+            .unwrap_or(0);
+        let receiver = &prefix[receiver_start..];
+        let receiver_lower = receiver.to_ascii_lowercase();
         assert!(
-            !forward_context.contains("scroll"),
-            "mouseMoved must target the stored gpui view, not the editor scroll view: {forward_context:?}"
+            !receiver_lower.contains("scroll"),
+            "mouseMoved must target the stored gpui view, not the editor scroll view: {receiver:?}"
         );
-        let receiver = forward_context.to_ascii_lowercase();
         assert!(
-            forward_context.contains(view_name)
-                || receiver.contains("gpui")
-                || receiver.contains("gpu_view")
-                || receiver.contains("host_view"),
-            "mouseMoved must target the stored gpui view: {forward_context:?}"
+            receiver == view_name
+                || receiver_lower.contains("gpui")
+                || receiver_lower.contains("gpu_view")
+                || receiver_lower.contains("host_view"),
+            "mouseMoved must target the stored gpui view `{view_name}`: {receiver:?}"
         );
 
         let drop_at = production
@@ -1314,6 +1457,21 @@ mod tests {
             block[mouse_at..].contains("mouseMoved(")
                 && block[mouse_at..].contains("event"),
             "MouseMoved must still be forwarded to gpui with the original event: {block:?}"
+        );
+    }
+
+    #[test]
+    fn editor_click_caret_uses_appkit_nearest() {
+        // NSTextView already snaps a click to the nearest insertion boundary; overriding
+        // mouseDown: or calling setSelectedRange would duplicate (and break) that behavior.
+        let production = hover_production_source();
+        assert!(
+            !production.contains("mouseDown:"),
+            "do not override mouseDown:; AppKit places the caret at the nearest insertion boundary: {production:?}"
+        );
+        assert!(
+            !production.contains("setSelectedRange"),
+            "do not call setSelectedRange; AppKit's default click handling snaps to the nearest boundary: {production:?}"
         );
     }
 }
