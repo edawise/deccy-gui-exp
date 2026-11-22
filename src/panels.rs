@@ -30,6 +30,11 @@ impl Filters {
         self.stale || self.drift || self.problems
     }
 
+    /// Number of active axes, for the toolbar's filters-menu badge.
+    pub fn active_count(&self) -> usize {
+        usize::from(self.stale) + usize::from(self.drift) + usize::from(self.problems)
+    }
+
     /// Spotlight union: when no filter is active everything matches; otherwise a node matches if
     /// ANY active filter matches it. A node matches `problems` when any finding whose `node` is
     /// this id has `Level::Problem`; `stale`/`drift` use `VisNode.bad`.
@@ -245,53 +250,60 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
             *theme::BORDER
         })
         .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
-            // This handler stops propagation, so clear a drag the root handler cannot see.
+            // This handler stops propagation, so clear state the root handler cannot see.
             view.card_drag = None;
+            view.filters_open = false;
             view.focus_search(window, cx);
             cx.stop_propagation();
+            cx.notify();
         }))
         .child(search_text);
 
-    let mut chips = div().flex().items_center().gap_1();
-    for (id, label, key) in [
-        ("filter-stale", "stale", FilterKey::Stale),
-        ("filter-drift", "drift", FilterKey::Drift),
-        ("filter-problems", "problems", FilterKey::Problems),
-    ] {
-        let active = key.get(&view.filters);
-        chips = chips.child(
-            div()
-                .id(id)
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(if active { *theme::ACCENT } else { *theme::BORDER })
-                .bg(if active {
-                    *theme::ACCENT
-                } else {
-                    *theme::BACKGROUND
-                })
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(if active {
-                    *theme::BACKGROUND
-                } else {
-                    *theme::MUTED
-                })
-                .child(label)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, cx| {
-                    key.toggle(&mut view.filters);
-                    cx.notify();
-                })),
-        );
-    }
+    let active = view.filters.active_count();
+    let filters_button = div()
+        .id("filters-menu")
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(if active > 0 {
+            *theme::ACCENT
+        } else {
+            *theme::BORDER
+        })
+        .bg(if view.filters_open {
+            *theme::PANEL
+        } else {
+            *theme::BACKGROUND
+        })
+        .text_size(px(theme::TEXT_SMALL))
+        .text_color(if active > 0 {
+            *theme::ACCENT
+        } else {
+            *theme::TEXT
+        })
+        .child(if active > 0 {
+            format!("filters {active}")
+        } else {
+            "filters".to_string()
+        })
+        .child("▾")
+        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+            view.filters_open = !view.filters_open;
+            view.search.active = false;
+            cx.stop_propagation();
+            cx.notify();
+        }));
 
     let mut actions = div()
         .flex()
         .items_center()
         .gap_3()
         .child(field)
-        .child(chips)
+        .child(filters_button)
         .child(
             div()
                 .id("reload")
@@ -354,6 +366,64 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         )
         .child(actions)
         .into_any_element()
+}
+
+/// Root-level popover holding the independent filter toggles.
+pub(crate) fn render_filters_menu(
+    view: &mut AppView,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let mut menu = div()
+        .id("filters-popover")
+        .absolute()
+        .top(px(theme::TOOLBAR_H + 4.))
+        .right(px(16.))
+        .w(px(180.))
+        .bg(*theme::PANEL)
+        .border_1()
+        .border_color(*theme::BORDER)
+        .rounded(px(6.))
+        .p(px(8.))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+            cx.stop_propagation();
+        }));
+    for (id, label, key) in [
+        ("filter-stale", "stale", FilterKey::Stale),
+        ("filter-drift", "drift", FilterKey::Drift),
+        ("filter-problems", "problems", FilterKey::Problems),
+    ] {
+        let active = key.get(&view.filters);
+        menu = menu.child(
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(if active { *theme::ACCENT } else { *theme::TEXT })
+                .hover(|style| style.bg(*theme::EDGE))
+                .child(
+                    div()
+                        .w(px(10.))
+                        .flex_none()
+                        .child(if active { "✓" } else { "" }),
+                )
+                .child(label)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, cx| {
+                    FilterKey::toggle(key, &mut view.filters);
+                    view.search.active = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                })),
+        );
+    }
+    menu.into_any_element()
 }
 
 fn kind_label(kind: deccy::record::Kind) -> String {
@@ -1644,6 +1714,234 @@ mod tests {
             assert!(
                 toolbar.contains(needle),
                 "render_toolbar must contain {needle:?} for the reset-layout control: {toolbar:?}"
+            );
+        }
+    }
+
+    /// The filter controls must move into a root-level popover, not merely gain an alias.
+    #[test]
+    fn filter_dropdown_replaces_inline_chips() {
+        fn production_source(name: &str) -> String {
+            let source = fs::read_to_string(format!(
+                "{}/src/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap_or_else(|error| panic!("read src/{name}: {error}"));
+            let cut = source
+                .find("\n#[cfg(test)]\nmod tests {")
+                .unwrap_or_else(|| panic!("src/{name} must have a test-module marker"));
+            source[..cut]
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn function_source<'a>(source: &'a str, name: &str) -> &'a str {
+            let start = source
+                .find(name)
+                .unwrap_or_else(|| panic!("missing function {name}"));
+            let rest = &source[start..];
+            let end = [
+                "\nfn ",
+                "\npub fn ",
+                "\npub(crate) fn ",
+                "\n    fn ",
+                "\n    pub fn ",
+                "\n    pub(crate) fn ",
+            ]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+            &rest[..end]
+        }
+
+        let panels = production_source("panels.rs");
+        let toolbar = function_source(&panels, "fn render_toolbar(");
+        for (needle, why) in [
+            ("\"filters-menu\"", "toolbar must expose one filters-menu button"),
+            ("filters_open", "the button must flip the dropdown state"),
+            ("active_count(", "the button must show the active-filter count"),
+        ] {
+            assert!(
+                toolbar.contains(needle),
+                "render_toolbar must contain {needle:?}: {why}; got {toolbar:?}"
+            );
+        }
+        for (needle, why) in [
+            ("\"filter-stale\"", "inline filter chips must be removed from the toolbar"),
+            ("FilterKey::toggle", "toggling now happens inside the dropdown"),
+        ] {
+            assert!(
+                !toolbar.contains(needle),
+                "render_toolbar must not contain {needle:?}: {why}; got {toolbar:?}"
+            );
+        }
+
+        let menu = function_source(&panels, "fn render_filters_menu(");
+        for (needle, why) in [
+            ("fn render_filters_menu(", "the dropdown renderer must exist"),
+            ("view: &mut AppView", "the renderer must receive the mutable view"),
+            ("cx: &mut Context<AppView>", "the renderer must receive the context"),
+            ("AnyElement", "the renderer must return an element"),
+            ("\"filter-stale\"", "the stale row must live in the menu"),
+            ("\"filter-drift\"", "the drift row must live in the menu"),
+            ("\"filter-problems\"", "the problems row must live in the menu"),
+            ("FilterKey::toggle", "each row must toggle its filter axis"),
+            ("stop_propagation", "a row press must not close the menu"),
+        ] {
+            assert!(
+                menu.contains(needle),
+                "render_filters_menu must contain {needle:?}: {why}; got {menu:?}"
+            );
+        }
+        let compact: String = menu.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(
+            menu.contains(".absolute()") && menu.contains(".top(") && menu.contains(".right("),
+            "the filter menu must be an absolute popover with top/right offsets: {menu:?}"
+        );
+        assert!(
+            compact.contains("TOOLBAR_H+4"),
+            "the popover's top offset must be TOOLBAR_H + 4: {menu:?}"
+        );
+        assert!(
+            compact.contains(".right(px(16"),
+            "the popover's right offset must be 16px: {menu:?}"
+        );
+
+        let view = production_source("view.rs");
+        let render = function_source(&view, "fn render(");
+        for (needle, why) in [
+            ("if self.filters_open", "mount the popover only while it is open"),
+            ("render_filters_menu(", "render must draw the dropdown"),
+            (".relative()", "the root must anchor the absolute popover"),
+        ] {
+            assert!(
+                render.contains(needle),
+                "view::render must contain {needle:?}: {why}; got {render:?}"
+            );
+        }
+        let footer = render
+            .find(".child(feedback)")
+            .expect("footer feedback line in view::render");
+        let popover = render
+            .find("if self.filters_open")
+            .expect("conditional filter popover in view::render");
+        assert!(
+            footer < popover,
+            "the filter popover at {popover} must render after the footer at {footer}"
+        );
+    }
+
+    /// The menu button counts active axes, and the pure count helper is exact.
+    #[test]
+    fn filter_menu_button_shows_active_count() {
+        let mut filters = Filters::default();
+        assert_eq!(filters.active_count(), 0, "no axes active");
+        filters.stale = true;
+        assert_eq!(filters.active_count(), 1, "stale only");
+        filters.problems = true;
+        assert_eq!(filters.active_count(), 2, "stale and problems");
+        filters.drift = true;
+        assert_eq!(filters.active_count(), 3, "all three axes");
+
+        fn function_source<'a>(source: &'a str, name: &str) -> &'a str {
+            let start = source
+                .find(name)
+                .unwrap_or_else(|| panic!("missing function {name}"));
+            let rest = &source[start..];
+            let end = [
+                "\nfn ",
+                "\npub fn ",
+                "\npub(crate) fn ",
+                "\n    fn ",
+                "\n    pub fn ",
+                "\n    pub(crate) fn ",
+            ]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+            &rest[..end]
+        }
+
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("start of the panels test module");
+        let production = &source[..cut];
+        let toolbar = function_source(production, "fn render_toolbar(");
+        assert!(
+            toolbar.contains("active_count("),
+            "the filters-menu button label must use active_count(): {toolbar:?}"
+        );
+        assert!(
+            toolbar.contains("\"filters-menu\""),
+            "the counted button must be the filters-menu control: {toolbar:?}"
+        );
+    }
+
+    /// The filters button and dropdown rows must leave search mode themselves: their
+    /// stop_propagation keeps the root handler from seeing those clicks.
+    #[test]
+    fn filter_menu_controls_leave_search_mode() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the panels test module");
+
+        let toolbar = production
+            .split("fn render_toolbar(")
+            .nth(1)
+            .expect("render_toolbar function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_toolbar");
+        let button = toolbar
+            .find(".id(\"filters-menu\")")
+            .expect("filters-menu button");
+        let mouse_down = toolbar[button..]
+            .find(".on_mouse_down(")
+            .map(|index| button + index)
+            .expect("filters-menu button handler");
+        let end = toolbar[mouse_down..]
+            .find("}));")
+            .map(|index| mouse_down + index + 4)
+            .unwrap_or(toolbar.len());
+        let handler = &toolbar[mouse_down..end];
+        for needle in ["search.active = false", "stop_propagation"] {
+            assert!(
+                handler.contains(needle),
+                "filters-menu handler must contain {needle:?}: {handler:?}"
+            );
+        }
+
+        let menu = production
+            .split("fn render_filters_menu(")
+            .nth(1)
+            .expect("render_filters_menu function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_filters_menu");
+        let toggle = menu
+            .find("FilterKey::toggle(")
+            .expect("filter row toggle");
+        let mouse_down = menu[..toggle]
+            .rfind(".on_mouse_down(")
+            .expect("filter row handler");
+        let end = menu[mouse_down..]
+            .find("}));")
+            .map(|index| mouse_down + index + 4)
+            .unwrap_or(menu.len());
+        let handler = &menu[mouse_down..end];
+        for needle in ["search.active = false", "stop_propagation"] {
+            assert!(
+                handler.contains(needle),
+                "render_filters_menu row handler must contain {needle:?}: {handler:?}"
             );
         }
     }

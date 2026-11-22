@@ -46,6 +46,7 @@ pub struct AppView {
     pub(crate) card_drag: Option<graph_pane::CardDrag>,
     pub(crate) fit_pending: bool,
     pub(crate) filters: Filters,
+    pub(crate) filters_open: bool,
     pub(crate) search: SearchState,
     pub(crate) detail_tab: DetailTab,
     pub(crate) prose: Option<String>,
@@ -112,6 +113,7 @@ impl AppView {
             positions: BTreeMap::new(),
             card_drag: None,
             filters: Filters::default(),
+            filters_open: false,
             search: SearchState::default(),
             detail_tab: DetailTab::default(),
             prose: None,
@@ -349,7 +351,9 @@ impl AppView {
                 cx.notify();
             }
             Intent::Escape => {
-                if self.search.active {
+                if self.filters_open {
+                    self.filters_open = false;
+                } else if self.search.active {
                     self.search.clear();
                 } else {
                     self.selected = None;
@@ -461,6 +465,7 @@ impl Render for AppView {
         };
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -470,6 +475,10 @@ impl Render for AppView {
             .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
                 // Toolbar/rail/footer presses stop any card drag whose release missed the pane.
                 view.card_drag = None;
+                if view.filters_open {
+                    view.filters_open = false;
+                    cx.notify();
+                }
                 if view.search.active {
                     view.search.active = false;
                     cx.notify();
@@ -537,6 +546,11 @@ impl Render for AppView {
                             .child(feedback),
                     ),
             )
+            .child(if self.filters_open {
+                panels::render_filters_menu(self, cx)
+            } else {
+                div().into_any_element()
+            })
     }
 }
 
@@ -888,6 +902,170 @@ mod tests {
             "a card released over the toolbar/right rail never reaches the pane's mouse-up \
              handler; the root mouse handler must drop card_drag so the next press cannot \
              resume the stale drag: {root:?}"
+        );
+    }
+
+    /// Opening the menu must never survive a press outside it, including on the graph.
+    #[test]
+    fn filter_menu_closes_on_every_outside_press() {
+        fn production_source(name: &str) -> String {
+            let source = fs::read_to_string(format!(
+                "{}/src/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap_or_else(|error| panic!("read src/{name}: {error}"));
+            let cut = source
+                .find("\n#[cfg(test)]\nmod tests {")
+                .unwrap_or_else(|| panic!("src/{name} must have a test-module marker"));
+            source[..cut]
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn function_source<'a>(source: &'a str, name: &str) -> &'a str {
+            let start = source
+                .find(name)
+                .unwrap_or_else(|| panic!("missing function {name}"));
+            let rest = &source[start..];
+            let end = [
+                "\nfn ",
+                "\npub fn ",
+                "\npub(crate) fn ",
+                "\n    fn ",
+                "\n    pub fn ",
+                "\n    pub(crate) fn ",
+            ]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+            &rest[..end]
+        }
+
+        let view = production_source("view.rs");
+        let render = function_source(&view, "fn render(");
+        let key_down = render.find(".on_key_down(").expect("root on_key_down");
+        let mouse_down = render[..key_down]
+            .rfind(".on_mouse_down(")
+            .expect("root on_mouse_down");
+        let root = &render[mouse_down..key_down];
+        assert!(
+            root.contains("filters_open = false"),
+            "the root mouse-down handler must close the filter menu: {root:?}"
+        );
+
+        let panels = production_source("panels.rs");
+        let toolbar = function_source(&panels, "fn render_toolbar(");
+        let field = toolbar.find("\"search-field\"").expect("search field id");
+        let down = toolbar[field..]
+            .find(".on_mouse_down(")
+            .map(|index| field + index)
+            .expect("search field on_mouse_down");
+        let end = toolbar[down..]
+            .find(".child(")
+            .map(|index| down + index)
+            .unwrap_or(toolbar.len());
+        let search = &toolbar[down..end];
+        assert!(
+            search.contains("filters_open = false"),
+            "pressing the search field must close the filter menu: {search:?}"
+        );
+
+        let graph = production_source("graph_pane.rs");
+        let pane = function_source(&graph, "fn render_pane(");
+        let card = pane.find(".on_mouse_down(").expect("card press handler");
+        let surface = pane[card + 1..]
+            .find(".on_mouse_down(")
+            .map(|index| card + 1 + index)
+            .expect("graph surface mouse-down after the card handler");
+        let card_handler = &pane[card..surface];
+        assert!(
+            card_handler.contains("filters_open = false"),
+            "pressing a card must close the filter menu: {card_handler:?}"
+        );
+        let surface_end = pane[surface..]
+            .find(".on_mouse_move(")
+            .map(|index| surface + index)
+            .unwrap_or(pane.len());
+        let surface_handler = &pane[surface..surface_end];
+        assert!(
+            surface_handler.contains("filters_open = false"),
+            "pressing the graph surface must close the filter menu: {surface_handler:?}"
+        );
+    }
+
+    /// Escape consumes the filter menu first; deselecting is the second press's job.
+    #[test]
+    fn escape_closes_the_filter_menu_before_deselecting() {
+        fn production_source(name: &str) -> String {
+            let source = fs::read_to_string(format!(
+                "{}/src/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap_or_else(|error| panic!("read src/{name}: {error}"));
+            let cut = source
+                .find("\n#[cfg(test)]\nmod tests {")
+                .unwrap_or_else(|| panic!("src/{name} must have a test-module marker"));
+            source[..cut]
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn function_source<'a>(source: &'a str, name: &str) -> &'a str {
+            let start = source
+                .find(name)
+                .unwrap_or_else(|| panic!("missing function {name}"));
+            let rest = &source[start..];
+            let end = [
+                "\nfn ",
+                "\npub fn ",
+                "\npub(crate) fn ",
+                "\n    fn ",
+                "\n    pub fn ",
+                "\n    pub(crate) fn ",
+            ]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+            &rest[..end]
+        }
+
+        let source = production_source("view.rs");
+        let on_key = function_source(&source, "fn on_key(");
+        let escape = on_key
+            .find("Intent::Escape =>")
+            .expect("Intent::Escape arm in on_key");
+        let arm = &on_key[escape..];
+        let mut depth = 0i32;
+        let mut end = arm.len();
+        for (index, ch) in arm.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = index + ch.len_utf8();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let arm = &arm[..end];
+        let close = arm
+            .find("filters_open")
+            .expect("the Escape arm must check the filter menu before deselecting");
+        let deselect = arm
+            .find("self.selected = None")
+            .expect("the Escape arm must still deselect when no menu is open");
+        assert!(
+            close < deselect,
+            "`filters_open` at {close} must precede `self.selected = None` at {deselect}: {arm:?}"
         );
     }
 }
