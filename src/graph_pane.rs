@@ -13,7 +13,7 @@ use gpui::{
 
 use crate::layout::{self, Card, Rect, ZoomToFit};
 use crate::model::{Model, VisEdge};
-use crate::panels::{ghost_dimmed, node_dimmed, search_ring};
+use crate::panels::{card_badges, ghost_dimmed, node_dimmed, search_ring};
 use crate::theme;
 use crate::view::{rail_width, AppView};
 
@@ -404,7 +404,7 @@ pub(crate) fn render_pane(
             end: viewport.screen(geometry.end),
             color: edge_color(edge, dim),
             width: edge_width,
-            dashed: edge.unpinned || edge.dangling,
+            dashed: edge.unpinned || edge.dangling || edge.stale,
             // Every edge gets a head, including back edges: the c2 -> end tangent is
             // the local travel direction even where a loop bends backwards.
             arrow: Some(arrowhead(
@@ -514,10 +514,15 @@ pub(crate) fn render_pane(
         let decision = node.kind == deccy::record::Kind::Decision;
         let glyph = if decision { "●" } else { "◇" };
         let glyph_color = if decision { *theme::ACCENT } else { *theme::MUTED };
-        if view.selected.as_deref() == Some(card.id.as_str())
-            || search_ring(view, model, &card.id)
-        {
+        let selected = view.selected.as_deref() == Some(card.id.as_str());
+        if selected || search_ring(view, model, &card.id) {
             element = element.border_2().border_color(*theme::ACCENT);
+        }
+        // Stale pins and drifted claims are invisible otherwise: chip them on the card and
+        // tint the border, without overriding the selection/search accent above.
+        let badges = card_badges(node);
+        if !selected && !search_ring(view, model, &card.id) && !badges.is_empty() {
+            element = element.border_color(*theme::WARN);
         }
         if node_dimmed(view, model, &card.id) {
             element = element.opacity(0.55);
@@ -544,25 +549,40 @@ pub(crate) fn render_pane(
                 cx.notify();
             }),
         );
-        element = element.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(gap)
-                .child(
+        let mut top = div()
+            .flex()
+            .items_center()
+            .gap(gap)
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(glyph_color)
+                    .child(glyph.to_string()),
+            )
+            .child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(mono)
+                    .text_color(*theme::MUTED)
+                    .child(node.short.clone()),
+            );
+        if !badges.is_empty() {
+            top = top.child(div().flex_1());
+            for (label, color) in &badges {
+                let mut background = *color;
+                background.a = 0.16;
+                top = top.child(
                     div()
-                        .text_size(small)
-                        .text_color(glyph_color)
-                        .child(glyph.to_string()),
-                )
-                .child(
-                    div()
-                        .font_family("Menlo")
-                        .text_size(mono)
-                        .text_color(*theme::MUTED)
-                        .child(node.short.clone()),
-                ),
-        );
+                        .px(px(theme::scale(2., zoom)))
+                        .rounded(px(theme::scale(2., zoom)))
+                        .bg(background)
+                        .text_color(*color)
+                        .text_size(px(theme::scale(8., zoom)))
+                        .child(label.clone()),
+                );
+            }
+        }
+        element = element.child(top);
         element = element.child(
             div()
                 .text_size(small)
@@ -1759,5 +1779,149 @@ mod tests {
         assert!(zoom_factor(10.0) < 1.0);
         assert!((zoom_factor(-40.0) * zoom_factor(40.0) - 1.0).abs() < 1e-4);
         assert!(zoom_factor(-100.0) > 1.2);
+    }
+
+    #[test]
+    fn cards_chip_stale_and_drift_and_tint_the_border() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the graph_pane test module");
+        let pane = production
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function");
+        let node_at = pane
+            .find("let Some(node) = model.nodes.get(&card.id)")
+            .expect("non-ghost card block");
+        let card = &pane[node_at..];
+        let badges = card
+            .find("card_badges(")
+            .expect("card_badges call in the card block");
+        let selected = card
+            .find("view.selected.as_deref() == Some(card.id.as_str())")
+            .expect("selection branch in the card block");
+        let accent = card[selected..]
+            .find("border_color(*theme::ACCENT)")
+            .expect("ACCENT selection border")
+            + selected;
+        let handler = card.find(".on_mouse_down(").expect("card click handler");
+        assert!(
+            selected < accent && accent < badges,
+            "the ACCENT selection branch at {accent} must stay before badge tinting at {badges}"
+        );
+        assert!(
+            badges < handler,
+            "card_badges at {badges} must be in the card render block before the handler at {handler}"
+        );
+        let border_code = &card[badges..handler];
+        let border_at = border_code
+            .find("border_color(")
+            .expect("border colour set from the badge list");
+        let tint_code = &border_code[..border_at];
+        assert!(
+            tint_code.contains("badges")
+                && (tint_code.contains("else") || tint_code.contains("if !")),
+            "badge border must be conditional and use the badge list: {tint_code:?}"
+        );
+        let chip_at = card[badges..]
+            .find(".child(label")
+            .expect("badge label rendered as a chip child");
+        let chip_code = &card[badges..badges + chip_at + ".child(label".len()];
+        assert!(
+            chip_code.contains("theme::WARN"),
+            "badge chips must use theme::WARN: {chip_code:?}"
+        );
+        assert!(
+            chip_code.contains("for ") || chip_code.contains(".map(") || chip_code.contains("into_iter"),
+            "every badge label must be rendered in a chip: {chip_code:?}"
+        );
+    }
+
+    #[test]
+    fn stale_edges_are_dashed_and_warn() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the graph_pane test module");
+        let dashed = production
+            .lines()
+            .find(|line| line.trim_start().starts_with("dashed: edge."))
+            .expect("dashed edge assignment in render_pane");
+        let tokens: String = dashed
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .trim_end_matches(',')
+            .to_string();
+        assert_eq!(
+            tokens, "dashed:edge.unpinned||edge.dangling||edge.stale",
+            "stale edges must be dashed alongside unpinned and dangling edges: {tokens:?}"
+        );
+
+        let mut stale = edge(&id('a'), &id('b'));
+        stale.stale = true;
+        let bright = edge_color(&stale, false);
+        assert_eq!(
+            bright, *theme::WARN,
+            "a stale, undimmed edge must be WARN: {bright:?}"
+        );
+        let dim = edge_color(&stale, true);
+        close(
+            dim.a,
+            bright.a * 0.55,
+            EPS,
+            "a dimmed stale edge must reduce its alpha"
+        );
+        assert!(
+            dim.a < bright.a,
+            "dimming must lower alpha from {bright:?}, got {dim:?}"
+        );
+    }
+
+    #[test]
+    fn searched_badged_cards_keep_the_accent_border() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the graph_pane test module");
+        let pane = production
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function");
+        let from = pane
+            .find("let badges = card_badges(node)")
+            .expect("card badge block");
+        let to = from
+            + pane[from..]
+                .find(".on_mouse_down(")
+                .expect("card click handler");
+        let tint = pane[from..to]
+            .lines()
+            .find(|line| line.contains("border_color(*theme::WARN)"))
+            .expect("WARN border tint in the card block");
+        let before_tint: String = pane[from..to]
+            .lines()
+            .take_while(|line| !line.contains("border_color(*theme::WARN)"))
+            .collect();
+        assert!(
+            before_tint.contains("search_ring") && before_tint.contains("!selected"),
+            "{tint:?} must be gated on both selection and search: {before_tint:?}"
+        );
     }
 }
