@@ -18,7 +18,7 @@ use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSBorderType, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSFont,
-    NSResponder, NSScrollView, NSTextView, NSView, NSWindow,
+    NSEventType, NSResponder, NSScrollView, NSTextView, NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -129,6 +129,7 @@ pub struct Session {
     scroll: Retained<NSScrollView>,
     text: Retained<NSTextView>,
     content: Retained<NSView>,
+    gpui_view: Retained<NSView>,
     window: Retained<NSWindow>,
     previous_responder: Option<Retained<NSResponder>>,
     monitor: Option<Retained<AnyObject>>,
@@ -159,6 +160,13 @@ impl Session {
         let content = window
             .contentView()
             .ok_or_else(|| "the window has no content view".to_string())?;
+        // gpui's host view is one of the content view's subviews; identify it by class
+        // instead of assuming a position in the subview list.
+        let gpui_view = content
+            .subviews()
+            .iter()
+            .find(|view| view.class().name().to_bytes() == b"GPUIView")
+            .ok_or_else(|| "the window has no GPUIView subview".to_string())?;
 
         let frame = NSRect::new(NSPoint::new(0., 0.), NSSize { width: 0., height: 0. });
         let text_view = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
@@ -223,6 +231,7 @@ impl Session {
         // removed when this session drops, which also releases these captures.
         let editor_window = window.clone();
         let editor_text = text_view.clone();
+        let gpui_view_for_events = gpui_view.clone();
         let block = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: AppKit passes a valid event for the lifetime of the call.
             let event = unsafe { event.as_ref() };
@@ -230,6 +239,11 @@ impl Session {
                 first.isEqual(Some(&*editor_text as &AnyObject))
             });
             if !focused {
+                return event as *const NSEvent as *mut NSEvent;
+            }
+            if event.r#type() == NSEventType::MouseMoved {
+                // Give gpui the same event for hover hit-testing, then let AppKit keep it.
+                gpui_view_for_events.mouseMoved(event);
                 return event as *const NSEvent as *mut NSEvent;
             }
             let command = event
@@ -253,13 +267,17 @@ impl Session {
         });
         // SAFETY: the block returns either the original event or null, as AppKit requires.
         let monitor = unsafe {
-            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                NSEventMask::KeyDown | NSEventMask::MouseMoved,
+                &block,
+            )
         };
 
         Ok(Self {
             scroll,
             text: text_view,
             content,
+            gpui_view,
             window,
             previous_responder,
             monitor,
@@ -330,6 +348,8 @@ impl Drop for Session {
         }
         self.window
             .makeFirstResponder(self.previous_responder.as_deref());
+        // Keep gpui's host view retained until the editor overlay is detached.
+        let _ = &self.gpui_view;
         self.scroll.removeFromSuperview();
     }
 }
@@ -432,6 +452,196 @@ mod tests {
         assert!(
             !production.contains("msg_send!"),
             "use the typed first-responder API, not raw msg_send!: {production:?}"
+        );
+    }
+
+    fn hover_production_source() -> &'static str {
+        let source = include_str!("editor_native.rs");
+        source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("test-module marker in src/editor_native.rs")
+    }
+
+    fn hover_region_after<'a>(source: &'a str, at: usize, open: char, close: char) -> &'a str {
+        let start = source[at..]
+            .find(open)
+            .map(|index| at + index)
+            .unwrap_or_else(|| panic!("missing {open:?} after offset {at}"));
+        let mut depth = 0_i32;
+        for (offset, ch) in source[start..].char_indices() {
+            if ch == open {
+                depth += 1;
+            } else if ch == close {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..=start + offset];
+                }
+            }
+        }
+        panic!("unbalanced {open:?}{close:?} region after offset {at}");
+    }
+
+    fn hover_call_from<'a>(source: &'a str, at: usize) -> &'a str {
+        let paren_at = source[at..]
+            .find('(')
+            .map(|index| at + index)
+            .unwrap_or_else(|| panic!("call parenthesis after offset {at}"));
+        let call = hover_region_after(source, paren_at, '(', ')');
+        &source[at..paren_at + call.len()]
+    }
+
+    #[test]
+    fn mouse_moved_is_forwarded_to_gpui_while_the_editor_is_focused() {
+        let production = hover_production_source();
+
+        let registrations: Vec<&str> = production
+            .match_indices("addLocalMonitorForEventsMatchingMask_handler(")
+            .map(|(at, _)| hover_call_from(production, at))
+            .collect();
+        assert!(
+            !registrations.is_empty(),
+            "the native editor must install a local NSEvent monitor: {production:?}"
+        );
+        assert!(
+            registrations.iter().any(|call| call.contains("MouseMoved")),
+            "the local monitor mask must include NSEventMask::MouseMoved so AppKit forwards mouse moves: {registrations:?}"
+        );
+
+        let block = production
+            .match_indices("RcBlock::new(")
+            .map(|(at, _)| hover_region_after(production, at, '{', '}'))
+            .find(|block| {
+                block.contains("MouseMoved")
+                    && (block.contains("mouseMoved(") || block.contains("mouseMoved:"))
+            })
+            .unwrap_or_else(|| {
+                panic!("a monitor block must branch on MouseMoved and forward it: {production:?}")
+            });
+        let mouse_type_at = block
+            .find("NSEventType::MouseMoved")
+            .or_else(|| block.find("MouseMoved"))
+            .expect("MouseMoved branch in monitor block");
+        let forward_at = block
+            .find("mouseMoved(")
+            .or_else(|| block.find("mouseMoved:"))
+            .expect("mouseMoved call in monitor block");
+        assert!(
+            mouse_type_at < forward_at,
+            "the mouseMoved forward must be inside the MouseMoved branch: {block:?}"
+        );
+
+        let branch_open = block[mouse_type_at..]
+            .find('{')
+            .map(|index| mouse_type_at + index)
+            .unwrap_or_else(|| panic!("MouseMoved branch body: {block:?}"));
+        assert!(
+            branch_open < forward_at,
+            "the mouseMoved forward must be inside the MouseMoved branch body: {block:?}"
+        );
+        let branch = hover_region_after(block, branch_open, '{', '}');
+        assert!(
+            (branch.contains("mouseMoved(") || branch.contains("mouseMoved:"))
+                && branch.contains("event"),
+            "MouseMoved branch must forward the same NSEvent to gpui: {branch:?}"
+        );
+        assert!(
+            branch.contains("return event") || branch.contains("event as *"),
+            "MouseMoved branch must return the ORIGINAL event to AppKit: {branch:?}"
+        );
+        assert!(
+            !branch.contains("null_mut"),
+            "MouseMoved branch must not consume the event with null: {branch:?}"
+        );
+
+        let session_at = production
+            .find("pub struct Session {")
+            .expect("Session struct");
+        let session = hover_region_after(production, session_at, '{', '}');
+        let view_field = session
+            .lines()
+            .map(str::trim)
+            .find(|line| {
+                let name = line.split(':').next().unwrap_or("").trim();
+                !matches!(
+                    name,
+                    "scroll"
+                        | "text"
+                        | "content"
+                        | "window"
+                        | "monitor"
+                        | "previous_responder"
+                        | "pending"
+                        | "path"
+                        | "saved"
+                        | "warn"
+                ) && line.contains("Retained<")
+                    && (line.contains("NSView")
+                        || line.contains("GPUIView")
+                        || line.contains("AnyObject")
+                        || name.contains("view")
+                        || name.contains("gpu"))
+            })
+            .unwrap_or_else(|| {
+                panic!("Session must retain the gpui view separately from scroll: {session:?}")
+            });
+        let view_name = view_field.split(':').next().unwrap_or("").trim();
+
+        let open_at = production.find("pub fn open(").expect("Session::open");
+        let open = hover_region_after(production, open_at, '{', '}');
+        let add_scroll_at = open
+            .find("addSubview(&scroll)")
+            .expect("open adds the scroll view");
+        let before_add = &open[..add_scroll_at];
+        assert!(
+            before_add.contains("subviews()") || before_add.contains("firstResponder()"),
+            "capture the gpui view from content subviews or firstResponder before addSubview(&scroll): {before_add:?}"
+        );
+        let init_at = open.find("Ok(Self {").expect("Session initializer");
+        let init = hover_region_after(open, init_at, '{', '}');
+        assert!(
+            init.lines().any(|line| {
+                let line = line.trim();
+                line.starts_with(&format!("{view_name},"))
+                    || line.starts_with(&format!("{view_name}:"))
+            }),
+            "Session::open must store the captured gpui view in `{view_name}`: {init:?}"
+        );
+
+        let context_start = forward_at.saturating_sub(160);
+        let context_end = (forward_at + 80).min(block.len());
+        let forward_context = &block[context_start..context_end];
+        assert!(
+            !forward_context.contains("scroll"),
+            "mouseMoved must target the stored gpui view, not the editor scroll view: {forward_context:?}"
+        );
+        let receiver = forward_context.to_ascii_lowercase();
+        assert!(
+            forward_context.contains(view_name)
+                || receiver.contains("gpui")
+                || receiver.contains("gpu_view")
+                || receiver.contains("host_view"),
+            "mouseMoved must target the stored gpui view: {forward_context:?}"
+        );
+
+        let drop_at = production
+            .find("impl Drop for Session")
+            .expect("Drop for Session");
+        let drop = hover_region_after(production, drop_at, '{', '}');
+        let restore_at = drop
+            .find("makeFirstResponder(")
+            .expect("Drop restores the previous first responder");
+        let removals: Vec<usize> = drop
+            .match_indices("removeMonitor(")
+            .map(|(at, _)| at)
+            .collect();
+        assert!(
+            !removals.is_empty(),
+            "Drop must remove the event monitor(s): {drop:?}"
+        );
+        assert!(
+            removals.iter().all(|at| *at < restore_at),
+            "Drop must remove all event monitors before restoring the first responder: {drop:?}"
         );
     }
 
