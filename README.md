@@ -178,11 +178,15 @@ The drawer's `Terminal` tab spawns a real shell in a pseudo-terminal the first t
 shown: the program comes from `$SHELL` (fallback `/bin/zsh`), its working directory is the store
 root, and `TERM=xterm-256color` plus `COLORTERM=truecolor` are set. `portable-pty 0.9` owns the
 PTY and child process; `vt100 0.15` parses the output stream into a screen, so ANSI colours (16,
-256 and true-colour), bold/inverse, the visible cursor and alternate-screen programs render in
-gpui text runs. Output is polled about every 30ms, the PTY is resized with the drawer, and an
-exited shell is marked `[process exited]`. Focus the pane to type; `Esc` releases the keys,
-`⌘v` pastes clipboard text, and `⌘q` still quits. Scrollback scrolling and mouse text selection
-are not implemented yet.
+256 and true-colour), bold/inverse, alternate-screen programs and a blinking block cursor render
+in gpui text runs; the cursor blinks about every 530ms while the terminal is focused. Output is
+polled about every 30ms, the PTY is resized with the drawer, and an exited shell is marked
+`[process exited]`. Focus the pane to type; `Esc` releases the keys, `⌘v` pastes clipboard text,
+and `⌘q` still quits. Wheel-up scrolls back through the captured 1000-line scrollback and
+wheel-down returns toward the live screen, with fractional wheel steps accumulated so trackpads
+feel smooth. While scrolled back, the tab row shows a `↓ bottom (n)` button that resets to the
+live screen; typing or pasting also returns to the bottom. Mouse text selection is not
+implemented yet.
 
 `open rationale` in the Rationale tab launches `$VISUAL`, then `$EDITOR`,
 with the path passed as `$1` via `sh -c 'exec <editor> "$1"'`; the fallback is `open -t` when
@@ -216,7 +220,7 @@ store recovers.
 - Manual card positions are memory-only and lost on restart; the store is never changed by them.
 - The app never writes the store itself; it only reads `.deccy/` and invokes the CLI.
 - gpui is pinned to 0.2.2; the embedded terminal additionally depends on `portable-pty 0.9` and
-  `vt100 0.15`. Terminal scrollback scrolling and paste selection are not implemented yet.
+  `vt100 0.15`. Terminal mouse text selection is not implemented yet.
 
 ## Acceptance
 
