@@ -1133,13 +1133,11 @@ pub(crate) fn render_drawer(
                         .child(error.clone()),
                 );
             }
-            // An unfocused terminal keeps a steady cursor instead of freezing mid-blink.
-            let terminal_cursor_on = view.terminal_cursor_on || !view.terminal_focused;
             if let Some(session) = view.terminal.as_ref() {
                 let screen = session.screen();
                 let (rows, _) = screen.size();
                 let (cursor_row, cursor_col) = screen.cursor_position();
-                let show_cursor = !screen.hide_cursor() && terminal_cursor_on;
+                let show_cursor = !screen.hide_cursor();
                 for row in 0..rows {
                     let specs = terminal::row_runs(screen, row);
                     let mut runs = Vec::new();
@@ -1151,8 +1149,8 @@ pub(crate) fn render_drawer(
                             && row == cursor_row
                             && usize::from(cursor_col) >= column
                             && usize::from(cursor_col) < column + cells.len();
-                        let terminal_cursor_on_fg = rgba_bytes(*theme::BACKGROUND);
-                        let terminal_cursor_on_bg = rgba_bytes(*theme::ACCENT);
+                        let cursor_fg = rgba_bytes(*theme::BACKGROUND);
+                        let cursor_bg = rgba_bytes(*theme::ACCENT);
                         if cursor_here {
                             let at = usize::from(cursor_col) - column;
                             push_terminal_run(
@@ -1162,7 +1160,7 @@ pub(crate) fn render_drawer(
                             );
                             push_terminal_run(
                                 &mut runs, &mut line, cells[at].to_string(),
-                                Some(terminal_cursor_on_fg), Some(terminal_cursor_on_bg),
+                                Some(cursor_fg), Some(cursor_bg),
                                 false, false,
                             );
                             push_terminal_run(
@@ -1180,11 +1178,11 @@ pub(crate) fn render_drawer(
                     }
                     let cursor_visible = show_cursor && !screen.hide_cursor();
                     if cursor_visible && row == cursor_row && usize::from(cursor_col) >= column {
-                        let terminal_cursor_on_fg = rgba_bytes(*theme::BACKGROUND);
-                        let terminal_cursor_on_bg = rgba_bytes(*theme::ACCENT);
+                        let cursor_fg = rgba_bytes(*theme::BACKGROUND);
+                        let cursor_bg = rgba_bytes(*theme::ACCENT);
                         push_terminal_run(
                             &mut runs, &mut line, " ".to_string(),
-                            Some(terminal_cursor_on_fg), Some(terminal_cursor_on_bg),
+                            Some(cursor_fg), Some(cursor_bg),
                             false, false,
                         );
                     }
