@@ -133,6 +133,9 @@ Typing while the search field is active appends to the query instead of firing s
 | `v` | run `deccy validate` |
 | `⌘c` | copy the selected node's full id and show a 2s toast |
 | `⌘v` (terminal focused) | paste clipboard text into the shell |
+| `⌘←` / `⌘→` (terminal focused) | start / end of the shell line (Ctrl-A / Ctrl-E) |
+| `⌥←` / `⌥→` (terminal focused) | word back / forward (ESC b / f) |
+| `⌘⌫` / `⌥⌫` (terminal focused) | kill the line (Ctrl-U) / delete the word (Ctrl-W) |
 | `⌘q` | quit (also while the terminal is focused) |
 | wheel | zoom at the cursor |
 | `Shift`-wheel | pan |
