@@ -6,17 +6,31 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, Context, MouseButton, Rgba, Window};
+use gpui::{
+    div, font, px, rgb, AnyElement, Context, CursorStyle, Hsla, MouseButton, MouseDownEvent, Rgba,
+    StyledText, TextRun, Window,
+};
 
 use crate::graph_pane::neighbours;
 use crate::model::{Level, Model};
+use crate::terminal::{self, Session};
 
 #[cfg(test)]
 use crate::model::Finding;
 use crate::theme;
 use crate::view::AppView;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DrawerTab {
+    #[default]
+    Terminal,
+    Outputs,
+}
+
+const DRAWER_TABS: [DrawerTab; 2] = [DrawerTab::Terminal, DrawerTab::Outputs];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Filters {
@@ -284,6 +298,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
             // This handler stops propagation, so clear state the root handler cannot see.
             view.card_drag = None;
             view.filters_open = false;
+            view.terminal_focused = false;
             view.focus_search(window, cx);
             cx.stop_propagation();
             cx.notify();
@@ -325,6 +340,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
             view.filters_open = !view.filters_open;
             view.search.active = false;
+            view.terminal_focused = false;
             cx.stop_propagation();
             cx.notify();
         }));
@@ -356,6 +372,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
                 .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
                     view.filters_open = false;
                     view.search.active = false;
+                    view.terminal_focused = false;
                     view.settings_open = !view.settings_open;
                     cx.stop_propagation();
                     cx.notify();
@@ -444,7 +461,8 @@ pub(crate) fn render_filters_menu(
         .flex()
         .flex_col()
         .gap(px(4.))
-        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+            view.terminal_focused = false;
             cx.stop_propagation();
         }));
     for (id, label, key) in [
@@ -475,6 +493,7 @@ pub(crate) fn render_filters_menu(
                 .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, cx| {
                     FilterKey::toggle(key, &mut view.filters);
                     view.search.active = false;
+                    view.terminal_focused = false;
                     cx.stop_propagation();
                     cx.notify();
                 })),
@@ -499,6 +518,7 @@ pub(crate) fn render_settings(
         .bg(Rgba { a: 0.6, ..*theme::BACKGROUND })
         .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
             view.settings_open = false;
+            view.terminal_focused = false;
             cx.stop_propagation();
             cx.notify();
         }))
@@ -514,7 +534,8 @@ pub(crate) fn render_settings(
                 .flex()
                 .flex_col()
                 .gap_3()
-                .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                    view.terminal_focused = false;
                     cx.stop_propagation();
                 }))
                 .child(
@@ -533,6 +554,7 @@ pub(crate) fn render_settings(
                                 .child("×")
                                 .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
                                     view.settings_open = false;
+                                    view.terminal_focused = false;
                                     cx.stop_propagation();
                                     cx.notify();
                                 })),
@@ -553,6 +575,7 @@ pub(crate) fn render_settings(
                         .child(if view.hide_connectors { "☑" } else { "☐" })
                         .child("hide connectors")
                         .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                            view.terminal_focused = false;
                             view.toggle_hide_connectors(cx);
                             cx.stop_propagation();
                         })),
@@ -888,63 +911,306 @@ fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
     body.into_any_element()
 }
 
-/// 200px action log above the status bar. Newest run is last.
-pub(crate) fn render_drawer(view: &AppView) -> AnyElement {
-    let mut drawer = div()
+/// Append one styled piece to a terminal row; `invert` swaps fg/bg for the cursor cell.
+fn push_terminal_run(
+    runs: &mut Vec<TextRun>,
+    line: &mut String,
+    text: String,
+    fg: Option<[u8; 3]>,
+    bg: Option<[u8; 3]>,
+    bold: bool,
+    invert: bool,
+) {
+    let (fg, bg) = if invert {
+        (
+            Some(bg.unwrap_or([0xdc, 0xe4, 0xee])),
+            Some(fg.unwrap_or([0x11, 0x15, 0x1b])),
+        )
+    } else {
+        (fg, bg)
+    };
+    let hex = |[red, green, blue]: [u8; 3]| {
+        rgb((u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue))
+    };
+    let color = fg
+        .map(|value| Hsla::from(hex(value)))
+        .unwrap_or_else(|| Hsla::from(*theme::TEXT));
+    let background_color = bg.map(|value| Hsla::from(hex(value)));
+    let run_font = if bold { font("Menlo").bold() } else { font("Menlo") };
+    runs.push(TextRun {
+        len: text.len(),
+        font: run_font,
+        color,
+        background_color,
+        underline: None,
+        strikethrough: None,
+    });
+    line.push_str(&text);
+}
+
+/// Resizable drawer above the status bar: a live PTY on `Terminal`, the action log on `Outputs`.
+pub(crate) fn render_drawer(
+    view: &mut AppView,
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let resize = div()
+        .id("drawer-resize")
+        .h(px(4.))
+        .w_full()
+        .flex_none()
+        .cursor(CursorStyle::ResizeRow)
+        .hover(|style| style.bg(*theme::ACCENT))
+        .on_mouse_down(MouseButton::Left, cx.listener(|view, event: &MouseDownEvent, _, cx| {
+            view.terminal_focused = false;
+            view.card_drag = None;
+            view.rail_drag = None;
+            view.drawer_drag = Some((f32::from(event.position.y), view.drawer_h));
+            cx.stop_propagation();
+            cx.notify();
+        }));
+
+    let mut tabs = div().flex().flex_none().items_center().gap_3().px_3().pb_1();
+    for (id, label, tab) in [
+        ("drawer-tab-terminal", "Terminal", DRAWER_TABS[0]),
+        ("drawer-tab-outputs", "Outputs", DRAWER_TABS[1]),
+    ] {
+        let active = view.drawer_tab == tab;
+        tabs = tabs.child(
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .border_b_2()
+                .border_color(if active { *theme::ACCENT } else { *theme::BORDER })
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(if active { *theme::ACCENT } else { *theme::MUTED })
+                .child(label)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, cx| {
+                    view.drawer_tab = tab;
+                    view.terminal_focused = false;
+                    cx.notify();
+                })),
+        );
+    }
+
+    let body = match view.drawer_tab {
+        DrawerTab::Terminal => {
+            let viewport = window.viewport_size();
+            let pane_width = (f32::from(viewport.width) - 32.).max(1.);
+            let pane_height = (view.drawer_h - 34.)
+                .min(f32::from(viewport.height) - theme::TOOLBAR_H - theme::STATUS_H - 34.)
+                .max(1.);
+            let size = terminal::grid_size(pane_width, pane_height, theme::TEXT_MONO);
+
+            if view.terminal.is_none() && view.terminal_error.is_none() {
+                let shell_value = std::env::var("SHELL").ok();
+                let shell = terminal::shell_for(shell_value.as_deref());
+                let initial = terminal::Size::new(24, 80);
+                match Session::spawn(&shell, &view.root, initial) {
+                    Ok(session) => {
+                        view.terminal = Some(session);
+                        view.terminal_size = Some(initial);
+                        view.terminal_exited = false;
+                        view.terminal_task = Some(cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(30))
+                                    .await;
+                                let alive = this.update(cx, |view, cx| {
+                                    let visible = view.drawer_open
+                                        && view.drawer_tab == DrawerTab::Terminal;
+                                    let Some(session) = view.terminal.as_mut() else {
+                                        return false;
+                                    };
+                                    session.drain();
+                                    if session.exited() {
+                                        session.drain();
+                                        view.terminal_exited = true;
+                                        if visible {
+                                            cx.notify();
+                                        }
+                                        return false;
+                                    }
+                                    if visible {
+                                        cx.notify();
+                                    }
+                                    true
+                                });
+                                if !matches!(alive, Ok(true)) {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(error) => {
+                        view.terminal_error = Some(error);
+                        cx.notify();
+                    }
+                }
+            }
+            if view.terminal_size != Some(size) {
+                match view.terminal.as_mut().map(|session| session.resize(size)) {
+                    Some(Ok(())) => view.terminal_size = Some(size),
+                    Some(Err(error)) => {
+                        view.terminal_error = Some(error);
+                        cx.notify();
+                    }
+                    None => {}
+                }
+            }
+
+            let (_, cell_height) = terminal::cell_metrics(theme::TEXT_MONO);
+            let mut pane = div()
+                .id("terminal-pane")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_hidden()
+                .font_family("Menlo")
+                .text_size(px(theme::TEXT_MONO))
+                .line_height(px(cell_height))
+                .whitespace_nowrap()
+                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
+                    window.focus(&view.focus);
+                    view.terminal_focused = true;
+                    view.search.active = false;
+                    view.filters_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }));
+            if let Some(error) = &view.terminal_error {
+                pane = pane.child(
+                    div()
+                        .text_color(*theme::DANGER)
+                        .whitespace_normal()
+                        .child(error.clone()),
+                );
+            } else if let Some(session) = view.terminal.as_ref() {
+                let screen = session.screen();
+                let (rows, _) = screen.size();
+                let (cursor_row, cursor_col) = screen.cursor_position();
+                let show_cursor = !screen.hide_cursor();
+                for row in 0..rows {
+                    let specs = terminal::row_runs(screen, row);
+                    let mut runs = Vec::new();
+                    let mut line = String::new();
+                    let mut column = 0usize;
+                    for spec in specs {
+                        let cells = spec.text.chars().collect::<Vec<_>>();
+                        let cursor_here = show_cursor
+                            && row == cursor_row
+                            && usize::from(cursor_col) >= column
+                            && usize::from(cursor_col) < column + cells.len();
+                        if cursor_here {
+                            let at = usize::from(cursor_col) - column;
+                            push_terminal_run(
+                                &mut runs, &mut line,
+                                cells[..at].iter().collect(),
+                                spec.fg, spec.bg, spec.bold, spec.inverse,
+                            );
+                            push_terminal_run(
+                                &mut runs, &mut line, cells[at].to_string(),
+                                spec.fg, spec.bg, spec.bold, true,
+                            );
+                            push_terminal_run(
+                                &mut runs, &mut line,
+                                cells[at + 1..].iter().collect(),
+                                spec.fg, spec.bg, spec.bold, spec.inverse,
+                            );
+                        } else {
+                            push_terminal_run(
+                                &mut runs, &mut line, spec.text,
+                                spec.fg, spec.bg, spec.bold, spec.inverse,
+                            );
+                        }
+                        column += cells.len();
+                    }
+                    if show_cursor && row == cursor_row && usize::from(cursor_col) >= column {
+                        push_terminal_run(
+                            &mut runs, &mut line, " ".to_string(),
+                            None, None, false, true,
+                        );
+                    }
+                    if !line.is_empty() {
+                        pane = pane.child(div().child(StyledText::new(line).with_runs(runs)));
+                    }
+                }
+            }
+            if view.terminal_exited {
+                pane = pane.child(
+                    div().text_color(*theme::WARN).child("[process exited]"),
+                );
+            }
+            pane.into_any_element()
+        }
+        DrawerTab::Outputs => {
+            let mut outputs = div()
+                .id("drawer-outputs")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3();
+            if view.runs.is_empty() {
+                outputs = outputs.child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::MUTED)
+                        .child("no actions yet"),
+                );
+            }
+            for run in &view.runs {
+                let header_color = if run.failed() {
+                    *theme::DANGER
+                } else {
+                    *theme::OK
+                };
+                let mut entry = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pb_2()
+                    .mb_1()
+                    .border_b_1()
+                    .border_color(*theme::BORDER)
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_MONO))
+                            .text_color(header_color)
+                            .child(run.header()),
+                    );
+                let mut body = div()
+                    .font_family("Menlo")
+                    .text_size(px(theme::TEXT_MONO))
+                    .text_color(*theme::TEXT)
+                    .whitespace_normal();
+                for line in run.body().lines() {
+                    body = body.child(div().child(line.to_string()));
+                }
+                entry = entry.child(body);
+                outputs = outputs.child(entry);
+            }
+            outputs.into_any_element()
+        }
+    };
+
+    div()
         .id("drawer")
-        .h(px(200.))
+        .h(px(view.drawer_h))
         .flex_none()
         .flex()
         .flex_col()
-        .gap_1()
-        .px_4()
-        .py_2()
         .border_t_1()
         .border_color(*theme::BORDER)
         .bg(*theme::BACKGROUND)
         .font_family("Menlo")
         .text_size(px(theme::TEXT_MONO))
-        .overflow_y_scroll();
-    if view.runs.is_empty() {
-        drawer = drawer.child(
-            div()
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::MUTED)
-                .child("no actions yet"),
-        );
-    }
-    for run in &view.runs {
-        let header_color = if run.failed() {
-            *theme::DANGER
-        } else {
-            *theme::OK
-        };
-        let mut entry = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .pb_2()
-            .mb_1()
-            .border_b_1()
-            .border_color(*theme::BORDER)
-            .child(
-                div()
-                    .text_size(px(theme::TEXT_MONO))
-                    .text_color(header_color)
-                    .child(run.header()),
-            );
-        let mut body = div()
-            .font_family("Menlo")
-            .text_size(px(theme::TEXT_MONO))
-            .text_color(*theme::TEXT)
-            .whitespace_normal();
-        for line in run.body().lines() {
-            body = body.child(div().child(line.to_string()));
-        }
-        entry = entry.child(body);
-        drawer = drawer.child(entry);
-    }
-    drawer.into_any_element()
+        .child(resize)
+        .child(tabs)
+        .child(body)
+        .into_any_element()
 }
 
 pub(crate) fn render_right_rail(
@@ -2422,6 +2688,69 @@ mod tests {
             visible_neighbours(&input, &unrelated, true),
             BTreeSet::from([unrelated.clone()]),
             "an unrelated decision stays alone"
+        );
+    }
+
+    #[test]
+    fn drawer_tabs_switch_content() {
+        fn production_source() -> String {
+            let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+                .expect("read panels source");
+            let cut = source
+                .find("\n#[cfg(test)]\nmod tests {")
+                .expect("test-module marker in panels.rs");
+            source[..cut]
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn function_source<'a>(source: &'a str, signature: &str) -> &'a str {
+            let start = source.find(signature).unwrap_or_else(|| panic!("missing {signature}"));
+            let rest = &source[start..];
+            let end = [
+                "\nfn ",
+                "\npub fn ",
+                "\npub(crate) fn ",
+                "\n    fn ",
+                "\n    pub fn ",
+                "\n    pub(crate) fn ",
+            ]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+            &rest[..end]
+        }
+
+        let production = production_source();
+        let drawer = function_source(&production, "fn render_drawer(");
+        assert!(
+            drawer.contains("view: &mut AppView")
+                && drawer.contains("window: &mut Window")
+                && drawer.contains("cx: &mut Context<AppView>"),
+            "render_drawer must take the view, window and context: {drawer:?}"
+        );
+        assert!(drawer.contains("match view.drawer_tab"), "drawer must switch on its tab");
+        for needle in ["\"drawer-tab-terminal\"", "\"drawer-tab-outputs\""] {
+            assert!(drawer.contains(needle), "render_drawer must render tab id {needle:?}");
+        }
+        let terminal_at = drawer.find("DrawerTab::Terminal").expect("terminal tab arm");
+        let outputs_at = drawer.find("DrawerTab::Outputs").expect("outputs tab arm");
+        assert!(terminal_at < outputs_at, "terminal arm must precede outputs arm");
+        let outputs = &drawer[outputs_at..];
+        assert!(
+            outputs.contains("for run in &view.runs") || outputs.contains("render_outputs("),
+            "the outputs arm must keep the run log: {outputs:?}"
+        );
+        assert!(
+            production.contains("for run in &view.runs") || production.contains("view.runs.iter()"),
+            "the current run log iteration must remain unchanged"
+        );
+        assert!(
+            production.contains("run.header()") && production.contains("run.body()"),
+            "the outputs body must still render existing run entries"
         );
     }
 }

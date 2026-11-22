@@ -7,6 +7,8 @@ edition = "2021"
 gpui = "=0.2.2"
 deccy = { package = "deccy-git", path = "../deccy-git-hack" }
 notify = "9"
+portable-pty = "0.9"
+vt100 = "0.15"
 
 [profile.dev]
 opt-level = 1
