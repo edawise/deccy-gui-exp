@@ -195,27 +195,6 @@ impl Run {
     }
 }
 
-/// `(program, args)` for `sh -c 'exec <editor> "$1"' sh <path>`.
-pub fn editor_invocation(
-    visual: Option<&str>,
-    editor: Option<&str>,
-    path: &Path,
-) -> (String, Vec<String>) {
-    let chosen = visual
-        .filter(|value| !value.is_empty())
-        .or_else(|| editor.filter(|value| !value.is_empty()))
-        .unwrap_or("open -t");
-    (
-        "/bin/sh".to_string(),
-        vec![
-            "-c".to_string(),
-            format!("exec {chosen} \"$1\""),
-            "sh".to_string(),
-            path.to_string_lossy().into_owned(),
-        ],
-    )
-}
-
 /// Toast text for a copied id: the node's known short when available, otherwise its 8-char
 /// prefix (or the whole id if shorter than 8 chars).
 pub fn copy_toast(model: &Model, id: &str) -> String {
@@ -329,16 +308,6 @@ impl AppView {
         cx.notify();
     }
 
-    /// Launch `$VISUAL`/`$EDITOR` through `sh`, inheriting stdio and not waiting for it.
-    pub(crate) fn open_in_editor(&self, path: PathBuf) {
-        let visual = std::env::var("VISUAL").ok().filter(|value| !value.is_empty());
-        let editor = std::env::var("EDITOR").ok().filter(|value| !value.is_empty());
-        let (program, args) = editor_invocation(visual.as_deref(), editor.as_deref(), &path);
-        let _ = Command::new(program)
-            .args(args)
-            .current_dir(&self.root)
-            .spawn();
-    }
 }
 
 fn copy_toast_unknown(id: &str) -> String {
@@ -762,42 +731,6 @@ mod tests {
     }
 
     #[test]
-    fn editor_invocation_prefers_visual_and_keeps_flags_in_the_shell_string() {
-        let path = PathBuf::from("/tmp/a store/.deccy/rationale/note.md");
-        let (program, args) = editor_invocation(Some("code -w"), Some("vim -f"), &path);
-
-        assert_eq!(program, "/bin/sh");
-        assert_eq!(
-            args,
-            argv(&[
-                "-c",
-                "exec code -w \"$1\"",
-                "sh",
-                path.to_str().expect("utf-8 path"),
-            ])
-        );
-    }
-
-    #[test]
-    fn editor_invocation_falls_back_to_editor_then_open() {
-        let path = PathBuf::from("/tmp/store/.deccy/nodes/note.md");
-
-        let (program, args) = editor_invocation(None, Some("vim -f"), &path);
-        assert_eq!(program, "/bin/sh");
-        assert_eq!(
-            args,
-            argv(&["-c", "exec vim -f \"$1\"", "sh", path.to_str().unwrap()])
-        );
-
-        let (program, args) = editor_invocation(None, None, &path);
-        assert_eq!(program, "/bin/sh");
-        assert_eq!(
-            args,
-            argv(&["-c", "exec open -t \"$1\"", "sh", path.to_str().unwrap()])
-        );
-    }
-
-    #[test]
     fn copy_toast_uses_known_shorts_then_the_eight_char_prefix() {
         let known_id = id('z');
         let mut known = node(&known_id);
@@ -895,18 +828,6 @@ mod tests {
             Some(fallback),
             "PATH without deccy falls through to the debug fallback"
         );
-    }
-
-    #[test]
-    fn editor_invocation_whitespace_only_visual_is_not_trimmed() {
-        let path = PathBuf::from("/tmp/store/note.md");
-        let (_, args) = editor_invocation(Some("   "), Some("vim -f"), &path);
-        assert_eq!(
-            args[1], "exec     \"$1\"",
-            "documented: the plan's env-var rule rejects only empty strings, not whitespace"
-        );
-        let (_, args) = editor_invocation(Some(""), Some("vim -f"), &path);
-        assert_eq!(args[1], "exec vim -f \"$1\"", "empty VISUAL falls back");
     }
 
     #[test]

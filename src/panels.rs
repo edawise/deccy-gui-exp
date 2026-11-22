@@ -867,36 +867,26 @@ fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
     });
     if let Some(path) = rationale_path {
         let edit_path = path.clone();
-        let editor_path = path.clone();
         body = body.child(
             div()
+                .w_full()
+                .flex()
+                .justify_end()
                 .id("edit-rationale")
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(*theme::BORDER)
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::TEXT)
-                .child("edit rationale")
-                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
-                    view.open_editor(edit_path.clone(), window, cx);
-                })),
-        );
-        body = body.child(
-            div()
-                .id("open-rationale")
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(*theme::BORDER)
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::TEXT)
-                .child("open rationale")
-                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, _cx| {
-                    view.open_in_editor(editor_path.clone());
-                })),
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(*theme::BORDER)
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::TEXT)
+                        .child("edit")
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
+                            view.open_editor(edit_path.clone(), window, cx);
+                        })),
+                ),
         );
     }
     if let Some(error) = &view.prose_error {
@@ -3025,7 +3015,7 @@ mod tests {
 
         let rationale = function_source(&production, "fn render_prose(");
         for needle in [
-            "\"edit-rationale\"", "\"edit rationale\"", "on_mouse_down(",
+            "\"edit-rationale\"", ".child(\"edit\")", "on_mouse_down(",
             "open_editor(", "if let Some(", "rationale", "\".deccy\"",
         ] {
             assert!(
@@ -3033,8 +3023,25 @@ mod tests {
                 "Rationale tab must edit the pointer path via {needle:?}: {rationale:?}"
             );
         }
-        let pointer_at = rationale.find("if let Some(").expect("pointer guard");
+        for forbidden in [
+            "\"open rationale\"", "\"open-rationale\"", "open_in_editor(",
+        ] {
+            assert!(
+                !rationale.contains(forbidden),
+                "Rationale tab must not contain the external editor button: {forbidden:?}"
+            );
+        }
         let button_at = rationale.find("\"edit-rationale\"").expect("edit-rationale id");
+        let block_start = rationale[..button_at]
+            .rfind(".child(")
+            .expect("edit button container in render_prose");
+        let edit_block = &rationale[block_start..];
+        let edit_block = &edit_block[..edit_block.find(");").unwrap_or(edit_block.len())];
+        assert!(
+            edit_block.contains("justify_end()"),
+            "rationale edit button must be right-flushed with justify_end() in its own block: {edit_block:?}"
+        );
+        let pointer_at = rationale.find("if let Some(").expect("pointer guard");
         assert!(
             pointer_at < button_at,
             "edit-rationale must render only when the node has a rationale pointer"
