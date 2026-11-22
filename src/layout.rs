@@ -221,6 +221,69 @@ fn reorder_layer(
     );
 }
 
+fn route_edges(
+    model: &Model,
+    rects: &BTreeMap<String, Rect>,
+    ranks: &BTreeMap<String, usize>,
+) -> Vec<EdgeGeom> {
+    let mut sibling: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut edges = Vec::new();
+    for edge in &model.edges {
+        let (Some(from), Some(to)) = (rects.get(&edge.from), rects.get(&edge.to)) else {
+            continue;
+        };
+        let start = (from.right(), from.y + from.h * 0.5);
+        let end = (to.x, to.y + to.h * 0.5);
+        let from_rank = ranks[&edge.from];
+        let to_rank = ranks[&edge.to];
+        let back = edge.cycle || to_rank <= from_rank || to.x < from.right() + BACK_THRESHOLD;
+        let index = sibling.entry((from_rank, to_rank)).or_default();
+        let k = *index;
+        *index += 1;
+        let middle = (start.0 + end.0) * 0.5;
+        let mut c1 = (middle, start.1);
+        let mut c2 = (middle, end.1);
+        if back {
+            let sign = if end.1 >= start.1 { 1. } else { -1. };
+            let offset = sign * (BACK_BASE + BACK_STEP * k as f32);
+            c1.1 += offset;
+            c2.1 += offset;
+        }
+        edges.push(EdgeGeom {
+            from: edge.from.clone(),
+            to: edge.to.clone(),
+            start,
+            c1,
+            c2,
+            end,
+            back,
+        });
+    }
+    edges
+}
+
+fn bounds_of(cards: &[Card]) -> Rect {
+    if cards.is_empty() {
+        Rect {
+            x: 0.,
+            y: 0.,
+            w: 1.,
+            h: 1.,
+        }
+    } else {
+        let min_x = cards.iter().map(|card| card.rect.x).fold(f32::MAX, f32::min);
+        let min_y = cards.iter().map(|card| card.rect.y).fold(f32::MAX, f32::min);
+        let max_x = cards.iter().map(|card| card.rect.right()).fold(f32::MIN, f32::max);
+        let max_y = cards.iter().map(|card| card.rect.bottom()).fold(f32::MIN, f32::max);
+        Rect {
+            x: min_x - MARGIN,
+            y: min_y - MARGIN,
+            w: max_x - min_x + 2. * MARGIN,
+            h: max_y - min_y + 2. * MARGIN,
+        }
+    }
+}
+
 pub fn layout(model: &Model) -> Layout {
     let mut ids: BTreeSet<String> = model.nodes.keys().cloned().collect();
     ids.extend(model.ghosts.keys().cloned());
@@ -325,59 +388,8 @@ pub fn layout(model: &Model) -> Layout {
         layer_x += width + LAYER_DX;
     }
 
-    let mut sibling: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    let mut edges = Vec::new();
-    for edge in &model.edges {
-        let (Some(from), Some(to)) = (rects.get(&edge.from), rects.get(&edge.to)) else {
-            continue;
-        };
-        let start = (from.right(), from.y + from.h * 0.5);
-        let end = (to.x, to.y + to.h * 0.5);
-        let from_rank = ranks[&edge.from];
-        let to_rank = ranks[&edge.to];
-        let back = edge.cycle || to_rank <= from_rank || to.x < from.right() + BACK_THRESHOLD;
-        let index = sibling.entry((from_rank, to_rank)).or_default();
-        let k = *index;
-        *index += 1;
-        let middle = (start.0 + end.0) * 0.5;
-        let mut c1 = (middle, start.1);
-        let mut c2 = (middle, end.1);
-        if back {
-            let sign = if end.1 >= start.1 { 1. } else { -1. };
-            let offset = sign * (BACK_BASE + BACK_STEP * k as f32);
-            c1.1 += offset;
-            c2.1 += offset;
-        }
-        edges.push(EdgeGeom {
-            from: edge.from.clone(),
-            to: edge.to.clone(),
-            start,
-            c1,
-            c2,
-            end,
-            back,
-        });
-    }
-
-    let bounds = if cards.is_empty() {
-        Rect {
-            x: 0.,
-            y: 0.,
-            w: 1.,
-            h: 1.,
-        }
-    } else {
-        let min_x = cards.iter().map(|card| card.rect.x).fold(f32::MAX, f32::min);
-        let min_y = cards.iter().map(|card| card.rect.y).fold(f32::MAX, f32::min);
-        let max_x = cards.iter().map(|card| card.rect.right()).fold(f32::MIN, f32::max);
-        let max_y = cards.iter().map(|card| card.rect.bottom()).fold(f32::MIN, f32::max);
-        Rect {
-            x: min_x - MARGIN,
-            y: min_y - MARGIN,
-            w: max_x - min_x + 2. * MARGIN,
-            h: max_y - min_y + 2. * MARGIN,
-        }
-    };
+    let edges = route_edges(model, &rects, &ranks);
+    let bounds = bounds_of(&cards);
     let (cx, cy) = bounds.centre();
     Layout {
         cards,
@@ -389,6 +401,35 @@ pub fn layout(model: &Model) -> Layout {
             max_zoom: MAX_ZOOM,
         },
     }
+}
+
+/// Automatic layout with per-card world-centre overrides. Unknown ids are ignored; an empty
+/// map returns the automatic layout unchanged.
+pub fn layout_with(model: &Model, positions: &BTreeMap<String, (f32, f32)>) -> Layout {
+    let mut result = layout(model);
+    if positions.is_empty() {
+        return result;
+    }
+    for card in &mut result.cards {
+        if let Some(&(cx, cy)) = positions.get(&card.id) {
+            card.rect.x = cx - card.rect.w * 0.5;
+            card.rect.y = cy - card.rect.h * 0.5;
+        }
+    }
+    let rects = result
+        .cards
+        .iter()
+        .map(|card| (card.id.clone(), card.rect))
+        .collect();
+    let ranks = result
+        .cards
+        .iter()
+        .map(|card| (card.id.clone(), card.rank))
+        .collect();
+    result.edges = route_edges(model, &rects, &ranks);
+    result.bounds = bounds_of(&result.cards);
+    result.zoom_to_fit.centre = result.bounds.centre();
+    result
 }
 
 #[cfg(test)]
@@ -897,5 +938,182 @@ mod tests {
             )
         };
         assert_eq!(snapshot(&first), snapshot(&layout(&input)), "cycle layout must be deterministic");
+    }
+
+    #[test]
+    fn layout_with_places_cards_at_given_world_centres() {
+        let a = id('z');
+        let connector = id('y');
+        let b = id('x');
+        let input = model(
+            vec![decision_card(&a), connector_card(&connector, &[&a], &[]), decision_card(&b)],
+            vec![edge(&a, &connector), edge(&connector, &b)],
+            Vec::new(),
+        );
+        let plain = layout(&input);
+        let mut positions = BTreeMap::new();
+        positions.insert(connector.clone(), (700.0, 120.0));
+
+        let moved = layout_with(&input, &positions);
+        let original = rect_of(&plain, &connector);
+        let target = rect_of(&moved, &connector);
+        assert_eq!(
+            target.centre(),
+            (700.0, 120.0),
+            "the override is a world centre, not a corner: {target:?}"
+        );
+        assert_eq!(
+            (target.w, target.h),
+            (original.w, original.h),
+            "moving a card must preserve its size: {original:?} -> {target:?}"
+        );
+        for node in [&a, &b] {
+            assert_eq!(
+                rect_of(&moved, node),
+                rect_of(&plain, node),
+                "only the overridden card may move; {node} changed"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_with_reroutes_edges_to_the_moved_card() {
+        let a = id('z');
+        let connector = id('y');
+        let b = id('x');
+        let input = model(
+            vec![decision_card(&a), connector_card(&connector, &[&a], &[]), decision_card(&b)],
+            vec![edge(&a, &connector), edge(&connector, &b), edge(&a, &b)],
+            Vec::new(),
+        );
+        let plain = layout(&input);
+        let mut positions = BTreeMap::new();
+        positions.insert(connector.clone(), (700.0, 120.0));
+
+        let moved = layout_with(&input, &positions);
+        let rect = rect_of(&moved, &connector);
+        let incoming = moved
+            .edges
+            .iter()
+            .find(|line| line.from == a && line.to == connector)
+            .expect("incoming edge to the moved card");
+        let outgoing = moved
+            .edges
+            .iter()
+            .find(|line| line.from == connector && line.to == b)
+            .expect("outgoing edge from the moved card");
+        assert_eq!(
+            incoming.end,
+            (rect.x, rect.y + rect.h * 0.5),
+            "incoming edge must land on the moved card's left edge: {incoming:?} / {rect:?}"
+        );
+        assert_eq!(
+            outgoing.start,
+            (rect.right(), rect.y + rect.h * 0.5),
+            "outgoing edge must leave the moved card's right edge: {outgoing:?} / {rect:?}"
+        );
+        let plain_incoming = plain
+            .edges
+            .iter()
+            .find(|line| line.from == a && line.to == connector)
+            .expect("plain incoming edge");
+        assert_ne!(
+            incoming.end, plain_incoming.end,
+            "the move must actually reroute the incoming endpoint"
+        );
+        let untouched = moved
+            .edges
+            .iter()
+            .find(|line| line.from == a && line.to == b)
+            .expect("edge between unmoved cards");
+        let plain_untouched = plain
+            .edges
+            .iter()
+            .find(|line| line.from == a && line.to == b)
+            .expect("plain edge between unmoved cards");
+        assert_eq!(
+            untouched, plain_untouched,
+            "edges unrelated to the moved card must stay byte-identical"
+        );
+    }
+
+    #[test]
+    fn layout_with_empty_positions_is_the_plain_layout() {
+        let a = id('z');
+        let connector = id('y');
+        let input = model(
+            vec![decision_card(&a), connector_card(&connector, &[&a], &[])],
+            vec![edge(&a, &connector)],
+            Vec::new(),
+        );
+        assert_eq!(
+            layout_with(&input, &BTreeMap::new()),
+            layout(&input),
+            "an empty override map must be exactly the automatic layout"
+        );
+    }
+
+    #[test]
+    fn layout_with_ignores_unknown_ids() {
+        let a = id('z');
+        let connector = id('y');
+        let input = model(
+            vec![decision_card(&a), connector_card(&connector, &[&a], &[])],
+            vec![edge(&a, &connector)],
+            Vec::new(),
+        );
+        let mut positions = BTreeMap::new();
+        positions.insert("not-a-card".to_string(), (999.0, -999.0));
+        positions.insert(id('q'), (123.0, 456.0));
+        assert_eq!(
+            layout_with(&input, &positions),
+            layout(&input),
+            "overrides for absent ids must be ignored, not create or move cards"
+        );
+    }
+
+    #[test]
+    fn layout_with_moves_ghosts_and_updates_bounds() {
+        let a = id('z');
+        let ghost_id = id('y');
+        let input = model(
+            vec![decision_card(&a)],
+            vec![edge(&ghost_id, &a)],
+            vec![Ghost {
+                id: ghost_id.clone(),
+                short: ghost_id[..8].to_string(),
+                pinned_by: vec![a.clone()],
+            }],
+        );
+        let plain = layout(&input);
+        let mut positions = BTreeMap::new();
+        positions.insert(ghost_id.clone(), (700.0, 120.0));
+
+        let moved = layout_with(&input, &positions);
+        let rect = rect_of(&moved, &ghost_id);
+        assert_eq!(
+            rect.centre(),
+            (700.0, 120.0),
+            "a ghost must honour overrides too: {rect:?}"
+        );
+        assert_eq!(
+            (rect.w, rect.h),
+            (rect_of(&plain, &ghost_id).w, rect_of(&plain, &ghost_id).h),
+            "moving a ghost must preserve the ghost card size"
+        );
+        assert!(
+            moved.bounds.x <= rect.x
+                && moved.bounds.y <= rect.y
+                && right(&moved.bounds) >= right(&rect)
+                && bottom(&moved.bounds) >= bottom(&rect),
+            "bounds {:?} must contain the moved ghost {:?}",
+            moved.bounds,
+            rect
+        );
+        assert_eq!(
+            moved.zoom_to_fit.centre,
+            moved.bounds.centre(),
+            "zoom-to-fit centre must follow the new bounds"
+        );
     }
 }
