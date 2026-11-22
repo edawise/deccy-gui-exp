@@ -125,6 +125,7 @@ Typing while the search field is active appends to the query instead of firing s
 | --- | --- |
 | `/` | focus the search field (case-insensitive substring of id, title, type, claim path) |
 | `Esc` | close the settings modal, else close the filters menu, else clear the search, else clear the selection (during search, clear the query) |
+| ``⌃\` `` | open the drawer on the terminal and focus it; press again to close it |
 | `j` / `↓` | select the next node in store order (wraps) |
 | `k` / `↑` | select the previous node in store order (wraps) |
 | `Enter` | centre the selection; while searching, cycle to the next match (`Shift-Enter` goes back) |
@@ -184,7 +185,8 @@ PTY and child process; `vt100 0.15` parses the output stream into a screen, so A
 256 and true-colour), bold/inverse, alternate-screen programs and a steady block cursor render
 in gpui text runs; the cursor stays solid and visible whenever the child has not hidden it. Output is
 polled about every 30ms, the PTY is resized with the drawer, and an exited shell is marked
-`[process exited]`. Focus the pane to type; `Esc` releases the keys, `⌘v` pastes clipboard text,
+`[process exited]`. Opening the drawer focuses the terminal when its tab is active; focus the
+pane to type, or press ``⌃\` `` from anywhere to toggle the drawer on the terminal. `Esc` releases the keys, `⌘v` pastes clipboard text,
 and `⌘q` still quits. Wheel-up scrolls back through the captured 1000-line scrollback and
 wheel-down returns toward the live screen, with fractional wheel steps accumulated so trackpads
 feel smooth. While scrolled back, the tab row shows a `↓ bottom (n)` button that resets to the
