@@ -487,6 +487,9 @@ impl AppView {
                         return false;
                     }
                     let handled = view.poll_editor(cx);
+                    if let Some(session) = view.native_editor.as_ref() {
+                        session.refresh_ruler(false);
+                    }
                     let dirty = view
                         .native_editor
                         .as_ref()

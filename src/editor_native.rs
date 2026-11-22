@@ -8,19 +8,25 @@
 //!
 //! The session owns the subview; dropping it removes the view and the monitor.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, Sel};
 use objc2::{sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSBorderType, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSFont,
-    NSEventType, NSResponder, NSScrollView, NSTextContainer, NSTextView, NSView, NSWindow,
+    NSApplication, NSBezierPath, NSBorderType, NSColor, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName, NSFontWeightRegular,
+    NSForegroundColorAttributeName, NSResponder, NSRulerOrientation, NSRulerView,
+    NSScrollView, NSTextContainer, NSTextView, NSView, NSViewBoundsDidChangeNotification, NSWindow,
+    NSStringDrawing,
 };
-use objc2_foundation::{NSEdgeInsets, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSDictionary, NSEdgeInsets, NSNotification, NSNotificationCenter, NSPoint, NSRange, NSRect,
+    NSSize, NSString,
+};
 
 /// Commands the viewer owns while the native editor has the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +176,184 @@ pub fn frame_rect(
 
 const ESC_KEY_CODE: u16 = 53;
 const FONT_SIZE: f64 = 12.;
+const RULER_FONT_SIZE: f64 = 10.;
+
+/// UTF-16 offsets of every logical line start, including one after a trailing newline.
+/// `\r\n` is counted as a single break in NSString's UTF-16 coordinate system.
+pub fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    let mut units = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\n' => {
+                units += 1;
+                starts.push(units);
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    units += 2;
+                } else {
+                    units += 1;
+                }
+                starts.push(units);
+            }
+            _ => units += ch.len_utf16(),
+        }
+    }
+    starts
+}
+
+/// 1-based line number containing a UTF-16 offset, clamped to the last line.
+pub fn line_number_at(starts: &[usize], offset: usize) -> usize {
+    starts.partition_point(|&start| start <= offset).max(1)
+}
+
+/// Keep only line fragments that start a logical line, so wrapped rows get no label.
+pub fn numbered_fragments(starts: &[usize], fragment_offsets: &[usize]) -> Vec<(usize, usize)> {
+    fragment_offsets
+        .iter()
+        .enumerate()
+        .filter_map(|(fragment, &offset)| {
+            starts
+                .binary_search(&offset)
+                .ok()
+                .map(|_| (fragment, line_number_at(starts, offset)))
+        })
+        .collect()
+}
+
+/// Gutter thickness: two digits minimum plus padding, and one glyph per extra digit.
+pub fn ruler_width(line_count: usize, char_width: f64) -> f64 {
+    let unit = if char_width.is_finite() && char_width > 0. {
+        char_width
+    } else {
+        7.0
+    };
+    // Two extra cells beyond the largest line number: one for padding, one to grow at
+    // 10, 100, ... without letting the digits crowd the text.
+    let digits = (line_count.max(1).checked_ilog10().unwrap_or(0) + 3).max(2) as usize;
+    digits as f64 * unit
+}
+
+/// Map a line-fragment y from text-container space into text-view space.
+pub fn fragment_ruler_y(fragment_y: f64, container_origin_y: f64) -> f64 {
+    fragment_y + container_origin_y
+}
+
+fn ruler_font() -> Retained<NSFont> {
+    NSFont::monospacedSystemFontOfSize_weight(RULER_FONT_SIZE, unsafe { NSFontWeightRegular })
+}
+
+objc2::define_class!(
+    #[unsafe(super(NSRulerView))]
+    struct LineNumberRuler;
+
+    impl LineNumberRuler {
+        #[unsafe(method(drawHashMarksAndLabelsInRect:))]
+        fn draw_hash_marks_and_labels_in_rect(&self, dirty_rect: NSRect) {
+            let Some(scroll) = self.scrollView() else {
+                return;
+            };
+            let Some(view) = scroll
+                .documentView()
+                .and_then(|document| document.downcast::<NSTextView>().ok())
+            else {
+                return;
+            };
+            let Some(manager) = (unsafe { view.layoutManager() }) else {
+                return;
+            };
+            let Some(container) = (unsafe { view.textContainer() }) else {
+                return;
+            };
+            let clip = scroll.contentView();
+            let visible = clip.convertRect_toView(clip.bounds(), Some(&view));
+            let inset = view.textContainerOrigin();
+            let container_rect = NSRect::new(
+                NSPoint::new(visible.origin.x - inset.x, visible.origin.y - inset.y),
+                visible.size,
+            );
+            let glyph_range =
+                manager.glyphRangeForBoundingRect_inTextContainer(container_rect, &container);
+            if glyph_range.length == 0 {
+                return;
+            }
+
+            // Match the editor background instead of AppKit's default light ruler.
+            scroll.backgroundColor().setFill();
+            NSBezierPath::fillRect(dirty_rect);
+
+            let starts = line_starts(&view.string().to_string());
+            let offsets = Rc::new(RefCell::new(Vec::new()));
+            let rects = Rc::new(RefCell::new(Vec::new()));
+            let manager_for_block = manager.clone();
+            let offsets_for_block = offsets.clone();
+            let rects_for_block = rects.clone();
+            let block = block2::RcBlock::new(
+                move |fragment_rect: NSRect,
+                      _used_rect: NSRect,
+                      _container: NonNull<NSTextContainer>,
+                      range: NSRange,
+                      _stop: NonNull<Bool>| {
+                    let index =
+                        manager_for_block.characterIndexForGlyphAtIndex(range.location) as usize;
+                    offsets_for_block.borrow_mut().push(index);
+                    rects_for_block.borrow_mut().push(fragment_rect);
+                },
+            );
+            manager.enumerateLineFragmentsForGlyphRange_usingBlock(glyph_range, &block);
+
+            let font = ruler_font();
+            let color = NSColor::colorWithSRGBRed_green_blue_alpha(0.45, 0.45, 0.50, 1.0);
+            let attribute_keys =
+                unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+            let attributes: Retained<
+                NSDictionary<objc2_foundation::NSAttributedStringKey, AnyObject>,
+            > = NSDictionary::from_slices(
+                &attribute_keys,
+                &[&font as &AnyObject, &color as &AnyObject],
+            );
+            let thickness = self.ruleThickness();
+            let scrolled = clip.bounds().origin.y;
+            let flipped = self.isFlipped();
+            let offset_values = offsets.borrow();
+            for (fragment, line_number) in numbered_fragments(&starts, &offset_values) {
+                let label = NSString::from_str(&line_number.to_string());
+                let size = unsafe { label.sizeWithAttributes(Some(&attributes)) };
+                let fragment_rect = rects.borrow()[fragment];
+                let fragment_view_y = fragment_ruler_y(fragment_rect.origin.y, inset.y);
+                let top = fragment_view_y - scrolled
+                    + (fragment_rect.size.height - size.height) / 2.;
+                let y = if flipped {
+                    top
+                } else {
+                    self.bounds().size.height - top - size.height
+                };
+                let x = (thickness - size.width - 4.).max(2.);
+                unsafe {
+                    label.drawInRect_withAttributes(
+                        NSRect::new(NSPoint::new(x, y), size),
+                        Some(&attributes),
+                    );
+                }
+            }
+        }
+    }
+);
+
+impl LineNumberRuler {
+    objc2::extern_methods!(
+        #[unsafe(method(initWithScrollView:orientation:))]
+        #[unsafe(method_family = init)]
+        fn init_with_scroll_view_orientation(
+            this: objc2::rc::Allocated<Self>,
+            scroll_view: Option<&NSScrollView>,
+            orientation: NSRulerOrientation,
+        ) -> Retained<Self>;
+    );
+}
 
 /// Live AppKit editor attached to the window.
 pub struct Session {
@@ -180,6 +364,10 @@ pub struct Session {
     window: Retained<NSWindow>,
     previous_responder: Option<Retained<NSResponder>>,
     monitor: Option<Retained<AnyObject>>,
+    ruler: Retained<LineNumberRuler>,
+    bounds_observer: Retained<objc2::runtime::ProtocolObject<dyn NSObjectProtocol>>,
+    rule_thickness: Cell<f64>,
+    ruler_lines: Cell<usize>,
     pending: Rc<RefCell<Option<Command>>>,
     wrap: bool,
     container: Retained<NSTextContainer>,
@@ -282,9 +470,42 @@ impl Session {
         scroll.setHasHorizontalScroller(true);
         scroll.tile();
         let clip = scroll.contentView();
+
+        let ruler = LineNumberRuler::init_with_scroll_view_orientation(
+            LineNumberRuler::alloc(mtm),
+            Some(&scroll),
+            NSRulerOrientation::VerticalRuler,
+        );
+        let digit_width = ruler_font().maximumAdvancement().width;
+        let unit = if digit_width.is_finite() && digit_width > 0. {
+            digit_width
+        } else {
+            7.0
+        };
+        let thickness = ruler_width(line_starts(&text).len(), unit);
+        ruler.setRuleThickness(thickness);
+        scroll.setHasVerticalRuler(true);
+        scroll.setRulersVisible(true);
+        scroll.setVerticalRulerView(Some(&ruler));
+        // The ruler changes the clip geometry; re-tile before measuring the clip.
+        scroll.tile();
         let origin = clip.bounds().origin;
-        clip.scrollToPoint(NSPoint::new(0., origin.y));
+        clip.scrollToPoint(NSPoint::new(origin.x.min(0.), origin.y));
         scroll.reflectScrolledClipView(&clip);
+        // Track scrolling of the document: postsBoundsChangedNotifications(true) on the clip.
+        scroll.contentView().setPostsBoundsChangedNotifications(true);
+        let ruler_for_scroll = ruler.clone();
+        let bounds_observer = unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(NSViewBoundsDidChangeNotification),
+                Some(&clip as &AnyObject),
+                None,
+                &block2::RcBlock::new(move |_note: NonNull<NSNotification>| {
+                    ruler_for_scroll.setNeedsDisplay(true);
+                }),
+            )
+        };
+
         let previous_responder = window.firstResponder();
         let _ = window.makeFirstResponder(Some(&text_view));
 
@@ -361,6 +582,10 @@ impl Session {
             window,
             previous_responder,
             monitor,
+            ruler,
+            bounds_observer,
+            rule_thickness: Cell::new(thickness),
+            ruler_lines: Cell::new(line_starts(&text).len()),
             pending,
             wrap: false,
             container,
@@ -398,11 +623,37 @@ impl Session {
         self.scroll.tile();
         let clip = self.scroll.contentView();
         let origin = clip.bounds().origin;
-        clip.scrollToPoint(NSPoint::new(0., origin.y));
+        clip.scrollToPoint(NSPoint::new(origin.x.min(0.), origin.y));
         self.scroll.reflectScrolledClipView(&clip);
+        self.refresh_ruler(true);
     }
 
     /// Move and resize the subview for a pane whose top-left corner is `(x, top)` in gpui points.
+    /// Recompute gutter thickness and invalidate it when lines or layout changed.
+    pub fn refresh_ruler(&self, layout_changed: bool) {
+        let lines = line_starts(&self.current_text()).len();
+        let digit_width = ruler_font().maximumAdvancement().width;
+        let unit = if digit_width.is_finite() && digit_width > 0. {
+            digit_width
+        } else {
+            7.0
+        };
+        let thickness = ruler_width(lines, unit);
+        if thickness > self.rule_thickness.get() {
+            self.rule_thickness.set(thickness);
+            self.ruler.setRuleThickness(thickness);
+            // A thicker ruler narrows the clip, so re-tile before measuring wrap width.
+            self.scroll.tile();
+            if self.wrap {
+                self.apply_wrap_width();
+            }
+        }
+        if layout_changed || lines != self.ruler_lines.get() {
+            self.ruler_lines.set(lines);
+            self.ruler.setNeedsDisplay(true);
+        }
+    }
+
     pub fn layout(&self, x: f32, top: f32, width: f32, height: f32) {
         let bounds = self.content.bounds();
         let content_h = bounds.size.height as f32;
@@ -415,6 +666,7 @@ impl Session {
         if self.wrap {
             self.apply_wrap_width();
         }
+        self.refresh_ruler(true);
     }
 
     /// Flip soft wrapping and reconfigure the text view, container and horizontal scroller.
@@ -437,7 +689,7 @@ impl Session {
             self.scroll.tile();
             let clip = self.scroll.contentView();
             let origin = clip.bounds().origin;
-            clip.scrollToPoint(NSPoint::new(0., origin.y));
+            clip.scrollToPoint(NSPoint::new(origin.x.min(0.), origin.y));
             self.scroll.reflectScrolledClipView(&clip);
             // A concrete width keeps the document view usable without wrapping; it can
             // still grow with the longest line because it stays horizontally resizable.
@@ -447,6 +699,7 @@ impl Session {
                 height,
             });
         }
+        self.refresh_ruler(true);
     }
 
     pub fn wrap_enabled(&self) -> bool {
@@ -499,6 +752,11 @@ impl Drop for Session {
             // SAFETY: the token comes from addLocalMonitor... and is removed exactly once.
             unsafe { NSEvent::removeMonitor(&monitor) };
         }
+        // SAFETY: the observer token came from addObserverForName... and is removed once.
+        unsafe {
+            NSNotificationCenter::defaultCenter()
+                .removeObserver(AsRef::<AnyObject>::as_ref(&*self.bounds_observer))
+        };
         self.window
             .makeFirstResponder(self.previous_responder.as_deref());
         // Keep gpui's host view retained until the editor overlay is detached.
@@ -510,6 +768,20 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragment_ruler_y_adds_the_container_origin() {
+        assert_eq!(super::fragment_ruler_y(0., 6.), 6., "zero fragment still gets the origin");
+        assert_eq!(super::fragment_ruler_y(12., 6.), 18.);
+        assert_eq!(super::fragment_ruler_y(12., -6.), 6.);
+        for (y, origin) in [(0., 0.), (1.5, -2.25), (f64::MAX, -f64::MAX), (f64::MIN, f64::MAX)] {
+            assert!(super::fragment_ruler_y(y, origin).is_finite(), "finite inputs stay finite");
+        }
+        assert!(
+            super::fragment_ruler_y(1., -3.) < super::fragment_ruler_y(1., 3.),
+            "the origin must keep its sign"
+        );
+    }
 
     #[test]
     fn command_for_maps_only_viewer_commands() {
@@ -741,11 +1013,57 @@ mod tests {
                     "{label} must sync the clip view with reflectScrolledClipView: {path:?}"
                 )
             });
+        let origin_stmt = path[..point_at]
+            .lines()
+            .rev()
+            .find(|line| {
+                line.contains("let ")
+                    && line.contains("bounds()")
+                    && line.contains("origin")
+            })
+            .unwrap_or_else(|| {
+                panic!("{label} must bind the post-tile clip origin: {path:?}")
+            });
+        let origin_at = path[..point_at].rfind(origin_stmt).unwrap();
+        assert!(
+            tile_at < origin_at,
+            "{label} must read the clip origin after re-tiling: {path:?}"
+        );
+        let origin_name = origin_stmt.trim_start()["let ".len()..]
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim();
+        assert!(
+            !origin_name.is_empty()
+                && origin_name.chars().all(|ch| ch.is_alphanumeric() || ch == '_'),
+            "{label} must name the clip-origin binding: {origin_stmt:?}"
+        );
         let reset = hover_call_from(path, point_at);
         let compact: String = reset.chars().filter(|ch| !ch.is_whitespace()).collect();
         assert!(
-            compact.contains("x:0") || compact.contains("NSPoint::new(0."),
-            "{label} must reset the clip origin x to 0: {reset:?}"
+            !compact.contains("NSPoint::new(0.")
+                && !compact.contains("x:0")
+                && compact.contains(&format!("{origin_name}.x")),
+            "{label} must reset clip origin x from {origin_name}.x, not a literal 0: {reset:?}"
+        );
+        let x_expr = compact
+            .split_once("NSPoint::new(")
+            .map(|(_, args)| args)
+            .and_then(|args| args.split_once(','))
+            .map(|(x, _)| x)
+            .unwrap_or(&compact);
+        let min_zero = ["min(0.)", "min(0.0)", "min(0)"]
+            .iter()
+            .any(|clamp| x_expr.contains(&format!("{origin_name}.x.{clamp}")));
+        let explicit_clamp = x_expr.contains("if")
+            && ["<=0.", "<=0,", "<=0)"].iter().any(|bound| x_expr.contains(bound));
+        assert!(
+            min_zero || explicit_clamp,
+            "{label} must clamp {origin_name}.x to <= 0 with .min(0.) or an explicit clamp: {reset:?}"
         );
     }
 
@@ -1472,6 +1790,308 @@ mod tests {
         assert!(
             !production.contains("setSelectedRange"),
             "do not call setSelectedRange; AppKit's default click handling snaps to the nearest boundary: {production:?}"
+        );
+    }
+
+    #[test]
+    fn line_starts_are_utf16_offsets() {
+        assert_eq!(line_starts(""), vec![0]);
+        assert_eq!(line_starts("abc"), vec![0]);
+        assert_eq!(line_starts("a\nb"), vec![0, 2]);
+        assert_eq!(line_starts("\n"), vec![0, 1]);
+        assert_eq!(line_starts("a\n"), vec![0, 2]);
+        assert_eq!(line_starts("a\n\nb"), vec![0, 2, 3]);
+        // `é` is one UTF-16 unit, `😀` is two; offsets must use NSString units.
+        assert_eq!(line_starts("é\n😀\nx"), vec![0, 2, 5]);
+        // A CRLF pair is a single break, consuming both units.
+        assert_eq!(line_starts("a\r\nb\r\nc"), vec![0, 3, 6]);
+        assert_eq!(line_starts("😀\r\né"), vec![0, 4]);
+    }
+
+    #[test]
+    fn line_number_at_offset_is_one_based() {
+        let starts = line_starts("a\nbb\nccc"); // [0, 2, 5]
+        assert_eq!(line_number_at(&starts, 0), 1);
+        assert_eq!(line_number_at(&starts, 1), 1);
+        assert_eq!(line_number_at(&starts, 2), 2);
+        assert_eq!(line_number_at(&starts, 4), 2);
+        assert_eq!(line_number_at(&starts, 5), 3);
+        assert_eq!(line_number_at(&starts, 999), 3, "clamp past the end");
+        assert_eq!(line_number_at(&[0], 99), 1);
+        assert_eq!(line_number_at(&[], 99), 1);
+    }
+
+    #[test]
+    fn numbered_fragments_skip_wrapped_lines() {
+        let starts = line_starts("one\ntwo\nthree"); // [0, 4, 8]
+        assert_eq!(
+            numbered_fragments(&starts, &[0, 1, 4, 6, 8, 12]),
+            vec![(0, 1), (2, 2), (4, 3)]
+        );
+        assert!(numbered_fragments(&starts, &[1, 6]).is_empty());
+        assert_eq!(
+            numbered_fragments(&starts, &[8, 0, 4]),
+            vec![(0, 3), (1, 1), (2, 2)],
+            "preserve fragment order"
+        );
+    }
+
+    #[test]
+    fn ruler_width_grows_with_line_count() {
+        let char_width = 8.;
+        let two_digits = ruler_width(1, char_width);
+        assert!(two_digits.is_finite() && two_digits > 2. * char_width, "two digits plus padding: {two_digits}");
+        assert!(ruler_width(0, char_width).is_finite());
+        assert!(ruler_width(1, 8.5).is_finite());
+        assert!((ruler_width(9, char_width) - two_digits).abs() < 1e-6, "9 still fits in two digits");
+        for (before, after) in [(9, 10), (99, 100), (999, 1000)] {
+            assert!(
+                (ruler_width(after, char_width) - ruler_width(before, char_width) - char_width)
+                    .abs()
+                    < 1e-6,
+                "one extra digit must add one char width: {before} -> {after}"
+            );
+        }
+        let mut previous = ruler_width(0, char_width);
+        for count in 1..=1100 {
+            let width = ruler_width(count, char_width);
+            assert!(width.is_finite() && width >= previous, "width must not shrink at {count}");
+            previous = width;
+        }
+    }
+
+    #[test]
+    fn editor_installs_a_line_number_ruler() {
+        let production = hover_production_source();
+        assert!(
+            production.contains("NSRulerView")
+                && (production.contains("define_class!") || production.contains("declare_class!")),
+            "define an NSRulerView subclass for line numbers"
+        );
+        let draw_at = production
+            .find("drawHashMarksAndLabelsInRect")
+            .expect("the ruler subclass must override drawHashMarksAndLabelsInRect:");
+        assert!(production[..draw_at].contains("NSRulerView"));
+        let draw = hover_region_after(production, draw_at, '{', '}');
+        assert!(
+            production.contains("pub fn fragment_ruler_y("),
+            "define a pure fragment_ruler_y helper for label placement"
+        );
+        assert!(
+            draw.contains("fragment_ruler_y("),
+            "place ruler labels with fragment_ruler_y: {draw:?}"
+        );
+        assert!(
+            !draw.contains("fragment_rect.origin.y - inset.y")
+                && !draw.contains("fragment_y - inset")
+                && !draw.contains("fragment_y - textContainerOrigin"),
+            "never subtract textContainerOrigin from a fragment y: {draw:?}"
+        );
+        for line in draw.lines() {
+            let compact: String = line.chars().filter(|ch| !ch.is_whitespace()).collect();
+            assert!(
+                !(compact.contains("fragment")
+                    && (compact.contains("-inset")
+                        || compact.contains("-textContainerOrigin")
+                        || compact.contains("-view.textContainerOrigin()"))),
+                "do not subtract textContainerOrigin from a fragment y: {line:?}"
+            );
+        }
+        assert!(
+            draw.contains("drawInRect_withAttributes"),
+            "draw labels as attributed strings: {draw:?}"
+        );
+        assert!(draw.contains("line_starts("), "draw needs UTF-16 line starts: {draw:?}");
+        assert!(
+            draw.contains("numbered_fragments("),
+            "draw must skip wrapped fragments: {draw:?}"
+        );
+        for needle in ["line_number_at(", "ruler_width("] {
+            assert!(production.contains(needle), "ruler code must use {needle:?}");
+        }
+
+        let open_at = production.find("pub fn open(").expect("Session::open");
+        let open = hover_region_after(production, open_at, '{', '}');
+        for needle in [
+            "setHasVerticalRuler(true)",
+            "setRulersVisible(true)",
+            "setVerticalRulerView(Some(",
+            "setRuleThickness(",
+            "postsBoundsChangedNotifications(true)",
+            "NSViewBoundsDidChangeNotification",
+            "addObserverForName_object_queue_usingBlock",
+        ] {
+            assert!(open.contains(needle), "open must do {needle:?}: {open:?}");
+        }
+
+        let session_at = production.find("pub struct Session {").expect("Session struct");
+        let session = hover_region_after(production, session_at, '{', '}');
+        let retained = |line: &&str| line.contains("Retained<");
+        let observer = session
+            .lines()
+            .find(|line| retained(line) && line.to_ascii_lowercase().contains("observer"))
+            .expect("Session must retain the bounds observer: {session:?}");
+        let ruler = session
+            .lines()
+            .find(|line| retained(line) && line.to_ascii_lowercase().contains("ruler"))
+            .expect("Session must retain the ruler view: {session:?}");
+        fn field_name(line: &str) -> &str {
+            line.trim().split(':').next().unwrap_or("").trim()
+        }
+        let observer_name = field_name(observer);
+        let ruler_name = field_name(ruler);
+        let init = hover_region_after(
+            open,
+            open.find("Ok(Self {").expect("Session initializer"),
+            '{',
+            '}',
+        );
+        assert!(init.contains(observer_name), "open must store {observer_name}: {init:?}");
+        assert!(init.contains(ruler_name), "open must store {ruler_name}: {init:?}");
+
+        let drop_at = production.find("impl Drop for Session").expect("Drop for Session");
+        let drop = hover_region_after(production, drop_at, '{', '}');
+        let removal = drop
+            .find("removeObserver")
+            .expect("Drop must remove the bounds observer: {drop:?}");
+        assert!(
+            drop[removal..].contains(observer_name),
+            "Drop must remove the retained observer: {drop:?}"
+        );
+    }
+
+    #[test]
+    fn editor_ruler_refreshes_on_text_and_layout() {
+        let production = hover_production_source();
+        let mut refresh = None;
+        for (at, _) in production.match_indices("fn ") {
+            let name_at = at + 3;
+            let name: String = production[name_at..]
+                .chars()
+                .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+                .collect();
+            let lowered = name.to_ascii_lowercase();
+            let about_ruler = lowered.contains("ruler") || lowered.contains("gutter");
+            let refresh_word = ["refresh", "update", "sync", "invalidate", "redraw"]
+                .iter()
+                .any(|word| lowered.contains(word));
+            if about_ruler && refresh_word {
+                refresh = Some((name, hover_region_after(production, at, '{', '}')));
+                break;
+            }
+        }
+        let (refresh_name, body) =
+            refresh.unwrap_or_else(|| panic!("define a ruler refresh helper: {production:?}"));
+        assert!(body.contains("setNeedsDisplay"), "invalidate the ruler: {body:?}");
+        assert!(
+            body.contains("setRuleThickness(") && body.contains("ruler_width("),
+            "recompute thickness from the line count: {body:?}"
+        );
+        assert!(
+            body.contains("line_starts(") || body.contains("current_text("),
+            "track text changes / line count: {body:?}"
+        );
+        assert!(
+            body.contains('>') || body.contains('<') || body.contains("max("),
+            "only grow the ruler as digits are needed: {body:?}"
+        );
+
+        let session_at = production
+            .find("pub struct Session {")
+            .expect("Session struct");
+        let session = hover_region_after(production, session_at, '{', '}');
+        let text_name = hover_field_name(session, "Retained<NSTextView>");
+        let (helper_name, helper) = hover_wrap_helper(production);
+        let (width_name, width_line) = hover_wrap_width_from(helper);
+        let helper_tile_at = helper
+            .find("tile()")
+            .expect("wrap-width helper must re-tile the clip");
+        let width_at = helper.find(width_line).expect("wrap width source in helper");
+        assert!(
+            helper_tile_at < width_at,
+            "a ruler thickness change must re-tile before measuring wrap width: {helper:?}"
+        );
+        let frame_at = helper
+            .find(&format!("{text_name}.setFrameSize("))
+            .expect("wrap-width helper must size the text view");
+        assert!(
+            hover_call_from(helper, frame_at).contains(width_name),
+            "wrap-on frame width must come from the post-tile clip width: {helper:?}"
+        );
+
+        let open_at = production.find("pub fn open(").expect("Session::open");
+        let open = hover_region_after(production, open_at, '{', '}');
+        let ruler_at = open
+            .find("setVerticalRulerView(Some(")
+            .expect("open must install the vertical ruler");
+        let post_install = &open[ruler_at..];
+        assert!(
+            post_install.contains("tile()"),
+            "installing the ruler must re-tile the clip: {post_install:?}"
+        );
+        let tile_at = post_install.find("tile()").unwrap();
+        let bounds_at = post_install.find("bounds()").unwrap_or_else(|| {
+            panic!("measure the clip after installing the ruler: {post_install:?}")
+        });
+        let reset_at = post_install.find("scrollToPoint(").unwrap_or_else(|| {
+            panic!("reset the clip origin after installing the ruler: {post_install:?}")
+        });
+        assert!(
+            tile_at < bounds_at && bounds_at < reset_at,
+            "tile, then read clip bounds, then reset the origin: {post_install:?}"
+        );
+
+        let set_at = body
+            .find("setRuleThickness(")
+            .expect("refresh must set ruler thickness");
+        let after_set = &body[set_at..];
+        assert!(
+            after_set.contains("self.wrap") && after_set.contains(&format!("{helper_name}(")),
+            "reapply {helper_name} after a thickness change when wrapped: {after_set:?}"
+        );
+        let wrap_at = after_set.find("self.wrap").unwrap();
+        let reapplied_at = after_set.find(&format!("{helper_name}(")).unwrap();
+        assert!(
+            wrap_at < reapplied_at,
+            "{helper_name} must run inside the wrapped branch: {after_set:?}"
+        );
+
+        let call = format!("{refresh_name}(");
+        let layout_at = production.find("pub fn layout(").expect("Session::layout");
+        let layout = hover_region_after(production, layout_at, '{', '}');
+        assert!(layout.contains(&call), "layout must refresh the ruler: {layout:?}");
+        let toggle_at = production.find("pub fn toggle_wrap(").expect("Session::toggle_wrap");
+        let toggle = hover_region_after(production, toggle_at, '{', '}');
+        let wrap_at = production
+            .find("fn apply_wrap_width(")
+            .expect("Session::apply_wrap_width");
+        let wrap = hover_region_after(production, wrap_at, '{', '}');
+        assert!(
+            toggle.contains(&call) || wrap.contains(&call),
+            "wrap toggling must redraw the ruler: {toggle:?}"
+        );
+
+        // Either the text view notifies us directly, or the 90 ms editor poll does.
+        let text_notification = production.contains("NSTextDidChangeNotification")
+            || production.contains("didChangeText");
+        let view = include_str!("view.rs");
+        let view_production = view
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("test-module marker in src/view.rs");
+        let poll_at = view_production
+            .find("fn start_editor_poll(")
+            .expect("start_editor_poll");
+        let poll = hover_region_after(view_production, poll_at, '{', '}');
+        let poll_command_at = view_production.find("fn poll_editor(").expect("poll_editor");
+        let poll_command = hover_region_after(view_production, poll_command_at, '{', '}');
+        assert!(
+            text_notification
+                || poll.contains(&call)
+                || poll_command.contains(&call)
+                || poll.contains("ruler")
+                || poll_command.contains("ruler"),
+            "the text-change/poll path must refresh line numbers"
         );
     }
 }
