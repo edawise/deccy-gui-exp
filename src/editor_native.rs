@@ -277,17 +277,12 @@ pub fn ruler_background_rect(
     let (bx, by, bw, bh) = sanitize(bounds);
     let x = dx.max(bx);
     let y = dy.max(by);
-    // A dirty rect that starts outside the ruler but ends at its edge keeps only the
-    // portion actually inside it.
-    let trim_x = if dx < bx && dx + dw == bx + bw { bx - dx } else { 0. };
-    let trim_y = if dy < by && dy + dh == by + bh { by - dy } else { 0. };
-    let width = ((dx + dw).min(bx + bw) - x - trim_x).max(0.);
-    let height = ((dy + dh).min(by + bh) - y - trim_y).max(0.);
-    let valid = |value: f64| if value.is_finite() { value } else { 0. };
-    if width > 0. && height > 0. {
-        (x, y, valid(width), valid(height))
-    } else {
+    let width = ((dx + dw).min(bx + bw) - x).max(0.);
+    let height = ((dy + dh).min(by + bh) - y).max(0.);
+    if width == 0. || height == 0. {
         (x, y, 0., 0.)
+    } else {
+        (x, y, width, height)
     }
 }
 
@@ -914,8 +909,13 @@ mod tests {
         );
         assert_eq!(
             super::ruler_background_rect((-10., -10., 30., 30.), (0., 0., 20., 20.)),
-            (0., 0., 10., 10.),
-            "intersection starts at the larger origin"
+            (0., 0., 20., 20.),
+            "a dirty rect starting outside but covering the ruler yields its bounds"
+        );
+        assert_eq!(
+            super::ruler_background_rect((-10., 10., 30., 5.), (0., 0., 20., 20.)),
+            (0., 10., 20., 5.),
+            "a dirty rect starting outside keeps the bounds width and clamps the covered band"
         );
         assert_eq!(
             super::ruler_background_rect((-5., -5., 100., 100.), (1., 2., 30., 40.)),
@@ -935,6 +935,8 @@ mod tests {
             ((100., 100., 10., 10.), (0., 0., 20., 20.)),
             ((0., 0., 20., 20.), (100., 100., 10., 10.)),
             ((20., 0., 10., 10.), (0., 0., 20., 10.)),
+            ((30., 0., 10., 10.), (0., 0., 20., 20.)),
+            ((-10., 20., 30., 10.), (0., 0., 20., 20.)),
             ((f64::NAN, 0., 10., 10.), (0., 0., 20., 20.)),
             ((0., f64::INFINITY, 10., 10.), (0., 0., 20., 20.)),
             ((0., 0., f64::NEG_INFINITY, 10.), (0., 0., 20., 20.)),
