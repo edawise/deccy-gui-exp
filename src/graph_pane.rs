@@ -15,7 +15,7 @@ use crate::layout::{self, Card, Rect, ZoomToFit};
 use crate::model::{Model, VisEdge};
 use crate::panels::{ghost_dimmed, node_dimmed, search_ring};
 use crate::theme;
-use crate::view::AppView;
+use crate::view::{rail_width, AppView};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
@@ -354,8 +354,9 @@ pub(crate) fn render_pane(
     if view.fit_pending {
         if let Some(layout) = view.layout.as_ref() {
             let size = window.viewport_size();
+            let rail_w = rail_width(fx(size.width), view.right_w);
             let pane = (
-                (fx(size.width) - theme::RIGHT_W).max(1.),
+                (fx(size.width) - rail_w - theme::SPLIT_W).max(1.),
                 (fy(size.height) - theme::TOOLBAR_H - theme::STATUS_H).max(1.),
             );
             view.viewport = Viewport::fit(&layout.bounds, pane, &layout.zoom_to_fit);
@@ -1297,8 +1298,8 @@ mod tests {
             "view.rs production (including pane_size) must not subtract a left-rail width"
         );
         assert!(
-            pane_size.contains("- theme::RIGHT_W"),
-            "pane_size must subtract only the right rail"
+            pane_size.contains("rail_width(") && pane_size.contains("theme::SPLIT_W"),
+            "pane_size must subtract the clamped right rail plus the splitter"
         );
     }
 

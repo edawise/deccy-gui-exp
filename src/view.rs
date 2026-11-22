@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
 use gpui::*;
+use gpui::MouseButton::Left;
 
 use crate::actions::{self, Action, Run};
 use crate::graph_pane::{self, Viewport};
@@ -18,6 +19,18 @@ use crate::theme;
 use crate::watch::{self, debounce_interval};
 
 gpui::actions!(deccy_vis, [Quit]);
+
+fn fx(value: Pixels) -> f32 {
+    f32::from(value)
+}
+
+/// Clamp a desired detail-rail width so the graph always keeps its minimum.
+pub(crate) fn rail_width(total: f32, desired: f32) -> f32 {
+    desired.clamp(
+        theme::MIN_RAIL_W,
+        (total - theme::SPLIT_W - theme::MIN_GRAPH_W).max(theme::MIN_RAIL_W),
+    )
+}
 
 pub struct AppView {
     pub(crate) root: PathBuf,
@@ -49,6 +62,8 @@ pub struct AppView {
     pub(crate) filters_open: bool,
     pub(crate) search: SearchState,
     pub(crate) detail_tab: DetailTab,
+    pub(crate) right_w: f32,
+    pub(crate) rail_drag: Option<(f32, f32)>,
     pub(crate) prose: Option<String>,
     pub(crate) prose_error: Option<String>,
     pub(crate) notice: Option<String>,
@@ -116,6 +131,8 @@ impl AppView {
             filters_open: false,
             search: SearchState::default(),
             detail_tab: DetailTab::default(),
+            right_w: theme::RIGHT_W,
+            rail_drag: None,
             prose: None,
             prose_error: None,
             notice: None,
@@ -253,10 +270,11 @@ impl AppView {
         }));
     }
 
-    fn pane_size(window: &mut Window) -> (f32, f32) {
+    fn pane_size(window: &mut Window, right_w: f32) -> (f32, f32) {
         let size = window.viewport_size();
+        let total = f32::from(size.width);
         (
-            (f32::from(size.width) - theme::RIGHT_W).max(1.),
+            (total - rail_width(total, right_w) - theme::SPLIT_W).max(1.),
             (f32::from(size.height) - theme::TOOLBAR_H - theme::STATUS_H).max(1.),
         )
     }
@@ -384,14 +402,19 @@ impl AppView {
                         })
                     });
                     if let Some(rect) = rect {
-                        self.viewport = self.viewport.centred_on(&rect, Self::pane_size(window));
+                        self.viewport =
+                            self.viewport.centred_on(&rect, Self::pane_size(window, self.right_w));
                         cx.notify();
                     }
                 }
             }
             Intent::Fit => {
                 let fitted = self.layout.as_ref().map(|layout| {
-                    Viewport::fit(&layout.bounds, Self::pane_size(window), &layout.zoom_to_fit)
+                    Viewport::fit(
+                        &layout.bounds,
+                        Self::pane_size(window, self.right_w),
+                        &layout.zoom_to_fit,
+                    )
                 });
                 if let Some(viewport) = fitted {
                     self.viewport = viewport;
@@ -464,6 +487,8 @@ impl Render for AppView {
             pane.into_any_element()
         };
 
+        let total = fx(window.viewport_size().width);
+
         div()
             .relative()
             .flex()
@@ -484,6 +509,26 @@ impl Render for AppView {
                     cx.notify();
                 }
             }))
+            .on_mouse_move(cx.listener(
+                |view: &mut AppView, event: &MouseMoveEvent, window: &mut Window, cx| {
+                    if let Some((start_x, start_w)) = view.rail_drag {
+                        if event.pressed_button != Some(Left) {
+                            // The release happened outside the window; abandon the drag.
+                            view.rail_drag = None;
+                            cx.notify();
+                            return;
+                        }
+                        let total = fx(window.viewport_size().width);
+                        view.right_w = rail_width(total, start_w - (fx(event.position.x) - start_x));
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                if view.rail_drag.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key))
             .child(panels::render_toolbar(self, cx))
             .child(
@@ -492,7 +537,32 @@ impl Render for AppView {
                     .flex()
                     .min_h(px(0.))
                     .child(center)
-                    .child(panels::render_right_rail(self, window, cx)),
+                    .child({
+                        let rail_w = rail_width(total, self.right_w);
+                        div()
+                            .flex_none()
+                            .flex()
+                            .child(
+                                div()
+                                    .id("rail-splitter")
+                                    .w(px(theme::SPLIT_W))
+                                    .flex_none()
+                                    .h_full()
+                                    .flex()
+                                    .justify_center()
+                                    .hover(|style| style.bg(*theme::PANEL))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(
+                                        |view, event: &MouseDownEvent, _, cx| {
+                                            // Deliberately bubble: chrome presses clear menus and
+                                            // card-drag leftovers just like any other press.
+                                            view.rail_drag = Some((fx(event.position.x), view.right_w));
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(div().w(px(1.)).h_full().bg(*theme::BORDER)),
+                            )
+                            .child(panels::render_right_rail(self, rail_w, window, cx))
+                    }),
             )
             .child(if self.drawer_open {
                 panels::render_drawer(self)
@@ -626,7 +696,76 @@ mod tests {
 
     // A targeted import: `use super::*` would also import gpui's `test` attribute macro,
     // shadowing the built-in `#[test]` in this binary crate.
-    use super::{Level, Model};
+    use super::{rail_width, Level, Model};
+    use crate::theme;
+
+    /// Production source only: cut at the test module and drop `//` comments so guards
+    /// assert code tokens rather than prose.
+    fn production_source(name: &str) -> String {
+        let source = fs::read_to_string(format!("{}/src/{name}", env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or_else(|error| panic!("read src/{name}: {error}"));
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .unwrap_or_else(|| panic!("src/{name} must have a test-module marker"));
+        source[..cut]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn function_source<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing {signature}"));
+        let rest = &source[start..];
+        let end = [
+            "\nfn ",
+            "\npub fn ",
+            "\npub(crate) fn ",
+            "\n    fn ",
+            "\n    pub fn ",
+            "\n    pub(crate) fn ",
+        ]
+        .iter()
+        .filter_map(|marker| rest.find(marker))
+        .min()
+        .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    fn call_source<'a>(source: &'a str, start: usize) -> &'a str {
+        let mut depth = 0i32;
+        for (offset, ch) in source[start..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[start..start + offset + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        &source[start..]
+    }
+
+    /// The row that holds the graph, the splitter and the right rail.
+    fn content_row_and_rail_call<'a>(render: &'a str) -> (&'a str, &'a str) {
+        let start = render
+            .find(".child(center)")
+            .expect("graph pane child in content row");
+        let rest = &render[start..];
+        let (rail_at, _) = [".child(panels::render_right_rail(", ".child(render_right_rail("]
+            .iter()
+            .filter_map(|needle| rest.find(needle).map(|offset| (start + offset, *needle)))
+            .min_by_key(|(offset, _)| *offset)
+            .expect("right rail child in content row");
+        let call_start = rail_at + ".child(".len();
+        let call = call_source(render, call_start);
+        (&render[start..rail_at], call)
+    }
 
     static NEXT_STORE: AtomicUsize = AtomicUsize::new(0);
 
@@ -1067,6 +1206,209 @@ mod tests {
             close < deselect,
             "`filters_open` at {close} must precede `self.selected = None` at {deselect}: {arm:?}"
         );
+    }
+
+    #[test]
+    fn rail_width_clamps_between_minimum_panel_and_minimum_graph() {
+        let cases = [
+            (1400., 100., theme::MIN_RAIL_W),
+            (1400., 5000., 1400. - theme::SPLIT_W - theme::MIN_GRAPH_W),
+            (1400., 500., 500.),
+            (700., 600., 700. - theme::SPLIT_W - theme::MIN_GRAPH_W),
+            (400., 900., theme::MIN_RAIL_W),
+        ];
+        for (total, desired, expected) in cases {
+            let actual = rail_width(total, desired);
+            assert!(actual.is_finite(), "rail_width({total}, {desired}) must be finite");
+            assert!(
+                actual >= theme::MIN_RAIL_W,
+                "rail_width({total}, {desired}) = {actual} below MIN_RAIL_W"
+            );
+            assert!(
+                (actual - expected).abs() < 1e-4,
+                "rail_width({total}, {desired}) = {actual}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn splitter_sits_between_graph_and_rail() {
+        let view = production_source("view.rs");
+        let render = function_source(&view, "fn render(");
+        let (row, rail_call) = content_row_and_rail_call(render);
+        for needle in ["\"rail-splitter\"", "theme::SPLIT_W", "rail_width("] {
+            assert!(
+                row.contains(needle),
+                "the graph-to-rail row must contain {needle:?}: {row:?}"
+            );
+        }
+        let clamp = row.find("rail_width(").expect("clamped rail width");
+        let let_at = row[..clamp].rfind("let ");
+        let passes_binding = match let_at {
+            Some(index) => {
+                let binding = row[index + "let ".len()..clamp]
+                    .trim()
+                    .trim_end_matches('=')
+                    .trim()
+                    .split_whitespace()
+                    .next_back()
+                    .unwrap_or("");
+                !binding.is_empty() && rail_call.contains(binding)
+            }
+            None => false,
+        };
+        assert!(
+            passes_binding || rail_call.contains("rail_width("),
+            "the rail child must receive the width computed by rail_width: {rail_call:?}"
+        );
+        assert!(
+            !rail_call.contains("theme::RIGHT_W"),
+            "the rail child must not pass the fixed width: {rail_call:?}"
+        );
+
+        let panels = production_source("panels.rs");
+        let rail = function_source(&panels, "fn render_right_rail(");
+        assert!(rail.contains("width: f32"), "render_right_rail must take width: f32");
+        assert!(
+            rail.contains(".w(px(width))"),
+            "render_right_rail must apply .w(px(width)): {rail:?}"
+        );
+        assert!(
+            !rail.contains(".w(px(theme::RIGHT_W))"),
+            "render_right_rail must not hard-code its width"
+        );
+    }
+
+    #[test]
+    fn splitter_drag_tracks_the_pointer_and_clamps() {
+        let view = production_source("view.rs");
+        assert!(view.contains("right_w: f32"), "AppView must keep a live right_w");
+        assert!(
+            view.contains("rail_drag: Option<(f32, f32)>"),
+            "AppView must keep (start x, start width) in rail_drag"
+        );
+        let new = function_source(&view, "pub fn new(");
+        assert!(
+            new.contains("right_w: theme::RIGHT_W"),
+            "right_w must default to theme::RIGHT_W"
+        );
+        assert!(new.contains("rail_drag: None"), "rail_drag must start unset");
+
+        let render = function_source(&view, "fn render(");
+        let (row, _) = content_row_and_rail_call(render);
+        let id = row.find("\"rail-splitter\"").expect("splitter id in content row");
+        let start = row[..id].rfind(".child(").expect("splitter child");
+        let end = row[id..]
+            .find(".child(")
+            .map(|offset| id + offset)
+            .unwrap_or(row.len());
+        let splitter = &row[start..end];
+        assert!(
+            splitter.contains("rail_drag = Some(("),
+            "pressing the splitter must record (cursor x, start width): {splitter:?}"
+        );
+        assert!(
+            splitter.contains("MouseButton::Left"),
+            "only a left press should start a rail drag: {splitter:?}"
+        );
+
+        let anchor = render
+            .find(".track_focus(&self.focus)")
+            .expect("root focus anchor");
+        let toolbar = render
+            .find(".child(panels::render_toolbar")
+            .expect("toolbar child ends the root handler chain");
+        let root = &render[anchor..toolbar];
+        let move_at = root.find(".on_mouse_move(").expect("root on_mouse_move");
+        let up_at = root.find(".on_mouse_up(").expect("root on_mouse_up");
+        let move_end = [
+            root[move_at..].find(".on_mouse_up("),
+            root[move_at..].find(".on_key_down("),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|offset| move_at + offset)
+        .min()
+        .unwrap_or(root.len());
+        let move_handler = &root[move_at..move_end];
+        for needle in ["rail_drag", "rail_width(", "right_w ="] {
+            assert!(
+                move_handler.contains(needle),
+                "root mouse move must contain {needle:?} to clamp right_w: {move_handler:?}"
+            );
+        }
+        assert!(
+            move_handler.contains("pressed_button")
+                && move_handler.contains("Some(Left)")
+                && move_handler.contains("!=")
+                && (move_handler.contains("rail_drag = None")
+                    || move_handler.contains("rail_drag.take(")),
+            "a stale rail drag must clear when the left button is no longer held: \
+             {move_handler:?}"
+        );
+        let up_end = [
+            root[up_at..].find(".on_mouse_move("),
+            root[up_at..].find(".on_key_down("),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|offset| up_at + offset)
+        .min()
+        .unwrap_or(root.len());
+        let up_handler = &root[up_at..up_end];
+        assert!(
+            up_handler.contains("rail_drag = None") || up_handler.contains("rail_drag.take("),
+            "root mouse up must clear rail_drag: {up_handler:?}"
+        );
+    }
+
+    #[test]
+    fn pane_size_and_fit_use_the_dynamic_rail_width() {
+        let view = production_source("view.rs");
+        let pane_size = function_source(&view, "fn pane_size(");
+        assert!(
+            pane_size.contains("right_w"),
+            "pane_size must take the live rail width: {pane_size:?}"
+        );
+        assert!(
+            pane_size.contains("rail_width("),
+            "pane_size must clamp the rail width: {pane_size:?}"
+        );
+        assert!(
+            pane_size.contains("theme::SPLIT_W"),
+            "pane_size must subtract the splitter: {pane_size:?}"
+        );
+        assert!(
+            !pane_size.contains("theme::RIGHT_W"),
+            "pane_size must not use the fixed rail width: {pane_size:?}"
+        );
+
+        let graph = production_source("graph_pane.rs");
+        let render = function_source(&graph, "fn render_pane(");
+        let fit_at = render
+            .find("if view.fit_pending")
+            .expect("fit block in render_pane");
+        let fit_end = render[fit_at..]
+            .find("let (Some(model)")
+            .map(|offset| fit_at + offset)
+            .unwrap_or(render.len());
+        let fit = &render[fit_at..fit_end];
+        for needle in ["rail_width(", "theme::SPLIT_W"] {
+            assert!(
+                fit.contains(needle),
+                "the render_pane fit block must contain {needle:?}: {fit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_and_minimum_widths_are_sane() {
+        assert_eq!(theme::SPLIT_W, 6.);
+        assert_eq!(theme::MIN_RAIL_W, 240.);
+        assert_eq!(theme::MIN_GRAPH_W, 320.);
+        assert!(theme::SPLIT_W > 0. && theme::SPLIT_W < 16.);
+        assert!(theme::MIN_RAIL_W < theme::RIGHT_W);
+        assert!(theme::MIN_GRAPH_W >= 200.);
     }
 }
 

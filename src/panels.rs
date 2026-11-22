@@ -781,6 +781,7 @@ pub(crate) fn render_drawer(view: &AppView) -> AnyElement {
 
 pub(crate) fn render_right_rail(
     view: &mut AppView,
+    width: f32,
     _window: &mut Window,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
@@ -811,7 +812,7 @@ pub(crate) fn render_right_rail(
         DetailTab::Prose => render_prose(view, cx),
     };
     div()
-        .w(px(theme::RIGHT_W))
+        .w(px(width))
         .flex_none()
         .flex()
         .flex_col()
