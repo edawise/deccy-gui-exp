@@ -11,9 +11,9 @@ use gpui::{
     MouseUpEvent, PathBuilder, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent, Styled, Window,
 };
 
-use crate::layout::{self, Card, Rect, ZoomToFit};
-use crate::model::{Model, VisEdge};
-use crate::panels::{card_badges, ghost_dimmed, node_dimmed, search_ring};
+use crate::layout::{Card, EdgeFlags, Rect, ZoomToFit};
+use crate::model::Model;
+use crate::panels::{card_badges, ghost_dimmed, node_dimmed, search_ring, visible_neighbours};
 use crate::theme;
 use crate::view::{rail_width, AppView};
 
@@ -211,8 +211,7 @@ struct EdgeDraw {
     c2: (f32, f32),
     end: (f32, f32),
     color: Rgba,
-    width: f32,
-    dashed: bool,
+    width: f32, dashed: bool,
     arrow: Option<[(f32, f32); 3]>,
 }
 
@@ -245,24 +244,29 @@ fn screen_rect(rect: &Rect, viewport: &Viewport) -> Rect {
     }
 }
 
-fn edge_color(edge: &VisEdge, dim: bool) -> Rgba {
-    let mut color = if edge.cycle || edge.dangling {
+pub(crate) fn edge_color_flags(flags: EdgeFlags, dim: bool) -> Rgba {
+    let mut color = if flags.cycle || flags.dangling {
         *theme::DANGER
-    } else if edge.stale {
+    } else if flags.stale {
         *theme::WARN
-    } else if edge.unpinned {
+    } else if flags.unpinned {
         *theme::MUTED
     } else {
         *theme::EDGE
     };
     if dim {
-        color.a *= 0.55;
+        color.a *= 0.5;
     }
     color
 }
 
 impl AppView {
     pub(crate) fn select(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.hide_connectors && self.model.as_ref().and_then(|model| model.nodes.get(&id))
+            .is_some_and(|node| node.kind == deccy::record::Kind::Connector)
+        {
+            return;
+        }
         self.selected = Some(id);
         self.refresh_extras();
         cx.notify();
@@ -381,19 +385,13 @@ pub(crate) fn render_pane(
     let highlighted = view
         .selected
         .as_ref()
-        .map(|id| neighbours(model, id));
+        .map(|id| visible_neighbours(model, id, view.hide_connectors));
     let arrow_size = theme::scale(9., zoom);
     let edge_width = theme::scale(1.4, zoom);
     let ghost_width = theme::scale(1., zoom);
     let mut edges = Vec::new();
     for geometry in &layout.edges {
-        let Some(edge) = model
-            .edges
-            .iter()
-            .find(|edge| edge.from == geometry.from && edge.to == geometry.to)
-        else {
-            continue;
-        };
+        let flags = geometry.flags;
         let dim = highlighted.as_ref().map_or(false, |set| {
             !set.contains(&geometry.from) && !set.contains(&geometry.to)
         });
@@ -402,9 +400,9 @@ pub(crate) fn render_pane(
             c1: viewport.screen(geometry.c1),
             c2: viewport.screen(geometry.c2),
             end: viewport.screen(geometry.end),
-            color: edge_color(edge, dim),
+            color: edge_color_flags(flags, dim),
             width: edge_width,
-            dashed: edge.unpinned || edge.dangling || edge.stale,
+            dashed: flags.unpinned || flags.dangling || flags.stale,
             // Every edge gets a head, including back edges: the c2 -> end tangent is
             // the local travel direction even where a loop bends backwards.
             arrow: Some(arrowhead(
@@ -629,9 +627,7 @@ pub(crate) fn render_pane(
                             view.viewport.zoom,
                         );
                         view.positions.insert(drag.id.clone(), centre);
-                        if let Some(model) = view.model.as_ref() {
-                            view.layout = Some(layout::layout_with(model, &view.positions));
-                        }
+                        view.rebuild_layout();
                         cx.notify();
                     }
                 }
@@ -1845,6 +1841,8 @@ mod tests {
 
     #[test]
     fn stale_edges_are_dashed_and_warn() {
+        use crate::layout::EdgeFlags;
+
         let source = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src/graph_pane.rs"
@@ -1853,40 +1851,28 @@ mod tests {
         let production = source
             .split("\n#[cfg(test)]\nmod tests {")
             .next()
-            .expect("start of the graph_pane test module");
+            .expect("start of the graph_pane test module")
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
         let dashed = production
             .lines()
-            .find(|line| line.trim_start().starts_with("dashed: edge."))
+            .find(|line| line.trim_start().starts_with("dashed:"))
             .expect("dashed edge assignment in render_pane");
-        let tokens: String = dashed
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .trim_end_matches(',')
-            .to_string();
-        assert_eq!(
-            tokens, "dashed:edge.unpinned||edge.dangling||edge.stale",
-            "stale edges must be dashed alongside unpinned and dangling edges: {tokens:?}"
-        );
-
-        let mut stale = edge(&id('a'), &id('b'));
-        stale.stale = true;
-        let bright = edge_color(&stale, false);
-        assert_eq!(
-            bright, *theme::WARN,
-            "a stale, undimmed edge must be WARN: {bright:?}"
-        );
-        let dim = edge_color(&stale, true);
-        close(
-            dim.a,
-            bright.a * 0.55,
-            EPS,
-            "a dimmed stale edge must reduce its alpha"
-        );
+        let tokens: String = dashed.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            dim.a < bright.a,
-            "dimming must lower alpha from {bright:?}, got {dim:?}"
+            tokens.contains("flags.stale"),
+            "the dashed expression must read stale from the edge flags: {tokens:?}"
         );
+        assert!(!tokens.contains("edge.stale"), "styling must not look up VisEdge: {tokens:?}");
+
+        let stale = EdgeFlags { stale: true, ..Default::default() };
+        let bright = edge_color_flags(stale, false);
+        assert_eq!(bright, *theme::WARN, "a stale, undimmed edge must be WARN: {bright:?}");
+        let dim = edge_color_flags(stale, true);
+        close(dim.a, bright.a * 0.5, EPS, "a dimmed stale edge must halve its alpha");
+        assert!(dim.a < bright.a, "dimming must lower alpha from {bright:?}, got {dim:?}");
     }
 
     #[test]
@@ -1923,5 +1909,56 @@ mod tests {
             before_tint.contains("search_ring") && before_tint.contains("!selected"),
             "{tint:?} must be gated on both selection and search: {before_tint:?}"
         );
+    }
+
+    #[test]
+    fn edges_style_from_geometry_flags() {
+        use crate::layout::EdgeFlags;
+
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the graph_pane test module")
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pane = production
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function");
+        for needle in ["geometry.flags", "edge_color_flags("] {
+            assert!(pane.contains(needle), "render_pane must use {needle:?}: {pane:?}");
+        }
+        assert!(
+            !pane.contains("model.edges.iter().find"),
+            "edge styling must never look up VisEdge from the model: {pane:?}"
+        );
+        let dashed = pane
+            .lines()
+            .find(|line| line.trim_start().starts_with("dashed:"))
+            .expect("dashed edge assignment in render_pane");
+        let tokens: String = dashed.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(tokens.contains("flags.stale"), "dashed must come from flags: {tokens:?}");
+
+        let cases = [
+            (EdgeFlags::default(), *theme::EDGE, "plain"),
+            (EdgeFlags { unpinned: true, ..Default::default() }, *theme::MUTED, "unpinned"),
+            (EdgeFlags { stale: true, ..Default::default() }, *theme::WARN, "stale"),
+            (EdgeFlags { cycle: true, ..Default::default() }, *theme::DANGER, "cycle"),
+            (EdgeFlags { dangling: true, ..Default::default() }, *theme::DANGER, "dangling"),
+            (EdgeFlags { stale: true, cycle: true, ..Default::default() }, *theme::DANGER, "stale cycle"),
+        ];
+        for (flags, expected, name) in cases {
+            let bright = edge_color_flags(flags, false);
+            assert_eq!(bright, expected, "{name} edge colour");
+            let dim = edge_color_flags(flags, true);
+            close(dim.a, bright.a * 0.5, EPS, &format!("{name} dimmed alpha"));
+        }
     }
 }

@@ -146,14 +146,45 @@ pub(crate) enum DetailTab {
     Prose,
 }
 
+/// Ids that stay bright when a node is selected. With connectors hidden they are gone from
+/// the layout, so each one joins its two-hop neighbours (its premises and conclusions).
+pub(crate) fn visible_neighbours(
+    model: &Model,
+    id: &str,
+    hide_connectors: bool,
+) -> BTreeSet<String> {
+    let mut result = neighbours(model, id);
+    if !hide_connectors {
+        return result;
+    }
+    let is_connector = |neighbour: &str| {
+        model
+            .nodes
+            .get(neighbour)
+            .is_some_and(|node| node.kind == deccy::record::Kind::Connector)
+    };
+    let connectors = result
+        .iter()
+        .filter(|neighbour| is_connector(neighbour))
+        .cloned()
+        .collect::<Vec<_>>();
+    for connector in connectors {
+        result.remove(&connector);
+        result.extend(neighbours(model, &connector));
+    }
+    result.retain(|neighbour| neighbour == id || !is_connector(neighbour));
+    result.insert(id.to_string());
+    result
+}
+
 /// True when a real node should drop to 0.55: search miss, filter miss, or outside the
-/// selected node's direct neighbourhood.
+/// selected node's visible neighbourhood.
 pub(crate) fn node_dimmed(view: &AppView, model: &Model, id: &str) -> bool {
     let search_miss = !view.search.is_empty()
         && !search_matches(model, &view.search.query).contains(id);
     let filter_miss = view.filters.any_active() && !view.filters.matches(model, id);
     let neighbour_miss = match view.selected.as_deref() {
-        Some(selected) => !neighbours(model, selected).contains(id),
+        Some(selected) => !visible_neighbours(model, selected, view.hide_connectors).contains(id),
         None => false,
     };
     search_miss || filter_miss || neighbour_miss
@@ -306,6 +337,32 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         .child(filters_button)
         .child(
             div()
+                .id("settings-button")
+                .flex()
+                .items_center()
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(*theme::BORDER)
+                .bg(if view.settings_open {
+                    *theme::PANEL
+                } else {
+                    *theme::BACKGROUND
+                })
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::TEXT)
+                .child("settings")
+                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                    view.filters_open = false;
+                    view.search.active = false;
+                    view.settings_open = !view.settings_open;
+                    cx.stop_propagation();
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
                 .id("reload")
                 .px_2()
                 .py_1()
@@ -424,6 +481,84 @@ pub(crate) fn render_filters_menu(
         );
     }
     menu.into_any_element()
+}
+
+/// Session-only settings overlay. The backdrop owns dismissal; the panel and its rows stop
+/// their presses so interacting with them never closes the modal.
+pub(crate) fn render_settings(
+    view: &mut AppView,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    div()
+        .id("settings-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(Rgba { a: 0.6, ..*theme::BACKGROUND })
+        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+            view.settings_open = false;
+            cx.stop_propagation();
+            cx.notify();
+        }))
+        .child(
+            div()
+                .id("settings-panel")
+                .w(px(320.))
+                .bg(*theme::PANEL)
+                .border_1()
+                .border_color(*theme::BORDER)
+                .rounded(px(6.))
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(theme::TEXT_LARGE))
+                        .text_color(*theme::TEXT)
+                        .child("settings")
+                        .child(
+                            div()
+                                .id("settings-close")
+                                .text_size(px(theme::TEXT_LARGE))
+                                .text_color(*theme::MUTED)
+                                .child("×")
+                                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                                    view.settings_open = false;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("setting-hide-connectors")
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.))
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::TEXT)
+                        .hover(|style| style.bg(*theme::EDGE))
+                        .child(if view.hide_connectors { "☑" } else { "☐" })
+                        .child("hide connectors")
+                        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                            view.toggle_hide_connectors(cx);
+                            cx.stop_propagation();
+                        })),
+                ),
+        )
+        .into_any_element()
 }
 
 fn kind_label(kind: deccy::record::Kind) -> String {
@@ -2119,6 +2254,174 @@ mod tests {
         assert!(
             strip_code.contains("badge("),
             "the status strip must render its labels with badge(: {strip_code:?}"
+        );
+    }
+
+    #[test]
+    fn settings_modal_closes_on_backdrop_but_not_panel() {
+        fn function_source<'a>(source: &'a str, signature: &str) -> &'a str {
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("missing {signature}"));
+            let rest = &source[start..];
+            let end = [
+                "\nfn ",
+                "\npub fn ",
+                "\npub(crate) fn ",
+                "\n    fn ",
+                "\n    pub fn ",
+                "\n    pub(crate) fn ",
+            ]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+            &rest[..end]
+        }
+
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the panels test module")
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let modal = function_source(&production, "fn render_settings(");
+        assert!(modal.contains("view: &mut AppView"), "render_settings needs the mutable view");
+        assert!(modal.contains("AnyElement"), "render_settings returns AnyElement");
+        assert!(modal.contains("\"settings\""), "the panel needs a settings title: {modal:?}");
+        assert!(
+            modal.contains(".items_center()") && modal.contains(".justify_center()"),
+            "the modal must be centred: {modal:?}"
+        );
+
+        let backdrop = modal.find("\"settings-backdrop\"").expect("backdrop id");
+        let panel_child = modal[backdrop..]
+            .find(".child(")
+            .map(|offset| backdrop + offset)
+            .expect("panel child of the backdrop");
+        let overlay = &modal[backdrop..panel_child];
+        for needle in [".absolute()", ".inset_0()", ".bg(", "on_mouse_down", "settings_open = false"] {
+            assert!(overlay.contains(needle), "backdrop needs {needle:?}: {overlay:?}");
+        }
+        assert!(
+            overlay.contains("0.") || overlay.contains("alpha"),
+            "backdrop background must be dimmed: {overlay:?}"
+        );
+
+        let panel = &modal[panel_child..];
+        let down = panel.find(".on_mouse_down(").expect("panel press handler");
+        let handler = &panel[down..];
+        let next = handler[".on_mouse_down(".len()..]
+            .find(".on_mouse_down(")
+            .map(|offset| ".on_mouse_down(".len() + offset)
+            .unwrap_or(handler.len());
+        assert!(
+            handler[..next].contains("stop_propagation"),
+            "pressing the panel must not reach the backdrop: {:?}",
+            &handler[..next]
+        );
+
+        let close = modal.find("\"settings-close\"").expect("close button id");
+        let close_src = &modal[close..];
+        assert!(close_src.contains("×"), "close button must show ×: {close_src:?}");
+        assert!(
+            close_src.contains("settings_open = false"),
+            "× must close settings: {close_src:?}"
+        );
+
+        let row = modal.find("\"setting-hide-connectors\"").expect("toggle row id");
+        let row_src = &modal[row..];
+        for needle in ["☑", "☐", "\"hide connectors\"", "hide_connectors"] {
+            assert!(row_src.contains(needle), "toggle row needs {needle:?}: {row_src:?}");
+        }
+        let row_down = row_src.find(".on_mouse_down(").expect("toggle row handler");
+        let row_handler = &row_src[row_down..];
+        assert!(
+            row_handler.contains("toggle_hide_connectors(") && row_handler.contains("stop_propagation"),
+            "the row must flip the toggle without closing the modal: {row_handler:?}"
+        );
+    }
+
+    #[test]
+    fn opening_settings_from_the_toolbar_closes_the_filters_menu() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the panels test module")
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let start = production
+            .find("\"settings-button\"")
+            .expect("settings-button id in the toolbar");
+        let end = production[start..]
+            .find("\"reload\"")
+            .map(|offset| start + offset)
+            .expect("next toolbar button after settings");
+        let button = &production[start..end];
+        assert!(button.contains("settings_open = !"), "this must be the settings toggle: {button:?}");
+        // The button's stop_propagation keeps the root mouse-down handler from closing the
+        // filters menu, so opening settings must close it explicitly: only one modal at a time.
+        assert!(
+            button.contains("stop_propagation") && button.contains("filters_open = false"),
+            "pressing settings while the filters menu is open must not leave both modals up: {button:?}"
+        );
+    }
+
+    #[test]
+    fn hidden_connectors_join_two_hop_neighbours() {
+        let a = id('a');
+        let c = id('c');
+        let b = id('b');
+        let unrelated = id('z');
+        let mut connector = node(&c);
+        connector.kind = deccy::record::Kind::Connector;
+        let mut input = model(
+            vec![node(&a), connector, node(&b), node(&unrelated)],
+            Vec::new(),
+            Vec::new(),
+        );
+        let edge = |from: &str, to: &str| crate::model::VisEdge {
+            from: from.to_string(),
+            to: to.to_string(),
+            ends: Vec::new(),
+            stale: false,
+            unpinned: false,
+            cycle: false,
+            dangling: false,
+        };
+        input.edges = vec![edge(&a, &c), edge(&c, &b)];
+
+        assert_eq!(
+            visible_neighbours(&input, &a, false),
+            BTreeSet::from([a.clone(), c.clone()]),
+            "without hiding, neighbours stay direct"
+        );
+        assert_eq!(
+            visible_neighbours(&input, &a, true),
+            BTreeSet::from([a.clone(), b.clone()]),
+            "a hidden connector joins its premise and conclusion"
+        );
+        assert_eq!(
+            visible_neighbours(&input, &b, false),
+            BTreeSet::from([b.clone(), c.clone()]),
+        );
+        assert_eq!(
+            visible_neighbours(&input, &b, true),
+            BTreeSet::from([b.clone(), a.clone()]),
+            "the two-hop join works in reverse"
+        );
+        assert_eq!(
+            visible_neighbours(&input, &unrelated, true),
+            BTreeSet::from([unrelated.clone()]),
+            "an unrelated decision stays alone"
         );
     }
 }
