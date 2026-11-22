@@ -15,7 +15,7 @@ use crate::layout::{self, Layout};
 use crate::model::{LoadError, Model};
 #[cfg(test)]
 use crate::model::Level;
-use crate::panels::{self, DetailTab, DrawerTab, Filters, SearchState};
+use crate::panels::{self, DetailTab, DrawerTab, Filters, HoverChrome, SearchState};
 use crate::terminal;
 use crate::theme;
 use crate::watch::{self, debounce_interval};
@@ -939,6 +939,7 @@ impl Render for AppView {
                     .child(
                         div()
                             .id("drawer-toggle")
+                            .hover_chrome()
                             .flex_none()
                             .flex()
                             .items_center()

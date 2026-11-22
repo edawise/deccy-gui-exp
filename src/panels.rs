@@ -239,6 +239,17 @@ impl FilterKey {
     }
 }
 
+/// Shared affordance for clickable chrome: a pointing cursor and a panel hover fill.
+pub(crate)
+trait HoverChrome: Styled + InteractiveElement {
+    fn hover_chrome(self) -> Self {
+        self.cursor(CursorStyle::PointingHand)
+            .hover(|style| style.bg(*theme::EDGE))
+    }
+}
+
+impl<T: Styled + InteractiveElement> HoverChrome for T {}
+
 fn badge(text: impl Into<gpui::SharedString>, color: gpui::Rgba) -> AnyElement {
     let mut background = color;
     background.a = 0.18;
@@ -308,6 +319,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
     let active = view.filters.active_count();
     let filters_button = div()
         .id("filters-menu")
+        .hover_chrome()
         .flex()
         .items_center()
         .gap_1()
@@ -354,6 +366,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         .child(
             div()
                 .id("settings-button")
+                .hover_chrome()
                 .flex()
                 .items_center()
                 .px_2()
@@ -381,6 +394,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         .child(
             div()
                 .id("reload")
+                .hover_chrome()
                 .px_2()
                 .py_1()
                 .rounded(px(4.))
@@ -397,6 +411,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         actions = actions.child(
             div()
                 .id("reset-layout")
+                .hover_chrome()
                 .px_2()
                 .py_1()
                 .rounded(px(4.))
@@ -482,7 +497,7 @@ pub(crate) fn render_filters_menu(
                 .rounded(px(4.))
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(if active { *theme::ACCENT } else { *theme::TEXT })
-                .hover(|style| style.bg(*theme::EDGE))
+                .hover_chrome()
                 .child(
                     div()
                         .w(px(10.))
@@ -549,6 +564,7 @@ pub(crate) fn render_settings(
                         .child(
                             div()
                                 .id("settings-close")
+                                .hover_chrome()
                                 .text_size(px(theme::TEXT_LARGE))
                                 .text_color(*theme::MUTED)
                                 .child("×")
@@ -571,7 +587,7 @@ pub(crate) fn render_settings(
                         .rounded(px(4.))
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(*theme::TEXT)
-                        .hover(|style| style.bg(*theme::EDGE))
+                        .hover_chrome()
                         .child(if view.hide_connectors { "☑" } else { "☐" })
                         .child("hide connectors")
                         .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
@@ -682,6 +698,7 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
     for (index, action) in actions.iter().enumerate() {
         let mut button = div()
             .id(("action", index))
+            .hover_chrome()
             .px_2()
             .py_1()
             .rounded(px(4.))
@@ -757,6 +774,7 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .child(
                     div()
                         .id("copy-id")
+                        .hover_chrome()
                         .px_2()
                         .py_1()
                         .rounded(px(4.))
@@ -784,7 +802,8 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .text_size(px(theme::TEXT_MONO))
                 .text_color(*theme::TEXT)
                 .whitespace_normal()
-                .hover(|s| s.text_color(*theme::ACCENT))
+                .cursor(CursorStyle::PointingHand)
+                .hover(|s| s.text_color(*theme::ACCENT).underline())
                 .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
                     view.open_editor(claim_path.clone(), window, cx);
                 }))
@@ -875,6 +894,7 @@ fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .id("edit-rationale")
                 .child(
                     div()
+                        .hover_chrome()
                         .px_2()
                         .py_1()
                         .rounded(px(4.))
@@ -991,6 +1011,7 @@ pub(crate) fn render_drawer(
         tabs = tabs.child(
             div()
                 .id(id)
+                .hover_chrome()
                 .px_2()
                 .py_1()
                 .border_b_2()
@@ -1011,6 +1032,7 @@ pub(crate) fn render_drawer(
         tabs = tabs.child(
             div()
                 .id("terminal-scroll-bottom")
+                .hover_chrome()
                 .px_2()
                 .py_1()
                 .text_size(px(theme::TEXT_SMALL))
@@ -1323,6 +1345,7 @@ pub(crate) fn render_editor(
         .child(
             div()
                 .id("editor-save")
+                .hover_chrome()
                 .px_2()
                 .py_1()
                 .rounded(px(4.))
@@ -1339,6 +1362,7 @@ pub(crate) fn render_editor(
         .child(
             div()
                 .id("editor-close")
+                .hover_chrome()
                 .px_2()
                 .py_1()
                 .rounded(px(4.))
@@ -1383,6 +1407,7 @@ pub(crate) fn render_right_rail(
         bar = bar.child(
             div()
                 .id(id)
+                .hover_chrome()
                 .px_1()
                 .pb_1()
                 .border_b_2()
@@ -3045,6 +3070,271 @@ mod tests {
         assert!(
             pointer_at < button_at,
             "edit-rationale must render only when the node has a rationale pointer"
+        );
+    }
+
+    /// Production source only: the test module must never satisfy one of its own guards.
+    fn hover_production_source(file: &str) -> String {
+        let source = fs::read_to_string(format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or_else(|error| panic!("read src/{file}: {error}"));
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .unwrap_or_else(|| panic!("test-module marker in src/{file}"));
+        source[..cut]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn hover_function_source<'a>(production: &'a str, signature: &str) -> &'a str {
+        let start = production
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing {signature}"));
+        let rest = &production[start..];
+        let end = ["\nfn ", "\npub fn ", "\npub(crate) fn "]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    fn hover_chain<'a>(scope: &'a str, id_needle: &str, label: &str) -> &'a str {
+        let at = scope
+            .find(id_needle)
+            .unwrap_or_else(|| panic!("missing {id_needle} for {label}"));
+        let rest = &scope[at..];
+        let click = rest
+            .find(".on_mouse_down(")
+            .unwrap_or_else(|| panic!("missing on_mouse_down after {id_needle} for {label}"));
+        &rest[..click + ".on_mouse_down(".len()]
+    }
+
+    fn hover_call_source<'a>(source: &'a str, marker: &str) -> Option<&'a str> {
+        let at = source.find(marker)?;
+        let open = at + marker.len() - 1;
+        let mut depth = 0i32;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&source[at..open + offset + 1]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn hover_trait_body<'a>(source: &'a str, trait_start: usize) -> &'a str {
+        let open = source[trait_start..]
+            .find('{')
+            .expect("HoverChrome trait body");
+        let open = trait_start + open;
+        let mut depth = 0i32;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[open..open + offset + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unterminated HoverChrome trait body");
+    }
+
+    #[test]
+    fn hover_chrome_gives_buttons_a_pointer_and_a_fill() {
+        // Compile-time tether: this is one shared trait, callable from view.rs as well.
+        #[allow(dead_code)]
+        fn hover_chrome_is_shared<T: super::HoverChrome>() {}
+
+        let source = hover_production_source("panels.rs");
+        let at = source
+            .find("trait HoverChrome")
+            .expect("HoverChrome trait in src/panels.rs");
+        assert!(
+            source[..at]
+                .lines()
+                .rev()
+                .take(2)
+                .any(|line| line.trim().starts_with("pub(crate)")),
+            "HoverChrome must be pub(crate) so view.rs can use the shared helper"
+        );
+        assert!(
+            source.contains("HoverChrome for"),
+            "HoverChrome must be shared via a blanket impl instead of per-button copies"
+        );
+        let body = hover_trait_body(&source, at);
+        for needle in ["CursorStyle::PointingHand", "theme::EDGE", ".hover("] {
+            assert!(
+                body.contains(needle),
+                "HoverChrome must apply a pointing hand and a hover EDGE fill; missing {needle:?}: {body:?}"
+            );
+        }
+        assert!(
+            !body.contains("theme::PANEL"),
+            "HoverChrome must not use an invisible PANEL hover fill: {body:?}"
+        );
+        assert_eq!(
+            body.matches(".hover(").count(),
+            1,
+            "HoverChrome must apply exactly one hover style: {body:?}"
+        );
+    }
+
+    #[test]
+    fn every_button_uses_hover_chrome() {
+        let panels = hover_production_source("panels.rs");
+        let view = hover_production_source("view.rs");
+        let toolbar = hover_function_source(&panels, "fn render_toolbar(");
+        let filters = hover_function_source(&panels, "fn render_filters_menu(");
+        let settings = hover_function_source(&panels, "fn render_settings(");
+        let details = hover_function_source(&panels, "fn render_details(");
+        let prose = hover_function_source(&panels, "fn render_prose(");
+        let drawer = hover_function_source(&panels, "fn render_drawer(");
+        let editor = hover_function_source(&panels, "fn render_editor(");
+        let rail = hover_function_source(&panels, "fn render_right_rail(");
+
+        for (id, scope) in [
+            ("filters-menu", toolbar),
+            ("settings-button", toolbar),
+            ("reload", toolbar),
+            ("reset-layout", toolbar),
+            ("settings-close", settings),
+            ("setting-hide-connectors", settings),
+            ("copy-id", details),
+            ("edit-rationale", prose),
+            ("terminal-scroll-bottom", drawer),
+            ("editor-save", editor),
+            ("editor-close", editor),
+        ] {
+            let needle = format!(".id(\"{id}\")");
+            let chain = hover_chain(scope, &needle, id);
+            assert!(
+                chain.contains(".hover_chrome()"),
+                "{id} must call .hover_chrome(): {chain:?}"
+            );
+            assert_eq!(
+                chain.matches(".hover(").count(),
+                0,
+                "{id} must not add a second hover style: {chain:?}"
+            );
+        }
+
+        for id in ["filter-stale", "filter-drift", "filter-problems"] {
+            assert!(
+                filters.contains(&format!("\"{id}\"")),
+                "render_filters_menu must still declare the {id} row"
+            );
+        }
+        let filter_row = hover_chain(filters, ".id(id)", "filter-popover rows");
+        assert!(
+            filter_row.contains(".hover_chrome()"),
+            "every filter-popover row must call .hover_chrome(): {filter_row:?}"
+        );
+        assert_eq!(
+            filter_row.matches(".hover(").count(),
+            0,
+            "filter-popover rows must not add a second hover style: {filter_row:?}"
+        );
+
+        let action_button = hover_chain(details, ".id((\"action\", index))", "action buttons");
+        assert!(
+            action_button.contains(".hover_chrome()"),
+            "every action button must call .hover_chrome(): {action_button:?}"
+        );
+        assert_eq!(
+            action_button.matches(".hover(").count(),
+            0,
+            "action buttons must not add a second hover style: {action_button:?}"
+        );
+
+        for id in ["drawer-tab-terminal", "drawer-tab-outputs"] {
+            assert!(
+                drawer.contains(&format!("\"{id}\"")),
+                "render_drawer must still declare the {id} tab"
+            );
+        }
+        let drawer_tab = hover_chain(drawer, ".id(id)", "drawer tab buttons");
+        assert!(
+            drawer_tab.contains(".hover_chrome()"),
+            "both drawer tab buttons must call .hover_chrome(): {drawer_tab:?}"
+        );
+        assert_eq!(
+            drawer_tab.matches(".hover(").count(),
+            0,
+            "drawer tab buttons must not add a second hover style: {drawer_tab:?}"
+        );
+
+        for id in ["tab-details", "tab-prose"] {
+            assert!(
+                rail.contains(&format!("\"{id}\"")),
+                "render_right_rail must still declare the {id} tab"
+            );
+        }
+        let rail_tab = hover_chain(rail, ".id(id)", "right rail tab buttons");
+        assert!(
+            rail_tab.contains(".hover_chrome()"),
+            "both right rail tab buttons must call .hover_chrome(): {rail_tab:?}"
+        );
+        assert_eq!(
+            rail_tab.matches(".hover(").count(),
+            0,
+            "right rail tab buttons must not add a second hover style: {rail_tab:?}"
+        );
+
+        let toggle = hover_chain(&view, ".id(\"drawer-toggle\")", "drawer-toggle");
+        assert!(
+            toggle.contains(".hover_chrome()"),
+            "drawer-toggle in src/view.rs must call .hover_chrome(): {toggle:?}"
+        );
+        assert_eq!(
+            toggle.matches(".hover(").count(),
+            0,
+            "drawer-toggle must not add a second hover style: {toggle:?}"
+        );
+    }
+
+    #[test]
+    fn claim_paths_point_and_underline_on_hover() {
+        let production = hover_production_source("panels.rs");
+        let details = hover_function_source(&production, "fn render_details(");
+        let start = details
+            .find("for claim in &node.claims")
+            .expect("claim-row renderer in render_details");
+        let end = details[start..]
+            .find("for (label, pins)")
+            .expect("end of claim-row renderer in render_details");
+        let claims = &details[start..start + end];
+
+        let cursor = hover_call_source(claims, ".cursor(")
+            .expect("claim path must set a cursor: {claims:?}");
+        assert!(
+            cursor.contains("CursorStyle::PointingHand"),
+            "claim paths must use a pointing hand cursor: {cursor:?}"
+        );
+        let hover = hover_call_source(claims, ".hover(")
+            .expect("claim path must have a hover style: {claims:?}");
+        assert!(
+            hover.contains(".underline()"),
+            "claim paths must underline on hover: {hover:?}"
+        );
+        assert!(
+            hover.contains("theme::ACCENT"),
+            "claim paths must keep the accent text hover: {hover:?}"
+        );
+        assert!(
+            claims.contains("open_editor("),
+            "claim paths must still open the built-in editor: {claims:?}"
         );
     }
 }
