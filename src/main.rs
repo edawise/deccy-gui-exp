@@ -265,8 +265,9 @@ mod readme_tests {
     }
 
     #[test]
-    fn readme_documents_actions_and_editor() {
-        let section = section(&read(), "Actions");
+    fn readme_documents_actions_and_the_builtin_editor() {
+        let readme = read();
+        let section = section(&readme, "Actions");
         for needle in [
             "validate",
             "validate --merge",
@@ -279,8 +280,12 @@ mod readme_tests {
             require_needle(&section, "Actions", needle);
         }
         assert!(
-            contains_ignore_case(&section, "$EDITOR") && contains_ignore_case(&section, "VISUAL"),
-            "README ## Actions must mention $EDITOR/VISUAL"
+            contains_ignore_case(&section, "editor"),
+            "README ## Actions must mention the built-in editor"
+        );
+        assert!(
+            !contains_ignore_case(&readme, "open rationale"),
+            "README must not mention the removed `open rationale` button anywhere"
         );
         require_needle(&section, "Actions", "drawer");
     }

@@ -166,6 +166,9 @@ including before the first action. With the terminal focused, plain keys, arrows
 All five buttons run the `deccy` CLI as a subprocess with the store root as its working
 directory. The exact argv is:
 
+The Rationale tab's `edit` button opens that record's rationale in the built-in editor; no
+external editor subprocess is launched.
+
 | button | where it lives | argv |
 | --- | --- | --- |
 | `validate` | `Details` tab → Actions (also `v`) | `validate` |
@@ -201,15 +204,12 @@ feel smooth. While scrolled back, the tab row shows a `↓ bottom (n)` button th
 live screen; typing or pasting also returns to the bottom. Mouse text selection is not
 implemented yet.
 
-`open rationale` in the Rationale tab launches `$VISUAL`, then `$EDITOR`,
-with the path passed as `$1` via `sh -c 'exec <editor> "$1"'`; the fallback is `open -t` when
-both are unset. The app does not wait for the editor. The `copy id` button and `⌘c` copy the full
-id via the system clipboard and show a `copied <id8>` toast for 2s; card clicks only select.
-
 ## Editor
 
-Clicking a claim row in the Details tab opens that claim file in the built-in editor; `edit
-rationale` in the Rationale tab opens the record's rationale pointer when it has one. The graph pane is replaced by
+Clicking a claim row in the Details tab opens that claim file in the built-in editor; `edit` in
+the Rationale tab opens the record's rationale pointer in that same built-in editor when it has
+one. The `edit` button is right-aligned in the tab. No external `$EDITOR` or `$VISUAL` launch is
+offered any more. The graph pane is replaced by
 a native AppKit `NSTextView` inside a scroll view, so selection, mouse placement, clipboard,
 undo/redo, IME/dead keys, spell-check and the standard macOS editing keys behave exactly as in any
 other text control. The header shows the path, a `saved`/`dirty` marker and `save` / `close`
@@ -243,7 +243,8 @@ store recovers.
 
 - Structural authoring (`new`, `describe`, `rationale`, `claim`, `link`) stays in the CLI; the
   embedded editor only saves the raw file you opened, so a hand-edited claim can break its digest
-  until `deccy` repairs it. `$EDITOR`/`$VISUAL` still work through `open rationale`.
+  until `deccy` repairs it. The rationale is edited in the built-in editor via `edit`
+  (right-aligned in the Rationale tab); there is no `$EDITOR`/`$VISUAL` launch.
 - No markdown rendering: rationale is wrapped monospace text, extensions ignored.
 - No VCS log/diff/merge UI; `validate --merge` output is the merge story.
 - macOS only, single window; no persistence of window size or viewport, no themes or settings.
