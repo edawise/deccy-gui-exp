@@ -12,7 +12,7 @@ Screenshot pending: macOS screen-recording permission was unavailable while buil
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────┐
-│ deccy-vis  ../deccy-new   [/ search…      ]  [stale][drift][problems]  [reload]│ 44px
+│ deccy-vis  ../deccy-new  [/ search…  ][stale][drift][problems] [reload][reset layout]│ 44px
 ├──────────────────────────────────────────────────────────────┬───────────────────────┤
 │                                                              │  E-decision-details   │
 │     ┌───────────┐         ┌───────────┐                      │  id yrokxxsm… [copy id]│
@@ -22,7 +22,7 @@ Screenshot pending: macOS screen-recording permission was unavailable while buil
 │           ├────────▷───────────▷│ everything   │             │  Head 3 / Tail 1      │
 │           └────────▷───────────▷│ is a …       │             │     connector · non-con│
 │                                 └──────────────┘             │                       │
-│              drag to pan · scroll to zoom                    │                       │
+│       drag a card to move · drag space to pan · scroll zoom  │                       │
 ├──────────────────────────────────────────────────────────────┴───────────────────────┤
 │ drawer (when open): $ validate · exit 0 · captured output                           │ 200px
 ├──────────────────────────────────────────────────────────────────────────────────────┤
@@ -32,11 +32,13 @@ Screenshot pending: macOS screen-recording permission was unavailable while buil
 ```
 
 The graph fills the full window width except for the 380px right/detail rail; it pans by
-dragging, with cards in front of edges painted on a canvas. The right rail has `Details` and
+dragging empty space, while dragging a card moves the card and its edges follow. Cards are
+painted in front of edges on a canvas. The right rail has `Details` and
 `Rationale` tabs: Details puts the full id and the `copy id` button on one row under the title,
 claim paths with drift/missing badges, Head/Tail sections only for connectors, and the muted
-`kind · kind_type` line bottom-right. The toolbar keeps search, the filter chips and `reload`;
-it has no drawer button. A thin feedback bar at the bottom shows one line on the right — a copy
+`kind · kind_type` line bottom-right. The toolbar keeps search, the filter chips and `reload`,
+plus `reset layout` once any card has been moved; it has no drawer button. A thin feedback bar at
+the bottom shows one line on the right — a copy
 toast, `running …`, a binary-not-found hint, a notice or a reload error — and a drawer toggle on
 the left: a `▴`/`▾` arrow with an `open drawer` / `close drawer` label. The toggle works even with
 zero runs; the drawer panel opens above the bar and says `no actions yet` when empty. Selection
@@ -44,8 +46,10 @@ dims non-neighbours; search and the stale/drift/problems filter chips dim non-ma
 moving the layout.
 
 Mouse behaviour: click a card to select it (this leaves search mode but does not copy the id);
-click empty graph space to deselect and leave search mode. Dragging pans the graph and keeps the
-selection and search unchanged. Clicking anywhere else — toolbar, rails, footer or buttons —
+click empty graph space to deselect and leave search mode. Drag a card to move it — edges follow
+to its new position — and the moved card paints above its neighbours; dragging empty graph space
+pans the graph. Card drags and pans keep the selection and search unchanged. Clicking anywhere
+else — toolbar, rails, footer or buttons —
 leaves search mode while keeping the selection; clicking the search field itself focuses it and
 keeps search active.
 
@@ -105,9 +109,11 @@ Typing while the search field is active appends to the query instead of firing s
 | `⌘q` | quit |
 | wheel | zoom at the cursor |
 | `Shift`-wheel | pan |
-| drag in the graph | pan |
+| drag in the graph | pan when over empty space |
+| drag a card | move the card; edges follow |
 
-`Shift`-wheel pans both axes; a horizontal-only scroll pans as well.
+`Shift`-wheel pans both axes; a horizontal-only scroll pans as well. `reset layout` in the
+toolbar restores the automatic layout and refits the graph.
 
 Clicking a card only selects it; copy the full id with `⌘c` or the `copy id` button. The labelled
 drawer toggle at the left of the feedback bar opens or closes the action drawer at any time,
@@ -149,9 +155,13 @@ reload too) recursively; a failure to watch rationale alone does not stop the vi
 create/modify/remove events under those two directories trigger a reload; `.deccy/format` writes
 are ignored. The gpui loop polls on a 150ms tick, waits a second 150ms tick to let a save's burst
 settle, then drains the channel and reloads once in the background. The previous model stays on
-screen during the load; selection and viewport survive when the node still exists. Auto-fit runs
-once on the first successful load; `f` fits at any time, while a manual `r` reload keeps the
-viewport and does not refit. On refusal (for example, the store is renamed away) the old model
+screen during the load; selection and viewport survive when the node still exists. Manual card
+overrides survive watcher reloads only for ids still present in the store: a node keeps its
+position while the node remains, and a missing-node ghost can inherit an existing override only
+while its id is still referenced. Overrides for vanished ids are dropped; `reset layout` discards
+them all. Auto-fit runs once on the first successful load and
+again after `reset layout`; `f` fits at any time, while a manual `r` reload keeps the viewport and
+does not refit. On refusal (for example, the store is renamed away) the old model
 is kept and the error is reported in the feedback bar and drawer; pressing `r` after restoring the
 store recovers.
 
@@ -162,6 +172,7 @@ store recovers.
 - No markdown rendering: rationale is wrapped monospace text, extensions ignored.
 - No VCS log/diff/merge UI; `validate --merge` output is the merge story.
 - macOS only, single window; no persistence of window size or viewport, no themes or settings.
+- Manual card positions are memory-only and lost on restart; the store is never changed by them.
 - The app never writes the store itself; it only reads `.deccy/` and invokes the CLI.
 - gpui is pinned to 0.2.2.
 
