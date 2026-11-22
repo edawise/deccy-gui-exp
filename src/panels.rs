@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, Context, MouseButton, Window};
+use gpui::{div, px, AnyElement, Context, MouseButton, Rgba, Window};
 
 use crate::graph_pane::neighbours;
 use crate::model::{Level, Model};
@@ -459,6 +459,39 @@ fn pin_lines(model: &Model, pins: &[crate::model::PinRow]) -> Vec<AnyElement> {
         .collect()
 }
 
+/// Counted warnings a graph card can carry without stealing the title line.
+pub(crate) fn card_badges(node: &crate::model::VisNode) -> Vec<(String, Rgba)> {
+    let mut badges = Vec::new();
+    if node.bad.stale > 0 {
+        badges.push((format!("stale {}", node.bad.stale), *theme::WARN));
+    }
+    if node.bad.drift > 0 {
+        badges.push((format!("drift {}", node.bad.drift), *theme::WARN));
+    }
+    badges
+}
+
+/// Full warning list for the rail strip: card badges plus pin and rationale flags.
+pub(crate) fn status_badges(node: &crate::model::VisNode) -> Vec<(String, Rgba)> {
+    let mut badges = card_badges(node);
+    if node.bad.unpinned > 0 {
+        badges.push((format!("unpinned {}", node.bad.unpinned), *theme::WARN));
+    }
+    if node.bad.dangling > 0 {
+        badges.push((format!("dangling {}", node.bad.dangling), *theme::DANGER));
+    }
+    if node.bad.missing_claim > 0 {
+        badges.push((format!("missing {}", node.bad.missing_claim), *theme::DANGER));
+    }
+    if node.bad.missing_rationale {
+        badges.push(("missing rationale".to_string(), *theme::DANGER));
+    }
+    if node.bad.no_rationale {
+        badges.push(("no rationale".to_string(), *theme::MUTED));
+    }
+    badges
+}
+
 fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
     let mut body = div()
         .id("details-scroll")
@@ -807,6 +840,18 @@ pub(crate) fn render_right_rail(
                 })),
         );
     }
+    // The status strip lives above the tab body so drift and staleness stay visible on the
+    // Rationale ("draft") tab too.
+    let strip_badges = view
+        .selected
+        .as_deref()
+        .and_then(|id| view.model.as_ref()?.nodes.get(id))
+        .map(|node| status_badges(node))
+        .unwrap_or_default();
+    let strip = strip_badges.into_iter().fold(
+        div().flex().flex_wrap().items_center().gap_1().pb_1(),
+        |strip, (label, color)| strip.child(badge(label, color)),
+    );
     let body = match view.detail_tab {
         DetailTab::Details => render_details(view, cx),
         DetailTab::Prose => render_prose(view, cx),
@@ -822,6 +867,7 @@ pub(crate) fn render_right_rail(
         .bg(*theme::PANEL)
         .p_4()
         .child(bar)
+        .child(strip)
         .child(body)
         .into_any_element()
 }
@@ -1945,5 +1991,134 @@ mod tests {
                 "render_filters_menu row handler must contain {needle:?}: {handler:?}"
             );
         }
+    }
+
+    #[test]
+    fn card_badges_show_only_stale_and_drift_with_counts() {
+        let fresh = node(&id('k'));
+        assert!(
+            card_badges(&fresh).is_empty(),
+            "a fresh node must have no card badges"
+        );
+
+        let mut mixed = node(&id('k'));
+        mixed.bad.stale = 2;
+        mixed.bad.drift = 1;
+        let badges = card_badges(&mixed);
+        let labels = badges
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            ["stale 2", "drift 1"],
+            "card badges must show only stale and drift, in that order, with counts: {labels:?}"
+        );
+        assert_eq!(
+            badges[0].1, *theme::WARN,
+            "stale card badge must use WARN: {:?}", badges[0].1
+        );
+        assert_eq!(
+            badges[1].1, *theme::WARN,
+            "drift card badge must use WARN: {:?}", badges[1].1
+        );
+
+        let mut stale_only = node(&id('k'));
+        stale_only.bad.stale = 1;
+        let badges = card_badges(&stale_only);
+        let labels = badges
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            ["stale 1"],
+            "stale alone must produce exactly one counted badge: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn status_badges_add_pin_and_rationale_flags() {
+        let mut all = node(&id('k'));
+        all.bad.stale = 1;
+        all.bad.drift = 2;
+        all.bad.unpinned = 1;
+        all.bad.dangling = 2;
+        all.bad.missing_claim = 1;
+        all.bad.missing_rationale = true;
+        all.bad.no_rationale = true;
+
+        let expected = [
+            ("stale 1", *theme::WARN),
+            ("drift 2", *theme::WARN),
+            ("unpinned 1", *theme::WARN),
+            ("dangling 2", *theme::DANGER),
+            ("missing 1", *theme::DANGER),
+            ("missing rationale", *theme::DANGER),
+            ("no rationale", *theme::MUTED),
+        ];
+        let badges = status_badges(&all);
+        assert_eq!(
+            badges.len(),
+            expected.len(),
+            "status badges must add pin and rationale flags in order: {badges:?}"
+        );
+        for ((label, color), (want_label, want_color)) in badges.iter().zip(expected.iter()) {
+            assert_eq!(
+                label, want_label,
+                "status badge label mismatch: got {label:?}, expected {want_label:?}"
+            );
+            assert_eq!(
+                *color, *want_color,
+                "status badge {label:?} must use the expected colour: got {color:?}"
+            );
+        }
+        assert!(
+            !badges.iter().any(|(label, _)| label == "rationale 1"),
+            "rationale flags must be wording, not counts: {badges:?}"
+        );
+    }
+
+    #[test]
+    fn rail_shows_the_status_strip_above_both_tabs() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/panels.rs"
+        ))
+        .expect("read panels source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the panels test module");
+        let rail = production
+            .split("fn render_right_rail(")
+            .nth(1)
+            .expect("render_right_rail function");
+        assert!(
+            rail.contains("status_badges("),
+            "render_right_rail must call status_badges("
+        );
+        let status = rail.find("status_badges(").expect("status_badges call in rail");
+        let strip = rail.find("let strip").expect("strip built in rail");
+        let body = rail
+            .find("let body = match view.detail_tab")
+            .expect("tab body match in rail");
+        let child = rail.find(".child(strip)").expect("strip child in rail");
+        let rail_body = rail.find(".child(body)").expect("body child in rail");
+        let container = rail.find(".w(px(width))").expect("rail container chain");
+        let end = rail.rfind(".into_any_element()").expect("rail chain end");
+        assert!(
+            status < body && strip < body,
+            "the status strip must be built before the tab body match: status at {status}, strip at {strip}, body at {body}"
+        );
+        assert!(
+            container < child && child < rail_body && rail_body < end,
+            ".child(strip) at {child} must sit in the rail container chain before .child(body) at {rail_body}"
+        );
+        let strip_code = &rail[strip..body];
+        assert!(
+            strip_code.contains("badge("),
+            "the status strip must render its labels with badge(: {strip_code:?}"
+        );
     }
 }
