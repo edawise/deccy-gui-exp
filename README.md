@@ -212,8 +212,9 @@ one. The `edit` button is right-aligned in the tab. No external `$EDITOR` or `$V
 offered any more. The graph pane is replaced by
 a native AppKit `NSTextView` inside a scroll view, so selection, mouse placement, clipboard,
 undo/redo, IME/dead keys, spell-check and the standard macOS editing keys behave exactly as in any
-other text control. The header shows the path, a `saved`/`dirty` marker and `save` / `close`
-buttons.
+other text control. A left gutter shows 1-based logical line numbers (wrapped continuations stay
+unnumbered) and tracks scrolling and edits; its width grows with the digit count. The header shows
+the path, a `saved`/`dirty` marker and `save` / `close` buttons.
 
 `⌘s` (or `save`) writes the buffer straight back to the file and shows `saved <path>`; a failed
 write keeps the buffer dirty and shows the error. `Esc` (or `close`) leaves immediately when the
