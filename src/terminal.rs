@@ -79,8 +79,26 @@ pub(crate) fn encode_key(
     alt: bool,
     cmd: bool,
 ) -> Option<Vec<u8>> {
+    // macOS line editing: Cmd moves by line (readline Ctrl-A/E), Option by word
+    // (ESC b/f), matching Terminal/iTerm defaults; the shells get plain control codes.
     if cmd {
-        return None;
+        return match key.to_ascii_lowercase().as_str() {
+            "left" => Some(vec![0x01]),
+            "right" => Some(vec![0x05]),
+            "backspace" => Some(vec![0x15]),
+            _ => None,
+        };
+    }
+    if alt {
+        let word = match key.to_ascii_lowercase().as_str() {
+            "left" => Some(b"\x1bb".to_vec()),
+            "right" => Some(b"\x1bf".to_vec()),
+            "backspace" => Some(vec![0x17]),
+            _ => None,
+        };
+        if let Some(bytes) = word {
+            return Some(bytes);
+        }
     }
     let sequence: Option<&[u8]> = match key.to_ascii_lowercase().as_str() {
         "enter" => Some(b"\r"),
@@ -673,5 +691,29 @@ mod tests {
             "vt100 must keep the viewport on the same lines and advance its offset; got {offset}"
         );
         session.kill();
+    }
+
+    #[test]
+    fn encode_key_maps_macos_line_editing_shortcuts() {
+        let cases: [(&str, bool, bool, bool, Vec<u8>); 6] = [
+            ("left", false, false, true, vec![0x01]),
+            ("right", false, false, true, vec![0x05]),
+            ("left", false, true, false, b"\x1bb".to_vec()),
+            ("right", false, true, false, b"\x1bf".to_vec()),
+            ("backspace", false, false, true, vec![0x15]),
+            ("backspace", false, true, false, vec![0x17]),
+        ];
+        for (key, ctrl, alt, cmd, expected) in cases {
+            assert_eq!(
+                encode_key(key, None, ctrl, alt, cmd),
+                Some(expected),
+                "encode_key({key:?}, None, {ctrl}, {alt}, {cmd})"
+            );
+        }
+        assert_eq!(encode_key("left", None, false, false, false), Some(b"\x1b[D".to_vec()));
+        assert_ne!(encode_key("left", None, false, true, false), Some(b"\x1b\x1b[D".to_vec()));
+        assert_eq!(encode_key("a", None, false, false, true), None);
+        // Shift is handled by the caller; only cmd is passed here.
+        assert_eq!(encode_key("left", None, false, false, true), Some(vec![0x01]));
     }
 }
