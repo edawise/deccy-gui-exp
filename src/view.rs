@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::*;
@@ -82,10 +81,8 @@ pub struct AppView {
     pub(crate) terminal_focused: bool,
     pub(crate) terminal_scroll: usize,
     pub(crate) terminal_scroll_rem: f32,
-    pub(crate) terminal_cursor_on: bool,
     pub(crate) terminal_size: Option<terminal::Size>,
     pub(crate) terminal_task: Option<Task<()>>,
-    pub(crate) terminal_blink_task: Option<Task<()>>,
     pub(crate) drawer_tab: DrawerTab,
     pub(crate) drawer_h: f32,
     pub(crate) drawer_drag: Option<(f32, f32)>,
@@ -165,10 +162,8 @@ impl AppView {
             terminal_focused: false,
             terminal_scroll: 0,
             terminal_scroll_rem: 0.,
-            terminal_cursor_on: true,
             terminal_size: None,
             terminal_task: None,
-            terminal_blink_task: None,
             drawer_tab: DrawerTab::default(),
             drawer_h: theme::DRAWER_H,
             drawer_drag: None,
@@ -335,33 +330,6 @@ impl AppView {
         }));
     }
 
-    /// Blink the block cursor while the terminal is on screen; a hidden terminal
-    /// only waits, so idle frames never repaint the window.
-    fn start_cursor_blink(&mut self, cx: &mut Context<Self>) {
-        self.terminal_blink_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(530))
-                    .await;
-                let live = this.update(cx, |view, cx| {
-                    let cursor_drawn = view.terminal.as_ref().is_some_and(|session| {
-                        !session.screen().hide_cursor()
-                    });
-                    if cursor_drawn
-                        && view.terminal_focused
-                        && view.drawer_open
-                        && view.drawer_tab == DrawerTab::Terminal
-                    {
-                        view.terminal_cursor_on = !view.terminal_cursor_on;
-                        cx.notify();
-                    }
-                });
-                if live.is_err() {
-                    break;
-                }
-            }
-        }));
-    }
 
     fn pane_size(window: &mut Window, right_w: f32) -> (f32, f32) {
         let size = window.viewport_size();
@@ -598,9 +566,6 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.watch_task.is_none() {
             self.start_watch(cx);
-        }
-        if self.terminal_blink_task.is_none() {
-            self.start_cursor_blink(cx);
         }
         let (feedback, feedback_color) = if let Some(toast) = &self.toast {
             (toast.clone(), *theme::ACCENT)
@@ -1968,18 +1933,27 @@ mod tests {
     }
 
     #[test]
-    fn terminal_cursor_blinks_with_contrasting_cell() {
+    fn terminal_cursor_is_steady_and_contrasting() {
         let view = production_source("view.rs");
         let struct_at = view.find("pub struct AppView {").expect("AppView struct");
         let struct_end = struct_at + view[struct_at..].find("\n}").expect("end of AppView struct");
+        let fields = &view[struct_at..struct_end];
+        for gone in ["terminal_cursor_on", "terminal_blink_task"] {
+            assert!(
+                !fields.contains(gone),
+                "the cursor must be steady: AppView must not carry {gone}"
+            );
+        }
         assert!(
-            view[struct_at..struct_end].contains("terminal_cursor_on: bool"),
-            "AppView must own the blinking cursor flag"
+            !view.contains("terminal_cursor_on") && !view.contains("terminal_blink_task"),
+            "no blink task or cursor flag may remain in view.rs"
         );
-        let new = function_source(&view, "pub fn new(");
-        assert!(new.contains("terminal_cursor_on: true"), "the cursor must start visible");
 
         let panels = production_source("panels.rs");
+        assert!(
+            !panels.contains("terminal_cursor_on"),
+            "panels.rs must render the cursor unconditionally, not from a blink flag"
+        );
         let drawer = function_source(&panels, "fn render_drawer(");
         let cursor_at = drawer.find("cursor_here").expect("cursor cell rendering");
         let cursor_end = drawer[cursor_at..]
@@ -1988,12 +1962,9 @@ mod tests {
             .unwrap_or(drawer.len());
         let code = &drawer[cursor_at..cursor_end];
         for needle in [
-            "terminal_cursor_on",
             "hide_cursor()",
             "theme::BACKGROUND",
             "theme::ACCENT",
-            "BACKGROUND",
-            "ACCENT",
             "push_terminal_run(",
         ] {
             assert!(code.contains(needle), "cursor runs need {needle:?}: {code:?}");
@@ -2022,43 +1993,6 @@ mod tests {
             offset = call_at + 1;
         }
         assert!(calls >= 3, "the cursor split should still emit styled runs: {code:?}");
-
-        let mut blink: Option<String> = None;
-        for (name, source) in [("panels.rs", panels.as_str()), ("view.rs", view.as_str())] {
-            let mut offset = 0;
-            while let Some(at) = source[offset..].find("terminal_cursor_on") {
-                let at = offset + at;
-                offset = at + 1;
-                let window = &source[at.saturating_sub(700)..(at + 1800).min(source.len())];
-                if window.contains("from_millis(")
-                    && window.contains("terminal_cursor_on = !")
-                    && window.contains("terminal_focused")
-                    && window.contains("drawer_open")
-                    && window.contains("DrawerTab::Terminal")
-                    && window.contains("cx.notify()")
-                {
-                    blink = Some(format!("{name}:\n{window}"));
-                    break;
-                }
-            }
-            if blink.is_some() {
-                break;
-            }
-        }
-        let blink = blink.unwrap_or_else(|| {
-            panic!("a ~530ms task must toggle terminal_cursor_on only when the terminal is visible")
-        });
-        let timer_at = blink.find("from_millis(").expect("blink timer duration");
-        let digits_at = timer_at + "from_millis(".len();
-        let digits: String = blink[digits_at..]
-            .chars()
-            .take_while(|ch| ch.is_ascii_digit())
-            .collect();
-        let period: u32 = digits.parse().expect("numeric blink period");
-        assert!(
-            (450..=650).contains(&period),
-            "cursor blink period should be about 530ms, got {period}: {blink:?}"
-        );
     }
 }
 
