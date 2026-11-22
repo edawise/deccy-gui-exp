@@ -13,7 +13,9 @@ const CONNECTOR_W: f32 = 176.;
 const CONNECTOR_H: f32 = 48.;
 const GHOST_W: f32 = 160.;
 const GHOST_H: f32 = 40.;
+/// Vertical gap between ranks (the graph flows top to bottom).
 const LAYER_DX: f32 = 110.;
+/// Horizontal gap between siblings inside one rank.
 const ROW_DY: f32 = 28.;
 const MARGIN: f32 = 60.;
 const BACK_BASE: f32 = 80.;
@@ -94,7 +96,7 @@ pub struct EdgeGeom {
     pub c1: (f32, f32),
     pub c2: (f32, f32),
     pub end: (f32, f32),
-    /// A back edge (target not to the right of its source, or a cycle) loops visibly.
+    /// A back edge (target not strictly below its source, or a cycle) loops sideways visibly.
     pub back: bool,
     /// Styling flags for this arrow, OR'd across hops when connectors are hidden.
     pub flags: EdgeFlags,
@@ -378,22 +380,23 @@ fn route_edges(
         let (Some(from), Some(to)) = (rects.get(&plan.from), rects.get(&plan.to)) else {
             continue;
         };
-        let start = (from.right(), from.y + from.h * 0.5);
-        let end = (to.x, to.y + to.h * 0.5);
+        let start = (from.x + from.w * 0.5, from.bottom());
+        let end = (to.x + to.w * 0.5, to.y);
         let from_rank = ranks[&plan.from];
         let to_rank = ranks[&plan.to];
-        let back = plan.flags.cycle || to_rank <= from_rank || to.x < from.right() + BACK_THRESHOLD;
+        // Ranks that do not increase leave no clean downward channel; loop those sideways.
+        let back = plan.flags.cycle || to_rank <= from_rank || to.y < from.bottom() + BACK_THRESHOLD;
         let index = sibling.entry((from_rank, to_rank)).or_default();
         let k = *index;
         *index += 1;
-        let middle = (start.0 + end.0) * 0.5;
-        let mut c1 = (middle, start.1);
-        let mut c2 = (middle, end.1);
+        let middle = (start.1 + end.1) * 0.5;
+        let mut c1 = (start.0, middle);
+        let mut c2 = (end.0, middle);
         if back {
-            let sign = if end.1 >= start.1 { 1. } else { -1. };
+            let sign = if end.0 >= start.0 { 1. } else { -1. };
             let offset = sign * (BACK_BASE + BACK_STEP * k as f32);
-            c1.1 += offset;
-            c2.1 += offset;
+            c1.0 += offset;
+            c2.0 += offset;
         }
         edges.push(EdgeGeom {
             from: plan.from.clone(),
@@ -507,35 +510,36 @@ fn build(model: &Model, positions: &BTreeMap<String, (f32, f32)>, hide: bool) ->
         }
     }
 
-    fn layer_height(model: &Model, layer: &[String]) -> f32 {
-        let mut height = 0.;
+    fn layer_width(model: &Model, layer: &[String]) -> f32 {
+        let mut width = 0.;
         for (index, id) in layer.iter().enumerate() {
             if index > 0 {
-                height += ROW_DY;
+                width += ROW_DY;
             }
-            height += card_size(model, id).1;
+            width += card_size(model, id).0;
         }
-        height
+        width
     }
-    let tallest = layers
+    // Top-to-bottom flow: one row per rank, siblings side by side and centred in the widest row.
+    let widest = layers
         .values()
-        .map(|layer| layer_height(model, layer))
+        .map(|layer| layer_width(model, layer))
         .fold(0.0_f32, f32::max);
     let mut cards = Vec::new();
     let mut rects: BTreeMap<String, Rect> = BTreeMap::new();
-    let mut layer_x = MARGIN;
+    let mut layer_y = MARGIN;
     for (rank, layer) in &layers {
-        let width = layer
+        let height = layer
             .iter()
-            .map(|id| card_size(model, id).0)
+            .map(|id| card_size(model, id).1)
             .fold(0.0_f32, f32::max);
-        let top = MARGIN + (tallest - layer_height(model, layer)) * 0.5;
-        let mut y = top;
+        let left = MARGIN + (widest - layer_width(model, layer)) * 0.5;
+        let mut x = left;
         for id in layer {
             let (w, h) = card_size(model, id);
             let rect = Rect {
-                x: layer_x + (width - w) * 0.5,
-                y,
+                x,
+                y: layer_y + (height - h) * 0.5,
                 w,
                 h,
             };
@@ -546,9 +550,9 @@ fn build(model: &Model, positions: &BTreeMap<String, (f32, f32)>, hide: bool) ->
                 rank: *rank,
                 ghost: model.ghosts.contains_key(id),
             });
-            y += h + ROW_DY;
+            x += w + ROW_DY;
         }
-        layer_x += width + LAYER_DX;
+        layer_y += height + LAYER_DX;
     }
 
     let edges = route_edges(&plans, &rects, &ranks);
@@ -796,12 +800,12 @@ mod tests {
             layers.entry(card.rank).or_default().push(card);
         }
         for (rank, cards) in &layers {
-            let mut ys: Vec<(String, f32)> = cards.iter().map(|card| (card.id.clone(), card.rect.y)).collect();
-            ys.sort_by(|left, right| left.0.cmp(&right.0));
-            for pair in ys.windows(2) {
+            let mut xs: Vec<(String, f32)> = cards.iter().map(|card| (card.id.clone(), card.rect.x)).collect();
+            xs.sort_by(|left, right| left.0.cmp(&right.0));
+            for pair in xs.windows(2) {
                 assert!(
                     pair[0].1 != pair[1].1,
-                    "layer {rank} gives {} and {} the same y",
+                    "layer {rank} gives {} and {} the same x",
                     pair[0].0,
                     pair[1].0
                 );
@@ -884,6 +888,88 @@ mod tests {
     }
 
     #[test]
+    fn layout_flows_top_to_bottom_complete() {
+        let a = id('z');
+        let x = id('y');
+        let b = id('x');
+        let input = model(
+            vec![decision_card(&a), connector_card(&x, &[&a], &[]), decision_card(&b)],
+            vec![edge(&a, &x), edge(&x, &b)],
+            Vec::new(),
+        );
+
+        let result = layout(&input);
+        let rank_a = rank_of(&result, &a);
+        let rank_x = rank_of(&result, &x);
+        let rank_b = rank_of(&result, &b);
+        assert!(
+            rank_a < rank_x && rank_x < rank_b,
+            "ranks should increase {rank_a} < {rank_x} < {rank_b}: {:#?}",
+            result.cards
+        );
+        let rect_a = rect_of(&result, &a);
+        let rect_x = rect_of(&result, &x);
+        let rect_b = rect_of(&result, &b);
+        assert!(
+            rect_a.y < rect_x.y && rect_x.y < rect_b.y,
+            "ranks should sit lower as they increase: {:?} / {:?} / {:?}",
+            rect_a,
+            rect_x,
+            rect_b
+        );
+        let centre_x = |rect: Rect| rect.x + rect.w * 0.5;
+        for (node, rect) in [(&a, rect_a), (&x, rect_x), (&b, rect_b)] {
+            assert!(
+                (centre_x(rect) - centre_x(rect_a)).abs() <= 2.0,
+                "{node} is not in the same column as {a}: {rect:?} / {rect_a:?}"
+            );
+        }
+        assert_eq!(result.edges.len(), 2, "both chain edges exist: {:#?}", result.edges);
+        for line in &result.edges {
+            let from = rect_of(&result, &line.from);
+            let to = rect_of(&result, &line.to);
+            assert!(
+                (line.start.0 - (from.x + from.w * 0.5)).abs() <= 2.0
+                    && (line.start.1 - bottom(&from)).abs() <= 2.0,
+                "edge {} -> {} does not leave {}'s bottom centre: {:?} / {:?}",
+                line.from,
+                line.to,
+                line.from,
+                line.start,
+                from
+            );
+            assert!(
+                (line.end.0 - (to.x + to.w * 0.5)).abs() <= 2.0
+                    && (line.end.1 - to.y).abs() <= 2.0,
+                "edge {} -> {} does not enter {}'s top centre: {:?} / {:?}",
+                line.from,
+                line.to,
+                line.to,
+                line.end,
+                to
+            );
+        }
+
+        let x = id('y');
+        let y = id('w');
+        let cycle = model(
+            vec![connector_card(&x, &[&y], &[]), connector_card(&y, &[&x], &[])],
+            vec![edge(&x, &y), edge(&y, &x)],
+            Vec::new(),
+        );
+        let result = layout(&cycle);
+        assert_eq!(result.edges.len(), 2, "both cycle edges exist: {:#?}", result.edges);
+        for line in &result.edges {
+            if line.back {
+                assert!(
+                    (line.c1.0 - line.start.0).abs() >= BACK_BASE - 0.5,
+                    "back edge needs a visible horizontal offset: {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn edge_endpoints_touch_cards_and_forward_control_points_advance() {
         let a = id('z');
         let connector = id('y');
@@ -900,18 +986,18 @@ mod tests {
             let from = rect_of(&result, &line.from);
             let to = rect_of(&result, &line.to);
             assert!(
-                (line.start.0 - right(&from)).abs() <= 2.0
-                    && line.start.1 >= from.y - 2.0
-                    && line.start.1 <= bottom(&from) + 2.0,
-                "start {:?} is not on the right edge of {:?}",
+                (line.start.1 - bottom(&from)).abs() <= 2.0
+                    && line.start.0 >= from.x - 2.0
+                    && line.start.0 <= right(&from) + 2.0,
+                "start {:?} is not on the bottom edge of {:?}",
                 line.start,
                 from
             );
             assert!(
-                (line.end.0 - to.x).abs() <= 2.0
-                    && line.end.1 >= to.y - 2.0
-                    && line.end.1 <= bottom(&to) + 2.0,
-                "end {:?} is not on the left edge of {:?}",
+                (line.end.1 - to.y).abs() <= 2.0
+                    && line.end.0 >= to.x - 2.0
+                    && line.end.0 <= right(&to) + 2.0,
+                "end {:?} is not on the top edge of {:?}",
                 line.end,
                 to
             );
@@ -924,8 +1010,8 @@ mod tests {
             );
             if !line.back {
                 assert!(
-                    line.c1.0 > line.start.0,
-                    "forward edge {} -> {} has c1.x <= start.x: {:?}",
+                    line.c1.1 > line.start.1,
+                    "forward edge {} -> {} has c1.y <= start.y: {:?}",
                     line.from,
                     line.to,
                     line
@@ -1027,8 +1113,8 @@ mod tests {
         let target = rect_of(&first, &connector);
         for line in &first.edges {
             assert!(
-                (line.end.0 - target.x).abs() <= 2.0,
-                "fan-in edge from {} misses the connector: {:?}",
+                (line.end.1 - target.y).abs() <= 2.0,
+                "fan-in edge from {} misses the connector top: {:?}",
                 line.from,
                 line.end
             );
@@ -1088,10 +1174,10 @@ mod tests {
         for line in &first.edges {
             assert!(line.back, "cycle edge must be a back edge: {line:?}");
             assert!(
-                (line.c1.1 - line.start.1).abs() >= BACK_BASE,
-                "back edge needs a visible vertical offset: {line:?}"
+                (line.c1.0 - line.start.0).abs() >= BACK_BASE,
+                "back edge needs a visible horizontal offset: {line:?}"
             );
-            offsets.push(line.c1.1.to_bits());
+            offsets.push(line.c1.0.to_bits());
         }
         offsets.sort();
         assert_ne!(offsets[0], offsets[1], "sibling back edges need distinct offsets");
@@ -1176,13 +1262,13 @@ mod tests {
             .expect("outgoing edge from the moved card");
         assert_eq!(
             incoming.end,
-            (rect.x, rect.y + rect.h * 0.5),
-            "incoming edge must land on the moved card's left edge: {incoming:?} / {rect:?}"
+            (rect.x + rect.w * 0.5, rect.y),
+            "incoming edge must land on the moved card's top edge: {incoming:?} / {rect:?}"
         );
         assert_eq!(
             outgoing.start,
-            (rect.right(), rect.y + rect.h * 0.5),
-            "outgoing edge must leave the moved card's right edge: {outgoing:?} / {rect:?}"
+            (rect.x + rect.w * 0.5, rect.bottom()),
+            "outgoing edge must leave the moved card's bottom edge: {outgoing:?} / {rect:?}"
         );
         let plain_incoming = plain
             .edges
@@ -1320,8 +1406,8 @@ mod tests {
         assert_eq!((line.from.as_str(), line.to.as_str()), (a.as_str(), b.as_str()));
         let from = rect_of(&hidden, &a);
         let to = rect_of(&hidden, &b);
-        assert_eq!(line.start, (right(&from), from.y + from.h * 0.5), "start on A.right");
-        assert_eq!(line.end, (to.x, to.y + to.h * 0.5), "end on B.x");
+        assert_eq!(line.start, (from.x + from.w * 0.5, from.bottom()), "start on A.bottom");
+        assert_eq!(line.end, (to.x + to.w * 0.5, to.y), "end on B.top");
         assert!(line.flags.stale, "the stale hop's flag must survive: {line:?}");
     }
 
@@ -1479,5 +1565,109 @@ mod tests {
         positions.insert(a.clone(), (240.0, 80.0));
         assert!(!positions.is_empty(), "the fixture needs real overrides");
         assert_eq!(layout_visible(&input, &positions, false), layout_with(&input, &positions));
+    }
+
+    #[test]
+    fn vertical_routing_is_deterministic_and_rows_are_centred() {
+        let connector = id('n');
+        let ghost_id = id('m');
+        let sources: Vec<String> = ('o'..='z').rev().map(id).collect();
+        let mut nodes: Vec<VisNode> = sources.iter().map(|source| decision_card(source)).collect();
+        nodes.push(connector_card(&connector, &[], &sources.iter().map(String::as_str).collect::<Vec<_>>()));
+        let fan = model(
+            nodes,
+            sources
+                .iter()
+                .map(|source| edge(source, &connector))
+                .chain(std::iter::once(edge(&ghost_id, &connector)))
+                .collect(),
+            vec![Ghost {
+                id: ghost_id.clone(),
+                short: ghost_id[..8].to_string(),
+                pinned_by: vec![connector.clone()],
+            }],
+        );
+        let x = id('z');
+        let y = id('y');
+        let cycle = model(
+            vec![connector_card(&x, &[], &[]), connector_card(&y, &[], &[])],
+            vec![edge(&x, &y), edge(&y, &x)],
+            Vec::new(),
+        );
+        for input in [&fan, &cycle] {
+            let first = layout(input);
+            let second = layout(input);
+            let snapshot = |result: &Layout| {
+                result
+                    .edges
+                    .iter()
+                    .map(|line| {
+                        (
+                            line.from.clone(),
+                            line.to.clone(),
+                            line.start.0.to_bits(),
+                            line.start.1.to_bits(),
+                            line.c1.0.to_bits(),
+                            line.c1.1.to_bits(),
+                            line.c2.0.to_bits(),
+                            line.c2.1.to_bits(),
+                            line.end.0.to_bits(),
+                            line.end.1.to_bits(),
+                            line.back,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                snapshot(&first),
+                snapshot(&second),
+                "every routing coordinate must be byte-identical: {:#?}",
+                first.edges
+            );
+            for line in &first.edges {
+                let from = rect_of(&first, &line.from);
+                let to = rect_of(&first, &line.to);
+                assert_eq!(line.start, (from.x + from.w * 0.5, from.bottom()));
+                assert_eq!(line.end, (to.x + to.w * 0.5, to.y));
+                let mid = (line.start.1 + line.end.1) * 0.5;
+                assert!(
+                    (line.c1.1 - mid).abs() <= 0.001 && (line.c2.1 - mid).abs() <= 0.001,
+                    "controls must sit at the vertical midpoint: {line:?}"
+                );
+                let direction = line.end.1 - line.start.1;
+                assert!(
+                    (line.c1.1 - line.start.1) * direction >= 0.0
+                        && (line.end.1 - line.c1.1) * direction >= 0.0,
+                    "routing must be monotone in y: {line:?}"
+                );
+                if !line.back {
+                    assert_eq!(line.c1.0, line.start.0);
+                    assert_eq!(line.c2.0, line.end.0);
+                }
+            }
+            let mut ranks: BTreeMap<usize, Vec<&Card>> = BTreeMap::new();
+            for card in &first.cards {
+                assert!(
+                    first.bounds.x <= card.rect.x
+                        && first.bounds.y <= card.rect.y
+                        && right(&first.bounds) >= right(&card.rect)
+                        && bottom(&first.bounds) >= bottom(&card.rect),
+                    "bounds {:?} miss {} {:?}",
+                    first.bounds,
+                    card.id,
+                    card.rect
+                );
+                ranks.entry(card.rank).or_default().push(card);
+            }
+            for (rank, cards) in &ranks {
+                let left = cards.iter().map(|card| card.rect.x).fold(f32::MAX, f32::min);
+                let right_edge = cards.iter().map(|card| right(&card.rect)).fold(f32::MIN, f32::max);
+                assert!(
+                    ((left + right_edge) * 0.5 - first.bounds.centre().0).abs() <= 0.001,
+                    "rank {rank} row [{left}, {right_edge}] is not centred in {:?}",
+                    first.bounds
+                );
+            }
+        }
     }
 }
