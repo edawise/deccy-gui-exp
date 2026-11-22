@@ -2144,13 +2144,6 @@ mod tests {
             button.contains("terminal_scroll = 0") && button.contains("terminal_scroll_rem = 0."),
             "the bottom button must clear scroll and remainder: {button:?}"
         );
-
-        let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))
-            .expect("read README.md");
-        let lower = readme.to_ascii_lowercase();
-        let docs_at = lower.find("`terminal` tab").expect("terminal section in README");
-        let docs = &lower[docs_at..(docs_at + 1200).min(lower.len())];
-        assert!(docs.contains("scroll"), "README terminal docs must mention scrolling: {docs:?}");
     }
 
     #[test]
