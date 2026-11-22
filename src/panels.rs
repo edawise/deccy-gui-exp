@@ -245,6 +245,8 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
             *theme::BORDER
         })
         .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
+            // This handler stops propagation, so clear a drag the root handler cannot see.
+            view.card_drag = None;
             view.focus_search(window, cx);
             cx.stop_propagation();
         }))
@@ -284,6 +286,45 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         );
     }
 
+    let mut actions = div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(field)
+        .child(chips)
+        .child(
+            div()
+                .id("reload")
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(*theme::BORDER)
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::TEXT)
+                .child("reload")
+                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                    view.reload(cx);
+                })),
+        );
+    if !view.positions.is_empty() {
+        actions = actions.child(
+            div()
+                .id("reset-layout")
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(*theme::BORDER)
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::MUTED)
+                .child("reset layout")
+                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                    view.reset_positions(cx);
+                })),
+        );
+    }
+
     div()
         .h(px(theme::TOOLBAR_H))
         .flex_none()
@@ -311,29 +352,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
                         .child(view.store_label()),
                 ),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(field)
-                .child(chips)
-                .child(
-                    div()
-                        .id("reload")
-                        .px_2()
-                        .py_1()
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(*theme::BORDER)
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::TEXT)
-                        .child("reload")
-                        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
-                            view.reload(cx);
-                        })),
-                ),
-        )
+        .child(actions)
         .into_any_element()
 }
 
@@ -1604,5 +1623,28 @@ mod tests {
             handler.contains("stop_propagation"),
             "search field click must stop propagation: {handler:?}"
         );
+    }
+
+    #[test]
+    fn reset_layout_button_clears_manual_positions() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the panels test module");
+        let toolbar = production
+            .split("fn render_toolbar(")
+            .nth(1)
+            .expect("render_toolbar function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_toolbar");
+        for needle in ["\"reset-layout\"", "view.positions.is_empty()", "view.reset_positions("] {
+            assert!(
+                toolbar.contains(needle),
+                "render_toolbar must contain {needle:?} for the reset-layout control: {toolbar:?}"
+            );
+        }
     }
 }

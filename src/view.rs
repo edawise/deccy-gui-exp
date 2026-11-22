@@ -1,6 +1,7 @@
 //! The window skeleton: chrome, rails, the graph pane and a refusal empty state.
 //! Detail panels and actions arrive in later steps.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
@@ -40,6 +41,9 @@ pub struct AppView {
     pub(crate) viewport: Viewport,
     pub(crate) selected: Option<String>,
     pub(crate) drag: Option<(Point<Pixels>, (f32, f32))>,
+    /// Manual card centres, kept across watcher reloads for ids that still exist.
+    pub(crate) positions: BTreeMap<String, (f32, f32)>,
+    pub(crate) card_drag: Option<graph_pane::CardDrag>,
     pub(crate) fit_pending: bool,
     pub(crate) filters: Filters,
     pub(crate) search: SearchState,
@@ -76,7 +80,9 @@ impl AppView {
             path_dirs.into_iter(),
             Path::new(env!("CARGO_MANIFEST_DIR")),
         );
-        let layout = model.as_ref().map(layout::layout);
+        let layout = model
+            .as_ref()
+            .map(|model| layout::layout_with(model, &BTreeMap::new()));
         let focus = cx.focus_handle();
         window.focus(&focus);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -103,6 +109,8 @@ impl AppView {
             viewport: Viewport::new(),
             selected: None,
             drag: None,
+            positions: BTreeMap::new(),
+            card_drag: None,
             filters: Filters::default(),
             search: SearchState::default(),
             detail_tab: DetailTab::default(),
@@ -167,7 +175,10 @@ impl AppView {
                     self.selected = None;
                     self.clear_extras();
                 }
-                self.layout = Some(layout::layout(&model));
+                self.positions.retain(|id, _| {
+                    model.nodes.contains_key(id) || model.ghosts.contains_key(id)
+                });
+                self.layout = Some(layout::layout_with(&model, &self.positions));
                 self.model = Some(model);
                 self.fit_pending = false;
                 self.error = None;
@@ -197,6 +208,16 @@ impl AppView {
         if self.reload_state.finished() {
             self.reload(cx);
         }
+    }
+
+    /// Drop every manual card centre, restore the automatic layout and refit once.
+    pub(crate) fn reset_positions(&mut self, cx: &mut Context<Self>) {
+        self.positions.clear();
+        if let Some(model) = self.model.as_ref() {
+            self.layout = Some(layout::layout(model));
+        }
+        self.fit_pending = true;
+        cx.notify();
     }
 
     /// Start the store watcher once the window gives us a task context. If `.deccy/nodes` is
@@ -447,6 +468,8 @@ impl Render for AppView {
             .text_color(*theme::TEXT)
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                // Toolbar/rail/footer presses stop any card drag whose release missed the pane.
+                view.card_drag = None;
                 if view.search.active {
                     view.search.active = false;
                     cx.notify();
@@ -784,6 +807,88 @@ mod tests {
                  {handler:?}"
             );
         }
+    }
+
+    #[test]
+    fn reload_reapplies_manual_positions_and_prunes_missing_nodes() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs"))
+            .expect("read view source");
+        // view.rs has a test-only import before the test module; drop it as well so the
+        // remaining prefix is the production source, cut at the test-module marker.
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("start of the view test module");
+        let production = source[..cut].replace("#[cfg(test)]\nuse crate::model::Level;\n", "");
+
+        let new = production
+            .split("pub fn new(")
+            .nth(1)
+            .expect("AppView::new")
+            .split("\n    /// ")
+            .next()
+            .expect("end of AppView::new");
+        assert!(
+            new.contains("layout_with("),
+            "AppView::new must seed its initial layout through layout_with: {new:?}"
+        );
+        let apply = production
+            .split("fn apply_load(")
+            .nth(1)
+            .expect("apply_load function")
+            .split("\n    /// ")
+            .next()
+            .expect("end of apply_load");
+        for needle in ["layout_with(", "positions.retain(", "contains_key"] {
+            assert!(
+                apply.contains(needle),
+                "apply_load must contain {needle:?} to reapply and prune manual positions: \
+                 {apply:?}"
+            );
+        }
+        assert!(
+            apply.contains("fit_pending"),
+            "apply_load must keep its fit_pending handling: {apply:?}"
+        );
+        assert!(
+            !apply.contains("layout::layout("),
+            "apply_load must not bypass layout_with with the plain layout: {apply:?}"
+        );
+    }
+
+    #[test]
+    fn outside_release_cannot_leave_a_stale_card_drag() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs"))
+            .expect("read view source");
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("start of the view test module");
+        let production = &source[..cut];
+        let render = production
+            .split("fn render(")
+            .nth(1)
+            .expect("AppView::render")
+            .split("\n    /// ")
+            .next()
+            .expect("end of AppView::render");
+        let anchor = render
+            .find(".track_focus(&self.focus)")
+            .expect("root focus anchor");
+        let end = anchor
+            + render[anchor..]
+                .find(".child(panels::render_toolbar")
+                .expect("toolbar child ends the root handler chain");
+        let root = &render[anchor..end];
+        let clears = root.contains("card_drag = None") || root.contains("card_drag.take(");
+        assert!(
+            clears
+                && (root.contains(".on_mouse_down(")
+                    || root.contains(".on_mouse_up(")
+                    || root.contains(".capture_any_mouse_down(")
+                    || root.contains(".capture_any_mouse_up(")),
+            "a card released over the toolbar/right rail never reaches the pane's mouse-up \
+             handler; the root mouse handler must drop card_drag so the next press cannot \
+             resume the stale drag: {root:?}"
+        );
     }
 }
 

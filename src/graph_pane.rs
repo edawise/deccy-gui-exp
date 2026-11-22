@@ -11,7 +11,7 @@ use gpui::{
     MouseUpEvent, PathBuilder, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent, Styled, Window,
 };
 
-use crate::layout::{Card, Rect, ZoomToFit};
+use crate::layout::{self, Card, Rect, ZoomToFit};
 use crate::model::{Model, VisEdge};
 use crate::panels::{ghost_dimmed, node_dimmed, search_ring};
 use crate::theme;
@@ -28,6 +28,34 @@ pub(crate) fn is_click(start: (f32, f32), end: (f32, f32)) -> bool {
     let dx = end.0 - start.0;
     let dy = end.1 - start.1;
     dx * dx + dy * dy <= 16.0
+}
+
+/// One in-progress card drag, in window pixels (screen) and world coordinates (centre).
+#[derive(Debug, Clone)]
+pub(crate) struct CardDrag {
+    pub id: String,
+    pub start_screen: (f32, f32),
+    pub start_centre: (f32, f32),
+    pub moved: bool,
+}
+
+/// World centre under the cursor: screen delta divided by zoom, with zoom clamped so a bad
+/// value cannot produce a non-finite position.
+pub(crate) fn drag_centre(
+    start_centre: (f32, f32),
+    press: (f32, f32),
+    now: (f32, f32),
+    zoom: f32,
+) -> (f32, f32) {
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom.clamp(Viewport::MIN_ZOOM, Viewport::MAX_ZOOM)
+    } else {
+        1.0
+    };
+    (
+        start_centre.0 + (now.0 - press.0) / zoom,
+        start_centre.1 + (now.1 - press.1) / zoom,
+    )
 }
 
 /// What one scroll step means: zoom by the vertical delta, or pan by both.
@@ -414,7 +442,15 @@ pub(crate) fn render_pane(
         .overflow_hidden()
         .child(canvas.absolute().inset_0());
 
-    for card in &layout.cards {
+    // Stable sort keeps the store order everywhere except that the dragged card paints last.
+    let mut cards: Vec<&Card> = layout.cards.iter().collect();
+    cards.sort_by_key(|card| {
+        view.card_drag
+            .as_ref()
+            .is_some_and(|drag| drag.id == card.id)
+    });
+
+    for card in cards {
         let rect = screen_rect(&card.rect, &viewport);
         let left = px(rect.x);
         let top = px(rect.y);
@@ -481,12 +517,23 @@ pub(crate) fn render_pane(
         }
         element = element.hover(|style| style.border_color(*theme::ACCENT));
         let id = card.id.clone();
+        let drag_rect = card.rect;
         element = element.on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |view, _event, _window, cx| {
+            cx.listener(move |view, event: &MouseDownEvent, _window, cx| {
+                let start_screen = (fx(event.position.x), fy(event.position.y));
+                let rect = drag_rect;
+                let start_centre = rect.centre();
                 view.search.active = false;
                 view.select(id.clone(), cx);
+                view.card_drag = Some(CardDrag {
+                    id: id.clone(),
+                    start_screen,
+                    start_centre,
+                    moved: false,
+                });
                 cx.stop_propagation();
+                cx.notify();
             }),
         );
         element = element.child(
@@ -524,6 +571,9 @@ pub(crate) fn render_pane(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|view: &mut AppView, event: &MouseDownEvent, _, cx| {
+                // A fresh primary press starts a pan, never a continuation of a card drag
+                // whose release happened outside the pane.
+                view.card_drag = None;
                 view.drag = Some((event.position, view.viewport.pan));
                 cx.stop_propagation();
                 cx.notify();
@@ -531,6 +581,31 @@ pub(crate) fn render_pane(
         )
         .on_mouse_move(cx.listener(
             |view: &mut AppView, event: &MouseMoveEvent, _, cx| {
+                if view.card_drag.is_some() && event.pressed_button != Some(MouseButton::Left) {
+                    // A release outside the pane never reached mouse-up: drop the card drag too.
+                    view.card_drag = None;
+                    cx.notify();
+                }
+                if let Some(mut drag) = view.card_drag.clone() {
+                    let now = (fx(event.position.x), fy(event.position.y));
+                    if !drag.moved && !is_click(drag.start_screen, now) {
+                        drag.moved = true;
+                    }
+                    view.card_drag = Some(drag.clone());
+                    if drag.moved {
+                        let centre = drag_centre(
+                            drag.start_centre,
+                            drag.start_screen,
+                            now,
+                            view.viewport.zoom,
+                        );
+                        view.positions.insert(drag.id.clone(), centre);
+                        if let Some(model) = view.model.as_ref() {
+                            view.layout = Some(layout::layout_with(model, &view.positions));
+                        }
+                        cx.notify();
+                    }
+                }
                 if view.drag.is_some() && event.pressed_button != Some(MouseButton::Left) {
                     // The left button was released off-pane, so our mouse-up handler never
                     // ran; drop the stale drag instead of panning on a button-less move.
@@ -550,6 +625,9 @@ pub(crate) fn render_pane(
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|view: &mut AppView, event: &MouseUpEvent, _, cx| {
+                if view.card_drag.is_some() {
+                    view.card_drag = None;
+                }
                 if let Some((start, _)) = view.drag {
                     let start = (fx(start.x), fy(start.y));
                     let end = (fx(event.position.x), fy(event.position.y));
@@ -1464,5 +1542,204 @@ mod tests {
         assert_eq!(scroll_pan((7.0, 0.0)), (7.0, 0.0));
         assert_eq!(scroll_pan((0.0, 5.0)), (0.0, -5.0));
         assert_eq!(scroll_pan((-2.0, 1.0)), (-2.0, -1.0));
+    }
+
+    #[test]
+    fn drag_centre_follows_the_cursor_scaled_by_zoom() {
+        let start = (100.0, 200.0);
+        let press = (10.0, 20.0);
+        let zoom1 = drag_centre(start, press, (40.0, 60.0), 1.0);
+        close_point(zoom1, (130.0, 240.0), EPS, "zoom 1 moves by the screen delta");
+        let zoom2 = drag_centre(start, press, (40.0, 60.0), 2.0);
+        close_point(zoom2, (115.0, 220.0), EPS, "zoom 2 halves the world delta");
+        let still = drag_centre(start, press, press, 1.7);
+        close_point(still, start, EPS, "zero screen delta keeps the original centre");
+        let backwards = drag_centre(start, press, (-10.0, -5.0), 1.0);
+        close_point(backwards, (80.0, 175.0), EPS, "negative screen delta moves backwards");
+
+        let low = drag_centre(start, (0.0, 0.0), (35.0, 35.0), 0.1);
+        close_point(low, (200.0, 300.0), EPS, "zoom below 0.35 must clamp");
+        let high = drag_centre(start, (0.0, 0.0), (25.0, 25.0), 10.0);
+        close_point(high, (110.0, 210.0), EPS, "zoom above 2.5 must clamp");
+        let nan = drag_centre(start, press, (40.0, 60.0), f32::NAN);
+        for (label, point) in [
+            ("zoom 1", zoom1),
+            ("zoom 2", zoom2),
+            ("still", still),
+            ("backwards", backwards),
+            ("low clamp", low),
+            ("high clamp", high),
+            ("nan zoom", nan),
+        ] {
+            assert!(
+                point.0.is_finite() && point.1.is_finite(),
+                "{label} produced a non-finite centre: {point:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn card_press_starts_a_card_drag_and_keeps_selection() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the graph_pane test module");
+        let pane = production
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_pane");
+        let card_start = pane.find(".on_mouse_down(").expect("card on_mouse_down");
+        let surface_start = pane[card_start + 1..]
+            .find(".on_mouse_down(")
+            .map(|index| card_start + 1 + index)
+            .expect("surface on_mouse_down after the card handler");
+        let handler = &pane[card_start..surface_start];
+        for needle in [
+            "card_drag = Some(CardDrag",
+            "start_centre",
+            "rect.centre()",
+            "start_screen",
+            "view.select(",
+            "stop_propagation",
+        ] {
+            assert!(
+                handler.contains(needle),
+                "card press must contain {needle:?}: {handler:?}"
+            );
+        }
+        assert!(
+            !handler.contains("view.drag = Some("),
+            "a card press must begin a card drag, not a background pan: {handler:?}"
+        );
+    }
+
+    #[test]
+    fn mouse_move_drags_only_after_the_click_threshold() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the graph_pane test module");
+        let pane = production
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_pane");
+        let move_start = pane.find(".on_mouse_move(").expect("surface on_mouse_move");
+        let move_end = [
+            pane.find(".on_mouse_up("),
+            pane.find(".on_scroll_wheel("),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&index| index > move_start)
+        .min()
+        .unwrap_or(pane.len());
+        let move_handler = &pane[move_start..move_end];
+
+        let click = move_handler.find("is_click(").expect("is_click in the move handler");
+        let moved = ["moved = true", "moved = !", ".moved = "]
+            .iter()
+            .filter_map(|needle| move_handler.find(needle))
+            .min()
+            .expect("moved assignment in the move handler");
+        let computed = move_handler.find("drag_centre(").expect("drag_centre in the move handler");
+        let insert = move_handler
+            .find("positions.insert(")
+            .expect("manual position write in the move handler");
+        assert!(
+            click < insert && moved < insert,
+            "positions.insert must only run after the click threshold sets moved: {move_handler:?}"
+        );
+        assert!(
+            computed < insert,
+            "the stored centre must come from drag_centre, before positions.insert: \
+             {move_handler:?}"
+        );
+        assert_eq!(
+            move_handler.matches("positions.insert(").count(),
+            1,
+            "the move handler must write the manual position only in the moved branch: \
+             {move_handler:?}"
+        );
+        let stale = move_handler
+            .find("pressed_button != Some(MouseButton::Left)")
+            .expect("stale-release check in the move handler");
+        assert!(
+            move_handler[stale..].contains("card_drag = None"),
+            "a button-less move must drop card_drag as well as the stale drag: {move_handler:?}"
+        );
+
+        let up_start = pane.find(".on_mouse_up(").expect("surface on_mouse_up");
+        let up_end = pane[up_start..]
+            .find(".on_scroll_wheel(")
+            .map(|index| up_start + index)
+            .unwrap_or(pane.len());
+        let up_handler = &pane[up_start..up_end];
+        assert!(
+            up_handler.contains("card_drag = None"),
+            "mouse-up must always clear card_drag: {up_handler:?}"
+        );
+        for forbidden in ["positions.insert(", "positions.remove(", "drag_centre("] {
+            assert!(
+                !up_handler.contains(forbidden),
+                "mouse-up must never write manual positions; found {forbidden:?}: {up_handler:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dragged_card_renders_last_while_dragging() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the graph_pane test module");
+        let pane = production
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_pane");
+        let ordered = pane
+            .find("Vec<&Card>")
+            .expect("ordered Vec<&Card> of card references in render_pane");
+        let sorter = ["sort_by_key(", "sort_by(", "partition("]
+            .iter()
+            .filter_map(|needle| pane.find(needle))
+            .min()
+            .expect("sort or partition that puts the dragged card last");
+        assert!(
+            ordered < sorter,
+            "the Vec<&Card> at {ordered} must be ordered by the sorter at {sorter}"
+        );
+        let order_code = &pane[sorter..(sorter + 600).min(pane.len())];
+        assert!(
+            order_code.contains("card_drag") && order_code.contains("id"),
+            "the ordering key must compare card ids to card_drag.id: {order_code:?}"
+        );
+        assert!(
+            pane[ordered..].contains("for card in "),
+            "render_pane must iterate the ordered cards, not the raw layout.cards"
+        );
     }
 }
