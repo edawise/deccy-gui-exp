@@ -12,7 +12,7 @@ Screenshot pending: macOS screen-recording permission was unavailable while buil
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────┐
-│ deccy-vis  ../deccy-new  [/ search… ][filters ▾][reload][reset layout]│ 44px
+│ deccy-vis  ../deccy-new  [/ search… ][filters ▾][settings][reload][reset layout]│ 44px
 ├──────────────────────────────────────────────────────────────┬───────────────────────┤
 │                                                              │  E-decision-details   │
 │     ┌───────────┐         ┌───────────┐                      │  id yrokxxsm… [copy id]│
@@ -44,7 +44,7 @@ node's warnings — `stale n`, `drift n`, `unpinned n`, `dangling n`, `missing n
 `missing rationale`, `no rationale` — so they stay visible on the `Rationale` tab too. On the
 graph, cards with stale pins or drifted claims carry `stale n`/`drift n` chips and a warning
 border, and stale edges draw dashed amber, so the drawer's `repin all (n)` always has a visible
-connector target (the chip counts stale pins; one connector can add several pins to that count). The toolbar keeps search, the filters menu and `reload`,
+connector target (the chip counts stale pins; one connector can add several pins to that count). The toolbar keeps search, the filters menu, `settings` and `reload`,
 plus `reset layout` once any card has been moved; it has no drawer button. A thin feedback bar at
 the bottom shows one line on the right — a copy
 toast, `running …`, a binary-not-found hint, a notice or a reload error — and a drawer toggle on
@@ -54,6 +54,16 @@ dims non-neighbours; search and the filters dim non-matches without moving the l
 `filters ▾` button opens a dropdown with the `stale`, `drift` and `problems` toggles; several can
 be active at once, and the button shows the count and turns accent when any is on. Clicking
 outside the dropdown closes it, as does `Esc` when the search field is not active.
+
+The `settings` button opens a centred modal over a dimmed backdrop. Its single `hide connectors`
+toggle (☑/☐) removes connector cards from the layout: each premise→connector→conclusion chain becomes
+one direct premise→conclusion arrow, fanning out to one arrow per distinct premise/conclusion pair.
+A collapsed arrow carries the OR of the flags on every hop, so a stale, unpinned, dangling or
+cyclic hop still colours/dashes the resulting arrow. With connectors hidden they cannot be selected;
+if one was selected it is deselected, and the view refits to the condensed graph. Search matches
+and `j`/`k` navigation also skip hidden connectors. Pressing the backdrop or `×` closes the modal;
+pressing the panel or a toggle does not. The toggle is session-only — it is not saved, and a reload
+of the store keeps the current setting.
 
 Mouse behaviour: click a card to select it (this leaves search mode but does not copy the id);
 click empty graph space to deselect and leave search mode. Drag a card to move it — edges follow
@@ -109,7 +119,7 @@ Typing while the search field is active appends to the query instead of firing s
 | key | action |
 | --- | --- |
 | `/` | focus the search field (case-insensitive substring of id, title, type, claim path) |
-| `Esc` | close the filters menu, else clear the search, else clear the selection (during search, clear the query) |
+| `Esc` | close the settings modal, else close the filters menu, else clear the search, else clear the selection (during search, clear the query) |
 | `j` / `↓` | select the next node in store order (wraps) |
 | `k` / `↑` | select the previous node in store order (wraps) |
 | `Enter` | centre the selection; while searching, cycle to the next match (`Shift-Enter` goes back) |
