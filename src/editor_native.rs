@@ -217,7 +217,8 @@ impl Session {
             .find(|view| view.class().name().to_bytes() == b"GPUIView")
             .ok_or_else(|| "the window has no GPUIView subview".to_string())?;
 
-        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize { width: 0., height: 0. });
+        // Start with a real frame so the document view is never zero-width before layout.
+        let frame = NSRect::new(NSPoint::new(0., 0.), content.bounds().size);
         let text_view = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
 
         text_view.setRichText(false);
@@ -268,8 +269,8 @@ impl Session {
         scroll.setHasVerticalScroller(true);
         scroll.setHasHorizontalScroller(true);
         scroll.setAutohidesScrollers(true);
-        scroll.setDocumentView(Some(&text_view));
         scroll.setFrame(frame);
+        scroll.setDocumentView(Some(&text_view));
         content.addSubview(&scroll);
         let previous_responder = window.firstResponder();
         let _ = window.makeFirstResponder(Some(&text_view));
@@ -355,6 +356,33 @@ impl Session {
             saved: text,
             warn: false,
         })
+        .map(|session| {
+            if session.wrap {
+                session.apply_wrap_width();
+            }
+            session
+        })
+    }
+
+    /// Size the text view and its container to the scroll view's actual clip view.
+    fn apply_wrap_width(&self) {
+        self.scroll.tile();
+        let width = self.scroll.contentView().bounds().size.width;
+        let clip_height = self.scroll.contentView().bounds().size.height;
+        let height = self.text.frame().size.height.max(clip_height);
+        self.text.setFrameSize(NSSize { width, height });
+        self.text.setHorizontallyResizable(false);
+        self.text.setVerticallyResizable(true);
+        self.text.setMaxSize(NSSize {
+            width,
+            height: f64::MAX,
+        });
+        self.container.setWidthTracksTextView(true);
+        self.container.setContainerSize(NSSize {
+            width,
+            height: f64::MAX,
+        });
+        self.scroll.setHasHorizontalScroller(false);
     }
 
     /// Move and resize the subview for a pane whose top-left corner is `(x, top)` in gpui points.
@@ -368,10 +396,7 @@ impl Session {
         let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
         self.scroll.setFrame(frame);
         if self.wrap {
-            self.container.setContainerSize(NSSize {
-                width: self.scroll.contentSize().width,
-                height: f64::MAX,
-            });
+            self.apply_wrap_width();
         }
     }
 
@@ -379,18 +404,7 @@ impl Session {
     pub fn toggle_wrap(&mut self) {
         self.wrap = !self.wrap;
         if self.wrap {
-            let width = self.scroll.contentSize().width;
-            self.container.setWidthTracksTextView(true);
-            self.text.setHorizontallyResizable(false);
-            self.text.setMaxSize(NSSize {
-                width,
-                height: f64::MAX,
-            });
-            self.scroll.setHasHorizontalScroller(false);
-            self.container.setContainerSize(NSSize {
-                width,
-                height: f64::MAX,
-            });
+            self.apply_wrap_width();
         } else {
             self.container.setWidthTracksTextView(false);
             self.text.setHorizontallyResizable(true);
@@ -614,6 +628,72 @@ mod tests {
         &source[at..paren_at + call.len()]
     }
 
+    fn hover_field_name<'a>(session: &'a str, type_name: &str) -> &'a str {
+        let field = session
+            .lines()
+            .find(|line| line.contains(type_name))
+            .unwrap_or_else(|| panic!("Session must retain a {type_name}: {session:?}"));
+        let name = field.trim().split(':').next().unwrap_or("").trim();
+        assert!(!name.is_empty(), "name the retained {type_name} field: {field:?}");
+        name
+    }
+
+    fn hover_wrap_width_from<'a>(branch: &'a str) -> (&'a str, &'a str) {
+        let content_at = branch
+            .find("contentView()")
+            .unwrap_or_else(|| panic!("wrap width must come from the clip view: {branch:?}"));
+        let mut width = None;
+        for (start, _) in branch.match_indices("let ") {
+            let end = branch[start..]
+                .find(';')
+                .map(|index| start + index)
+                .unwrap_or(branch.len());
+            let statement = &branch[start..end];
+            if statement.contains("size.width") {
+                width = Some((start, statement));
+                break;
+            }
+        }
+        let (start, statement) =
+            width.unwrap_or_else(|| panic!("wrap width must be bound to a local: {branch:?}"));
+        assert!(
+            content_at < start + statement.len()
+                && branch[..start + statement.len()].contains("bounds()"),
+            "wrap width must use the clip view bounds width: {statement:?}"
+        );
+        let name = statement["let ".len()..]
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim();
+        assert!(
+            !name.is_empty() && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_'),
+            "name the clip-view width binding: {statement:?}"
+        );
+        (name, statement)
+    }
+
+    fn hover_wrap_helper(production: &str) -> (&str, &str) {
+        for (at, _) in production.match_indices("fn ") {
+            let name_at = at + "fn ".len();
+            let name_len: usize = production[name_at..]
+                .chars()
+                .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+                .map(char::len_utf8)
+                .sum();
+            let name = &production[name_at..name_at + name_len];
+            let lowered = name.to_ascii_lowercase();
+            if lowered.contains("wrap") && lowered.contains("width") {
+                let body = hover_region_after(production, name_at, '{', '}');
+                return (name, body);
+            }
+        }
+        panic!("define one shared wrap-width helper used by toggle_wrap and layout");
+    }
+
     #[test]
     fn toggle_wrap_switches_the_text_container() {
         let production = hover_production_source();
@@ -641,6 +721,7 @@ mod tests {
             !container_name.is_empty(),
             "name the retained text container field: {container_field:?}"
         );
+        let (helper_name, _) = hover_wrap_helper(production);
 
         let open_at = production.find("pub fn open(").expect("Session::open");
         let open = hover_region_after(production, open_at, '{', '}');
@@ -670,19 +751,9 @@ mod tests {
         assert!(wrap_at < off_at, "wrap on branch must come first: {toggle:?}");
         let on = &toggle[wrap_at..off_at];
         let off = &toggle[off_at..];
-        for needle in [
-            "setWidthTracksTextView(true)",
-            "setHorizontallyResizable(false)",
-            "setMaxSize(",
-            "setHasHorizontalScroller(false)",
-        ] {
-            assert!(on.contains(needle), "wrap on must do {needle:?}: {on:?}");
-        }
-        let max_at = on.find("setMaxSize(").expect("text maxSize in wrap on branch");
-        let max = &on[max_at..(max_at + 180).min(on.len())];
         assert!(
-            on.contains("contentSize(") && max.contains("width"),
-            "maxSize width must come from the scroll view's content width: {on:?}"
+            on.contains(&format!("{helper_name}(")),
+            "toggle_wrap's wrap-on branch must call {helper_name}: {on:?}"
         );
         for needle in [
             "setWidthTracksTextView(false)",
@@ -702,11 +773,16 @@ mod tests {
         let layout_at = production.find("pub fn layout(").expect("Session::layout");
         let layout = hover_region_after(production, layout_at, '{', '}');
         assert!(layout.contains("if self.wrap"), "layout must branch on wrap: {layout:?}");
-        let frame_at = layout.find("setFrame(").expect("layout resizes the scroll view");
-        let width_at = layout
-            .find("setContainerSize(")
-            .expect("layout must reapply the tracked container width: {layout:?}");
-        assert!(frame_at < width_at, "reapply container width after resizing: {layout:?}");
+        let frame_at = layout
+            .find("self.scroll.setFrame(")
+            .expect("layout resizes the scroll view");
+        let wrap_at = layout.find("if self.wrap").expect("layout wrap branch: {layout:?}");
+        assert!(frame_at < wrap_at, "reapply wrap width after resizing: {layout:?}");
+        let wrap = hover_region_after(layout, wrap_at, '{', '}');
+        assert!(
+            wrap.contains(&format!("{helper_name}(")),
+            "layout's if self.wrap must call {helper_name}: {wrap:?}"
+        );
 
         let drop_at = production
             .find("impl Drop for Session")
@@ -714,6 +790,123 @@ mod tests {
         let drop = hover_region_after(production, drop_at, '{', '}');
         for needle in ["removeMonitor(", "makeFirstResponder(", "removeFromSuperview()"] {
             assert!(drop.contains(needle), "wrap must not change Drop: {drop:?}");
+        }
+    }
+
+    #[test]
+    fn wrap_width_tracks_the_pane_on_layout() {
+        let production = hover_production_source();
+        let session_at = production
+            .find("pub struct Session {")
+            .expect("Session struct");
+        let session = hover_region_after(production, session_at, '{', '}');
+        let text_name = hover_field_name(session, "Retained<NSTextView>");
+
+        let layout_at = production.find("pub fn layout(").expect("Session::layout");
+        let layout = hover_region_after(production, layout_at, '{', '}');
+        let scroll_frame_at = layout
+            .find("self.scroll.setFrame(")
+            .expect("layout resizes the scroll view");
+        let wrap_at = layout
+            .find("if self.wrap")
+            .expect("layout must branch on wrap: {layout:?}");
+        assert!(
+            scroll_frame_at < wrap_at,
+            "wrap layout must run after the scroll view is resized: {layout:?}"
+        );
+        let wrap = hover_region_after(layout, wrap_at, '{', '}');
+        let (helper_name, helper) = hover_wrap_helper(production);
+        assert!(
+            wrap.contains(&format!("{helper_name}(")),
+            "layout's if self.wrap must call {helper_name}: {wrap:?}"
+        );
+        for needle in [
+            "tile()",
+            "contentView()",
+            "bounds()",
+            "setFrameSize(",
+            "setWidthTracksTextView(true)",
+            "setHorizontallyResizable(false)",
+            "setHasHorizontalScroller(false)",
+        ] {
+            assert!(
+                helper.contains(needle),
+                "wrap-width helper must do {needle:?}: {helper:?}"
+            );
+        }
+        let (width_name, width_line) = hover_wrap_width_from(helper);
+        let tile_at = helper.find("tile()").expect("helper must tile the scroll view");
+        let width_at = helper.find(width_line).expect("width source in helper: {helper:?}");
+        assert!(
+            tile_at < width_at,
+            "helper must measure the clip view after tiling: {helper:?}"
+        );
+        let frame_at = helper
+            .find(&format!("{text_name}.setFrameSize("))
+            .unwrap_or_else(|| panic!("helper must set the text view frame width: {helper:?}"));
+        assert!(width_at < frame_at, "helper must set the text frame from the clip width: {helper:?}");
+        let frame_call = hover_call_from(helper, frame_at);
+        assert!(
+            frame_call.contains(width_name),
+            "helper text frame width must be {width_name}: {frame_call:?}"
+        );
+        let max_at = helper.find("setMaxSize(").expect("text maxSize in helper");
+        let max = &helper[max_at..(max_at + 180).min(helper.len())];
+        assert!(
+            max.contains(width_name),
+            "helper maxSize width must use {width_name}: {max:?}"
+        );
+        let container_at = helper.find("setContainerSize(").expect("container size in helper");
+        let container_call = hover_call_from(helper, container_at);
+        assert!(
+            container_call.contains(width_name),
+            "helper container width must use {width_name}: {container_call:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_width_is_the_clip_view_not_the_window() {
+        let production = hover_production_source();
+        let (helper_name, helper) = hover_wrap_helper(production);
+        for stale in ["window.", "viewport", "content_h", "contentSize().width"] {
+            assert!(
+                !helper.contains(stale),
+                "wrap-width helper must not derive width from {stale}: {helper:?}"
+            );
+        }
+        assert!(
+            helper.contains("contentView()")
+                && helper.contains("bounds()")
+                && helper.contains("size.width"),
+            "wrap-width helper must derive width from the clip view bounds: {helper:?}"
+        );
+
+        let toggle_at = production
+            .find("pub fn toggle_wrap(")
+            .expect("Session::toggle_wrap");
+        let toggle = hover_region_after(production, toggle_at, '{', '}');
+        let wrap_at = toggle.find("if self.wrap").expect("wrap on/off branches: {toggle:?}");
+        let off_at = toggle
+            .find("setWidthTracksTextView(false)")
+            .expect("wrap off branch: {toggle:?}");
+        let on = &toggle[wrap_at..off_at];
+
+        let layout_at = production.find("pub fn layout(").expect("Session::layout");
+        let layout = hover_region_after(production, layout_at, '{', '}');
+        let layout_wrap_at = layout.find("if self.wrap").expect("layout wrap branch: {layout:?}");
+        let wrap_layout = hover_region_after(layout, layout_wrap_at, '{', '}');
+
+        for (name, branch) in [("toggle_wrap", on), ("layout", wrap_layout)] {
+            assert!(
+                branch.contains(&format!("{helper_name}(")),
+                "{name} wrap-on path must call {helper_name}: {branch:?}"
+            );
+            for stale in ["window.", "viewport", "content_h", "contentSize().width"] {
+                assert!(
+                    !branch.contains(stale),
+                    "{name} must not compute wrap width from {stale}: {branch:?}"
+                );
+            }
         }
     }
 
