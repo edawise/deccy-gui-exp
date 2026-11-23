@@ -116,9 +116,10 @@ usage: deccy-vis [PATH] [--deccy-bin PATH] [--help] [--version]
 flags exit 2 with the usage line. The window title is `deccy-vis — <store basename>`.
 
 The CLI used by action buttons is discovered once at startup in this order: `--deccy-bin PATH`,
-`$DECCY_BIN`, executable `deccy` on `PATH`, then the automatic fallback
-`../deccy-git-hack/target/debug/deccy` followed by `../deccy-git-hack/target/release/deccy`.
-Candidates must be executable files, not directories. If none is found the viewer still opens,
+`$DECCY_BIN`, then executable `deccy` on `PATH`. There is no source-tree guess: install the CLI
+(`cargo install --path ../deccy-git-hack` builds the `deccy` binary from the same crate this
+viewer links as a path dependency, since `deccy-git` is not published). Candidates must be
+executable files, not directories. If none is found the viewer still opens,
 but the buttons are disabled and the feedback bar says `deccy binary not found; set DECCY_BIN`.
 
 ## Keys
