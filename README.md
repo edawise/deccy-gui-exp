@@ -223,6 +223,31 @@ discards. The editor writes only the file you opened: editing a claim file can b
 and the watcher will then surface the resulting findings — the `deccy` CLI is still the tool that
 repairs record structure. Closing the editor returns focus to the viewer.
 
+## Settings
+
+The store's `.deccy/settings.json` holds two things:
+
+```json
+{
+  "hideEvaluation": false,
+  "nodeColors": {
+    "text": "#3b5bdb",
+    "non-contradiction": "#2f9e44"
+  }
+}
+```
+
+`hideEvaluation` is the settings menu's hide-connectors switch: connectors leave the graph and
+their premise/conclusion links are condensed. `nodeColors` is keyed by the record `type` field
+(the word after the kind in the Details header); the graph card for that type is filled with the
+colour and its title, meta and badges switch to black or white, whichever contrasts more.
+
+On every load the viewer adds a palette entry for each type present in the graph without touching
+existing entries or unknown keys, and rewrites the file only when it added something. Colours are
+validated per entry: `#rrggbb` or `rrggbb`, anything else is ignored and the card keeps its normal
+styling. The settings menu's `open settings.json` button creates the file when missing and opens
+it in the built-in editor; saving it reloads the store from the watcher, so edits apply at once.
+
 ## Watching
 
 `notify 9` watches `.deccy/nodes` (required) and `.deccy/rationale` (best effort, so prose edits
