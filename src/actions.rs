@@ -114,26 +114,17 @@ pub fn available_actions(model: &Model, selected: Option<&str>) -> Vec<Action> {
     actions
 }
 
-/// Discovery order: explicit, `$DECCY_BIN`, PATH dirs, debug fallback, release fallback.
+/// Discovery order: explicit, `$DECCY_BIN`, then `deccy` in each PATH dir.
 /// Candidates must be files and, on Unix, executable.
 pub fn discover_binary(
     explicit: Option<PathBuf>,
     env_value: Option<PathBuf>,
     path_dirs: impl Iterator<Item = PathBuf>,
-    manifest_dir: &Path,
 ) -> Option<PathBuf> {
-    let fallback = manifest_dir
-        .join("..")
-        .join("deccy-git-hack")
-        .join("target");
     explicit
         .into_iter()
         .chain(env_value)
         .chain(path_dirs.map(|dir| dir.join("deccy")))
-        .chain([
-            fallback.join("debug").join("deccy"),
-            fallback.join("release").join("deccy"),
-        ])
         .find(|candidate| is_executable_file(candidate))
 }
 
@@ -395,15 +386,6 @@ mod tests {
             TempDir { root }
         }
 
-        /// `deccy` under `manifest/../deccy-git-hack/target/<profile>/`.
-        fn fallback(&self, manifest: &Path, profile: &str) -> PathBuf {
-            manifest
-                .join("..")
-                .join("deccy-git-hack")
-                .join("target")
-                .join(profile)
-                .join("deccy")
-        }
     }
 
     impl Drop for TempDir {
@@ -590,17 +572,14 @@ mod tests {
     }
 
     #[test]
-    fn discovery_precedence_explicit_env_path_debug_then_release() {
+    fn discovery_precedence_explicit_env_then_path() {
         let temp = TempDir::new("precedence");
-        let manifest = temp.root.join("app");
         let explicit = temp.root.join("explicit/deccy");
         let env = temp.root.join("env/deccy");
         let path_a = temp.root.join("path-a/deccy");
         let path_b = temp.root.join("path-b/deccy");
-        let debug = temp.fallback(&manifest, "debug");
-        let release = temp.fallback(&manifest, "release");
 
-        for candidate in [&explicit, &env, &path_a, &path_b, &debug, &release] {
+        for candidate in [&explicit, &env, &path_a, &path_b] {
             write_file(candidate, 0o755);
         }
         let dirs = || {
@@ -612,50 +591,37 @@ mod tests {
         };
 
         assert_eq!(
-            discover_binary(Some(explicit.clone()), Some(env.clone()), dirs(), &manifest),
+            discover_binary(Some(explicit.clone()), Some(env.clone()), dirs()),
             Some(explicit.clone()),
             "--deccy-bin wins"
         );
         assert_eq!(
-            discover_binary(None, Some(env.clone()), dirs(), &manifest),
+            discover_binary(None, Some(env.clone()), dirs()),
             Some(env.clone()),
             "$DECCY_BIN beats PATH"
         );
         assert_eq!(
-            discover_binary(None, None, dirs(), &manifest),
+            discover_binary(None, None, dirs()),
             Some(path_a.clone()),
             "first PATH dir wins"
         );
         assert_eq!(
-            discover_binary(None, None, std::iter::empty(), &manifest),
-            Some(debug.clone()),
-            "debug fallback precedes release"
-        );
-
-        fs::remove_file(&debug).expect("remove debug fallback");
-        assert_eq!(
-            discover_binary(None, None, std::iter::empty(), &manifest),
-            Some(release),
-            "release fallback is last"
+            discover_binary(None, None, std::iter::empty()),
+            None,
+            "no PATH candidate means no binary"
         );
     }
 
     #[test]
     fn discovery_skips_non_files_and_non_executables() {
         let temp = TempDir::new("invalid");
-        let manifest = temp.root.join("app");
         let explicit = temp.root.join("explicit/deccy");
         let env = temp.root.join("env/deccy");
         write_file(&explicit, 0o644);
         write_file(&env, 0o755);
 
         assert_eq!(
-            discover_binary(
-                Some(explicit),
-                Some(env.clone()),
-                std::iter::empty(),
-                &manifest
-            ),
+            discover_binary(Some(explicit), Some(env.clone()), std::iter::empty()),
             Some(env),
             "a non-executable explicit candidate must fall through"
         );
@@ -672,17 +638,9 @@ mod tests {
             good.parent().unwrap().to_path_buf(),
         ];
         assert_eq!(
-            discover_binary(None, None, dirs.into_iter(), &manifest),
+            discover_binary(None, None, dirs.into_iter()),
             Some(good),
             "non-files and non-executables are skipped"
-        );
-
-        let debug = temp.fallback(&manifest, "debug");
-        write_file(&debug, 0o644);
-        assert_eq!(
-            discover_binary(None, None, std::iter::empty(), &manifest),
-            None,
-            "a non-executable fallback is skipped too"
         );
     }
 
@@ -795,38 +753,93 @@ mod tests {
     }
 
     #[test]
-    fn discovery_falls_through_directory_env_and_missing_path_to_fallback() {
+    fn discovery_falls_through_directory_env_and_missing_path() {
         let temp = TempDir::new("fallthrough");
-        let manifest = temp.root.join("app");
-        let fallback = temp.fallback(&manifest, "debug");
-        write_file(&fallback, 0o755);
 
         let env_dir = temp.root.join("env-dir");
         fs::create_dir_all(&env_dir).expect("create directory env candidate");
         assert_eq!(
-            discover_binary(None, Some(env_dir), std::iter::empty(), &manifest),
-            Some(fallback.clone()),
+            discover_binary(None, Some(env_dir), std::iter::empty()),
+            None,
             "$DECCY_BIN naming a directory is not a binary"
         );
         assert_eq!(
             discover_binary(
                 Some(temp.root.join("missing/deccy")),
                 None,
-                std::iter::empty(),
-                &manifest
+                std::iter::empty()
             ),
-            Some(fallback.clone()),
+            None,
             "a missing explicit path falls through"
         );
         assert_eq!(
             discover_binary(
                 None,
                 None,
-                vec![temp.root.join("no-such-dir")].into_iter(),
-                &manifest
+                vec![temp.root.join("no-such-dir")].into_iter()
             ),
-            Some(fallback),
-            "PATH without deccy falls through to the debug fallback"
+            None,
+            "PATH without deccy yields no binary"
+        );
+    }
+
+    /// Production source only: stop at the test module, as in the view source guards.
+    fn discovery_production_source() -> String {
+        let source = fs::read_to_string(format!(
+            "{}/src/actions.rs",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("read src/actions.rs");
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("test-module marker in src/actions.rs");
+        source[..cut].to_string()
+    }
+
+    #[test]
+    fn discover_binary_never_guesses_a_source_tree() {
+        let temp = TempDir::new("no-source-tree");
+        assert_eq!(
+            discover_binary(None, None, std::iter::empty()),
+            None,
+            "no explicit, env or PATH binary means no discovery"
+        );
+
+        let path_dir = temp.root.join("bin");
+        let candidate = path_dir.join("deccy");
+        write_file(&candidate, 0o755);
+        assert_eq!(
+            discover_binary(None, None, vec![path_dir].into_iter()),
+            Some(candidate),
+            "the PATH executable is returned exactly"
+        );
+
+        let production = discovery_production_source();
+        for token in [
+            "deccy-git-hack",
+            "manifest_dir",
+            "CARGO_MANIFEST_DIR",
+            "target/debug",
+            ".join(\"target\")",
+        ] {
+            assert!(
+                !production.contains(token),
+                "discover_binary must not guess source trees via {token}"
+            );
+        }
+    }
+
+    #[test]
+    fn discover_binary_signature_is_path_only() {
+        let production = discovery_production_source();
+        let signature = "pub fn discover_binary(\n    explicit: Option<PathBuf>,\n    env_value: Option<PathBuf>,\n    path_dirs: impl Iterator<Item = PathBuf>,\n) -> Option<PathBuf> {";
+        assert!(
+            production.contains(signature),
+            "discover_binary must take only explicit, env and PATH dirs"
+        );
+        assert!(
+            !production.contains("manifest_dir"),
+            "manifest_dir must not appear in production code"
         );
     }
 

@@ -123,7 +123,6 @@ impl AppView {
             deccy_bin_flag,
             env_value,
             path_dirs.into_iter(),
-            Path::new(env!("CARGO_MANIFEST_DIR")),
         );
         // The plain projection is layout_with(...) on an empty position map; rebuild_layout
         // applies that same projection while honouring the session's visibility toggle.
@@ -1240,6 +1239,30 @@ mod tests {
         let call_start = rail_at + ".child(".len();
         let call = call_source(render, call_start);
         (&render[start..rail_at], call)
+    }
+
+    #[test]
+    fn view_hands_discovery_no_manifest_dir() {
+        let source = production_source("view.rs");
+        let call_at = source
+            .find("actions::discover_binary(")
+            .expect("discover_binary call in AppView::new");
+        let call = call_source(&source, call_at);
+
+        let open = call.find('(').expect("open paren in call");
+        let close = call.rfind(')').expect("close paren in call");
+        let args = call[open + 1..close]
+            .split(',')
+            .filter(|arg| !arg.trim().is_empty())
+            .collect::<Vec<_>>();
+        assert_eq!(args.len(), 3, "discovery takes exactly three args: {call}");
+        assert!(
+            !call.contains("CARGO_MANIFEST_DIR"),
+            "the view must not pass a manifest dir: {call}"
+        );
+        for arg in ["deccy_bin_flag", "env_value", "path_dirs.into_iter()"] {
+            assert!(call.contains(arg), "missing {arg} in {call}");
+        }
     }
 
     static NEXT_STORE: AtomicUsize = AtomicUsize::new(0);
