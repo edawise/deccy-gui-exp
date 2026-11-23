@@ -16,6 +16,7 @@ use crate::model::{LoadError, Model};
 #[cfg(test)]
 use crate::model::Level;
 use crate::panels::{self, DetailTab, DrawerTab, Filters, HoverChrome, SearchState};
+use crate::settings;
 use crate::terminal;
 use crate::theme;
 use crate::watch::{self, debounce_interval};
@@ -68,6 +69,7 @@ pub struct AppView {
     pub(crate) filters: Filters,
     pub(crate) filters_open: bool,
     pub(crate) hide_connectors: bool,
+    pub(crate) settings: crate::settings::Settings,
     pub(crate) settings_open: bool,
     pub(crate) search: SearchState,
     pub(crate) detail_tab: DetailTab,
@@ -155,6 +157,7 @@ impl AppView {
             filters: Filters::default(),
             filters_open: false,
             hide_connectors: false,
+            settings: crate::settings::Settings::default(),
             settings_open: false,
             search: SearchState::default(),
             detail_tab: DetailTab::default(),
@@ -180,9 +183,48 @@ impl AppView {
             drawer_drag: None,
             focus,
         };
+        let settings_path = settings::path(&view.root);
+        view.apply_settings_to(&settings_path);
         view.rebuild_layout();
         view.fit_pending = view.layout.is_some();
         view
+    }
+
+    /// Load, merge and apply the store's settings; rewrite only when types were added.
+    fn apply_settings_to(&mut self, settings_path: &Path) {
+        let text = match std::fs::read_to_string(settings_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}".into(),
+            Err(error) => {
+                self.notice = Some(format!("could not read {}: {error}", settings_path.display()));
+                "{}".into()
+            }
+        };
+        let loaded = match settings::parse(&text) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.notice = Some(format!("invalid {}: {error}", settings_path.display()));
+                settings::Settings::default()
+            }
+        };
+        let kinds: Vec<String> = self
+            .model
+            .as_ref()
+            .into_iter()
+            .flat_map(|model| model.nodes.values().map(|node| node.kind_type.clone()))
+            .collect();
+        let (merged, added) = settings::merge(loaded, kinds);
+        self.settings = merged;
+        self.hide_connectors = self.settings.hide_evaluation;
+        if added {
+            if let Some(parent) = settings_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(error) = std::fs::write(settings_path, settings::render(&self.settings)) {
+                self.notice =
+                    Some(format!("could not save {}: {error}", settings_path.display()));
+            }
+        }
     }
 
     /// Project the current model through the layout_visible contract, keeping manual centres.
@@ -195,6 +237,8 @@ impl AppView {
     /// Hide or show connectors, refitting so the condensed graph stays in view.
     pub(crate) fn toggle_hide_connectors(&mut self, cx: &mut Context<Self>) {
         self.hide_connectors = !self.hide_connectors;
+        self.settings.hide_evaluation = self.hide_connectors;
+        self.persist_settings();
         let selected_is_connector = self.selected.as_deref().is_some_and(|id| {
             self.model
                 .as_ref()
@@ -268,17 +312,20 @@ impl AppView {
                 self.positions.retain(|id, _| {
                     model.nodes.contains_key(id) || model.ghosts.contains_key(id)
                 });
+                let settings_path = settings::path(&model.root);
                 // Keep the manual centres (the layout_with(...) case) through the toggle-aware
                 // projection rather than bypassing it.
                 self.model = Some(model);
-                self.rebuild_layout();
-                self.fit_pending = false;
                 self.error = None;
                 self.notice = None;
                 // A watcher that failed while the store was absent gets another chance now.
                 if self.watcher.is_none() {
                     self.watch_failed = false;
                 }
+
+                self.apply_settings_to(&settings_path);
+                self.rebuild_layout();
+                self.fit_pending = false;
                 if keep {
                     self.refresh_extras();
                 }
@@ -299,6 +346,17 @@ impl AppView {
         }
         if self.reload_state.finished() {
             self.reload(cx);
+        }
+    }
+
+    /// Best-effort save of the current settings document to the store.
+    pub(crate) fn persist_settings(&mut self) {
+        let settings_path = settings::path(&self.root);
+        if let Some(parent) = settings_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(error) = std::fs::write(&settings_path, settings::render(&self.settings)) {
+            self.notice = Some(format!("could not save {}: {error}", settings_path.display()));
         }
     }
 
@@ -2737,6 +2795,242 @@ mod tests {
             "the render/layout path must call session.sync_focus(self.terminal_focused) each frame: {compact:?}"
         );
     }
+
+    #[test]
+    fn settings_module_and_app_view_field_are_wired() {
+        let main = fs::read_to_string(format!("{}/src/main.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("read main.rs");
+        assert!(main.contains("mod settings;"), "main.rs must declare mod settings;");
+
+        let view = production_source("view.rs");
+        let struct_src = view
+            .split("pub struct AppView {")
+            .nth(1)
+            .expect("AppView struct")
+            .split("\n}")
+            .next()
+            .expect("end of AppView struct");
+        assert!(
+            ["settings: crate::settings::Settings", "settings: settings::Settings"]
+                .iter()
+                .any(|field| struct_src.contains(field)),
+            "AppView must own settings: crate::settings::Settings: {struct_src:?}"
+        );
+        let new = function_source(&view, "pub fn new(");
+        assert!(
+            new.contains("settings:") && new.contains("Settings"),
+            "AppView::new must initialise the settings field: {new:?}"
+        );
+    }
+
+    #[test]
+    fn loading_settings_merges_node_types_and_persists_only_changes() {
+        let view = production_source("view.rs");
+        let apply = function_source(&view, "fn apply_load(");
+        assert!(
+            apply.contains("settings"),
+            "the reload path must load settings: {apply:?}"
+        );
+        assert!(view.contains("settings::path(&model.root)"), "load must use settings::path(&model.root)");
+        assert!(view.contains("settings::parse("), "load must parse settings");
+        assert!(
+            view.contains("NotFound") || view.contains("\"{}\""),
+            "a missing settings file must parse as defaults"
+        );
+        assert!(view.contains("settings::merge("), "load must merge node types");
+        assert!(view.contains("kind_type") && view.contains("model.nodes"), "merge every node.kind_type");
+        assert!(
+            view.lines().any(|line| line.contains("hide_connectors") && line.contains("hide_evaluation")),
+            "loading must apply settings.hide_evaluation to self.hide_connectors"
+        );
+        assert!(view.contains("self.settings"), "merged settings must be stored on the view");
+
+        let merge_at = view.find("settings::merge(").expect("settings merge call");
+        let write_at = view.find("fs::write(").expect("settings file write");
+        let window = &view[merge_at..write_at];
+        assert!(
+            window.contains("if ") && (window.contains("changed") || window.contains("added")),
+            "the settings file must be written only when merge reports a change: {window:?}"
+        );
+        assert!(view.contains("settings::render("), "rewrite must render settings");
+        assert!(view.contains("notice = Some("), "settings I/O errors must become a notice");
+        assert!(
+            !view.contains(".unwrap(") && !view.contains(".expect(") && !view.contains("panic!"),
+            "settings I/O must be best effort, never a panic"
+        );
+    }
+
+    #[test]
+    fn new_applies_settings_before_the_first_render() {
+        let view = production_source("view.rs");
+        let new = function_source(&view, "pub fn new(");
+        let apply = function_source(&view, "fn apply_load(");
+
+        let mut helper: Option<String> = None;
+        'functions: for marker in [
+            "\nfn ",
+            "\npub fn ",
+            "\n    fn ",
+            "\n    pub fn ",
+            "\n    pub(crate) fn ",
+        ] {
+            let mut offset = 0;
+            while let Some(relative) = view[offset..].find(marker) {
+                let at = offset + relative + marker.len();
+                let rest = &view[at..];
+                let Some(paren) = rest.find('(') else { break };
+                let name = &rest[..paren];
+                let ident = name
+                    .chars()
+                    .next()
+                    .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if ident {
+                    let call = format!("{name}(");
+                    if new.contains(&call) && apply.contains(&call) {
+                        let body = function_source(&view, &format!("fn {name}("));
+                        if name.contains("settings")
+                            || body.contains("settings::")
+                            || body.lines().any(|line| {
+                                line.contains("settings") && line.contains("hide_evaluation")
+                            })
+                        {
+                            helper = Some(name.to_owned());
+                            break 'functions;
+                        }
+                    }
+                }
+                offset = at;
+            }
+        }
+        let inline = ["settings::path(", "settings::parse(", "settings::merge("]
+            .iter()
+            .all(|needle| new.contains(needle));
+        assert!(
+            helper.is_some() || inline,
+            "AppView::new must apply the same settings path as apply_load \
+             (shared helper or inline path/parse/merge): {new:?}"
+        );
+
+        let model_at = new
+            .find("Model::load(")
+            .or_else(|| new.find("let (model"))
+            .expect("AppView::new must load the model");
+        let settings_at = match helper.as_deref() {
+            Some(name) => new.find(&format!("{name}(")).expect("shared helper call in new"),
+            None => new.find("settings::path(").expect("inline settings load in new"),
+        };
+        assert!(
+            settings_at > model_at,
+            "settings must be loaded after Model::load in AppView::new: {new:?}"
+        );
+        let first_render_at = new.find("rebuild_layout(").or_else(|| {
+            [
+                new[model_at..].find("Self {").map(|at| model_at + at),
+                new.find("return "),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        }).expect("AppView::new must finish with a rebuild or a view literal");
+        assert!(
+            settings_at < first_render_at,
+            "settings must be applied before the first rebuild_layout in AppView::new: {new:?}"
+        );
+
+        let loaded = match helper.as_deref() {
+            Some(name) => function_source(&view, &format!("fn {name}(")),
+            None => new,
+        };
+        assert!(
+            [new, loaded].iter().any(|body| body.contains("settings::merge(")),
+            "the initial settings load must merge node colours: {loaded:?}"
+        );
+        assert!(
+            [new, loaded].iter().any(|body| body.lines().any(|line| {
+                line.contains("hide_connectors") && line.contains("hide_evaluation")
+            })),
+            "AppView::new must take hide_connectors from the loaded settings"
+        );
+
+        let toggle = function_source(&view, "fn toggle_hide_connectors(");
+        assert!(
+            ["persist_settings(", "save_settings(", "write_settings(", "fs::write("]
+                .iter()
+                .any(|needle| toggle.contains(needle)),
+            "toggling hide connectors must persist the settings: {toggle:?}"
+        );
+        let persistence = if toggle.contains("persist_settings(") {
+            function_source(&view, "fn persist_settings(")
+        } else if toggle.contains("save_settings(") {
+            function_source(&view, "fn save_settings(")
+        } else if toggle.contains("write_settings(") {
+            function_source(&view, "fn write_settings(")
+        } else {
+            toggle
+        };
+        assert!(
+            persistence.lines().any(|line| {
+                line.contains("settings::render(") && line.contains("self.settings")
+            }),
+            "the toggle must persist the merged self.settings, not a fresh default: {persistence:?}"
+        );
+        assert!(
+            !persistence.contains("Settings::default()"),
+            "persisting must not replace the merged settings with defaults: {persistence:?}"
+        );
+    }
+
+    #[test]
+    fn toggling_hide_connectors_persists_hide_evaluation_without_unwrap() {
+        let view = production_source("view.rs");
+        let toggle = function_source(&view, "fn toggle_hide_connectors(");
+        assert!(toggle.contains("self.hide_connectors = !self.hide_connectors"), "toggle must flip state");
+        let persists = ["fs::write(", "persist_settings(", "save_settings(", "write_settings("]
+            .iter()
+            .any(|needle| toggle.contains(needle));
+        assert!(persists, "the toggle must persist hideEvaluation: {toggle:?}");
+        assert!(
+            toggle.contains("settings"),
+            "persistence must go through the settings API: {toggle:?}"
+        );
+        assert!(
+            !toggle.contains(".unwrap(") && !toggle.contains(".expect("),
+            "settings write errors must be tolerated: {toggle:?}"
+        );
+        assert!(view.contains("self.settings.hide_evaluation"), "update self.settings.hide_evaluation");
+        assert!(view.contains("settings::render("), "persist rendered settings");
+        assert!(view.contains("notice = Some("), "report settings I/O errors as notices");
+    }
+
+    #[test]
+    fn settings_menu_has_open_settings_file_button() {
+        let panels = production_source("panels.rs");
+        let settings = function_source(&panels, "fn render_settings(");
+        let id = settings
+            .find("\"open-settings-file\"")
+            .expect("open-settings-file button inside render_settings");
+        let tail = &settings[id..];
+        assert!(settings.contains("settings::path("), "render_settings must use settings::path");
+        assert!(tail.contains("open_editor("), "the button must open the editor");
+        assert!(tail.contains("path"), "open_editor must receive settings::path(...)");
+        assert!(tail.contains("settings_open = false"), "opening the file must close the menu");
+        assert!(
+            tail.contains("exists(") || tail.contains("is_file("),
+            "the button must create the settings file if absent"
+        );
+        assert!(
+            ["fs::write(", "write_settings(", "save_settings(", "persist_settings("]
+                .iter()
+                .any(|needle| tail.contains(needle)),
+            "the button must write missing settings before opening: {tail:?}"
+        );
+        assert!(
+            !tail.contains(".unwrap(") && !tail.contains(".expect("),
+            "settings file I/O must be best effort: {tail:?}"
+        );
+    }
+
 }
 
 #[cfg(test)]
@@ -2855,5 +3149,4 @@ mod keymap_tests {
         assert_eq!(next_in_order(&single, Some("solo"), false), Some("solo".into()));
         assert_eq!(next_in_order(&single, Some("other"), true), Some("solo".into()));
     }
-
 }

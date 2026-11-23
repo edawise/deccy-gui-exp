@@ -16,6 +16,7 @@ use gpui::{
 
 use crate::graph_pane::neighbours;
 use crate::model::{Level, Model};
+use crate::settings;
 use crate::terminal::{self, Session};
 
 #[cfg(test)]
@@ -593,6 +594,32 @@ pub(crate) fn render_settings(
                         .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
                             view.terminal_focused = false;
                             view.toggle_hide_connectors(cx);
+                            cx.stop_propagation();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("open-settings-file")
+                        .hover_chrome()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::MUTED)
+                        .child("open settings.json")
+                        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
+                            let path = settings::path(&view.root);
+                            if !path.exists() {
+                                if let Some(parent) = path.parent() {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                if let Err(error) = fs::write(&path, settings::render(&view.settings)) {
+                                    view.notice = Some(format!(
+                                        "could not create {}: {error}",
+                                        path.display()
+                                    ));
+                                }
+                            }
+                            view.settings_open = false;
+                            view.terminal_focused = false;
+                            view.open_editor(path, window, cx);
                             cx.stop_propagation();
                         })),
                 ),
