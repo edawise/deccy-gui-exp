@@ -57,18 +57,57 @@ pub(crate) struct RunSpec {
     pub inverse: bool,
 }
 
-/// Prefer an explicit shell, then `$SHELL`, then a sane macOS default.
+/// Platform default shell, overridden by a non-blank `$SHELL`.
+#[cfg(target_os = "macos")]
+pub(crate) fn default_shell() -> String {
+    env::var("SHELL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/bin/zsh".to_string())
+}
+
+/// Platform default shell, overridden by a non-blank `$SHELL`.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn default_shell() -> String {
+    env::var("SHELL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_string())
+}
+
+/// Windows default shell, overridden by a non-blank `%COMSPEC%`.
+#[cfg(windows)]
+pub(crate) fn default_shell() -> String {
+    env::var_os("COMSPEC")
+        .map(|value| value.to_string_lossy().trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "cmd.exe".to_string())
+}
+
+/// Fallback for platforms without a POSIX shell or COMSPEC.
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn default_shell() -> String {
+    "/bin/sh".to_string()
+}
+
+/// Prefer an explicit shell, then the platform default.
 pub(crate) fn shell_for(override_shell: Option<&str>) -> String {
     if let Some(shell) = override_shell.map(str::trim).filter(|value| !value.is_empty()) {
         return shell.to_string();
     }
-    env::var("SHELL")
-        .ok()
-        .and_then(|value| {
-            let shell = value.trim();
-            (!shell.is_empty()).then(|| shell.to_string())
-        })
-        .unwrap_or_else(|| "/bin/zsh".to_string())
+    default_shell()
+}
+
+/// Word-motion control codes shared by Option (macOS) and Ctrl (elsewhere).
+pub(crate) fn word_key(key: &str) -> Option<Vec<u8>> {
+    match key.to_ascii_lowercase().as_str() {
+        "left" => Some(b"\x1bb".to_vec()),
+        "right" => Some(b"\x1bf".to_vec()),
+        "backspace" => Some(vec![0x17]),
+        _ => None,
+    }
 }
 
 /// Encode a keystroke for the shell. `cmd` is reserved for the app's own shortcuts.
@@ -79,24 +118,29 @@ pub(crate) fn encode_key(
     alt: bool,
     cmd: bool,
 ) -> Option<Vec<u8>> {
-    // macOS line editing: Cmd moves by line (readline Ctrl-A/E), Option by word
-    // (ESC b/f), matching Terminal/iTerm defaults; the shells get plain control codes.
-    if cmd {
-        return match key.to_ascii_lowercase().as_str() {
-            "left" => Some(vec![0x01]),
-            "right" => Some(vec![0x05]),
-            "backspace" => Some(vec![0x15]),
-            _ => None,
-        };
+    #[cfg(target_os = "macos")]
+    {
+        // Cmd moves by line (readline Ctrl-A/E), matching Terminal/iTerm defaults.
+        if cmd {
+            return match key.to_ascii_lowercase().as_str() {
+                "left" => Some(vec![0x01]),
+                "right" => Some(vec![0x05]),
+                "backspace" => Some(vec![0x15]),
+                _ => None,
+            };
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Windows/Linux shells read Ctrl-left/right/backspace as word motions.
+        if ctrl {
+            if let Some(bytes) = word_key(key) {
+                return Some(bytes);
+            }
+        }
     }
     if alt {
-        let word = match key.to_ascii_lowercase().as_str() {
-            "left" => Some(b"\x1bb".to_vec()),
-            "right" => Some(b"\x1bf".to_vec()),
-            "backspace" => Some(vec![0x17]),
-            _ => None,
-        };
-        if let Some(bytes) = word {
+        if let Some(bytes) = word_key(key) {
             return Some(bytes);
         }
     }
@@ -390,13 +434,17 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::fs;
     use std::path::Path;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use vt100::{Color, Parser};
 
-    use super::{ansi_rgb, cell_metrics, encode_key, grid_size, row_runs, shell_for, ANSI, Session, Size};
+    use super::{
+        ansi_rgb, cell_metrics, default_shell, encode_key, grid_size, row_runs, shell_for, word_key,
+        ANSI, Session, Size,
+    };
 
     static SHELL_ENV: Mutex<()> = Mutex::new(());
 
@@ -473,8 +521,141 @@ mod tests {
         assert_eq!(shell_for(Some("")), "/bin/sh");
         assert_eq!(shell_for(None), "/bin/sh");
         std::env::remove_var("SHELL");
-        assert_eq!(shell_for(None), "/bin/zsh");
-        assert_eq!(shell_for(Some("  ")), "/bin/zsh");
+        assert_eq!(shell_for(None), default_shell());
+        assert_eq!(shell_for(Some("  ")), default_shell());
+    }
+
+    #[test]
+    fn word_key_maps_left_right_and_backspace() {
+        assert_eq!(word_key("left"), Some(b"\x1bb".to_vec()));
+        assert_eq!(word_key("right"), Some(b"\x1bf".to_vec()));
+        assert_eq!(word_key("backspace"), Some(vec![0x17]));
+        assert_eq!(word_key("LEFT"), Some(b"\x1bb".to_vec()));
+        assert_eq!(word_key("Right"), Some(b"\x1bf".to_vec()));
+        assert_eq!(word_key("BACKSPACE"), Some(vec![0x17]));
+        for other in ["a", "enter", "up", "down", "", "word-left"] {
+            assert_eq!(word_key(other), None, "word_key({other:?})");
+        }
+    }
+
+    #[test]
+    fn shell_for_prefers_the_explicit_shell() {
+        let _lock = SHELL_ENV.lock().expect("shell env lock");
+        let _env = ShellEnv::set("/bin/sh");
+        assert_eq!(shell_for(Some("  /bin/bash \n")), "/bin/bash");
+        assert_eq!(shell_for(Some("\t /usr/local/bin/fish  ")), "/usr/local/bin/fish");
+        assert_eq!(shell_for(Some(" \t\n ")), default_shell());
+        assert_eq!(shell_for(Some("")), default_shell());
+    }
+
+    #[test]
+    fn default_shell_is_non_empty() {
+        let _lock = SHELL_ENV.lock().expect("shell env lock");
+        let shell = default_shell();
+        assert!(!shell.trim().is_empty(), "default_shell() must not be blank");
+    }
+
+    fn production_source(name: &str) -> String {
+        let source = fs::read_to_string(format!("{}/src/{name}", env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or_else(|error| panic!("read src/{name}: {error}"));
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .unwrap_or_else(|| panic!("src/{name} must have a test-module marker"));
+        source[..cut]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Text from each `#[cfg(...)]` marker up to the next one.
+    fn cfg_sections(source: &str) -> Vec<&str> {
+        let mut sections = Vec::new();
+        let mut rest = source;
+        while let Some(start) = rest.find("#[cfg(") {
+            rest = &rest[start..];
+            let end = rest[1..]
+                .find("#[cfg(")
+                .map(|offset| offset + 1)
+                .unwrap_or(rest.len());
+            sections.push(&rest[..end]);
+            rest = &rest[end..];
+        }
+        sections
+    }
+
+    fn encode_key_source(production: &str) -> &str {
+        let start = production.find("fn encode_key(").expect("encode_key definition");
+        let rest = &production[start..];
+        let end = ["\nfn ", "\npub fn ", "\npub(crate) fn "]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    fn default_shell_source(production: &str) -> &str {
+        let start = production.find("fn default_shell(").expect("default_shell definition");
+        let cfg_start = production[..start].rfind("#[cfg(").unwrap_or(start);
+        let end = production[start..]
+            .find("fn encode_key(")
+            .map(|offset| start + offset)
+            .unwrap_or(production.len());
+        &production[cfg_start..end]
+    }
+
+    fn has_byte(section: &str, hex: &str) -> bool {
+        section.contains(&format!("0x{hex}")) || section.contains(&format!("\\x{hex}"))
+    }
+
+    #[test]
+    fn platform_remaps_are_cfg_gated() {
+        let production = production_source("terminal.rs");
+
+        let encode = encode_key_source(&production);
+        let mac_regions: Vec<_> = cfg_sections(encode)
+            .into_iter()
+            .filter(|section| section.contains("#[cfg(target_os = \"macos\")]"))
+            .collect();
+        assert!(!mac_regions.is_empty(), "encode_key needs a macOS-only region");
+        for byte in ["01", "05", "15"] {
+            assert!(
+                mac_regions.iter().any(|section| has_byte(section, byte)),
+                "Cmd 0x{byte} must be inside the macOS-only region of encode_key"
+            );
+        }
+        assert!(
+            cfg_sections(encode).iter().any(|section| {
+                section.contains("#[cfg(not(target_os = \"macos\"))]")
+                    && section.contains("word_key")
+            }),
+            "the non-macOS Ctrl arm must use word_key: {encode:?}"
+        );
+
+        let shell = default_shell_source(&production);
+        for fallback in ["/bin/zsh", "/bin/sh", "cmd.exe"] {
+            assert!(
+                shell.contains(&format!("\"{fallback}\"")),
+                "default_shell must contain {fallback:?}: {shell:?}"
+            );
+        }
+        let shell_regions = cfg_sections(shell);
+        assert!(
+            shell_regions.iter().any(|section| {
+                section.contains("#[cfg(target_os = \"macos\")]")
+                    && section.contains("\"/bin/zsh\"")
+            }),
+            "/bin/zsh must be in the macOS default_shell region: {shell:?}"
+        );
+        for fallback in ["/bin/sh", "cmd.exe"] {
+            assert!(
+                shell_regions
+                    .iter()
+                    .any(|section| section.contains(&format!("\"{fallback}\""))),
+                "{fallback} must be in a cfg-gated default_shell region: {shell:?}"
+            );
+        }
     }
 
     #[test]
@@ -694,6 +875,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn encode_key_maps_macos_line_editing_shortcuts() {
         let cases: [(&str, bool, bool, bool, Vec<u8>); 6] = [
             ("left", false, false, true, vec![0x01]),
