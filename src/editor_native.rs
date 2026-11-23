@@ -34,6 +34,29 @@ pub enum Command {
     Close,
     Quit,
     ToggleWrap,
+    FocusEditor,
+    ToggleTerminal,
+}
+
+/// Which AppKit view owns the keyboard while the editor overlay is present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusTarget {
+    Editor,
+    Terminal,
+}
+
+/// Map the view's terminal-focus flag onto an AppKit first-responder target.
+pub fn focus_target(terminal: bool) -> FocusTarget {
+    if terminal {
+        FocusTarget::Terminal
+    } else {
+        FocusTarget::Editor
+    }
+}
+
+/// Only apply focus when it actually changed; `None` means an unchanged state.
+pub fn focus_change(last: Option<bool>, terminal: bool) -> Option<bool> {
+    (last != Some(terminal)).then_some(terminal)
 }
 
 /// What `Esc` does: the first press on a dirty buffer arms the warning, the second discards.
@@ -477,6 +500,7 @@ pub struct Session {
     ruler_lines: Cell<usize>,
     pending: Rc<RefCell<Option<Command>>>,
     wrap: bool,
+    last_focus: Cell<Option<bool>>,
     container: Retained<NSTextContainer>,
     pub path: PathBuf,
     saved: String,
@@ -615,6 +639,7 @@ impl Session {
         // removed when this session drops, which also releases these captures.
         let editor_window = window.clone();
         let editor_text = text_view.clone();
+        let editor_scroll = scroll.clone();
         let gpui_view_for_events = gpui_view.clone();
         let block = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: AppKit passes a valid event for the lifetime of the call.
@@ -622,6 +647,20 @@ impl Session {
             let focused = editor_window.firstResponder().is_some_and(|first| {
                 first.isEqual(Some(&*editor_text as &AnyObject))
             });
+            if event.r#type() == NSEventType::LeftMouseDown {
+                // Let AppKit handle the click normally, but tell gpui to stop routing keys.
+                if let Some(content) = editor_window.contentView() {
+                    let point = content.convertPoint_fromView(event.locationInWindow(), None);
+                    if let Some(hit) = content.hitTest(point) {
+                        let in_editor = hit.isEqual(Some(&*editor_text as &AnyObject))
+                            || hit.isDescendantOf(&editor_scroll);
+                        if in_editor {
+                            *queue.borrow_mut() = Some(Command::FocusEditor);
+                        }
+                    }
+                }
+                return event as *const NSEvent as *mut NSEvent;
+            }
             if !focused {
                 return event as *const NSEvent as *mut NSEvent;
             }
@@ -632,13 +671,19 @@ impl Session {
             if event.r#type() != NSEventType::KeyDown {
                 return event as *const NSEvent as *mut NSEvent;
             }
-            let command = event
-                .modifierFlags()
-                .contains(NSEventModifierFlags::Command);
+            let flags = event.modifierFlags();
+            let control = flags.contains(NSEventModifierFlags::Control);
+            let command = flags.contains(NSEventModifierFlags::Command);
+            let alt = flags.contains(NSEventModifierFlags::Option);
             let chars = event
                 .charactersIgnoringModifiers()
                 .map(|chars| chars.to_string());
-            let alt = event.modifierFlags().contains(NSEventModifierFlags::Option);
+            let backquote = matches!(chars.as_deref(), Some("`") | Some("~"))
+                || event.keyCode() == 10;
+            if control && !command && !alt && backquote {
+                *queue.borrow_mut() = Some(Command::ToggleTerminal);
+                return std::ptr::null_mut();
+            }
             if wrap_shortcut(chars.as_deref(), alt, command) {
                 *queue.borrow_mut() = Some(Command::ToggleWrap);
                 return std::ptr::null_mut();
@@ -669,7 +714,9 @@ impl Session {
         // SAFETY: the block returns either the original event or null, as AppKit requires.
         let monitor = unsafe {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-                NSEventMask::KeyDown | NSEventMask::MouseMoved,
+                NSEventMask::KeyDown
+                    | NSEventMask::MouseMoved
+                    | NSEventMask::LeftMouseDown,
                 &block,
             )
         };
@@ -689,6 +736,7 @@ impl Session {
             ruler_lines: Cell::new(line_starts(&text).len()),
             pending,
             wrap: false,
+            last_focus: Cell::new(None),
             container,
             path,
             saved: text,
@@ -700,6 +748,19 @@ impl Session {
             }
             session
         })
+    }
+
+    /// Keep the AppKit first responder in step with the view's terminal focus.
+    pub fn sync_focus(&self, terminal: bool) {
+        let Some(value) = focus_change(self.last_focus.get(), terminal) else {
+            return;
+        };
+        self.last_focus.set(Some(value));
+        let responder: Option<&NSResponder> = match focus_target(value) {
+            FocusTarget::Terminal => Some(self.gpui_view.as_ref()),
+            FocusTarget::Editor => Some(self.text.as_ref()),
+        };
+        let _ = self.window.makeFirstResponder(responder);
     }
 
     /// Size the text view and its container to the scroll view's actual clip view.
@@ -2472,6 +2533,162 @@ mod tests {
                 || poll.contains("gutter")
                 || poll_command.contains("gutter"),
             "the text-change/poll path must refresh line numbers"
+        );
+    }
+
+    #[test]
+    fn focus_target_maps_terminal_flag() {
+        assert!(matches!(focus_target(true), FocusTarget::Terminal));
+        assert!(matches!(focus_target(false), FocusTarget::Editor));
+    }
+
+    #[test]
+    fn focus_change_only_on_transition() {
+        assert_eq!(focus_change(None, false), Some(false));
+        assert_eq!(focus_change(None, true), Some(true));
+        assert_eq!(focus_change(Some(false), false), None);
+        assert_eq!(focus_change(Some(true), true), None);
+        assert_eq!(focus_change(Some(false), true), Some(true));
+        assert_eq!(focus_change(Some(true), false), Some(false));
+    }
+
+    #[test]
+    fn command_has_focus_editor_and_toggle_terminal() {
+        assert_ne!(Command::FocusEditor, Command::Save);
+        assert_ne!(Command::FocusEditor, Command::Close);
+        assert_ne!(Command::ToggleTerminal, Command::Save);
+        assert_ne!(Command::ToggleTerminal, Command::ToggleWrap);
+        assert_ne!(Command::FocusEditor, Command::ToggleTerminal);
+    }
+
+    #[test]
+    fn monitor_handles_ctrl_backquote_and_text_clicks() {
+        let production = hover_production_source();
+        let registrations: Vec<&str> = production
+            .match_indices("addLocalMonitorForEventsMatchingMask_handler(")
+            .map(|(at, _)| hover_call_from(production, at))
+            .collect();
+        let mask = registrations
+            .iter()
+            .find(|call| call.contains("LeftMouseDown"))
+            .unwrap_or_else(|| panic!("the monitor mask must include LeftMouseDown: {registrations:?}"));
+        assert!(mask.contains("KeyDown"), "keep KeyDown in the mask: {mask:?}");
+        assert!(mask.contains("MouseMoved"), "keep MouseMoved in the mask: {mask:?}");
+
+        let block = production
+            .match_indices("RcBlock::new(")
+            .map(|(at, _)| hover_region_after(production, at, '{', '}'))
+            .find(|block| block.contains("firstResponder()") && block.contains("MouseMoved"))
+            .unwrap_or_else(|| panic!("missing editor event monitor block: {production:?}"));
+        assert!(production.contains("contentView()"));
+        assert!(block.contains("hitTest("), "hit-test clicks in the monitor: {block:?}");
+        assert!(
+            block.contains("isDescendantOf("),
+            "accept clicks on descendants of the editor view: {block:?}"
+        );
+        let mut focus_guard_at = None;
+        let mut line_offset = 0;
+        for line in block.lines() {
+            let lower = line.to_ascii_lowercase();
+            if (lower.contains("firstresponder(") || lower.contains("focused"))
+                && (lower.contains("if ") || lower.contains("return "))
+            {
+                focus_guard_at = Some(line_offset);
+                break;
+            }
+            line_offset += line.len() + 1;
+        }
+        let left_mouse_down_at = block
+            .find("LeftMouseDown")
+            .unwrap_or_else(|| panic!("handle LeftMouseDown in the monitor: {block:?}"));
+        let focus_guard_at = focus_guard_at
+            .unwrap_or_else(|| panic!("find the focused early return in the monitor: {block:?}"));
+        assert!(
+            left_mouse_down_at < focus_guard_at,
+            "handle clicks before the focused early return: {block:?}"
+        );
+        let hit_at = block.find("hitTest(").unwrap();
+        let click = &block[hit_at..(hit_at + 1500).min(block.len())];
+        assert!(
+            click.contains("Command::FocusEditor"),
+            "an editor click must queue FocusEditor: {click:?}"
+        );
+        let focus_editor_at = click.find("Command::FocusEditor").unwrap();
+        let descendant_at = click.find("isDescendantOf(").unwrap();
+        let first_return_at = click.find("return").unwrap();
+        assert!(
+            descendant_at < focus_editor_at && focus_editor_at < first_return_at,
+            "queue FocusEditor inside the hit-test branch: {click:?}"
+        );
+        let click_return = click[first_return_at..].lines().next().unwrap_or("");
+        assert!(
+            click_return.contains("return event")
+                && click_return.contains("as *mut NSEvent")
+                && !click_return.contains("null"),
+            "clicks must be returned unchanged, not null: {click:?}"
+        );
+
+        let lower = block.to_ascii_lowercase();
+        let ctrl_at = lower.find("control").unwrap_or_else(|| {
+            panic!("detect the Control modifier in the monitor: {block:?}")
+        });
+        assert!(lower.contains("!command"), "Ctrl-` must exclude Command: {block:?}");
+        assert!(lower.contains("!alt"), "Ctrl-` must exclude Option: {block:?}");
+        assert!(block.contains('`'), "detect the backquote key or character: {block:?}");
+        let command_for_at = block
+            .find("command_for(")
+            .unwrap_or_else(|| panic!("the monitor must still call command_for: {block:?}"));
+        assert!(
+            ctrl_at < command_for_at,
+            "Ctrl-` must be detected before command_for: {block:?}"
+        );
+        assert!(
+            block.contains("Command::ToggleTerminal"),
+            "Ctrl-` must queue Command::ToggleTerminal: {block:?}"
+        );
+        assert!(
+            block.contains("borrow_mut()") || block.contains("queue("),
+            "new commands must reach the gpui poll: {block:?}"
+        );
+    }
+
+    #[test]
+    fn session_syncs_first_responder_on_change() {
+        let production = hover_production_source();
+        let session_at = production.find("pub struct Session {").expect("Session struct");
+        let session = hover_region_after(production, session_at, '{', '}');
+        let state_line = session
+            .lines()
+            .find(|line| line.contains("Cell<Option<bool>>"))
+            .unwrap_or_else(|| panic!("track the last applied focus in Session: {session:?}"));
+        let state = state_line.split(':').next().unwrap_or("").trim();
+        assert!(!state.is_empty(), "name the last-applied focus Cell");
+
+        let sync_at = production
+            .find("fn sync_focus(")
+            .expect("Session::sync_focus must be a production method");
+        let sync = hover_region_after(production, sync_at, '{', '}');
+        assert!(
+            sync.contains(&format!("self.{state}.get()")) &&
+                (sync.contains(&format!("self.{state}.set(")) ||
+                    sync.contains(&format!("self.{state}.replace("))),
+            "sync_focus must read and update {state}: {sync:?}"
+        );
+        assert!(sync.contains("focus_change("), "use focus_change: {sync:?}");
+        assert!(sync.contains("focus_target("), "use focus_target: {sync:?}");
+        assert!(
+            sync.contains("makeFirstResponder("),
+            "apply focus through makeFirstResponder: {sync:?}"
+        );
+        let compact: String = sync.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let lower = compact.to_ascii_lowercase();
+        assert!(
+            lower.contains("focustarget::terminal") && lower.contains("focustarget::editor"),
+            "match both focus targets: {sync:?}"
+        );
+        assert!(
+            lower.contains("gpui") && compact.contains("self.text"),
+            "sync_focus must address the gpui host view and the text view: {sync:?}"
         );
     }
 }

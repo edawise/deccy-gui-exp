@@ -346,7 +346,7 @@ impl AppView {
     pub(crate) fn open_editor(
         &mut self,
         path: PathBuf,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(session) = self.native_editor.as_ref() {
@@ -382,7 +382,7 @@ impl AppView {
                 self.settings_open = false;
                 self.terminal_focused = false;
                 self.toast = Some(format!("editing {}", path.display()));
-                self.start_editor_poll(cx);
+                self.start_editor_poll(window, cx);
             }
             Err(error) => {
                 self.notice = Some(error);
@@ -393,7 +393,7 @@ impl AppView {
 
     /// Poll the AppKit key monitor for commands the viewer owns.
     /// Returns whether a queued command was handled, so the caller can repaint.
-    fn poll_editor(&mut self, cx: &mut Context<Self>) -> bool {
+    fn poll_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(command) = self.native_editor.as_ref().and_then(|session| session.take_command())
         else {
             return false;
@@ -456,6 +456,13 @@ impl AppView {
                 let state = if session.wrap_enabled() { "on" } else { "off" };
                 self.toast = Some(format!("wrap {state}"));
             }
+            crate::editor_native::Command::FocusEditor => {
+                self.terminal_focused = false;
+                cx.notify();
+            }
+            crate::editor_native::Command::ToggleTerminal => {
+                self.toggle_terminal(window, cx);
+            }
         }
         true
     }
@@ -472,21 +479,23 @@ impl AppView {
     }
 
     /// Poll for `⌘s`/`Esc` from the native key monitor about every 90ms.
-    fn start_editor_poll(&mut self, cx: &mut Context<Self>) {
+    fn start_editor_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor_poll.is_some() {
             return;
         }
+        let handle = window.window_handle();
         self.editor_poll = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(90))
                     .await;
-                let alive = this.update(cx, |view, cx| {
+                let alive = cx.update_window(handle, |_, window, app| {
+                    this.update(app, |view, cx| {
                     if view.native_editor.is_none() {
                         view.editor_poll = None;
                         return false;
                     }
-                    let handled = view.poll_editor(cx);
+                    let handled = view.poll_editor(window, cx);
                     if let Some(session) = view.native_editor.as_ref() {
                         session.refresh_ruler(false);
                     }
@@ -501,9 +510,10 @@ impl AppView {
                     if handled {
                         cx.notify();
                     }
-                    view.native_editor.is_some()
+                        view.native_editor.is_some()
+                    })
                 });
-                if !matches!(alive, Ok(true)) {
+                if !matches!(alive.ok().and_then(|alive| alive.ok()), Some(true)) {
                     break;
                 }
             }
@@ -521,6 +531,7 @@ impl AppView {
         let width = (total - rail_width(total, self.right_w) - theme::SPLIT_W).max(1.);
         if let Some(session) = self.native_editor.as_ref() {
             session.layout(0., top, width, height);
+            session.sync_focus(self.terminal_focused);
         }
     }
 
@@ -575,6 +586,20 @@ impl AppView {
         }
     }
 
+    /// Open or close the terminal drawer; shared by the keyboard and native-editor polls.
+    fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drawer_open && self.drawer_tab == DrawerTab::Terminal {
+            self.drawer_open = false;
+            self.terminal_focused = false;
+        } else {
+            self.drawer_open = true;
+            self.drawer_tab = DrawerTab::Terminal;
+            self.terminal_focused = true;
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
     /// Mode-aware key handling on the focused root; only cmd-q remains a global action.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
@@ -590,14 +615,17 @@ impl AppView {
         let backquote =
             key == "`" || event.keystroke.key_char.as_deref() == Some("`");
         if modifiers.control && backquote && !modifiers.platform && !modifiers.alt {
-            if self.drawer_open && self.drawer_tab == DrawerTab::Terminal {
-                self.drawer_open = false;
-                self.terminal_focused = false;
-            } else {
+            let open = !(self.drawer_open && self.drawer_tab == DrawerTab::Terminal);
+            self.toggle_terminal(window, cx);
+            // Reapply the same target; the helper already made the state change.
+            if open {
                 self.drawer_open = true;
                 self.drawer_tab = DrawerTab::Terminal;
                 self.terminal_focused = true;
                 window.focus(&self.focus);
+            } else {
+                self.drawer_open = false;
+                self.terminal_focused = false;
             }
             cx.notify();
             cx.stop_propagation();
@@ -613,7 +641,7 @@ impl AppView {
 
         // With the native editor open AppKit owns typing, selection and navigation; the
         // monitor forwards only save/close/quit, so gpui must not interpret the keys too.
-        if self.native_editor.is_some() {
+        if self.native_editor.is_some() && !self.terminal_focused {
             return;
         }
 
@@ -2600,6 +2628,113 @@ mod tests {
         assert!(
             queued.contains("null_mut()"),
             "a consumed ⌥Z must not fall through to typing: {queued:?}"
+        );
+    }
+
+    #[test]
+    fn on_key_editor_guard_yields_to_the_terminal() {
+        let view = production_source("view.rs");
+        let on_key = function_source(&view, "fn on_key(");
+        let at = on_key
+            .find("native_editor.is_some()")
+            .expect("native-editor guard in on_key");
+        let open = on_key[at..]
+            .find('{')
+            .map(|index| at + index)
+            .expect("native-editor guard body");
+        let guard: String = on_key[at..open]
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(guard.contains("&&"), "the guard needs both conditions: {guard:?}");
+        assert!(
+            guard.contains("!self.terminal_focused"),
+            "gpui must keep handling keys when the terminal is focused: {guard:?}"
+        );
+    }
+
+    #[test]
+    fn poll_editor_handles_terminal_focus_commands() {
+        let view = production_source("view.rs");
+        let poll = function_source(&view, "fn poll_editor(");
+        let on_key = function_source(&view, "fn on_key(");
+        let needs = [
+            "drawer_open = true",
+            "drawer_open = false",
+            "DrawerTab::Terminal",
+            "terminal_focused = true",
+            "terminal_focused = false",
+            "window.focus(",
+            "cx.notify()",
+        ];
+        let helper = view.match_indices("fn ").find_map(|(at, _)| {
+            let name: String = view[at + 3..]
+                .chars()
+                .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+                .collect();
+            let body = function_source(&view, &format!("fn {name}("));
+            if needs.iter().all(|needle| body.contains(needle))
+                && poll.contains(&format!("{name}("))
+                && on_key.contains(&format!("{name}("))
+            {
+                Some(name)
+            } else {
+                None
+            }
+        }).unwrap_or_else(|| {
+            panic!("extract a terminal-toggle helper shared by poll_editor and on_key: {view:?}")
+        });
+
+        let focus_at = poll
+            .find("Command::FocusEditor")
+            .expect("poll_editor must handle Command::FocusEditor");
+        let focus_end = poll[focus_at + 1..]
+            .find("Command::")
+            .map(|index| focus_at + 1 + index)
+            .unwrap_or(poll.len());
+        let focus_arm = &poll[focus_at..focus_end];
+        let unfocus_at = focus_arm
+            .find("terminal_focused = false")
+            .expect("a text click must give focus to the editor");
+        let notify_at = focus_arm
+            .find("cx.notify()")
+            .expect("FocusEditor must repaint");
+        assert!(unfocus_at < notify_at, "notify after changing focus: {focus_arm:?}");
+
+        let toggle_at = poll
+            .find("Command::ToggleTerminal")
+            .expect("poll_editor must handle Command::ToggleTerminal");
+        let toggle_end = poll[toggle_at + 1..]
+            .find("Command::")
+            .map(|index| toggle_at + 1 + index)
+            .unwrap_or(poll.len());
+        let toggle_arm = &poll[toggle_at..toggle_end];
+        assert!(
+            toggle_arm.contains(&helper),
+            "ToggleTerminal must call {helper}: {toggle_arm:?}"
+        );
+        assert!(
+            on_key.contains(&helper),
+            "the Ctrl-` branch in on_key must call the shared {helper} helper"
+        );
+    }
+
+    #[test]
+    fn render_syncs_appkit_focus() {
+        let view = production_source("view.rs");
+        let bodies = [
+            function_source(&view, "fn layout_editor("),
+            function_source(&view, "fn render("),
+        ];
+        let compact: Vec<String> = bodies
+            .iter()
+            .map(|body| body.chars().filter(|ch| !ch.is_whitespace()).collect())
+            .collect();
+        assert!(
+            compact
+                .iter()
+                .any(|body| body.contains("sync_focus(self.terminal_focused)")),
+            "the render/layout path must call session.sync_focus(self.terminal_focused) each frame: {compact:?}"
         );
     }
 }
