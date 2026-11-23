@@ -27,16 +27,8 @@ use objc2_foundation::{
     NSSize, NSString,
 };
 
-/// Commands the viewer owns while the native editor has the keyboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Command {
-    Save,
-    Close,
-    Quit,
-    ToggleWrap,
-    FocusEditor,
-    ToggleTerminal,
-}
+#[allow(unused_imports)]
+use crate::editor::{Command, Esc, esc_action, quit_action, replace_decision, ReplaceDecision};
 
 /// Which AppKit view owns the keyboard while the editor overlay is present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,13 +49,6 @@ pub fn focus_target(terminal: bool) -> FocusTarget {
 /// Only apply focus when it actually changed; `None` means an unchanged state.
 pub fn focus_change(last: Option<bool>, terminal: bool) -> Option<bool> {
     (last != Some(terminal)).then_some(terminal)
-}
-
-/// What `Esc` does: the first press on a dirty buffer arms the warning, the second discards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Esc {
-    Warn,
-    Close,
 }
 
 /// `⌘s` saves, `⌘q` quits; plain typing is never intercepted.
@@ -121,36 +106,6 @@ fn editing_selector(action: &str) -> Sel {
         "undo:" => sel!(undo:),
         "redo:" => sel!(redo:),
         _ => unreachable!("unknown editing action: {action}"),
-    }
-}
-
-/// A dirty buffer needs two Escape presses; a clean one closes immediately.
-pub fn esc_action(dirty: bool, warn: bool) -> Esc {
-    if dirty && !warn {
-        Esc::Warn
-    } else {
-        Esc::Close
-    }
-}
-
-/// `⌘q` follows the same confirm-then-proceed rule as `Esc`.
-pub fn quit_action(dirty: bool, warn: bool) -> Esc {
-    esc_action(dirty, warn)
-}
-
-/// Whether a second file may replace the current editor session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReplaceDecision {
-    Replace,
-    Refuse,
-}
-
-/// A dirty buffer must never be silently discarded by switching files.
-pub fn replace_decision(dirty: bool) -> ReplaceDecision {
-    if dirty {
-        ReplaceDecision::Refuse
-    } else {
-        ReplaceDecision::Replace
     }
 }
 
@@ -946,6 +901,7 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::*;
 
     #[test]
     fn fragment_ruler_y_adds_the_container_origin() {
@@ -1102,14 +1058,6 @@ mod tests {
     }
 
     #[test]
-    fn esc_needs_two_presses_only_for_dirty_buffers() {
-        assert_eq!(esc_action(true, false), Esc::Warn);
-        assert_eq!(esc_action(true, true), Esc::Close);
-        assert_eq!(esc_action(false, false), Esc::Close);
-        assert_eq!(esc_action(false, true), Esc::Close);
-    }
-
-    #[test]
     fn frame_rect_flips_and_clamps() {
         // Unflipped content: y counts from the bottom.
         assert_eq!(frame_rect(600., 0., 80., 800., 400., false), (0., 120., 800., 400.));
@@ -1165,22 +1113,6 @@ mod tests {
             assert!(value.is_finite(), "degenerate pane produced {gutter:?} {scroll:?}");
         }
         assert!(gutter.2 >= 0. && gutter.3 >= 0. && scroll.2 >= 1. && scroll.3 >= 0.);
-    }
-
-    #[test]
-    fn quit_action_uses_the_same_confirmation_rule_as_esc() {
-        for (dirty, warn) in [(true, false), (true, true), (false, false), (false, true)] {
-            assert_eq!(quit_action(dirty, warn), esc_action(dirty, warn));
-        }
-        assert_eq!(quit_action(true, false), Esc::Warn);
-        assert_eq!(quit_action(true, true), Esc::Close);
-        assert_eq!(quit_action(false, false), Esc::Close);
-    }
-
-    #[test]
-    fn replace_decision_refuses_to_discard_a_dirty_buffer() {
-        assert_eq!(replace_decision(false), ReplaceDecision::Replace);
-        assert_eq!(replace_decision(true), ReplaceDecision::Refuse);
     }
 
     #[test]
@@ -2550,15 +2482,6 @@ mod tests {
         assert_eq!(focus_change(Some(true), true), None);
         assert_eq!(focus_change(Some(false), true), Some(true));
         assert_eq!(focus_change(Some(true), false), Some(false));
-    }
-
-    #[test]
-    fn command_has_focus_editor_and_toggle_terminal() {
-        assert_ne!(Command::FocusEditor, Command::Save);
-        assert_ne!(Command::FocusEditor, Command::Close);
-        assert_ne!(Command::ToggleTerminal, Command::Save);
-        assert_ne!(Command::ToggleTerminal, Command::ToggleWrap);
-        assert_ne!(Command::FocusEditor, Command::ToggleTerminal);
     }
 
     #[test]
