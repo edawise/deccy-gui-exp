@@ -1382,7 +1382,7 @@ pub(crate) fn render_editor(
                 .child("save")
                 .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, _cx| {
                     if let Some(session) = view.native_editor.as_ref() {
-                        session.queue(crate::editor_native::Command::Save);
+                        session.queue(crate::editor::Command::Save);
                     }
                 })),
         )
@@ -1399,7 +1399,7 @@ pub(crate) fn render_editor(
                 .child("close")
                 .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, _cx| {
                     if let Some(session) = view.native_editor.as_ref() {
-                        session.queue(crate::editor_native::Command::Close);
+                        session.queue(crate::editor::Command::Close);
                     }
                 })),
         );

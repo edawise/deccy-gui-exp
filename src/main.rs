@@ -1,5 +1,9 @@
 mod actions;
+mod editor;
+#[cfg(target_os = "macos")]
 mod editor_native;
+#[cfg(not(target_os = "macos"))]
+mod editor_fallback;
 mod layout;
 mod graph_pane;
 mod panels;
@@ -91,3 +95,8 @@ fn main() {
         cx.activate(true);
     });
 }
+
+// Gate tests for the portable-editor refactor; compiled only for `cargo test`.
+#[cfg(test)]
+#[path = "portability_gate.rs"]
+mod portability_gate;

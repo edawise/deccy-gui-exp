@@ -83,7 +83,7 @@ pub struct AppView {
     pub(crate) terminal_exited: bool,
     pub(crate) terminal_focused: bool,
     /// Native AppKit editor over the graph pane; `None` shows the graph.
-    pub(crate) native_editor: Option<crate::editor_native::Session>,
+    pub(crate) native_editor: Option<crate::editor::Session>,
     pub(crate) editor_poll: Option<Task<()>>,
     /// Set when focus should return to gpui (closed editor) or just before one opens.
     pub(crate) editor_focus: bool,
@@ -408,8 +408,8 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if let Some(session) = self.native_editor.as_ref() {
-            if crate::editor_native::replace_decision(session.is_dirty())
-                == crate::editor_native::ReplaceDecision::Refuse
+            if crate::editor::replace_decision(session.is_dirty())
+                == crate::editor::ReplaceDecision::Refuse
             {
                 self.notice = Some("unsaved changes: save or close the editor first".into());
                 self.toast = None;
@@ -429,7 +429,7 @@ impl AppView {
         // so its Drop restores gpui's first responder before the replacement is built.
         self.editor_poll = None;
         self.native_editor = None;
-        match crate::editor_native::Session::open(path.clone(), text) {
+        match crate::editor::Session::open(path.clone(), text) {
             Ok(session) => {
                 self.native_editor = Some(session);
                 self.editor_focus = true;
@@ -457,7 +457,7 @@ impl AppView {
             return false;
         };
         match command {
-            crate::editor_native::Command::Save => {
+            crate::editor::Command::Save => {
                 let saved = self.native_editor.as_mut().map(|session| session.save());
                 match saved {
                     Some(Ok(())) => {
@@ -475,27 +475,27 @@ impl AppView {
                     None => {}
                 }
             }
-            crate::editor_native::Command::Close => {
+            crate::editor::Command::Close => {
                 let Some(session) = self.native_editor.as_ref() else {
                     return false;
                 };
-                match crate::editor_native::esc_action(session.is_dirty(), session.warn()) {
-                    crate::editor_native::Esc::Warn => {
+                match crate::editor::esc_action(session.is_dirty(), session.warn()) {
+                    crate::editor::Esc::Warn => {
                         if let Some(session) = self.native_editor.as_mut() {
                             session.arm_warning();
                         }
                         self.notice = Some("unsaved — esc again to discard".into());
                         self.toast = None;
                     }
-                    crate::editor_native::Esc::Close => self.close_editor(cx),
+                    crate::editor::Esc::Close => self.close_editor(cx),
                 }
             }
-            crate::editor_native::Command::Quit => {
+            crate::editor::Command::Quit => {
                 let Some(session) = self.native_editor.as_ref() else {
                     return false;
                 };
-                match crate::editor_native::quit_action(session.is_dirty(), session.warn()) {
-                    crate::editor_native::Esc::Warn => {
+                match crate::editor::quit_action(session.is_dirty(), session.warn()) {
+                    crate::editor::Esc::Warn => {
                         if let Some(session) = self.native_editor.as_mut() {
                             session.arm_warning();
                         }
@@ -503,10 +503,10 @@ impl AppView {
                             Some("unsaved — ⌘q again to quit (esc again to discard)".into());
                         self.toast = None;
                     }
-                    crate::editor_native::Esc::Close => cx.quit(),
+                    crate::editor::Esc::Close => cx.quit(),
                 }
             }
-            crate::editor_native::Command::ToggleWrap => {
+            crate::editor::Command::ToggleWrap => {
                 let Some(session) = self.native_editor.as_mut() else {
                     return false;
                 };
@@ -514,11 +514,11 @@ impl AppView {
                 let state = if session.wrap_enabled() { "on" } else { "off" };
                 self.toast = Some(format!("wrap {state}"));
             }
-            crate::editor_native::Command::FocusEditor => {
+            crate::editor::Command::FocusEditor => {
                 self.terminal_focused = false;
                 cx.notify();
             }
-            crate::editor_native::Command::ToggleTerminal => {
+            crate::editor::Command::ToggleTerminal => {
                 self.toggle_terminal(window, cx);
             }
         }
@@ -2429,7 +2429,7 @@ mod tests {
         let struct_end = struct_at + view[struct_at..].find("\n}").expect("end of AppView struct");
         let fields = &view[struct_at..struct_end];
         for field in [
-            "native_editor: Option<crate::editor_native::Session>",
+            "native_editor: Option<crate::editor::Session>",
             "editor_poll: Option<Task<()>>",
             "editor_focus: bool",
         ] {
