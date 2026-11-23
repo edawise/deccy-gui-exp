@@ -14,6 +14,7 @@ use gpui::{
 use crate::layout::{Card, EdgeFlags, Rect, ZoomToFit};
 use crate::model::Model;
 use crate::panels::{card_badges, ghost_dimmed, node_dimmed, search_ring, visible_neighbours};
+use crate::settings;
 use crate::theme;
 use crate::view::{rail_width, AppView};
 
@@ -349,6 +350,17 @@ fn paint_canvas(bounds: Bounds<Pixels>, draws: CanvasDraws, window: &mut Window)
     }
 }
 
+/// Parse a configured `#rrggbb` colour into an opaque gpui colour.
+fn rgba_from_hex(hex: &str) -> Option<Rgba> {
+    let (red, green, blue) = settings::hex_to_rgb(hex)?;
+    Some(Rgba {
+        r: f32::from(red) / 255.0,
+        g: f32::from(green) / 255.0,
+        b: f32::from(blue) / 255.0,
+        a: 1.0,
+    })
+}
+
 /// Render the center pane. The caller keeps refusal/empty states in the same slot.
 pub(crate) fn render_pane(
     view: &mut AppView,
@@ -466,6 +478,16 @@ pub(crate) fn render_pane(
         let mono = px(theme::scale(theme::TEXT_MONO, zoom));
         let small = px(theme::scale(theme::TEXT_SMALL, zoom));
         let line = px(theme::scale(theme::TEXT_BASE, zoom));
+        let custom_hex = model.nodes.get(&card.id).and_then(|node| settings::color_for(&view.settings, &node.kind_type));
+        let custom_color = custom_hex.and_then(rgba_from_hex);
+        let custom_border = custom_color.map(|color| Rgba {
+            r: color.r * 0.75,
+            g: color.g * 0.75,
+            b: color.b * 0.75,
+            a: color.a,
+        });
+        let contrast = rgba_from_hex(settings::contrast_text(custom_hex.unwrap_or("")))
+            .unwrap_or(*theme::TEXT);
         let mut element = div()
             .absolute()
             .left(left)
@@ -474,9 +496,9 @@ pub(crate) fn render_pane(
             .h(height)
             .p(padding)
             .rounded(px(theme::scale(4., zoom)))
-            .bg(*theme::PANEL)
+            .bg(custom_color.unwrap_or(*theme::PANEL))
             .border_1()
-            .border_color(*theme::BORDER)
+            .border_color(custom_border.unwrap_or(*theme::BORDER))
             .overflow_hidden();
 
         if card.ghost {
@@ -511,7 +533,11 @@ pub(crate) fn render_pane(
         };
         let decision = node.kind == deccy::record::Kind::Decision;
         let glyph = if decision { "●" } else { "◇" };
-        let glyph_color = if decision { *theme::ACCENT } else { *theme::MUTED };
+        let glyph_color = match custom_color {
+            Some(_) => contrast,
+            None if decision => *theme::ACCENT,
+            None => *theme::MUTED,
+        };
         let selected = view.selected.as_deref() == Some(card.id.as_str());
         if selected || search_ring(view, model, &card.id) {
             element = element.border_2().border_color(*theme::ACCENT);
@@ -562,20 +588,26 @@ pub(crate) fn render_pane(
                 div()
                     .font_family("Menlo")
                     .text_size(mono)
-                    .text_color(*theme::MUTED)
+                    .text_color(if custom_color.is_some() { contrast } else { *theme::MUTED })
                     .child(node.short.clone()),
             );
         if !badges.is_empty() {
             top = top.child(div().flex_1());
             for (label, color) in &badges {
-                let mut background = *color;
-                background.a = 0.16;
+                let (background, badge_text) = match custom_color {
+                    Some(_) => (Rgba { a: 0.16, ..contrast }, contrast),
+                    None => {
+                        let mut background = *color;
+                        background.a = 0.16;
+                        (background, *color)
+                    }
+                };
                 top = top.child(
                     div()
                         .px(px(theme::scale(2., zoom)))
                         .rounded(px(theme::scale(2., zoom)))
                         .bg(background)
-                        .text_color(*color)
+                        .text_color(badge_text)
                         .text_size(px(theme::scale(8., zoom)))
                         .child(label.clone()),
                 );
@@ -587,7 +619,7 @@ pub(crate) fn render_pane(
                 .text_size(small)
                 .line_height(line)
                 .line_clamp(1)
-                .text_color(*theme::TEXT)
+                .text_color(if custom_color.is_some() { contrast } else { *theme::TEXT })
                 .child(node.title.clone()),
         );
         surface = surface.child(element);
@@ -1962,5 +1994,57 @@ mod tests {
             let dim = edge_color_flags(flags, true);
             close(dim.a, bright.a * 0.5, EPS, &format!("{name} dimmed alpha"));
         }
+    }
+
+    #[test]
+    fn card_painting_uses_settings_colour_and_contrast_text() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the graph_pane test module")
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pane = production
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_pane");
+
+        let color_at = pane
+            .find("settings::color_for(")
+            .expect("card background must use settings::color_for");
+        let start = pane[..color_at].rfind('\n').map(|index| index + 1).unwrap_or(0);
+        let mut end = pane.len();
+        for (seen, (index, _)) in pane[start..].match_indices('\n').enumerate() {
+            if seen == 30 {
+                end = start + index + 1;
+                break;
+            }
+        }
+        let around = &pane[start..end];
+        for needle in ["view.settings", "node.kind_type", ".bg(", "theme::PANEL"] {
+            assert!(
+                around.contains(needle),
+                "card background must use the node colour with an existing fallback: {needle:?}"
+            );
+        }
+        assert!(
+            pane.contains("settings::contrast_text("),
+            "card text colour must use settings::contrast_text"
+        );
+        assert!(pane.contains(".text_color("), "card text must set a text colour");
+        assert!(
+            !around.contains(".unwrap(") && !around.contains(".expect("),
+            "a missing colour must fall back without panicking: {around:?}"
+        );
     }
 }
