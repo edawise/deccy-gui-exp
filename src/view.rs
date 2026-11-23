@@ -711,7 +711,7 @@ impl AppView {
                     cx.stop_propagation();
                     return;
                 }
-                "v" if modifiers.platform => {
+                "v" if modifiers.platform || (cfg!(not(target_os = "macos")) && modifiers.control) => {
                     let pasted = cx
                         .read_from_clipboard()
                         .and_then(|item| item.text())
@@ -2110,6 +2110,31 @@ mod tests {
         for needle in ["terminal_focused = true", "search.active = false", "filters_open = false"] {
             assert!(handler.contains(needle), "terminal press must do {needle:?}: {handler:?}");
         }
+    }
+
+    #[test]
+    fn terminal_paste_is_platform_aware() {
+        let view = production_source("view.rs");
+        let on_key = function_source(&view, "fn on_key(");
+        let paste = on_key.find("\"v\" if").expect("v paste arm in on_key");
+        let arrow = paste
+            + on_key[paste..]
+                .find("=>")
+                .expect("end of the paste arm guard");
+        let guard: String = on_key[paste..arrow]
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(guard.contains("\"v\""), "paste arm must match v: {guard:?}");
+        assert!(guard.contains("platform"), "Cmd paste must remain: {guard:?}");
+        let not_mac = guard
+            .find("cfg!(not(target_os=\"macos\"))")
+            .expect("Ctrl paste must be gated off macOS");
+        let control = guard.find("control").expect("Ctrl paste must use control");
+        assert!(
+            not_mac < control,
+            "control must be inside the not-macOS condition: {guard:?}"
+        );
     }
 
     #[test]
