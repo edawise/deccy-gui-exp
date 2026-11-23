@@ -150,6 +150,9 @@ Typing while the search field is active appends to the query instead of firing s
 | drag in the graph | pan when over empty space |
 | drag a card | move the card; edges follow |
 
+`⌘` is the macOS Command key. On other platforms gpui reports the platform modifier as `Ctrl`, so
+the same bindings use Ctrl (Ctrl-←/→/⌫ do word editing in the terminal there, and Ctrl-V pastes).
+
 Ranks flow top to bottom; a manual drag keeps the card wherever you drop it and re-routes its
 edges. Scroll away from you (up) zooms in; scroll toward you (down) zooms out. `Shift`-wheel still
 pans both axes, and a horizontal-only scroll pans as well. `reset layout` in the toolbar
@@ -190,7 +193,8 @@ refusals. Without a discovered binary the buttons are disabled and an inline hin
 actions row reads `deccy binary not found; set DECCY_BIN`.
 
 The drawer's `Terminal` tab spawns a real shell in a pseudo-terminal the first time the tab is
-shown: the program comes from `$SHELL` (fallback `/bin/zsh`), its working directory is the store
+shown: the program comes from `$SHELL` (fallback `/bin/zsh` on macOS, `/bin/sh` on other Unix, and
+`%COMSPEC%`/`cmd.exe` on Windows), its working directory is the store
 root, and `TERM=xterm-256color` plus `COLORTERM=truecolor` are set. `portable-pty 0.9` owns the
 PTY and child process; `vt100 0.15` parses the output stream into a screen, so ANSI colours (16,
 256 and true-colour), bold/inverse, alternate-screen programs and a steady block cursor render
@@ -208,13 +212,16 @@ implemented yet.
 
 Clicking a claim row in the Details tab opens that claim file in the built-in editor; `edit` in
 the Rationale tab opens the record's rationale pointer in that same built-in editor when it has
-one. The `edit` button is right-aligned in the tab. No external `$EDITOR` or `$VISUAL` launch is
-offered any more. The graph pane is replaced by
+one. The `edit` button is right-aligned in the tab. The graph pane is replaced by
 a native AppKit `NSTextView` inside a scroll view, so selection, mouse placement, clipboard,
 undo/redo, IME/dead keys, spell-check and the standard macOS editing keys behave exactly as in any
 other text control. A left gutter shows 1-based logical line numbers (wrapped continuations stay
 unnumbered) and tracks scrolling and edits; its width grows with the digit count. The header shows
 the path, a `saved`/`dirty` marker and `save` / `close` buttons.
+
+On macOS that AppKit view is the in-pane editor. Other platforms have no in-pane text view:
+opening a file launches `$VISUAL`, otherwise `$EDITOR`, otherwise `vi` on it, and quitting that
+editor reloads the store (the pane is otherwise inert).
 
 `⌘s` (or `save`) writes the buffer straight back to the file and shows `saved <path>`; a failed
 write keeps the buffer dirty and shows the error. `Esc` (or `close`) leaves immediately when the
@@ -273,7 +280,11 @@ store recovers.
   (right-aligned in the Rationale tab); there is no `$EDITOR`/`$VISUAL` launch.
 - No markdown rendering: rationale is wrapped monospace text, extensions ignored.
 - No VCS log/diff/merge UI; `validate --merge` output is the merge story.
-- macOS only, single window; no persistence of window size or viewport, no themes or settings.
+- The in-pane AppKit editor is macOS-only; on other platforms the editor falls back to `$VISUAL`,
+  otherwise `$EDITOR`, otherwise `vi`, launched on the file and reloaded when it exits (no in-pane
+  text view, wrap, gutter or focus routing there). Those non-macOS builds are untested: the
+  platform gating, terminal shell and shortcut selection compile, but only macOS is exercised.
+- Single window; no persistence of window size or viewport.
 - Manual card positions are memory-only and lost on restart; the store is never changed by them.
 - The app writes the store only through the editor's explicit `save` (⌘s or the button); it never
   rewrites records on its own, and all structural edits still go through the `deccy` CLI.
