@@ -16,6 +16,7 @@ use gpui::component::dialog::Dialog;
 use gpui::component::input::Input as TextInput;
 use gpui::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui::component::popover::Popover;
+use gpui::component::scroll::ScrollableElement as _;
 use gpui::component::text::{TextView, TextViewStyle};
 use gpui::component::switch::Switch;
 use gpui::component::tab::{Tab, TabBar};
@@ -658,7 +659,10 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
         .id("details-scroll")
         .flex_1()
         .min_h(px(0.))
-        .overflow_y_scroll()
+        .overflow_y_scrollbar()
+        // The widget renames the source id to (caller location, "content"); keep the
+        // public id on its wrapper and key scroll state to it explicitly.
+        .id("details-scroll")
         .flex()
         .flex_col()
         .gap_2()
@@ -856,102 +860,105 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
 
 fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
     let markdown = view.prose_view.as_ref();
-    let mut body = div()
-        .id("prose-scroll")
-        .flex_1()
-        .min_h(px(0.))
-        .flex()
-        .flex_col()
-        .gap_2()
-        .pt_2();
-    // A scrollable TextView owns its own vertical scroll area. Only give the outer
-    // container one when the content is a plain div, so wheel events have a single owner.
-    if markdown.is_none() {
-        body = body.overflow_y_scroll();
-    }
+    // Build the children first: a scrollable TextView owns its own vertical scroll
+    // area, so only the plain-text branch may wrap them in another scroller.
+    let mut body = div().flex().flex_col().gap_2().pt_2();
     if view.selected.is_none() {
-        return body
-            .child(
-                div()
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(*theme::MUTED)
-                    .child("select a node"),
-            )
-            .into_any_element();
-    }
-    let rationale_path = view.model.as_ref().and_then(|model| {
-        view.selected
-            .as_deref()
-            .and_then(|id| model.nodes.get(id))
-            .and_then(|node| node.rationale.as_deref())
-            .map(|pointer| model.root.join(".deccy").join(pointer))
-    });
-    if let Some(path) = rationale_path {
-        let edit_path = path.clone();
-        body = body.child(
-            div()
-                .w_full()
-                .flex()
-                .justify_end()
-                .child(
-                    Button::new("edit-rationale")
-                        .label("edit")
-                        .tooltip("Edit the rationale in the editor")
-                        .secondary()
-                        .outline()
-                        .small()
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.open_editor(edit_path.clone(), window, cx);
-                        })),
-                ),
-        );
-    }
-    let text = view.prose.as_ref().or(view.prose_error.as_ref());
-    if let Some(text) = text.filter(|_| markdown.is_none()) {
-        body = body.child(
-            div()
-                .font_family("Menlo")
-                .text_size(px(theme::TEXT_BASE))
-                .text_color(if view.prose_error.is_some() {
-                    *theme::DANGER
-                } else {
-                    *theme::TEXT
-                })
-                .whitespace_normal()
-                .child(text.clone()),
-        );
-    } else if let Some(error) = &view.prose_error {
-        body = body.child(
-            div()
-                .font_family("Menlo")
-                .text_size(px(theme::TEXT_BASE))
-                .text_color(*theme::DANGER)
-                .whitespace_normal()
-                .child(error.clone()),
-        );
-    } else if let Some(prose) = markdown.filter(|_| view.prose_error.is_none()) {
-        body = body.child(
-            TextView::new(&prose.state)
-                .selectable(true)
-                .scrollable(true)
-                .style(TextViewStyle {
-                    highlight_theme: theme::highlight_theme(cx),
-                    is_dark: true,
-                    ..Default::default()
-                })
-                .on_link_click(|href, _, _, cx| cx.open_url(&href.to_string()))
-                .flex_1()
-                .min_h(px(0.)),
-        );
-    } else {
         body = body.child(
             div()
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(*theme::MUTED)
-                .child("no rationale"),
+                .child("select a node"),
         );
+    } else {
+        let rationale_path = view.model.as_ref().and_then(|model| {
+            view.selected
+                .as_deref()
+                .and_then(|id| model.nodes.get(id))
+                .and_then(|node| node.rationale.as_deref())
+                .map(|pointer| model.root.join(".deccy").join(pointer))
+        });
+        if let Some(path) = rationale_path {
+            let edit_path = path.clone();
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        Button::new("edit-rationale")
+                            .label("edit")
+                            .tooltip("Edit the rationale in the editor")
+                            .secondary()
+                            .outline()
+                            .small()
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.open_editor(edit_path.clone(), window, cx);
+                            })),
+                    ),
+            );
+        }
+        let text = view.prose.as_ref().or(view.prose_error.as_ref());
+        if let Some(text) = text.filter(|_| markdown.is_none()) {
+            body = body.child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(px(theme::TEXT_BASE))
+                    .text_color(if view.prose_error.is_some() {
+                        *theme::DANGER
+                    } else {
+                        *theme::TEXT
+                    })
+                    .whitespace_normal()
+                    .child(text.clone()),
+            );
+        } else if let Some(error) = &view.prose_error {
+            body = body.child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(px(theme::TEXT_BASE))
+                    .text_color(*theme::DANGER)
+                    .whitespace_normal()
+                    .child(error.clone()),
+            );
+        } else if let Some(prose) = markdown.filter(|_| view.prose_error.is_none()) {
+            body = body.child(
+                TextView::new(&prose.state)
+                    .selectable(true)
+                    .scrollable(true)
+                    .style(TextViewStyle {
+                        highlight_theme: theme::highlight_theme(cx),
+                        is_dark: true,
+                        ..Default::default()
+                    })
+                    .on_link_click(|href, _, _, cx| cx.open_url(&href.to_string()))
+                    .flex_1()
+                    .min_h(px(0.)),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::MUTED)
+                    .child("no rationale"),
+            );
+        }
     }
-    body.into_any_element()
+    // Re-apply the id after the wrapper is created: the widget uses its own id
+    // for scroll state and renames the source id to (id, "content").
+    if markdown.is_none() {
+        return body
+            .id("prose-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scrollbar()
+            .id("prose-scroll")
+            .into_any_element();
+    }
+    body.id("prose-scroll")
+        .flex_1()
+        .min_h(px(0.))
+        .into_any_element()
 }
 
 /// Keep the terminal's explicit cursor colours in the same byte form as ANSI runs.
@@ -1249,7 +1256,8 @@ pub(crate) fn render_drawer(
                 .id("drawer-outputs")
                 .flex_1()
                 .min_h(px(0.))
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
+                .id("drawer-outputs")
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -4359,6 +4367,689 @@ fn later() {}
             (lower.contains("copy") || lower.contains("clipboard"))
                 && (copy.contains("claim_path") || copy.contains("claim.path")),
             "copy claim path must copy this claim's resolved path: {copy:?}"
+        );
+    }
+
+    // Stage-5 gates read production text only, with comment lines removed so a note
+    // cannot stand in for a builder call. Windows are anchored on the container id,
+    // never on a line number or a fixed byte range.
+    fn stage5_source(file: &str) -> String {
+        let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {path}: {error}"));
+        let cut = raw
+            .find("\n#[cfg(test)]\nmod tests {")
+            .unwrap_or_else(|| panic!("test-module marker in {path}"));
+        raw[..cut]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn stage5_fn<'a>(production: &'a str, signature: &str) -> &'a str {
+        let start = production
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing {signature:?}"));
+        let rest = &production[start..];
+        let end = ["\nfn ", "\npub fn ", "\npub(crate) fn "]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    fn stage5_compact(source: &str) -> String {
+        source.chars().filter(|ch| !ch.is_whitespace()).collect()
+    }
+
+    /// The id-bearing builder statement: from the previous statement boundary to the
+    /// next semicolon. The body/empty variants of `render_details` share an id, so the
+    /// one that carries the flex sizing is the real scroll container.
+    fn stage5_builder<'a>(scope: &'a str, id: &str, label: &str) -> (&'a str, String) {
+        let needle = format!(".id(\"{id}\")");
+        let mut search = 0;
+        while let Some(relative) = scope[search..].find(&needle) {
+            let at = search + relative;
+            let before = &scope[..at];
+            let start = [";", "{", "}", "let ", "return "]
+                .iter()
+                .filter_map(|marker| before.rfind(marker).map(|offset| offset + marker.len()))
+                .max()
+                .unwrap_or(0);
+            let end = scope[at..]
+                .find(';')
+                .map(|offset| at + offset)
+                .unwrap_or(scope.len());
+            let window = &scope[start..end];
+            let compact = stage5_compact(window);
+            if compact.contains(".flex_1()")
+                && (compact.contains(".min_h(px(0.))") || compact.contains(".min_h_0()"))
+            {
+                return (window, compact);
+            }
+            search = at + needle.len();
+        }
+        panic!("{label} must keep .id(\"{id}\") with flex_1 and min_h on its builder: {scope:?}");
+    }
+
+    /// The variable bound by an id-bearing builder, so a scroll call assigned in a
+    /// later branch (`body = body.overflow_y_scrollbar()`) still counts as its owner.
+    fn stage5_binding(window: &str, label: &str) -> String {
+        let words: Vec<&str> = window
+            .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+            .filter(|word| !word.is_empty())
+            .collect();
+        // The window starts after the `let` boundary, so the remaining prefix is
+        // `mut <name>`; tolerate a retained `let` too.
+        let mut at = if words.first() == Some(&"let") { 1 } else { 0 };
+        if words.get(at) == Some(&"mut") {
+            at += 1;
+        }
+        let name = words.get(at).copied().unwrap_or_default();
+        assert!(
+            !name.is_empty(),
+            "{label} builder must bind a local: {window:?}"
+        );
+        name.to_string()
+    }
+
+    fn stage5_owns_scroll(scope: &str, window_compact: &str, binding: &str, label: &str) {
+        let scope_compact = stage5_compact(scope);
+        let reassignment = format!("{binding}={binding}.overflow_y_scrollbar(");
+        assert!(
+            window_compact.contains(".overflow_y_scrollbar(")
+                || scope_compact.contains(&reassignment),
+            "{label} must use the component's .overflow_y_scrollbar() on its own builder: \
+             {window_compact:?} / {scope_compact:?}"
+        );
+        assert!(
+            !scope_compact.contains(".overflow_y_scroll()"),
+            "{label} must drop the bare gpui .overflow_y_scroll(): {scope_compact:?}"
+        );
+    }
+
+    /// `Scrollable` renames its source element to `(id, "content")` and keys scroll
+    /// state on its own id, whose default is a single call site inside the widget.
+    /// The public id must therefore be set *after* the wrapper is created.
+    fn stage5_id_is_reapplied(window_compact: &str, id: &str, label: &str) {
+        let scroll_at = window_compact
+            .find(".overflow_y_scrollbar(")
+            .unwrap_or_else(|| panic!("{label} has no component scroll container: {window_compact:?}"));
+        let id_at = window_compact
+            .rfind(&format!(".id(\"{id}\")"))
+            .unwrap_or_else(|| panic!("{label} lost .id({id:?}): {window_compact:?}"));
+        assert!(
+            scroll_at < id_at,
+            "{label} must re-apply .id({id:?}) after .overflow_y_scrollbar() so the wrapper, \
+             not only its renamed content, owns the keyed scroll state: {window_compact:?}"
+        );
+    }
+
+    #[test]
+    fn stage5_details_and_drawer_outputs_use_themed_scroll_containers() {
+        let panels = stage5_source("panels.rs");
+        let details = stage5_fn(&panels, "fn render_details(");
+        let drawer = stage5_fn(&panels, "fn render_drawer(");
+        for (scope, id, label) in [
+            (details, "details-scroll", "details pane"),
+            (drawer, "drawer-outputs", "drawer outputs"),
+        ] {
+            let (window, compact) = stage5_builder(scope, id, label);
+            let binding = stage5_binding(window, label);
+            assert!(
+                compact.contains(&format!(".id(\"{id}\")")),
+                "{label} must keep its id: {window:?}"
+            );
+            stage5_owns_scroll(scope, &compact, &binding, label);
+            stage5_id_is_reapplied(&compact, id, label);
+        }
+        assert_eq!(
+            stage5_compact(drawer).matches(".overflow_y_scrollbar(").count(),
+            1,
+            "render_drawer must have exactly one component scroll container (outputs)"
+        );
+    }
+
+    #[test]
+    fn stage5_plain_prose_scrolls_but_the_markdown_text_view_does_not() {
+        let panels = stage5_source("panels.rs");
+        let prose = stage5_fn(&panels, "fn render_prose(");
+        let (window, compact) = stage5_builder(prose, "prose-scroll", "prose pane");
+        stage5_owns_scroll(prose, &compact, &stage5_binding(window, "prose pane"), "prose pane");
+        stage5_id_is_reapplied(&compact, "prose-scroll", "prose pane");
+
+        let branches = prose_if_branches(prose);
+        let guarded: Vec<&(String, String)> = branches
+            .iter()
+            .filter(|(_, body)| body.contains(".overflow_y_scrollbar("))
+            .collect();
+        assert_eq!(
+            guarded.len(),
+            1,
+            "only the plain/error branch may claim the prose scroll container: {branches:?}"
+        );
+        let guard = &guarded[0].0;
+        assert!(
+            guard.contains("markdown") && (guard.contains("is_none") || guard.contains('!')),
+            "the component scroll container must be gated on a non-markdown rationale: {guard:?}"
+        );
+
+        let markdown = branches
+            .iter()
+            .find(|(_, body)| body.contains("TextView::new("))
+            .unwrap_or_else(|| panic!("markdown branch missing from {branches:?}"));
+        assert!(
+            markdown.1.contains(".scrollable(true)"),
+            "TextView keeps its own scroll area: {:?}",
+            markdown.1
+        );
+        assert!(
+            prose_child_expr(&markdown.1).starts_with("TextView::new("),
+            "the markdown branch must child the TextView itself, not a scroll wrapper: {:?}",
+            markdown.1
+        );
+        let markdown_compact = stage5_compact(&markdown.1);
+        for forbidden in [
+            ".overflow_y_scrollbar(",
+            ".overflow_y_scroll()",
+            ".overflow_scrollbar(",
+            ".vertical_scrollbar(",
+        ] {
+            assert!(
+                !markdown_compact.contains(forbidden),
+                "the markdown branch must not add a second scroll owner via {forbidden:?}: {markdown_compact:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage5_terminal_body_keeps_its_own_wheel_handler() {
+        let panels = stage5_source("panels.rs");
+        let drawer = stage5_fn(&panels, "fn render_drawer(");
+        let at = drawer
+            .find("DrawerTab::Terminal =>")
+            .unwrap_or_else(|| panic!("terminal branch missing from render_drawer: {drawer:?}"));
+        let terminal = stage4_brace_block(&drawer[at..], "DrawerTab::Terminal =>");
+        assert!(
+            terminal.contains(".on_scroll_wheel("),
+            "the terminal still scrolls the PTY screen itself: {terminal:?}"
+        );
+        assert!(
+            terminal.contains(".id(\"terminal-pane\")"),
+            "the terminal pane identity must stay on its own element: {terminal:?}"
+        );
+        let compact = stage5_compact(terminal);
+        for forbidden in [
+            ".overflow_y_scrollbar(",
+            ".overflow_y_scroll()",
+            ".overflow_scrollbar(",
+            ".vertical_scrollbar(",
+        ] {
+            assert!(
+                !compact.contains(forbidden),
+                "the terminal body must not be wrapped by the component scroll container via {forbidden:?}: {compact:?}"
+            );
+        }
+    }
+
+    /// Headless check: the plain rationale pane must keep its painted id when the
+    /// component wrapper is applied, expose the themed scrollbar overlay and actually
+    /// scroll its content on a wheel event. A bare gpui overflow can scroll, but has no
+    /// overlay, so this gate is red until the component container is installed.
+    #[gpui::test]
+    fn stage5_plain_pane_scrolls_with_the_component_scrollbar(cx: &mut gpui::TestAppContext) {
+        use gpui::test::TestQueryExt;
+        use gpui::AppContext as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::theme::install(cx);
+        });
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos() as usize);
+        let root = std::env::temp_dir()
+            .join(format!("deccy-stage5-scroll-{}-{unique}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".deccy/nodes")).expect("nodes dir");
+        fs::create_dir_all(root.join(".deccy/rationale")).expect("rationale dir");
+        let node_id = "z".repeat(32);
+        fs::write(
+            root.join(".deccy/nodes").join(format!("{node_id}.json")),
+            format!(
+                "{{\"claims\":{{}},\"id\":\"{node_id}\",\"kind\":\"decision\",\
+                 \"rationale\":\"rationale/long.txt\",\"title\":\"long\",\"type\":\"text\"}}\n"
+            ),
+        )
+        .expect("write node");
+        let source = (0..300)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>();
+        fs::write(root.join(".deccy/rationale/long.txt"), source).expect("write rationale");
+
+        let captured = Rc::new(RefCell::new(None));
+        let capture = captured.clone();
+        let store_root = root.clone();
+        let (_, mut cx) = cx.add_window_view(move |window, app| {
+            let view = app.new(|cx| AppView::new(store_root.clone(), None, window, cx));
+            *capture.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, app)
+        });
+        let view = captured.borrow().clone().expect("capture AppView");
+        let select = node_id.clone();
+        view.update(cx, |view, cx| {
+            view.select(select, cx);
+            view.detail_tab = DetailTab::Prose;
+        });
+        fn paint(cx: &mut gpui::VisualTestContext) {
+            for _ in 0..3 {
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                });
+            }
+        }
+        fn bounds(cx: &mut gpui::VisualTestContext, needle: &str) -> gpui::Bounds<gpui::Pixels> {
+            cx.update(|window, _| {
+                window
+                    .elements()
+                    .iter()
+                    .find(|element| format!("{:?}", element.path()).contains(needle))
+                    .map(|element| element.bounds())
+            })
+            .unwrap_or_else(|| panic!("no rendered element containing {needle:?}"))
+        }
+        paint(&mut cx);
+        let pane = bounds(&mut cx, "prose-scroll");
+        assert!(
+            pane.size.height.as_f32() > 0.,
+            "the rationale tab must mount a sized prose-scroll pane: {pane:?}"
+        );
+        assert!(
+            cx.debug_bounds("scrollbar-overlay").is_some(),
+            "the plain prose pane must paint the component's themed scrollbar overlay"
+        );
+
+        let before = bounds(&mut cx, "edit-rationale");
+        cx.simulate_event(gpui::ScrollEvent {
+            position: pane.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-80.))),
+            ..Default::default()
+        });
+        paint(&mut cx);
+        let after = bounds(&mut cx, "edit-rationale");
+        assert!(
+            after.top() < before.top() - gpui::px(20.),
+            "a wheel over the prose pane must scroll its content: {before:?} -> {after:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn stage5_init(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::theme::install(cx);
+        });
+    }
+
+    /// A plain-text rationale long enough to overflow, and enough claim rows to
+    /// overflow the details pane. Both panes are mounted in the same test window.
+    fn stage5_fixture(
+        name: &str,
+        claims: usize,
+        lines: usize,
+        rationale: &str,
+    ) -> (PathBuf, String) {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos() as usize);
+        let root = std::env::temp_dir()
+            .join(format!("deccy-stage5-{name}-{}-{unique}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".deccy/nodes")).expect("nodes dir");
+        fs::create_dir_all(root.join(".deccy/rationale")).expect("rationale dir");
+        let node_id = "z".repeat(32);
+        let claim_json = (0..claims)
+            .map(|index| {
+                let text = format!("claim {index}\n");
+                let digest = deccy::canonical::blob_digest(text.as_bytes());
+                format!("\"claim-{index:03}.md\": \"{digest}\"")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        fs::write(
+            root.join(".deccy/nodes").join(format!("{node_id}.json")),
+            format!(
+                "{{\"claims\":{{{claim_json}}},\"id\":\"{node_id}\",\"kind\":\"decision\",\
+                 \"rationale\":\"rationale/{rationale}\",\"title\":\"long\",\"type\":\"text\"}}\n"
+            ),
+        )
+        .expect("write node");
+        let source = (0..lines)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>();
+        fs::write(root.join(".deccy/rationale").join(rationale), source)
+            .expect("write rationale");
+        (root, node_id)
+    }
+
+    /// `add_window_view` borrows the test context, so mount inline in each test and
+    /// shadow the existing `cx` binding with the returned visual context.
+    macro_rules! stage5_mount {
+        ($cx:expr, $root:expr) => {{
+            use gpui::AppContext as _;
+            use std::cell::RefCell;
+            use std::rc::Rc;
+            let root = $root;
+            let captured = Rc::new(RefCell::new(None));
+            let capture = captured.clone();
+            let (_, cx) = $cx.add_window_view(move |window, app| {
+                let view = app.new(|cx| AppView::new(root.clone(), None, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                gpui::component::Root::new(view, window, app)
+            });
+            let view = captured.borrow().clone().expect("capture AppView");
+            (view, cx)
+        }};
+    }
+
+    fn stage5_paint(cx: &mut gpui::VisualTestContext) {
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        }
+    }
+
+    fn stage5_bounds(cx: &mut gpui::VisualTestContext, needle: &str) -> gpui::Bounds<gpui::Pixels> {
+        use gpui::test::TestQueryExt as _;
+        cx.update(|window, _| {
+            window
+                .elements()
+                .iter()
+                .find(|element| format!("{:?}", element.path()).contains(needle))
+                .map(|element| element.bounds())
+        })
+        .unwrap_or_else(|| panic!("no rendered element containing {needle:?}"))
+    }
+
+    fn stage5_paths(cx: &mut gpui::VisualTestContext) -> Vec<String> {
+        use gpui::test::TestQueryExt as _;
+        cx.update(|window, _| {
+            window
+                .elements()
+                .iter()
+                .map(|element| format!("{:?}", element.path()))
+                .collect()
+        })
+    }
+
+    fn stage5_scroll(cx: &mut gpui::VisualTestContext, pane: gpui::Bounds<gpui::Pixels>, dy: f32) {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: pane.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+            ..Default::default()
+        });
+        stage5_paint(cx);
+    }
+
+    fn stage5_same_y(before: gpui::Pixels, after: gpui::Pixels, label: &str) {
+        assert!(
+            (before.as_f32() - after.as_f32()).abs() <= 1.,
+            "{label} must keep its scrolled offset across renders: {before:?} -> {after:?}"
+        );
+    }
+
+    /// The wrapper must not rename the public ids out of the painted tree.
+    #[gpui::test]
+    fn stage5_scroll_container_ids_survive_in_the_painted_tree(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let (root, node) = stage5_fixture("ids", 2, 4, "long.txt");
+        let (view, mut cx) = stage5_mount!(cx, root);
+        view.update(cx, |view, cx| {
+            view.select(node, cx);
+            view.detail_tab = DetailTab::Details;
+            cx.notify();
+        });
+        stage5_paint(&mut cx);
+        let paths = stage5_paths(&mut cx);
+        assert!(
+            paths.iter().any(|path| path.contains("Name(\"details-scroll\")")),
+            "details must still paint its details-scroll id: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path.contains("Name(\"copy-id\")")),
+            "the details content and copy button must be unchanged: {paths:?}"
+        );
+        assert!(
+            cx.debug_bounds("scrollbar-overlay").is_some(),
+            "the details pane must paint the component's themed scrollbar overlay"
+        );
+
+        view.update(cx, |view, cx| {
+            view.detail_tab = DetailTab::Prose;
+            cx.notify();
+        });
+        stage5_paint(&mut cx);
+        let paths = stage5_paths(&mut cx);
+        assert!(
+            paths.iter().any(|path| path.contains("Name(\"prose-scroll\")"))
+                && paths.iter().any(|path| path.contains("Name(\"edit-rationale\")")),
+            "the rationale tab must keep both prose-scroll and edit-rationale: {paths:?}"
+        );
+        assert!(
+            cx.debug_bounds("scrollbar-overlay").is_some(),
+            "the plain prose pane must paint the component's themed scrollbar overlay"
+        );
+
+        view.update(cx, |view, cx| {
+            view.runs.push(crate::actions::Run {
+                label: "stage5".into(),
+                argv: vec!["echo".into()],
+                exit: Some(0),
+                stdout: "output\n".into(),
+                stderr: String::new(),
+            });
+            view.drawer_open = true;
+            view.drawer_tab = DrawerTab::Outputs;
+            cx.notify();
+        });
+        stage5_paint(&mut cx);
+        // The outputs body has no interactive descendant to carry an element path,
+        // but its wrapper paints the themed overlay inside the drawer's own bounds.
+        let outputs_overlay = cx.debug_bounds("scrollbar-overlay").expect("outputs overlay");
+        assert!(
+            outputs_overlay.origin.y.as_f32() > 600.,
+            "the outputs tab must mount a themed scroll container in the drawer: {outputs_overlay:?}"
+        );
+    }
+
+    /// Scroll state is keyed by the explicit wrapper id, not by a shared call site:
+    /// scrolling one pane must neither jump nor reset the other, and re-renders must
+    /// keep the offset. Both panes must fill their flex height while doing so.
+    #[gpui::test]
+    fn stage5_panes_keep_independent_scroll_offsets_across_rerenders(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        stage5_init(cx);
+        let (root, node) = stage5_fixture("offsets", 60, 300, "long.txt");
+        let (view, mut cx) = stage5_mount!(cx, root);
+        view.update(cx, |view, cx| {
+            view.select(node, cx);
+            view.detail_tab = DetailTab::Details;
+            cx.notify();
+        });
+        stage5_paint(&mut cx);
+        let details_initial = stage5_bounds(&mut cx, "copy-id").top();
+        let details_pane = stage5_bounds(&mut cx, "details-scroll");
+        let details_overlay = cx.debug_bounds("scrollbar-overlay").expect("details overlay");
+        assert!(
+            details_overlay.size.height.as_f32() > 300.,
+            "details-scroll must keep the rail's flex height, not collapse to content: {details_overlay:?}"
+        );
+
+        view.update(cx, |view, cx| {
+            view.detail_tab = DetailTab::Prose;
+            cx.notify();
+        });
+        stage5_paint(&mut cx);
+        let prose_initial = stage5_bounds(&mut cx, "edit-rationale").top();
+        let prose_pane = stage5_bounds(&mut cx, "prose-scroll");
+        let overlay = cx.debug_bounds("scrollbar-overlay").expect("prose scrollbar overlay");
+        assert!(
+            overlay.size.height.as_f32() > 300.,
+            "prose-scroll must keep the rail's flex height, not collapse to content: {overlay:?}"
+        );
+
+        stage5_scroll(&mut cx, prose_pane, -80.);
+        let prose_scrolled = stage5_bounds(&mut cx, "edit-rationale").top();
+        assert!(
+            prose_scrolled < prose_initial - gpui::px(20.),
+            "a wheel over prose must scroll its content: {prose_initial:?} -> {prose_scrolled:?}"
+        );
+        assert!(
+            ((prose_initial.as_f32() - prose_scrolled.as_f32()) - 80.).abs() <= 2.,
+            "one wheel must scroll prose once, not twice via an inner overflow: \
+             {prose_initial:?} -> {prose_scrolled:?}"
+        );
+        view.update(cx, |_, cx| cx.notify());
+        stage5_paint(&mut cx);
+        stage5_same_y(
+            prose_scrolled,
+            stage5_bounds(&mut cx, "edit-rationale").top(),
+            "prose re-render",
+        );
+
+        // A second mounted scroller must not steal the prose offset. The drawer's
+        // outputs overlay is the last one painted, so its centre is inside the drawer.
+        view.update(cx, |view, cx| {
+            for index in 0..60 {
+                view.runs.push(crate::actions::Run {
+                    label: format!("run {index}"),
+                    argv: vec!["echo".into()],
+                    exit: Some(0),
+                    stdout: "output\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            view.drawer_open = true;
+            view.drawer_tab = DrawerTab::Outputs;
+            cx.notify();
+        });
+        stage5_paint(&mut cx);
+        let outputs_overlay = cx.debug_bounds("scrollbar-overlay").expect("outputs overlay");
+        stage5_scroll(&mut cx, outputs_overlay, -80.);
+        stage5_same_y(
+            prose_scrolled,
+            stage5_bounds(&mut cx, "edit-rationale").top(),
+            "outputs wheel must not move the prose pane (distinct keyed scroll state)",
+        );
+        view.update(cx, |view, cx| {
+            view.drawer_open = false;
+            view.detail_tab = DetailTab::Details;
+            cx.notify();
+        });
+        stage5_paint(&mut cx);
+        stage5_same_y(
+            details_initial,
+            stage5_bounds(&mut cx, "copy-id").top(),
+            "details must not inherit the prose offset",
+        );
+        stage5_scroll(&mut cx, details_pane, -80.);
+        let details_scrolled = stage5_bounds(&mut cx, "copy-id").top();
+        assert!(
+            details_scrolled < details_initial - gpui::px(20.),
+            "a wheel over details must scroll its own content: {details_initial:?} -> {details_scrolled:?}"
+        );
+        assert!(
+            ((details_initial.as_f32() - details_scrolled.as_f32()) - 80.).abs() <= 2.,
+            "one wheel must scroll details once, not twice: {details_initial:?} -> {details_scrolled:?}"
+        );
+        view.update(cx, |_, cx| cx.notify());
+        stage5_paint(&mut cx);
+        stage5_same_y(
+            details_scrolled,
+            stage5_bounds(&mut cx, "copy-id").top(),
+            "details re-render",
+        );
+    }
+
+    /// The full-size themed overlay must be click-through: `edit-rationale` sits at
+    /// the right edge of the prose pane, exactly where a scrollbar track would be.
+    #[gpui::test]
+    fn stage5_scrollbar_overlay_does_not_eat_the_edit_button(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let (root, node) = stage5_fixture("overlay", 0, 4, "long.txt");
+        let (view, mut cx) = stage5_mount!(cx, root);
+        view.update(cx, |view, cx| {
+            view.select(node, cx);
+            view.detail_tab = DetailTab::Prose;
+            cx.notify();
+        });
+        stage5_paint(&mut cx);
+        let button = stage5_bounds(&mut cx, "edit-rationale");
+        let overlay = cx.debug_bounds("scrollbar-overlay").expect("scrollbar overlay");
+        assert!(
+            overlay.origin.x.as_f32() <= button.origin.x.as_f32()
+                && overlay.origin.y.as_f32() <= button.origin.y.as_f32()
+                && overlay.right().as_f32() >= button.right().as_f32()
+                && overlay.bottom().as_f32() >= button.bottom().as_f32(),
+            "the overlay must actually cover the button's corner: {overlay:?} / {button:?}"
+        );
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: button.center(),
+            button: gpui::MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: button.center(),
+            button: gpui::MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        });
+        stage5_paint(&mut cx);
+        let editor_open = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.editor.is_some())
+        });
+        assert!(
+            editor_open,
+            "the themed scrollbar overlay must not swallow clicks on edit-rationale"
+        );
+    }
+
+    /// Markdown keeps the TextView as the only scroll owner: no component wrapper,
+    /// no themed overlay beside its internal scroll area.
+    #[gpui::test]
+    fn stage5_markdown_prose_has_a_single_scroll_owner(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let (root, node) = stage5_fixture("markdown", 0, 40, "long.md");
+        let (view, mut cx) = stage5_mount!(cx, root);
+        view.update(cx, |view, cx| {
+            view.select(node, cx);
+            view.detail_tab = DetailTab::Prose;
+            cx.notify();
+        });
+        stage5_paint(&mut cx);
+        let markdown = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.prose_view.is_some())
+        });
+        assert!(markdown, ".md rationale must use the cached TextView state");
+        let paths = stage5_paths(&mut cx);
+        let prose_path = paths
+            .iter()
+            .find(|path| path.contains("Name(\"prose-scroll\")"))
+            .unwrap_or_else(|| panic!("markdown prose must keep its id: {paths:?}"));
+        assert!(
+            !prose_path.contains("gpui_component::scroll::scrollable::Scrollable<"),
+            "the markdown branch must not wrap the TextView in a component scroller: {prose_path:?}"
+        );
+        assert!(
+            cx.debug_bounds("scrollbar-overlay").is_none(),
+            "the markdown branch must not paint a second, themed scrollbar"
         );
     }
 }
