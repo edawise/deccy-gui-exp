@@ -43,9 +43,10 @@ pub const EDITOR_HEADER_H: f32 = 30.;
 pub const STATUS_H: f32 = 26.;
 pub const DRAWER_H: f32 = 240.;
 pub const RIGHT_W: f32 = 380.;
-pub const SPLIT_W: f32 = 6.;
 pub const MIN_RAIL_W: f32 = 240.;
 pub const MIN_GRAPH_W: f32 = 320.;
+/// Smallest usable height for the shell's centre group beside the drawer.
+pub const MIN_CENTER_H: f32 = 120.;
 
 pub const MIN_ZOOM: f32 = 0.35;
 pub const MAX_ZOOM: f32 = 2.5;
@@ -205,6 +206,17 @@ mod tests {
     use super::*;
     use gpui::component::highlighter::HighlightTheme;
     use gpui::TestAppContext;
+
+    /// These constants survive the resizable-group migration as initial sizes and clamps.
+    #[test]
+    fn initial_sizes_and_minima_stay_stable() {
+        assert_eq!(RIGHT_W, 380.);
+        assert_eq!(DRAWER_H, 240.);
+        assert_eq!(MIN_RAIL_W, 240.);
+        assert_eq!(MIN_GRAPH_W, 320.);
+        assert!(MIN_RAIL_W < RIGHT_W);
+        assert!(MIN_GRAPH_W >= 200.);
+    }
 
     #[gpui::test]
     fn install_forces_a_dark_theme_in_the_app_palette(cx: &mut TestAppContext) {
