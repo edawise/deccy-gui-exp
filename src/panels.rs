@@ -14,6 +14,7 @@ use gpui::component::dialog::Dialog;
 // gpui-component 0.11 calls its single-line component `Input`; the app's name for
 // the same control stays `TextInput`.
 use gpui::component::input::Input as TextInput;
+use gpui::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui::component::popover::Popover;
 use gpui::component::text::{TextView, TextViewStyle};
 use gpui::component::switch::Switch;
@@ -764,6 +765,7 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
     body = body.child(section(&format!("Claims {}", node.claims.len())));
     for claim in &node.claims {
         let claim_path = view.root.join(&claim.path);
+        let click_claim_path = claim_path.clone();
         let mut row = div().flex().flex_col().gap_1().pb_1();
         row = row.child(
             div()
@@ -774,10 +776,36 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .cursor(CursorStyle::PointingHand)
                 .hover(|s| s.text_color(*theme::ACCENT).underline())
                 .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
-                    view.open_editor(claim_path.clone(), window, cx);
+                    view.open_editor(click_claim_path.clone(), window, cx);
                 }))
                 .child(claim.path.clone()),
         );
+        // Each row owns a per-path menu id; its commands reuse the resolved path and
+        // the same AppView editor/clipboard helpers as the details buttons.
+        let menu_owner = cx.entity();
+        let open_claim_path = claim_path.clone();
+        let copy_claim_path = claim_path.clone();
+        let row_element = row
+            .id(format!("claim-menu:{}", claim.path))
+            .context_menu(move |menu, _window, _cx| {
+                let owner = menu_owner.clone();
+                let claim_path = open_claim_path.clone();
+                let menu = menu.item(
+                    PopupMenuItem::new("open in editor").on_click(move |_, window, cx| {
+                        owner.update(cx, |view, cx| {
+                            view.open_editor(claim_path.clone(), window, cx)
+                        });
+                    }),
+                );
+                let owner = menu_owner.clone();
+                let claim_path = copy_claim_path.clone();
+                menu.item(
+                    PopupMenuItem::new("copy claim path").on_click(move |_, _, cx| {
+                        let text = claim_path.display().to_string();
+                        owner.update(cx, |view, cx| view.copy_id(&text, cx));
+                    }),
+                )
+            });
         if claim.drift.is_some() || claim.missing.is_some() {
             let mut meta = div()
                 .flex()
@@ -792,9 +820,9 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
             if claim.missing.is_some() {
                 meta = meta.child(badge("missing", *theme::DANGER));
             }
-            body = body.child(row.child(meta));
+            body = body.child(row_element.child(meta));
         } else {
-            body = body.child(row);
+            body = body.child(row_element);
         }
     }
 
@@ -4142,5 +4170,195 @@ fn later() {}
                 "{label} tooltip must show its shortcut ({keys:?}) or use an action chip: {tooltip:?}"
             );
         }
+    }
+
+    // Stage 4 gates read the production renderer with delimiter-matched calls and
+    // blocks; they do not depend on line numbers or fixed byte windows.
+    fn stage4_call_source<'a>(source: &'a str, marker: &str) -> &'a str {
+        let at = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing call {marker:?}"));
+        assert!(marker.ends_with('('), "call marker must end in '(': {marker:?}");
+        let open = at + marker.len() - 1;
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (offset, ch) in source[open..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[at..open + offset + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced call {marker:?}");
+    }
+
+    fn stage4_brace_block<'a>(source: &'a str, marker: &str) -> &'a str {
+        let start = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing block {marker:?}"));
+        let open = start
+            + source[start..]
+                .find('{')
+                .unwrap_or_else(|| panic!("no block for {marker:?}"));
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (offset, ch) in source[open..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[open..open + offset + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced block for {marker:?}");
+    }
+
+    fn stage4_claim_block<'a>(details: &'a str) -> &'a str {
+        stage4_brace_block(
+            &details[details
+                .find("for claim in &node.claims")
+                .expect("claim-row loop in render_details")..],
+            "for claim in &node.claims",
+        )
+    }
+
+    fn stage4_claim_menu<'a>(claims: &'a str) -> &'a str {
+        let at = claims.find(".context_menu(").unwrap_or_else(|| {
+            panic!("details claim rows must attach a context menu: {claims:?}")
+        });
+        stage4_call_source(&claims[at..], ".context_menu(")
+    }
+
+    fn stage4_items<'a>(menu: &'a str) -> Vec<&'a str> {
+        let mut items = Vec::new();
+        let mut rest = menu;
+        while let Some(at) = rest.find(".item(") {
+            let call = stage4_call_source(&rest[at..], ".item(");
+            items.push(call);
+            rest = &rest[at + call.len()..];
+        }
+        items
+    }
+
+    fn stage4_label(item: &str) -> String {
+        let at = item.find("PopupMenuItem::new(").unwrap_or_else(|| {
+            panic!("claim menu items must be built with PopupMenuItem::new: {item:?}")
+        });
+        let call = stage4_call_source(&item[at..], "PopupMenuItem::new(");
+        let first = call.find('"').unwrap_or_else(|| panic!("no label: {call:?}"));
+        let rest = &call[first + 1..];
+        let last = rest.find('"').unwrap_or_else(|| panic!("unterminated label: {call:?}"));
+        rest[..last].to_string()
+    }
+
+    fn stage4_on_click<'a>(item: &'a str) -> &'a str {
+        let at = item.find(".on_click(").unwrap_or_else(|| {
+            panic!("every claim menu item needs an on_click handler: {item:?}")
+        });
+        stage4_call_source(&item[at..], ".on_click(")
+    }
+
+    /// Each details claim row needs its own menu, with just the two commands,
+    /// attached inside the row loop rather than to the whole details pane.
+    #[test]
+    fn stage4_claim_rows_get_an_open_and_copy_menu() {
+        let details = render_details_source();
+        let claims = stage4_claim_block(&details);
+        let menu_at = claims
+            .find(".context_menu(")
+            .unwrap_or_else(|| panic!("claim rows must attach a context menu: {claims:?}"));
+        let menu = stage4_claim_menu(claims);
+        let items = stage4_items(menu);
+        assert_eq!(
+            items.len(),
+            2,
+            "the claim menu must have exactly open-in-editor and copy-path: {menu:?}"
+        );
+        let labels: Vec<String> = items.iter().map(|item| stage4_label(item)).collect();
+        let lower: Vec<String> = labels.iter().map(|label| label.to_lowercase()).collect();
+        assert!(
+            lower[0].contains("open") && lower[0].contains("editor"),
+            "the first claim item must open the row in the editor: {:?}",
+            labels
+        );
+        assert!(
+            lower[1].contains("copy") && lower[1].contains("claim"),
+            "the second claim item must copy the claim path: {:?}",
+            labels
+        );
+        let body_child_at = claims
+            .find("body = body.child(")
+            .expect("claim rows must still be added to the details body");
+        assert!(
+            menu_at < body_child_at,
+            "the menu must be attached to the claim row, not the whole details body: {claims:?}"
+        );
+    }
+
+    /// The menu commands must reuse the resolved `claim_path` and the real
+    /// editor/clipboard actions from `AppView`, not a separate ad-hoc path.
+    #[test]
+    fn stage4_claim_menu_handlers_use_the_resolved_claim_path() {
+        let details = render_details_source();
+        let claims = stage4_claim_block(&details);
+        let menu = stage4_claim_menu(claims);
+        let items = stage4_items(menu);
+        assert_eq!(items.len(), 2, "both claim items need handlers: {menu:?}");
+        assert!(
+            claims.contains("let claim_path = view.root.join(&claim.path)"),
+            "the row menu must reuse the same resolved claim path as the row: {claims:?}"
+        );
+        assert!(
+            !claims.contains("view.selected"),
+            "claim row handlers must use this row's claim, not the selection: {claims:?}"
+        );
+
+        let open = stage4_on_click(items[0]);
+        assert!(
+            open.contains("open_editor(")
+                && (open.contains("claim_path") || open.contains("claim.path")),
+            "open in editor must call AppView::open_editor with this claim's path: {open:?}"
+        );
+
+        let copy = stage4_on_click(items[1]);
+        let lower = copy.to_lowercase();
+        assert!(
+            (lower.contains("copy") || lower.contains("clipboard"))
+                && (copy.contains("claim_path") || copy.contains("claim.path")),
+            "copy claim path must copy this claim's resolved path: {copy:?}"
+        );
     }
 }
