@@ -33,6 +33,7 @@ use crate::graph_pane::neighbours;
 use crate::model::{Level, Model};
 use crate::settings;
 use crate::terminal::{self, Session};
+use crate::view::{CloseEditor, SaveEditor};
 
 #[cfg(test)]
 use crate::model::Finding;
@@ -323,6 +324,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
     let settings_view = view_entity.clone();
     let settings_button = Button::new("settings-button")
         .label("settings")
+        .tooltip("Open settings (⌘, — graph view)")
         .ghost()
         .outline()
         .small()
@@ -348,6 +350,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         .child(
             Button::new("reload")
                 .label("reload")
+                .tooltip("Reload the store (r) — graph view")
                 .ghost()
                 .outline()
                 .small()
@@ -359,6 +362,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         actions = actions.child(
             Button::new("reset-layout")
                 .label("reset layout")
+                .tooltip("Reset the moved card positions")
                 .ghost()
                 .outline()
                 .small()
@@ -421,6 +425,7 @@ pub(crate) fn render_filters_menu(
     let view_entity = cx.entity();
     let filters_button = Button::new("filters-menu")
         .label(label)
+        .tooltip("Filter the graph by stale, drift and problems")
         .ghost()
         .outline()
         .small()
@@ -532,6 +537,7 @@ pub(crate) fn render_settings(view: Entity<AppView>, cx: &mut App) -> Dialog {
                 .child(
                     Button::new("open-settings-file")
                         .label("open settings.json")
+                        .tooltip("Open settings.json in the editor")
                         .ghost()
                         .small()
                         .on_click(move |_, window, cx| {
@@ -563,6 +569,7 @@ pub(crate) fn render_settings(view: Entity<AppView>, cx: &mut App) -> Dialog {
                 .child(
                     Button::new("settings-close")
                         .label("close")
+                        .tooltip("Close the settings dialog")
                         .ghost()
                         .small()
                         .on_click(move |_, window, cx| {
@@ -679,6 +686,7 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
         action_buttons = action_buttons.child(
             Button::new(("action", index))
                 .label(action.label())
+                .tooltip(action.label())
                 .secondary()
                 .outline()
                 .small()
@@ -740,6 +748,7 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .child(
                     Button::new("copy-id")
                         .label("copy id")
+                        .tooltip("Copy the selected id (⌘c — graph view)")
                         .secondary()
                         .outline()
                         .small()
@@ -859,6 +868,7 @@ fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .child(
                     Button::new("edit-rationale")
                         .label("edit")
+                        .tooltip("Edit the rationale in the editor")
                         .secondary()
                         .outline()
                         .small()
@@ -1001,6 +1011,7 @@ pub(crate) fn render_drawer(
         tabs = tabs.suffix(
             Button::new("terminal-scroll-bottom")
                 .label(format!("↓ bottom ({count})"))
+                .tooltip("Scroll the terminal to the bottom")
                 .ghost()
                 .small()
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -1332,6 +1343,7 @@ pub(crate) fn render_editor(
         .child(
             Button::new("editor-save")
                 .label("save")
+                .tooltip_with_action("Save the editor file", &SaveEditor, Some("Input"))
                 .with_variant(if dirty {
                     gpui::component::button::ButtonVariant::Primary
                 } else {
@@ -1345,6 +1357,7 @@ pub(crate) fn render_editor(
         .child(
             Button::new("editor-close")
                 .label("close")
+                .tooltip_with_action("Close the editor", &CloseEditor, Some("Input"))
                 .ghost()
                 .small()
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -3890,5 +3903,244 @@ fn later() {}
             "only a cached markdown view may render TextView: {:?}",
             markdown.0
         );
+    }
+
+    /// A Button's tooltip builder can sit anywhere in its chain, so take the source from
+    /// its id up to the next Button in the same renderer rather than a fixed byte window.
+    fn stage3_button_source<'a>(scope: &'a str, id: &str) -> &'a str {
+        let needle = format!("Button::new({id})");
+        let start = scope
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing control {id} in renderer: {scope:?}"));
+        let after = start + needle.len();
+        let end = scope[after..]
+            .find("Button::new(")
+            .map(|offset| after + offset)
+            .unwrap_or(scope.len());
+        &scope[start..end]
+    }
+
+    /// Every tooltip builder in the chain, in source order. A later `.tooltip("")`
+    /// overrides an earlier good one, so finding only the first call is not enough.
+    fn stage3_tooltip_calls(button: &str) -> Vec<&str> {
+        let mut found = Vec::new();
+        for marker in [".tooltip_with_action(", ".tooltip("] {
+            let mut rest = button;
+            while let Some(at) = rest.find(marker) {
+                let call = hover_call_source(rest, marker)
+                    .unwrap_or_else(|| panic!("unclosed {marker} in {button:?}"));
+                found.push((at, call));
+                rest = &rest[at + call.len()..];
+            }
+        }
+        found.sort_by_key(|(at, _)| *at);
+        found.into_iter().map(|(_, call)| call).collect()
+    }
+
+    fn stage3_first_arg(call: &str) -> &str {
+        let open = call.find('(').unwrap_or_else(|| panic!("no argument list in {call:?}"));
+        call[open + 1..call.len() - 1].trim()
+    }
+
+    /// The decoded contents of a plain string-literal first argument.
+    fn stage3_literal_arg(call: &str) -> Option<String> {
+        let rest = stage3_first_arg(call).strip_prefix('"')?;
+        let mut text = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return Some(text),
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        text.push(escaped);
+                    }
+                }
+                _ => text.push(ch),
+            }
+        }
+        None
+    }
+
+    fn stage3_single_tooltip<'a>(button: &'a str, label: &str) -> &'a str {
+        let calls = stage3_tooltip_calls(button);
+        assert_eq!(
+            calls.len(),
+            1,
+            "{label} must have exactly one tooltip builder, not an overridden/duplicated one: {button:?}"
+        );
+        let call = calls[0];
+        let arg = stage3_first_arg(call);
+        assert!(
+            !arg.is_empty() && arg != "\"\"",
+            "{label} tooltip text must not be empty: {call:?}"
+        );
+        if !arg.contains("label()") {
+            let text = stage3_literal_arg(call)
+                .unwrap_or_else(|| panic!("{label} tooltip must be a non-empty string: {call:?}"));
+            assert!(
+                !text.trim().is_empty(),
+                "{label} tooltip text must not be empty: {call:?}"
+            );
+        }
+        call
+    }
+
+    /// Every listed control must expose an action-naming tooltip; source-level so the
+    /// gate survives unrelated visual refactors of the surrounding render tree.
+    #[test]
+    fn stage3_buttons_explain_their_actions_with_tooltips() {
+        let panels = hover_production_source("panels.rs");
+        let toolbar = hover_function_source(&panels, "fn render_toolbar(");
+        let filters = hover_function_source(&panels, "fn render_filters_menu(");
+        let settings = hover_function_source(&panels, "fn render_settings(");
+        let details = hover_function_source(&panels, "fn render_details(");
+        let prose = hover_function_source(&panels, "fn render_prose(");
+        let drawer = hover_function_source(&panels, "fn render_drawer(");
+        let editor = hover_function_source(&panels, "fn render_editor(");
+
+        for (id, scope, label, expected) in [
+            ("\"settings-button\"", toolbar, "settings button", "settings"),
+            ("\"reload\"", toolbar, "reload button", "reload"),
+            ("\"reset-layout\"", toolbar, "reset layout button", "reset"),
+            ("\"filters-menu\"", filters, "filters trigger", "filter"),
+            ("\"open-settings-file\"", settings, "open settings file", "settings.json"),
+            ("\"settings-close\"", settings, "settings close", "close"),
+            ("(\"action\", index)", details, "details action buttons", "action.label()"),
+            ("\"copy-id\"", details, "copy id", "copy"),
+            ("\"edit-rationale\"", prose, "edit rationale", "rationale"),
+            ("\"terminal-scroll-bottom\"", drawer, "scroll to bottom", "bottom"),
+            ("\"editor-save\"", editor, "editor save", "save"),
+            ("\"editor-close\"", editor, "editor close", "close"),
+        ] {
+            let button = stage3_button_source(scope, id);
+            let tooltip = stage3_single_tooltip(button, label);
+            assert!(
+                tooltip.to_lowercase().contains(expected),
+                "{label} tooltip must name the action with {expected:?}: {tooltip:?}"
+            );
+        }
+    }
+
+    /// The explicit list above can go stale: sweep every production `Button::new` too,
+    /// so a newly added button (for example an editor wrap control) cannot ship silent.
+    #[test]
+    fn stage3_every_production_button_carries_a_tooltip() {
+        for file in ["panels.rs", "view.rs"] {
+            let source = hover_production_source(file);
+            let mut rest = source.as_str();
+            while let Some(at) = rest.find("Button::new(") {
+                let after = at + "Button::new(".len();
+                let end = rest[after..]
+                    .find("Button::new(")
+                    .into_iter()
+                    .chain(rest[after..].find(".child("))
+                    .map(|offset| after + offset)
+                    .min()
+                    .unwrap_or(rest.len());
+                let button = &rest[at..end];
+                stage3_single_tooltip(button, &format!("{file} button at byte {at}"));
+                rest = &rest[end..];
+            }
+        }
+    }
+
+    /// Shortcut chips come from `tooltip_with_action`; a plain tooltip may spell the key,
+    /// but the visible label must never duplicate it as prose.
+    #[test]
+    fn stage3_shortcuts_are_not_repeated_in_button_labels() {
+        let panels = hover_production_source("panels.rs");
+        let scopes = [
+            hover_function_source(&panels, "fn render_toolbar("),
+            hover_function_source(&panels, "fn render_filters_menu("),
+            hover_function_source(&panels, "fn render_settings("),
+            hover_function_source(&panels, "fn render_details("),
+            hover_function_source(&panels, "fn render_prose("),
+            hover_function_source(&panels, "fn render_drawer("),
+            hover_function_source(&panels, "fn render_editor("),
+        ];
+        let ids = [
+            "\"settings-button\"",
+            "\"reload\"",
+            "\"reset-layout\"",
+            "\"filters-menu\"",
+            "\"open-settings-file\"",
+            "\"settings-close\"",
+            "(\"action\", index)",
+            "\"copy-id\"",
+            "\"edit-rationale\"",
+            "\"terminal-scroll-bottom\"",
+            "\"editor-save\"",
+            "\"editor-close\"",
+        ];
+        for id in ids {
+            let button = scopes
+                .iter()
+                .find_map(|scope| scope.find(&format!("Button::new({id})")).map(|_| stage3_button_source(scope, id)))
+                .unwrap_or_else(|| panic!("missing control {id}"));
+            let label = hover_call_source(button, ".label(")
+                .unwrap_or_else(|| panic!("{id} must keep its visible label: {button:?}"));
+            let label_arg = stage3_first_arg(label);
+            assert!(
+                !label_arg.is_empty() && label_arg != "\"\"",
+                "{id} must keep a non-empty visible label: {label:?}"
+            );
+            let lower = label.to_lowercase();
+            for shortcut in ["⌘", "⌥", "cmd-", "cmd+", "esc", "(r)", "(c)", "(,)"] {
+                assert!(
+                    !lower.contains(shortcut),
+                    "{id} label must not spell out the shortcut {shortcut:?}: {label:?}"
+                );
+            }
+        }
+    }
+
+    /// The two registered key actions must use the chip-rendering tooltip variant with
+    /// their Input context. Keys handled as intents (settings, reload, copy id) either get
+    /// an action-backed tooltip or spell the key in the tooltip text, not in the label.
+    #[test]
+    fn stage3_keybound_buttons_show_their_shortcuts() {
+        let panels = hover_production_source("panels.rs");
+        let toolbar = hover_function_source(&panels, "fn render_toolbar(");
+        let details = hover_function_source(&panels, "fn render_details(");
+        let editor = hover_function_source(&panels, "fn render_editor(");
+
+        for (id, scope, action, label) in [
+            ("\"editor-save\"", editor, "SaveEditor", "save"),
+            ("\"editor-close\"", editor, "CloseEditor", "close"),
+        ] {
+            let button = stage3_button_source(scope, id);
+            let tooltip = stage3_single_tooltip(button, label);
+            assert!(
+                tooltip.starts_with(".tooltip_with_action("),
+                "{label} must use .tooltip_with_action so the Kbd chip is rendered: {tooltip:?}"
+            );
+            assert!(
+                tooltip.contains(action) && tooltip.contains("\"Input\""),
+                "{label} tooltip must bind {action} in the Input context: {tooltip:?}"
+            );
+            let lower = tooltip.to_lowercase();
+            for prose in ["⌘", "cmd-", "esc"] {
+                assert!(
+                    !lower.contains(prose),
+                    "{label} tooltip_with_action must not repeat {prose:?} as prose: {tooltip:?}"
+                );
+            }
+        }
+
+        for (id, scope, keys, label) in [
+            ("\"settings-button\"", toolbar, &["⌘,", "cmd-,", "cmd+,"][..], "settings"),
+            ("\"reload\"", toolbar, &["(r)", "`r`", "press r"][..], "reload"),
+            ("\"copy-id\"", details, &["⌘c", "cmd-c", "cmd+c"][..], "copy id"),
+        ] {
+            let button = stage3_button_source(scope, id);
+            let tooltip = stage3_single_tooltip(button, label);
+            let compact = tooltip.to_lowercase().replace(' ', "");
+            let has_key = keys.iter().any(|key| compact.contains(&key.replace(' ', "")));
+            let has_action = tooltip.contains("tooltip_with_action");
+            assert!(
+                has_key || has_action,
+                "{label} tooltip must show its shortcut ({keys:?}) or use an action chip: {tooltip:?}"
+            );
+        }
     }
 }

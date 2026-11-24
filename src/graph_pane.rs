@@ -5,11 +5,13 @@
 
 use std::collections::BTreeSet;
 
+use gpui::component::hover_card::HoverCard;
 use gpui::component::{label::Label, tag::Tag};
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, point, px, AnyElement, Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathBuilder, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent, Styled, Window,
+    canvas, div, point, px, Anchor, AnyElement, Bounds, Context, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent,
+    StyleRefinement, Styled, Window,
 };
 
 use crate::layout::{Card, EdgeFlags, Rect, ZoomToFit};
@@ -362,6 +364,18 @@ fn rgba_from_hex(hex: &str) -> Option<Rgba> {
     })
 }
 
+/// Popover data copied out of a `VisNode` while it is borrowed, so the HoverCard
+/// content builder can own it.
+struct CardHoverDetails {
+    kind: String,
+    kind_type: String,
+    title: String,
+    digest: String,
+    findings: Vec<String>,
+    more_findings: String,
+    badges: Vec<(String, Rgba)>,
+}
+
 /// Render the center pane. The caller keeps refusal/empty states in the same slot.
 pub(crate) fn render_pane(
     view: &mut AppView,
@@ -513,11 +527,7 @@ pub(crate) fn render_pane(
         let contrast = rgba_from_hex(settings::contrast_text(custom_hex.unwrap_or("")))
             .unwrap_or(*theme::TEXT);
         let mut element = div()
-            .absolute()
-            .left(left)
-            .top(top)
-            .w(width)
-            .h(height)
+            .size_full()
             .p(padding)
             .rounded(px(theme::scale(4., zoom)))
             .bg(custom_color.unwrap_or(*theme::PANEL))
@@ -526,6 +536,8 @@ pub(crate) fn render_pane(
             .overflow_hidden();
 
         if card.ghost {
+            // No node to summarise: ghosts keep their own absolute geometry and no hover card.
+            element = element.absolute().left(left).top(top).w(width).h(height);
             let short = model
                 .ghosts
                 .get(&card.id)
@@ -554,6 +566,31 @@ pub(crate) fn render_pane(
 
         let Some(node) = model.nodes.get(&card.id) else {
             continue;
+        };
+        // Copy the popover data while `node` is borrowed: the content builder is 'static.
+        // Capture the geometry before the card's own `top` row shadows that name.
+        let hover_left = left;
+        let hover_top = top;
+        let hover_width = width;
+        let hover_height = height;
+        let hover_node = CardHoverDetails {
+            kind: format!("{:?}", node.kind).to_lowercase(),
+            kind_type: node.kind_type.clone(),
+            title: node.title.clone(),
+            digest: node.digest.chars().take(12).collect::<String>(),
+            findings: node
+                .findings
+                .iter()
+                .filter_map(|index| model.findings.get(*index))
+                .map(|finding| format!("{} · {}", finding.code, finding.line))
+                .take(3)
+                .collect::<Vec<_>>(),
+            more_findings: if node.findings.len() > 3 {
+                format!("{} more findings", node.findings.len() - 3)
+            } else {
+                String::new()
+            },
+            badges: Vec::new(),
         };
         let decision = node.kind == deccy::record::Kind::Decision;
         let glyph = if decision { "●" } else { "◇" };
@@ -638,6 +675,9 @@ pub(crate) fn render_pane(
             }
         }
         element = element.child(top);
+        // The card's full title and warnings are clipped on the graph; carry them here.
+        let mut hover_node = hover_node;
+        hover_node.badges = badges.clone();
         element = element.child(
             div()
                 .text_size(small)
@@ -646,7 +686,79 @@ pub(crate) fn render_pane(
                 .text_color(if custom_color.is_some() { contrast } else { *theme::TEXT })
                 .child(node.title.clone()),
         );
-        surface = surface.child(element);
+        // HoverCard's own style goes to the popover; `trigger_style` positions the
+        // container the parent lays out, which is where the card geometry belongs.
+        // BottomCenter anchors the popover to the trigger's bottom edge, so a card near
+        // the pane bottom gets its hover card above it rather than off-screen.
+        let hover = HoverCard::new(format!("card-hover:{}", card.id))
+            .anchor(Anchor::BottomCenter)
+            .trigger_style(
+                StyleRefinement::default()
+                    .absolute()
+                    .left(hover_left)
+                    .top(hover_top)
+                    .w(hover_width)
+                    .h(hover_height),
+            )
+            .trigger(element)
+            .content(move |_, _, _| {
+                let node = &hover_node;
+                let kind_label = format!("{} · {}", node.kind, node.kind_type);
+                let mut body = div()
+                    .w(px(320.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded(px(6.))
+                    .bg(*theme::PANEL)
+                    .text_size(px(theme::TEXT_SMALL))
+                    .child(
+                        div()
+                            .text_color(*theme::MUTED)
+                            .child(kind_label),
+                    )
+                    .child(
+                        div()
+                            .text_color(*theme::TEXT)
+                            .child(node.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_color(*theme::MUTED)
+                            .child(node.digest.clone()),
+                    );
+                if !node.findings.is_empty() {
+                    body = body.child(
+                        div()
+                            .text_color(*theme::WARN)
+                            .child(format!("{} findings", node.findings.len())),
+                    );
+                    for line in &node.findings {
+                        body = body.child(div().child(line.clone()));
+                    }
+                    if !node.more_findings.is_empty() {
+                        body = body.child(
+                            div()
+                                .text_color(*theme::MUTED)
+                                .child(node.more_findings.clone()),
+                        );
+                    }
+                }
+                if !node.badges.is_empty() {
+                    let mut row = div().flex().flex_wrap().gap_1();
+                    for (label, color) in &node.badges {
+                        row = row.child(
+                            Tag::custom((*color).into(), (*color).into(), (*color).into())
+                                .child(label.clone()),
+                        );
+                    }
+                    body = body.child(row);
+                }
+                body
+            });
+        surface = surface.child(hover);
     }
 
     surface
@@ -2121,5 +2233,488 @@ mod tests {
             !around.contains(".unwrap(") && !around.contains(".expect("),
             "a missing colour must fall back without panicking: {around:?}"
         );
+    }
+
+    /// Stage 3 gates read only render_pane's production body; the test module itself
+    /// must never be able to satisfy a source-level assertion.
+    fn stage3_pane_source() -> String {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of graph_pane test module")
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        production
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_pane")
+            .to_string()
+    }
+
+    fn stage3_call_source<'a>(source: &'a str, marker: &str) -> Option<&'a str> {
+        let at = source.find(marker)?;
+        let open = at + marker.len() - 1;
+        let mut depth = 0i32;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&source[at..open + offset + 1]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The real-card branch starts at the node lookup; ghosts branch off above it.
+    fn stage3_real_card_source<'a>(pane: &'a str) -> &'a str {
+        let at = pane
+            .find("let Some(node) = model.nodes.get(&card.id)")
+            .expect("real-card branch in render_pane");
+        &pane[at..]
+    }
+
+    /// HoverCard is Styled: the absolute geometry lives on the wrapper, while the
+    /// card element itself becomes the full-size trigger. Content must carry the
+    /// details the clipped card cannot show (full title, digest, findings, badges).
+    #[test]
+    fn stage3_real_cards_wrap_the_card_in_a_positioned_hover_card() {
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
+        let hover_at = real
+            .find("HoverCard::new(")
+            .unwrap_or_else(|| panic!("real cards must be wrapped in a HoverCard: {real:?}"));
+        let end = real[hover_at..]
+            .find("surface = surface.child(")
+            .map(|offset| hover_at + offset)
+            .unwrap_or(real.len());
+        let hover = &real[hover_at..end];
+        let trigger_at = hover
+            .find(".trigger(")
+            .unwrap_or_else(|| panic!("the HoverCard needs the card as its trigger: {hover:?}"));
+        let wrapper = &hover[..trigger_at];
+        let trigger_style = stage3_call_source(hover, ".trigger_style(")
+            .unwrap_or_else(|| panic!("the card geometry must be a trigger_style call: {hover:?}"));
+
+        for geometry in [".absolute()", ".left(", ".top(", ".w(", ".h("] {
+            assert!(
+                trigger_style.contains(geometry),
+                "the card geometry ({geometry}) must be inside trigger_style, not on the popover: \
+                 {trigger_style:?}"
+            );
+            assert_eq!(
+                wrapper.matches(geometry).count(),
+                1,
+                "the card geometry ({geometry}) must appear only on the trigger container: \
+                 {wrapper:?}"
+            );
+        }
+        assert!(
+            wrapper.contains(".anchor(")
+                && (wrapper.contains("Anchor::BottomCenter")
+                    || wrapper.contains("Anchor::BottomLeft")
+                    || wrapper.contains("Anchor::BottomRight")),
+            "the popover must anchor to the trigger's bottom edge and sit above a card near \
+             the pane bottom: {wrapper:?}"
+        );
+        for pointer in [".on_mouse_down(", ".on_click("] {
+            assert!(
+                !wrapper.contains(pointer),
+                "pointer handlers must stay on the card trigger, not the wrapper: {wrapper:?}"
+            );
+        }
+
+        let trigger = stage3_call_source(hover, ".trigger(")
+            .unwrap_or_else(|| panic!("trigger call missing: {hover:?}"));
+        assert!(
+            trigger.contains("element"),
+            "the card element must be the HoverCard trigger: {trigger:?}"
+        );
+        for geometry in [".absolute()", ".left(", ".top(", ".w(", ".h("] {
+            assert!(
+                !trigger.contains(geometry),
+                "the card trigger must not repeat the wrapper geometry ({geometry}): {trigger:?}"
+            );
+        }
+
+        let content = stage3_call_source(hover, ".content(")
+            .unwrap_or_else(|| panic!("the HoverCard needs a content builder: {hover:?}"));
+        let lower = content.to_lowercase();
+        for (needle, why) in [
+            ("node.kind", "kind"),
+            ("kind_label", "kind label"),
+            ("kind_type", "type"),
+            ("node.title", "full title"),
+            ("digest", "short digest"),
+            ("finding", "findings summary"),
+            ("badge", "badges"),
+        ] {
+            if why == "kind label" && lower.contains("node.kind") {
+                continue;
+            }
+            assert!(
+                lower.contains(needle),
+                "hover content must include the {why} ({needle}): {content:?}"
+            );
+        }
+
+        // The component defaults are 0.6s open / 0.3s close; leave them untouched rather
+        // than re-specifying a duration in the wrong unit.
+        assert!(
+            !hover.contains(".open_delay(") && !hover.contains(".close_delay("),
+            "the card must keep the HoverCard defaults (0.6s/0.3s): {hover:?}"
+        );
+    }
+
+    /// Ghosts keep their old, unpadded rendering and their absolute geometry, but never
+    /// get a HoverCard: there is no node data to summarise.
+    #[test]
+    fn stage3_ghost_cards_keep_their_geometry_without_a_hover_card() {
+        let pane = stage3_pane_source();
+        let element_at = pane
+            .find("let mut element = div()")
+            .expect("card element creation in render_pane");
+        // render_pane has an earlier ghost-collection loop; the branch that renders
+        // ghost cards sits after the element is created.
+        let ghost_at = pane[element_at..]
+            .find("if card.ghost {")
+            .map(|offset| element_at + offset)
+            .expect("ghost card branch in render_pane");
+        let shared = &pane[element_at..ghost_at];
+        for geometry in [".absolute()", ".left(", ".top(", ".w(", ".h("] {
+            assert!(
+                !shared.contains(geometry),
+                "the shared card div must not carry {geometry}; real cards put it on the \
+                 HoverCard wrapper and ghosts put it on their own element: {shared:?}"
+            );
+        }
+
+        let continue_at = pane[ghost_at..]
+            .find("continue;")
+            .map(|offset| ghost_at + offset)
+            .expect("end of the ghost branch");
+        let ghost = &pane[ghost_at..continue_at];
+        assert!(
+            !ghost.contains("HoverCard"),
+            "ghost cards must not get a hover card: {ghost:?}"
+        );
+        for geometry in [".absolute()", ".left(", ".top(", ".w(", ".h("] {
+            assert!(
+                ghost.contains(geometry),
+                "ghost cards must keep their absolute geometry ({geometry}): {ghost:?}"
+            );
+        }
+        assert!(
+            ghost.contains("missing") && ghost.contains("surface = surface.child(element)"),
+            "ghost cards must keep their missing label and render path: {ghost:?}"
+        );
+    }
+
+    /// Selecting and dragging are still owned by the card element; the wrapper only
+    /// decides when to show the popover.
+    #[test]
+    fn stage3_card_press_still_selects_and_starts_the_drag() {
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
+        let down_at = real
+            .find(".on_mouse_down(")
+            .expect("card on_mouse_down in the real-card branch");
+        let hover_at = real
+            .find("HoverCard::new(")
+            .unwrap_or_else(|| panic!("real cards must be wrapped in a HoverCard: {real:?}"));
+        let end = real[hover_at..]
+            .find("surface = surface.child(")
+            .map(|offset| hover_at + offset)
+            .unwrap_or(real.len());
+        let handler = &real[down_at..hover_at.min(end)];
+        for needle in [
+            "card_drag = Some(CardDrag",
+            "start_centre",
+            "view.select(",
+            "stop_propagation()",
+        ] {
+            assert!(
+                handler.contains(needle),
+                "the card press must still contain {needle:?}: {handler:?}"
+            );
+        }
+        assert!(
+            !real[hover_at..end].contains("on_mouse_down("),
+            "the hover wrapper must not take over the card press: {real}"
+        );
+    }
+
+    /// The trigger is still the card: selection/search rings, badges, dimming and the
+    /// hover border must remain on the element inside the wrapper, not be lost to it.
+    #[test]
+    fn stage3_card_visual_states_stay_on_the_trigger() {
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
+        let down_at = real
+            .find(".on_mouse_down(")
+            .expect("card press handler in the real-card branch");
+        let styled = &real[..down_at];
+        for (needle, why) in [
+            ("search_ring(view, model, &card.id)", "search ring"),
+            ("border_2()", "selected/search ring border"),
+            ("theme::ACCENT", "accent selection border"),
+            ("card_badges(node)", "badges"),
+            ("theme::WARN", "badge tint"),
+            ("node_dimmed(view, model, &card.id)", "dimming"),
+            ("opacity(0.55)", "dimmed opacity"),
+            (".hover(|style| style.border_color(*theme::ACCENT))", "hover border"),
+        ] {
+            assert!(
+                styled.contains(needle),
+                "the card trigger must keep its {why} ({needle:?}): {styled:?}"
+            );
+        }
+
+        let element_at = pane
+            .find("let mut element = div()")
+            .expect("card element creation");
+        let ghost_at = pane[element_at..]
+            .find("if card.ghost {")
+            .map(|offset| element_at + offset)
+            .expect("ghost branch");
+        let continue_at = pane[ghost_at..]
+            .find("continue;")
+            .map(|offset| ghost_at + offset)
+            .expect("end of ghost branch");
+        let ghost = &pane[ghost_at..continue_at];
+        for needle in [
+            "node_dimmed(view, model, &card.id)",
+            "opacity(0.55)",
+            ".hover(|style| style.border_color(*theme::ACCENT))",
+            "Label::new(\"missing\")",
+        ] {
+            assert!(
+                ghost.contains(needle),
+                "ghost cards must keep {needle:?}: {ghost:?}"
+            );
+        }
+    }
+
+    /// Headless geometry check for the widget contract the source gates rely on:
+    /// `trigger_style` places the card in the pane, and the popover anchors to that
+    /// laid-out trigger. If the absolute geometry were on HoverCard's own `style`
+    /// (the popover), these bounds would sit at the pane origin instead.
+    struct HoverGeometryHarness;
+
+    impl Render for HoverGeometryHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                HoverCard::new("stage3-headless-hover-card")
+                    .appearance(false)
+                    .open_delay(std::time::Duration::ZERO)
+                    .anchor(Anchor::BottomCenter)
+                    .trigger_style(
+                        StyleRefinement::default()
+                            .absolute()
+                            .left(px(180.))
+                            .top(px(140.))
+                            .w(px(240.))
+                            .h(px(90.)),
+                    )
+                    .trigger(
+                        div()
+                            .size_full()
+                            .p(px(6.))
+                            .rounded(px(4.))
+                            .bg(gpui::rgb(0x222222))
+                            .border_1()
+                            .overflow_hidden()
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {})
+                            .debug_selector(|| "stage3-headless-card-trigger".into())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child("short")
+                                    .child("badge"),
+                            )
+                            .child(div().child("full card title")),
+                    )
+                    .content(move |_, _, _| {
+                        div()
+                            .w(px(160.))
+                            .h(px(60.))
+                            .debug_selector(|| "stage3-headless-hover-content".into())
+                    }),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn stage3_hover_card_popover_anchors_to_the_laid_out_trigger(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            gpui::component::init(cx);
+            crate::theme::install(cx);
+        });
+        let (_, view) = cx.add_window_view(|_, _| HoverGeometryHarness);
+        view.update(|window, cx| window.draw(cx).clear(cx));
+        view.simulate_mouse_move(point(px(200.), px(170.)), None, Default::default());
+        view.run_until_parked();
+        view.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        });
+
+        let card = view
+            .debug_bounds("stage3-headless-card-trigger")
+            .expect("the card trigger must be laid out in the pane");
+        let popover = view
+            .debug_bounds("stage3-headless-hover-content")
+            .expect("hovering the card must open the HoverCard popover");
+        let (card_x, card_y, card_w, card_h) = (
+            f32::from(card.origin.x),
+            f32::from(card.origin.y),
+            f32::from(card.size.width),
+            f32::from(card.size.height),
+        );
+        let (pop_x, pop_y, pop_w, pop_h) = (
+            f32::from(popover.origin.x),
+            f32::from(popover.origin.y),
+            f32::from(popover.size.width),
+            f32::from(popover.size.height),
+        );
+        assert!(
+            (card_x - 180.).abs() <= 1.
+                && (card_y - 140.).abs() <= 1.
+                && (card_w - 240.).abs() <= 1.
+                && card_h > 0.,
+            "trigger_style must place the card at (180,140) with the wrapper's width: \
+             ({card_x},{card_y}) {card_w}x{card_h}"
+        );
+        assert!(
+            pop_x > 0. && pop_y > 0.,
+            "the popover must not render at the pane origin: \
+             ({pop_x},{pop_y}) {pop_w}x{pop_h}, card ({card_x},{card_y}) {card_w}x{card_h}"
+        );
+        // BottomCenter aligns the popover's horizontal centre with the card's and anchors
+        // it to the trigger's bottom edge, so it opens above a card near the pane bottom.
+        let card_centre_x = card_x + card_w * 0.5;
+        let pop_centre_x = pop_x + pop_w * 0.5;
+        assert!(
+            (card_centre_x - pop_centre_x).abs() <= 2.,
+            "BottomCenter must align the popover with the card, not the pane origin: \
+             card centre {card_centre_x}, popover centre {pop_centre_x}"
+        );
+        assert!(
+            (pop_y + pop_h <= card_y + 2.) || (pop_y >= card_y + card_h - 2.),
+            "the popover must sit beside the card, not over it or at the origin: \
+             popover ({pop_x},{pop_y}) {pop_w}x{pop_h}, card ({card_x},{card_y}) {card_w}x{card_h}"
+        );
+    }
+
+    /// The wrapper must not eat the card's pointer. Drive a real `AppView` window with
+    /// one graph card and press the centre of its laid-out rect: selection and the drag
+    /// both start from the card element, even though the HoverCard owns the wrapper.
+    #[gpui::test]
+    fn stage3_real_card_keeps_press_and_drag_through_the_hover_wrapper(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            gpui::component::init(cx);
+            crate::theme::install(cx);
+        });
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root = std::env::temp_dir()
+            .join(format!("deccy-stage3-card-{}-{unique}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".deccy/nodes")).expect("nodes dir");
+        std::fs::create_dir_all(root.join(".deccy/rationale")).expect("rationale dir");
+        let id = "z".repeat(32);
+        let node = format!(
+            "{{\n  \"claims\": {{}},\n  \"id\": \"{id}\",\n  \"kind\": \"decision\",\n  \"rationale\": \"rationale/a.md\",\n  \"title\": \"stage3 card\",\n  \"type\": \"text\"\n}}\n"
+        );
+        std::fs::write(root.join(".deccy/nodes").join(format!("{id}.json")), node)
+            .expect("node fixture");
+        std::fs::write(root.join(".deccy/rationale/a.md"), "why\n").expect("rationale fixture");
+
+        let captured: Rc<RefCell<Option<gpui::Entity<AppView>>>> = Rc::new(RefCell::new(None));
+        let capture = captured.clone();
+        let store = root.clone();
+        let (_, visual) = cx.add_window_view(|window, app| {
+            let view = app.new(|cx| AppView::new(store, None, window, cx));
+            *capture.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, app)
+        });
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+            window.draw(app).clear(app);
+        });
+        visual.run_until_parked();
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+        });
+
+        let view = captured.borrow().clone().expect("captured AppView");
+        let loaded = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (view.model.is_some(), view.layout.as_ref().map(|l| l.cards.len()))
+            })
+        });
+        assert_eq!(loaded, (true, Some(1)), "fixture must load one card");
+        let press_at = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let card = view
+                    .layout
+                    .as_ref()
+                    .and_then(|layout| layout.cards.iter().find(|card| !card.ghost))
+                    .expect("one real card");
+                let rect = screen_rect(&card.rect, &view.viewport);
+                point(px(rect.x + rect.w * 0.5), px(rect.y + rect.h * 0.5))
+            })
+        });
+        visual.simulate_mouse_down(press_at, MouseButton::Left, Default::default());
+        let moved = point(px(f32::from(press_at.x) + 40.), px(f32::from(press_at.y) + 25.));
+        visual.simulate_mouse_move(moved, Some(MouseButton::Left), Default::default());
+        visual.simulate_mouse_up(moved, MouseButton::Left, Default::default());
+        let after = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.selected.clone(),
+                    view.card_drag.as_ref().map(|drag| drag.id.clone()),
+                    view.positions.contains_key(&id),
+                )
+            })
+        });
+        assert_eq!(
+            after.0.as_deref(),
+            Some(id.as_str()),
+            "pressing the card centre must still select it through the HoverCard wrapper"
+        );
+        assert_eq!(
+            after.1.as_deref(),
+            None,
+            "mouse-up must finish the card drag"
+        );
+        assert!(after.2, "dragging the card must record a manual position");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
