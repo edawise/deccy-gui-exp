@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use gpui::component::{label::Label, tag::Tag};
 use gpui::prelude::*;
 use gpui::{
     canvas, div, point, px, AnyElement, Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -386,9 +387,11 @@ pub(crate) fn render_pane(
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(*theme::MUTED)
-            .child("no graph")
+            .child(
+                Label::new("no graph")
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::MUTED),
+            )
             .into_any_element();
     };
 
@@ -514,11 +517,11 @@ pub(crate) fn render_pane(
                     .child(short),
             );
             element = element.child(
-                div()
+                Label::new("missing")
+                    .id(format!("ghost-missing-{}", card.id))
                     .text_size(small)
                     .line_height(line)
-                    .text_color(*theme::MUTED)
-                    .child("missing"),
+                    .text_color(*theme::MUTED),
             );
             if node_dimmed(view, model, &card.id) {
                 element = element.opacity(0.55);
@@ -603,11 +606,11 @@ pub(crate) fn render_pane(
                     }
                 };
                 top = top.child(
-                    div()
+                    Tag::custom(background.into(), badge_text.into(), background.into())
                         .px(px(theme::scale(2., zoom)))
+                        .py(px(0.))
                         .rounded(px(theme::scale(2., zoom)))
-                        .bg(background)
-                        .text_color(badge_text)
+                        .border_0()
                         .text_size(px(theme::scale(8., zoom)))
                         .child(label.clone()),
                 );
@@ -1859,18 +1862,37 @@ mod tests {
                 && (tint_code.contains("else") || tint_code.contains("if !")),
             "badge border must be conditional and use the badge list: {tint_code:?}"
         );
+        let tag_call = "Tag::custom(background.into(), badge_text.into(), background.into())";
         let chip_at = card[badges..]
-            .find(".child(label")
-            .expect("badge label rendered as a chip child");
-        let chip_code = &card[badges..badges + chip_at + ".child(label".len()];
+            .find("Tag::custom(")
+            .expect("badge chip rendered as a component Tag");
+        let chip_code = &card[badges..badges + chip_at + tag_call.len()];
         assert!(
             chip_code.contains("theme::WARN"),
             "badge chips must use theme::WARN: {chip_code:?}"
         );
         assert!(
+            chip_code.contains("background.into()") && chip_code.contains("badge_text.into()"),
+            "the Tag must carry the translucent palette fill and coloured text: {chip_code:?}"
+        );
+        assert!(
             chip_code.contains("for ") || chip_code.contains(".map(") || chip_code.contains("into_iter"),
             "every badge label must be rendered in a chip: {chip_code:?}"
         );
+        let tag = &card[badges + chip_at..];
+        let tag_end = tag.find(".child(label").expect("badge label as the Tag child");
+        let tag_code = &tag[..tag_end + ".child(label".len()];
+        for needle in [
+            ".border_0()",
+            ".text_size(px(theme::scale(8., zoom)))",
+            ".rounded(px(theme::scale(2., zoom)))",
+        ] {
+            assert!(
+                tag_code.contains(needle),
+                "the Tag must keep the old chip geometry without a component border: {needle:?}: \
+                 {tag_code:?}"
+            );
+        }
     }
 
     #[test]
