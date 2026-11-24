@@ -33,11 +33,11 @@ Screenshot pending: macOS screen-recording permission was unavailable while buil
 ├──────────────────────────────────────────────────────────────────────────────────────┤
 │ ▾ close drawer                                                        copied lmlpxunw │  26px
 └──────────────────────────────────────────────────────────────────────────────────────┘
-    graph fills the window minus the default 380px rail and 6px divider              380px
+    graph fills the window minus the default 380px rail and its handle          380px
 ```
 
-The graph fills the full window width except for the right/detail rail (default 380px) and the
-6px divider beside it; it pans by dragging empty space, while dragging a card moves the card and
+The graph fills the full window width except for the right/detail rail (default 380px) and its
+resize handle; it pans by dragging empty space, while dragging a card moves the card and
 its edges follow. Drag the divider to resize the detail panel: the panel stops at 240px and the
 graph keeps at least 320px. The chosen width is session-only and is not saved. Fit (`f`) and
 centre (Enter on a selection) both account for the current divider position. Cards are
@@ -57,8 +57,8 @@ the bottom shows one line on the right — a copy
 toast, `running …`, a binary-not-found hint, a notice or a reload error — and a drawer toggle on
 the left: a `▴`/`▾` arrow with an `open drawer` / `close drawer` label. The toggle works even with
 zero runs; the drawer panel opens above the bar. Its tab row selects `Terminal` (a live shell) or
-`Outputs` (the action log, which says `no actions yet` when empty). A 4px handle on the drawer's
-top edge resizes it by dragging: the height defaults to 240px, has a 120px minimum and never
+`Outputs` (the action log, which says `no actions yet` when empty). A drag handle on the drawer's
+top edge resizes it: the height defaults to 240px, has a 120px minimum and never
 exceeds 60% of the window. Selection
 dims non-neighbours; search and the filters dim non-matches without moving the layout. The
 `filters ▾` button opens a dropdown with the `stale`, `drift` and `problems` toggles; several can
@@ -247,10 +247,13 @@ returns it to the editor when one is open.
 
 The chrome is gpui-component 0.11 (through `gpui-kit`): the search field is its `Input`, the
 toolbar and editor actions are `Button`s, the filters menu is a `Popover` with `Checkbox` rows,
-`settings` opens a `Dialog` with a `Switch`, the drawer and rail tabs are `TabBar`s, and badges are
-`Tag`s. `theme.rs::install` forces the library's dark theme at startup and maps this crate's palette
-(`theme.rs`) onto it (surfaces, borders, accent/selection/caret, tabs, lists, buttons, scrollbars and the
-editor's gutter/active-line colours), so the components and the hand-drawn graph agree. The graph
+`settings` opens a `Dialog` with a `Switch`, the drawer and rail tabs are `TabBar`s, badges are
+`Tag`s, the graph/rail and drawer splitters are the library's resizable panels (clamps in
+`size_range`, collapse via `visible`), and the details, rationale-source and outputs panes scroll
+with its themed scrollbars. `theme.rs::install` forces the library's dark theme at startup and
+maps this crate's palette (`theme.rs`) onto it (surfaces, borders, accent/selection/caret, tabs,
+lists, buttons, scrollbars and the editor's gutter/active-line colours), so the components and the
+hand-drawn graph agree. The graph
 canvas, cards and terminal grid stay hand-drawn: they are the domain rendering, not chrome.
 
 Buttons carry tooltips naming their action and, where there is one, their shortcut. Hovering a
