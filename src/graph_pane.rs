@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use gpui::component::hover_card::HoverCard;
+use gpui::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui::component::{label::Label, tag::Tag};
 use gpui::prelude::*;
 use gpui::{
@@ -686,6 +687,72 @@ pub(crate) fn render_pane(
                 .text_color(if custom_color.is_some() { contrast } else { *theme::TEXT })
                 .child(node.title.clone()),
         );
+        // A stable element id gives this card's context menu its own state. The menu is
+        // attached to the card that owns the press handler, before HoverCard wraps it;
+        // building or selecting an item never touches selection or drag state.
+        let card_element = element.id(format!("card-menu:{}", card.id));
+        let menu_owner = cx.entity();
+        let copy_target = card.id.clone();
+        let card_id = card.id.clone();
+        let claims_path = node
+            .claims
+            .first()
+            .map(|claim| view.root.join(&claim.path));
+        let rationale_path = node
+            .rationale
+            .as_deref()
+            .map(|pointer| model.root.join(".deccy").join(pointer));
+        let no_claims = claims_path.is_none();
+        let no_rationale = rationale_path.is_none();
+        let card_element = card_element.context_menu(move |menu, _window, _cx| {
+            let owner = menu_owner.clone();
+            let copy_target = copy_target.clone();
+            let menu = menu.item(
+                PopupMenuItem::new("copy id").on_click(move |_, _, cx| {
+                    owner.update(cx, |view, cx| view.copy_id(&copy_target, cx));
+                }),
+            );
+            let owner = menu_owner.clone();
+            let claims_path = claims_path.clone();
+            let menu = menu.item(
+                PopupMenuItem::new("open claims in editor")
+                    .disabled(no_claims)
+                    .on_click(move |_, window, cx| {
+                        if let Some(claim_path) = claims_path.clone() {
+                            owner.update(cx, |view, cx| view.open_editor(claim_path, window, cx));
+                        }
+                    }),
+            );
+            let owner = menu_owner.clone();
+            let rationale_path = rationale_path.clone();
+            let menu = menu.item(
+                PopupMenuItem::new("open rationale in editor")
+                    .disabled(no_rationale)
+                    .on_click(move |_, window, cx| {
+                        if let Some(rationale_path) = rationale_path.clone() {
+                            owner.update(cx, |view, cx| {
+                                view.open_editor(rationale_path, window, cx)
+                            });
+                        }
+                    }),
+            );
+            let menu = menu.item(PopupMenuItem::separator());
+            let owner = menu_owner.clone();
+            let menu = menu.item(
+                PopupMenuItem::new("validate store").on_click(move |_, _, cx| {
+                    owner.update(cx, |view, cx| {
+                        view.start_actions(vec![crate::actions::Action::Validate], cx)
+                    });
+                }),
+            );
+            let owner = menu_owner.clone();
+            let card_id = card_id.clone();
+            menu.item(
+                PopupMenuItem::new("centre on card").on_click(move |_, window, cx| {
+                    owner.update(cx, |view, cx| view.centre_on(&card_id, window, cx));
+                }),
+            )
+        });
         // HoverCard's own style goes to the popover; `trigger_style` positions the
         // container the parent lays out, which is where the card geometry belongs.
         // BottomCenter anchors the popover to the trigger's bottom edge, so a card near
@@ -700,7 +767,7 @@ pub(crate) fn render_pane(
                     .w(hover_width)
                     .h(hover_height),
             )
-            .trigger(element)
+            .trigger(card_element)
             .content(move |_, _, _| {
                 let node = &hover_node;
                 let kind_label = format!("{} · {}", node.kind, node.kind_type);
@@ -1666,38 +1733,49 @@ mod tests {
     /// they also leave search mode and never copy the id.
     #[test]
     fn card_click_stops_propagation_and_exits_search() {
-        let source = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/graph_pane.rs"
-        ))
-        .expect("read graph_pane source");
-        let production = source
-            .split("\n#[cfg(test)]\nmod tests {")
-            .next()
-            .expect("start of graph_pane test module");
-        let pane = production
-            .split("fn render_pane(")
-            .nth(1)
-            .expect("render_pane function")
-            .split("\nfn ")
-            .next()
-            .expect("end of render_pane");
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
 
-        let card_start = pane.find(".on_mouse_down(").expect("card on_mouse_down");
-        let surface_start = pane[card_start + 1..]
-            .find(".on_mouse_down(")
-            .map(|index| card_start + 1 + index)
-            .expect("surface on_mouse_down after the card handler");
-        let card_handler = &pane[card_start..surface_start];
+        // Match the card's left-press handler by its own call delimiters. The old gate
+        // sliced from the first `.on_mouse_down(` to the second and forbade `copy_id`
+        // in that span; once the menu (which legitimately copies the id) was added,
+        // an inert middle-press handler could satisfy the gate by narrowing the span.
+        let card_at = real.find(".on_mouse_down(").expect("card on_mouse_down");
+        let card_down = stage4_call_source(&real[card_at..], ".on_mouse_down(");
+        assert!(
+            card_down.contains("MouseButton::Left"),
+            "the card press must be the left-button handler: {card_down:?}"
+        );
         for needle in ["view.select(", "stop_propagation", "search.active = false"] {
             assert!(
-                card_handler.contains(needle),
-                "card on_mouse_down must contain {needle:?}: {card_handler:?}"
+                card_down.contains(needle),
+                "card on_mouse_down must contain {needle:?}: {card_down:?}"
             );
         }
         assert!(
-            !card_handler.contains("copy_id"),
-            "card clicks must not copy the id: {card_handler:?}"
+            !card_down.contains("copy_id"),
+            "card clicks must not copy the id (the context menu item may): {card_down:?}"
+        );
+
+        // The pane background shields the root handler but must clear search itself:
+        // its left press starts a pan, and the click-release path exits search.
+        let surface_at = pane
+            .find(".id(\"graph-pane\")")
+            .expect("graph pane surface");
+        let surface = &pane[surface_at..];
+        let down_at = surface.find(".on_mouse_down(").expect("surface on_mouse_down");
+        let down = stage4_call_source(&surface[down_at..], ".on_mouse_down(");
+        assert!(
+            down.contains("MouseButton::Left")
+                && down.contains("view.drag = Some(")
+                && down.contains("stop_propagation"),
+            "the pane background press must start a pan and stop propagation: {down:?}"
+        );
+        let up_at = surface.find(".on_mouse_up(").expect("surface on_mouse_up");
+        let up = stage4_call_source(&surface[up_at..], ".on_mouse_up(");
+        assert!(
+            up.contains("search.active = false"),
+            "a click on the pane background must exit search: {up:?}"
         );
     }
 
@@ -1727,16 +1805,12 @@ mod tests {
             .split("\nfn ")
             .next()
             .expect("end of render_pane");
-        let card_start = pane.find(".on_mouse_down(").expect("card on_mouse_down");
-        let surface_start = pane[card_start + 1..]
-            .find(".on_mouse_down(")
-            .map(|index| card_start + 1 + index)
-            .expect("surface on_mouse_down after the card handler");
-        let move_start = pane[surface_start..]
-            .find(".on_mouse_move(")
-            .map(|index| surface_start + index)
-            .expect("surface on_mouse_move after mouse-down");
-        let surface_down = &pane[surface_start..move_start];
+        let surface_at = pane
+            .find(".id(\"graph-pane\")")
+            .expect("graph pane surface");
+        let surface = &pane[surface_at..];
+        let down_at = surface.find(".on_mouse_down(").expect("surface on_mouse_down");
+        let surface_down = stage4_call_source(&surface[down_at..], ".on_mouse_down(");
 
         let render = view_source
             .split("fn render(")
@@ -2715,6 +2789,708 @@ mod tests {
             "mouse-up must finish the card drag"
         );
         assert!(after.2, "dragging the card must record a manual position");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Stage 4 gates parse production source by matching delimiters rather than line
+    // numbers or fixed byte windows, so reformatting the renderer does not break them.
+    fn stage4_call_source<'a>(source: &'a str, marker: &str) -> &'a str {
+        let at = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing call {marker:?}"));
+        assert!(marker.ends_with('('), "call marker must end in '(': {marker:?}");
+        let open = at + marker.len() - 1;
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (offset, ch) in source[open..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[at..open + offset + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced call {marker:?}");
+    }
+
+    fn stage4_brace_block<'a>(source: &'a str, marker: &str) -> &'a str {
+        let start = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing block {marker:?}"));
+        let open = start
+            + source[start..]
+                .find('{')
+                .unwrap_or_else(|| panic!("no block for {marker:?}"));
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (offset, ch) in source[open..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[open..open + offset + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced block for {marker:?}");
+    }
+
+    fn stage4_card_menu<'a>(real: &'a str) -> &'a str {
+        let at = real.find(".context_menu(").unwrap_or_else(|| {
+            panic!("real cards must attach a ContextMenuExt::context_menu: {real:?}")
+        });
+        stage4_call_source(&real[at..], ".context_menu(")
+    }
+
+    fn stage4_items<'a>(menu: &'a str) -> Vec<&'a str> {
+        let mut items = Vec::new();
+        let mut rest = menu;
+        while let Some(at) = rest.find(".item(") {
+            let call = stage4_call_source(&rest[at..], ".item(");
+            items.push(call);
+            rest = &rest[at + call.len()..];
+        }
+        items
+    }
+
+    fn stage4_label(item: &str) -> String {
+        let at = item.find("PopupMenuItem::new(").unwrap_or_else(|| {
+            panic!("menu items must be built with PopupMenuItem::new: {item:?}")
+        });
+        let call = stage4_call_source(&item[at..], "PopupMenuItem::new(");
+        let first = call.find('"').unwrap_or_else(|| panic!("no label: {call:?}"));
+        let rest = &call[first + 1..];
+        let last = rest.find('"').unwrap_or_else(|| panic!("unterminated label: {call:?}"));
+        rest[..last].to_string()
+    }
+
+    fn stage4_kind(label: &str) -> &'static str {
+        let lower = label.trim().to_lowercase();
+        if lower.contains("copy id") {
+            "copy id"
+        } else if lower.contains("claims") && lower.contains("editor") {
+            "open claims in editor"
+        } else if lower.contains("rationale") {
+            "open rationale in editor"
+        } else if lower.contains("validate") {
+            "validate store"
+        } else if lower.contains("centre") || lower.contains("center") {
+            "centre on card"
+        } else {
+            panic!("unexpected card menu label {label:?}");
+        }
+    }
+
+    fn stage4_on_click<'a>(item: &'a str) -> &'a str {
+        let at = item.find(".on_click(").unwrap_or_else(|| {
+            panic!("every card menu item needs an on_click handler: {item:?}")
+        });
+        stage4_call_source(&item[at..], ".on_click(")
+    }
+
+    /// The card menu must list the planned commands in order, with a real
+    /// `PopupMenuItem::separator()` between the editor actions and the store actions.
+    #[test]
+    fn stage4_card_menu_has_the_planned_items_in_order() {
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
+        let menu = stage4_card_menu(real);
+        let items = stage4_items(menu);
+        assert_eq!(
+            items.len(),
+            6,
+            "the card menu must have six entries (copy, two opens, separator, validate, centre): \
+             {menu:?}"
+        );
+        let kinds: Vec<&'static str> = items
+            .iter()
+            .map(|item| {
+                if item.contains("PopupMenuItem::separator(")
+                    || item.contains("PopupMenuItem::Separator")
+                {
+                    "<separator>"
+                } else {
+                    stage4_kind(&stage4_label(item))
+                }
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "copy id",
+                "open claims in editor",
+                "open rationale in editor",
+                "<separator>",
+                "validate store",
+                "centre on card",
+            ],
+            "card menu items are out of order: {menu:?}"
+        );
+        assert!(
+            items[3].contains("separator"),
+            "the fourth item must be PopupMenuItem::separator(): {:?}",
+            items[3]
+        );
+    }
+
+    /// Ghosts have no node to open or validate: the menu belongs to the real-card
+    /// branch only, and must not be attached before the ghost `continue` split.
+    #[test]
+    fn stage4_only_real_cards_get_a_context_menu() {
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
+        assert!(
+            real.contains(".context_menu("),
+            "non-ghost cards must get a context menu: {real:?}"
+        );
+        let element_at = pane
+            .find("let mut element = div()")
+            .expect("card element creation in render_pane");
+        let ghost_at = pane[element_at..]
+            .find("if card.ghost {")
+            .map(|offset| element_at + offset)
+            .expect("ghost card branch in render_pane");
+        let shared = &pane[element_at..ghost_at];
+        assert!(
+            !shared.contains(".context_menu("),
+            "the menu must not be attached before the ghost branch: {shared:?}"
+        );
+        let ghost = stage4_brace_block(&pane[ghost_at..], "if card.ghost {");
+        assert!(
+            !ghost.contains("context_menu") && !ghost.contains("PopupMenu"),
+            "ghost cards must not get a context menu: {ghost:?}"
+        );
+    }
+
+    /// `ContextMenuExt` derives its stable id from the element it wraps. The menu
+    /// must therefore be on the card that owns the handlers, before `HoverCard`
+    /// takes it as its trigger -- not on the hover wrapper itself.
+    #[test]
+    fn stage4_card_menu_is_on_the_interactive_card_not_the_hover_wrapper() {
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
+        let menu_at = real
+            .find(".context_menu(")
+            .unwrap_or_else(|| panic!("real cards must get a context menu: {real:?}"));
+        let hover_at = real
+            .find("HoverCard::new(")
+            .unwrap_or_else(|| panic!("real cards must keep their HoverCard: {real:?}"));
+        assert!(
+            menu_at < hover_at,
+            "context_menu must wrap the card before HoverCard takes it as its trigger: {real:?}"
+        );
+        let down_at = real
+            .find(".on_mouse_down(")
+            .expect("card press handler in the real-card branch");
+        assert!(
+            down_at < menu_at,
+            "the menu must be attached to the card element that already owns the press \n             handler: {real:?}"
+        );
+        let prefix = &real[..menu_at];
+        let stmt_at = prefix
+            .rfind("element =")
+            .or_else(|| prefix.rfind("let "))
+            .unwrap_or(0);
+        let receiver = &real[stmt_at..menu_at];
+        assert!(
+            receiver.contains("element") || receiver.contains("card"),
+            "context_menu must be called on the card element, not on a detached menu: {receiver:?}"
+        );
+        let menu = stage4_call_source(&real[menu_at..], ".context_menu(");
+        let trigger_at = real[hover_at..]
+            .find(".trigger(")
+            .map(|offset| hover_at + offset)
+            .expect("HoverCard trigger in the real-card branch");
+        let wrapper = &real[hover_at..trigger_at];
+        assert!(
+            !wrapper.contains("context_menu"),
+            "the HoverCard wrapper must not own the context menu: {wrapper:?}"
+        );
+        let trigger = stage4_call_source(&real[trigger_at..], ".trigger(");
+        assert!(
+            trigger.contains("element") || trigger.contains("card"),
+            "the HoverCard must still take the (menued) card as its trigger: {trigger:?}"
+        );
+        assert!(
+            menu.contains("PopupMenuItem::new("),
+            "the attached menu must actually build PopupMenuItem entries: {menu:?}"
+        );
+    }
+
+    /// Every item must call the existing `AppView` operations with the right datum:
+    /// the full id, the first claim path, the resolved rationale, the validate
+    /// action and the existing centred-on-card viewport behaviour.
+    #[test]
+    fn stage4_card_menu_handlers_call_the_real_app_view_methods() {
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
+        let menu = stage4_card_menu(real);
+        let items = stage4_items(menu);
+        assert_eq!(items.len(), 6, "all six card items need handlers: {menu:?}");
+        let menu_at = real.find(".context_menu(").expect("card context menu");
+        let capture_at = real
+            .find("let card_element = element.id(")
+            .expect("menu capture section");
+        let prelude = &real[capture_at..menu_at];
+        // Ignore line breaks: rustfmt may split field chains across lines.
+        let compact: String = prelude.chars().filter(|ch| !ch.is_whitespace()).collect();
+        // The data each item acts on must come from the hovered card/node, never from
+        // the current selection (which the menu must not change either).
+        for needle in [
+            "copy_target = card.id.clone()",
+            "card_id = card.id.clone()",
+            "node.claims.first()",
+            "view.root.join(&claim.path)",
+            "node.rationale.as_deref()",
+            "no_claims = claims_path.is_none()",
+            "no_rationale = rationale_path.is_none()",
+        ] {
+            let needle: String = needle.chars().filter(|ch| !ch.is_whitespace()).collect();
+            assert!(
+                compact.contains(&needle),
+                "the menu must capture the hovered card's data ({needle:?}): {prelude:?}"
+            );
+        }
+        assert!(
+            !compact.contains("view.selected") && !menu.contains("view.selected"),
+            "card menu handlers must read the card's id/node, not the selection: \
+             {prelude:?} / {menu:?}"
+        );
+
+        let copy = stage4_on_click(items[0]);
+        assert!(
+            copy.contains("copy_id("),
+            "copy id must call AppView::copy_id: {copy:?}"
+        );
+        assert!(
+            copy.contains("copy_id(&copy_target") && !copy.contains("short"),
+            "copy id must copy the clicked card's full id, not the short label or selection: {copy:?}"
+        );
+
+        let claims = stage4_on_click(items[1]);
+        assert!(
+            claims.contains("open_editor(claim_path") && claims.to_lowercase().contains("claim"),
+            "open claims must open this node's first claim path with AppView::open_editor: {claims:?}"
+        );
+        assert!(
+            items[1].contains(".disabled(no_claims)"),
+            "open claims must be disabled when the node has no claims: {:?}",
+            items[1]
+        );
+
+        let rationale = stage4_on_click(items[2]);
+        assert!(
+            rationale.contains("open_editor(rationale_path")
+                && rationale.to_lowercase().contains("rationale"),
+            "open rationale must open this node's resolved path with AppView::open_editor: {rationale:?}"
+        );
+        assert!(
+            items[2].contains(".disabled(no_rationale)"),
+            "open rationale must be disabled when no rationale resolves: {:?}",
+            items[2]
+        );
+
+        let validate = stage4_on_click(items[4]);
+        assert!(
+            (validate.contains("start_actions(") || validate.contains("Intent::Validate"))
+                && validate.contains("Validate"),
+            "validate must go through the existing AppView action path: {validate:?}"
+        );
+
+        let centre = stage4_on_click(items[5]);
+        let lower = centre.to_lowercase();
+        assert!(
+            lower.contains("centred_on")
+                || lower.contains("centre_on")
+                || centre.contains("Intent::Enter"),
+            "centre on card must reuse the existing centring behaviour: {centre:?}"
+        );
+        assert!(
+            centre.contains("centre_on(&card_id"),
+            "centre on card must call AppView::centre_on with this card's id: {centre:?}"
+        );
+
+        let lower_menu = menu.to_lowercase();
+        let guarded = |word: &str| {
+            lower_menu.contains(word)
+                && (lower_menu.contains("disabled(")
+                    || lower_menu.contains("is_empty(")
+                    || lower_menu.contains("when(")
+                    || lower_menu.contains("if "))
+        };
+        assert!(
+            guarded("claims"),
+            "open claims must be disabled or omitted when the node has no claims: {menu:?}"
+        );
+        assert!(
+            guarded("rationale"),
+            "open rationale must be disabled or omitted when no rationale resolves: {menu:?}"
+        );
+    }
+
+    /// Right-click is owned by `ContextMenuExt`, while the card's own drag start is
+    /// a left-button handler. Nothing in the menu builder may select a card or set
+    /// drag state.
+    #[test]
+    fn stage4_right_click_never_starts_a_drag_or_changes_selection() {
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
+        let menu = stage4_card_menu(real);
+        let down_at = real
+            .find(".on_mouse_down(")
+            .expect("card press handler in the real-card branch");
+        let press = stage4_call_source(&real[down_at..], ".on_mouse_down(");
+        assert!(
+            press.contains("MouseButton::Left"),
+            "the card drag must start on a left-button press: {press:?}"
+        );
+        assert!(
+            press.contains("card_drag = Some("),
+            "the left-button press must still start the card drag: {press:?}"
+        );
+        assert!(
+            !real.contains(".on_mouse_down(MouseButton::Right"),
+            "the card must not add a right-button drag/select handler: {real:?}"
+        );
+        assert!(
+            !real.contains(".on_mouse_down(MouseButton::Middle"),
+            "the card must not add an inert middle-button handler to satisfy a source gate: {real:?}"
+        );
+        assert!(
+            !menu.contains("card_drag") && !menu.contains("select("),
+            "building or clicking the context menu must not start a drag or select: {menu:?}"
+        );
+    }
+
+    /// A two-card store for headless menu tests: `a` has a claim and a rationale,
+    /// `b` has neither, so handlers that read the selection are distinguishable
+    /// from handlers that capture the hovered card.
+    fn stage4_two_card_store<'a>(
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (
+        std::path::PathBuf,
+        gpui::Entity<AppView>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            gpui::component::init(cx);
+            crate::theme::install(cx);
+        });
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "deccy-stage4-card-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".deccy/nodes")).expect("nodes dir");
+        std::fs::create_dir_all(root.join(".deccy/rationale")).expect("rationale dir");
+        let a = "z".repeat(32);
+        let b = "y".repeat(32);
+        let digest = deccy::canonical::blob_digest(b"claim\n");
+        std::fs::write(root.join("claim.md"), b"claim\n").expect("claim fixture");
+        std::fs::write(root.join(".deccy/rationale/a.md"), b"why\n").expect("rationale fixture");
+        std::fs::write(
+            root.join(".deccy/nodes").join(format!("{a}.json")),
+            format!(
+                "{{\n  \"claims\": {{\"claim.md\": \"{digest}\"}},\n  \"id\": \"{a}\",\n  \"kind\": \"decision\",\n  \"rationale\": \"rationale/a.md\",\n  \"title\": \"stage4 card a\",\n  \"type\": \"text\"\n}}\n"
+            ),
+        )
+        .expect("node a fixture");
+        std::fs::write(
+            root.join(".deccy/nodes").join(format!("{b}.json")),
+            format!(
+                "{{\n  \"claims\": {{}},\n  \"id\": \"{b}\",\n  \"kind\": \"decision\",\n  \"rationale\": null,\n  \"title\": \"stage4 card b\",\n  \"type\": \"text\"\n}}\n"
+            ),
+        )
+        .expect("node b fixture");
+
+        let captured: Rc<RefCell<Option<gpui::Entity<AppView>>>> = Rc::new(RefCell::new(None));
+        let capture = captured.clone();
+        let store = root.clone();
+        let (_, visual) = cx.add_window_view(|window, app| {
+            let view = app.new(|cx| AppView::new(store, None, window, cx));
+            *capture.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, app)
+        });
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+            window.draw(app).clear(app);
+        });
+        visual.run_until_parked();
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+        });
+        let view = captured.borrow().clone().expect("captured AppView");
+        (root, view, visual)
+    }
+
+    fn stage4_card_centre(
+        visual: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<AppView>,
+        id: &str,
+    ) -> gpui::Point<gpui::Pixels> {
+        visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let card = view
+                    .layout
+                    .as_ref()
+                    .and_then(|layout| layout.cards.iter().find(|card| card.id == id))
+                    .unwrap_or_else(|| panic!("card {id:?} not laid out"));
+                let rect = screen_rect(&card.rect, &view.viewport);
+                point(px(rect.x + rect.w * 0.5), px(rect.y + rect.h * 0.5))
+            })
+        })
+    }
+
+    /// Right-click, let the deferred menu build and draw, then activate an item by
+    /// keyboard (`down` from the first item, so N downs selects item N+1).
+    fn stage4_open_menu_item(
+        visual: &mut gpui::VisualTestContext,
+        at: gpui::Point<gpui::Pixels>,
+        keys: &str,
+    ) {
+        visual.simulate_mouse_down(at, MouseButton::Right, Default::default());
+        visual.simulate_mouse_up(at, MouseButton::Right, Default::default());
+        visual.run_until_parked();
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+            window.draw(app).clear(app);
+        });
+        visual.simulate_keystrokes(keys);
+        visual.run_until_parked();
+    }
+
+    /// Real end-to-end gate for the thing source assertions cannot prove: a right press
+    /// inside the HoverCard-wrapped card reaches the card's context menu, leaves selection,
+    /// drag, pan and search untouched, and the menu acts on the pressed card rather than
+    /// on the previously selected one.
+    #[gpui::test]
+    fn stage4_right_click_opens_the_card_menu_and_uses_the_clicked_card(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, view, visual) = stage4_two_card_store(cx);
+        let a = "z".repeat(32);
+        let b = "y".repeat(32);
+        let loaded = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.model.is_some(),
+                    view.layout.as_ref().map(|layout| layout.cards.len()),
+                )
+            })
+        });
+        assert_eq!(loaded, (true, Some(2)), "fixture must load both cards");
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.select(b.clone(), cx);
+                view.search.active = true;
+            });
+        });
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.run_until_parked();
+
+        let at = stage4_card_centre(visual, &view, &a);
+        let before = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.selected.clone(),
+                    view.card_drag.is_some(),
+                    view.positions.len(),
+                    view.viewport.pan,
+                    view.search.active,
+                )
+            })
+        });
+        let focus_before = visual.update(|window, app| format!("{:?}", window.focused(app)));
+        // A right-drag must neither select nor move the card.
+        let dragged = point(px(f32::from(at.x) + 30.), px(f32::from(at.y) + 20.));
+        visual.simulate_mouse_down(at, MouseButton::Right, Default::default());
+        visual.simulate_mouse_move(dragged, Some(MouseButton::Right), Default::default());
+        visual.simulate_mouse_up(dragged, MouseButton::Right, Default::default());
+        visual.run_until_parked();
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+            window.draw(app).clear(app);
+        });
+        let after = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.selected.clone(),
+                    view.card_drag.is_some(),
+                    view.positions.len(),
+                    view.viewport.pan,
+                    view.search.active,
+                )
+            })
+        });
+        assert_eq!(after, before, "a right press must not select, drag, pan or exit search");
+        let focus_after = visual.update(|window, app| format!("{:?}", window.focused(app)));
+        assert_ne!(
+            focus_after, focus_before,
+            "right-clicking the card must open the context menu (which takes focus)"
+        );
+
+        // The first item is `copy id`; activating it must copy the pressed card's id
+        // even though card b is selected. Return the pointer to the trigger first so
+        // menu item hover state matches the keyboard navigation.
+        visual.simulate_mouse_move(at, None, Default::default());
+        visual.run_until_parked();
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.simulate_keystrokes("down enter");
+        visual.run_until_parked();
+        let clipboard = visual.update(|_, app| {
+            app.read_from_clipboard()
+                .and_then(|item| item.text().map(|text| text.to_string()))
+        });
+        assert_eq!(
+            clipboard.as_deref(),
+            Some(a.as_str()),
+            "copy id must copy the right-clicked card, not the selection ({b})"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The remaining card items must use the hovered node, not the selection:
+    /// centring targets card a's rect, the editor items open a's resolved claim and
+    /// rationale, and the same items are inert on a card that has neither.
+    #[gpui::test]
+    fn stage4_card_menu_items_use_the_hovered_node(cx: &mut gpui::TestAppContext) {
+        let (root, view, visual) = stage4_two_card_store(cx);
+        let a = "z".repeat(32);
+        let b = "y".repeat(32);
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.select(b.clone(), cx));
+        });
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.run_until_parked();
+
+        let at = stage4_card_centre(visual, &view, &a);
+        let expected_pan = visual.update(|window, app| {
+            view.read_with(app, |view: &AppView, app| {
+                let rect = view
+                    .layout
+                    .as_ref()
+                    .and_then(|layout| layout.cards.iter().find(|card| card.id == a))
+                    .map(|card| card.rect)
+                    .expect("card a rect");
+                let (width, height) = view.pane_size(window, app);
+                view.viewport.centred_on(&rect, (width, height)).pan
+            })
+        });
+        // Item 6: centre on card.
+        stage4_open_menu_item(visual, at, "down down down down down enter");
+        let centred = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (view.viewport.pan, view.selected.clone())
+            })
+        });
+        close_point(
+            centred.0,
+            expected_pan,
+            1.,
+            "centre on card must target the right-clicked card's rect"
+        );
+        assert_eq!(
+            centred.1.as_deref(),
+            Some(b.as_str()),
+            "centring from the menu must not change the selection"
+        );
+
+        // Item 2: open claims in editor.
+        let at = stage4_card_centre(visual, &view, &a);
+        stage4_open_menu_item(visual, at, "down down enter");
+        let opened = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.editor.as_ref().map(|session| session.path().to_path_buf())
+            })
+        });
+        assert_eq!(
+            opened.as_deref(),
+            Some(root.join("claim.md").as_path()),
+            "open claims must open the hovered node's resolved claim path"
+        );
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.editor = None;
+                view.editor_sub = None;
+                cx.notify();
+            });
+        });
+        visual.update(|window, app| window.draw(app).clear(app));
+
+        // Item 3: open rationale in editor.
+        let at = stage4_card_centre(visual, &view, &a);
+        stage4_open_menu_item(visual, at, "down down down enter");
+        let opened = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.editor.as_ref().map(|session| session.path().to_path_buf())
+            })
+        });
+        assert_eq!(
+            opened.as_deref(),
+            Some(root.join(".deccy/rationale/a.md").as_path()),
+            "open rationale must open the hovered node's resolved rationale"
+        );
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.editor = None;
+                view.editor_sub = None;
+                view.search.active = false;
+                cx.notify();
+            });
+        });
+        visual.update(|window, app| window.draw(app).clear(app));
+
+        // Card b has no claims or rationale: those two items must be disabled.
+        let at = stage4_card_centre(visual, &view, &b);
+        stage4_open_menu_item(visual, at, "down down enter");
+        let opened = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.editor.is_some())
+        });
+        assert!(!opened, "a card without claims must not open an editor");
+        let at = stage4_card_centre(visual, &view, &b);
+        stage4_open_menu_item(visual, at, "down down down enter");
+        let opened = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.editor.is_some())
+        });
+        assert!(!opened, "a card without a rationale must not open an editor");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

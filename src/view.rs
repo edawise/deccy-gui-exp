@@ -652,6 +652,22 @@ impl AppView {
         (width, height)
     }
 
+    /// Centre the viewport on one card, using the measured centre pane. Shared by the
+    /// `Enter` key and the card context menu so both move the graph identically.
+    pub(crate) fn centre_on(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let rect = self.layout.as_ref().and_then(|layout| {
+            layout
+                .cards
+                .iter()
+                .find(|card| card.id == id)
+                .map(|card| card.rect)
+        });
+        if let Some(rect) = rect {
+            self.viewport = self.viewport.centred_on(&rect, Self::pane_size(self, window, cx));
+            cx.notify();
+        }
+    }
+
     /// Refit the graph after a handle drag settles; the groups own the sizes themselves.
     fn refit_after_resize(&mut self, cx: &mut Context<Self>) {
         if self.layout.is_some() {
@@ -912,21 +928,8 @@ impl AppView {
             Intent::Enter => {
                 if self.search.active {
                     // Handled by `InputEvent::PressEnter` from the focused field.
-                } else {
-                    let rect = self.selected.as_deref().and_then(|id| {
-                        self.layout.as_ref().and_then(|layout| {
-                            layout
-                                .cards
-                                .iter()
-                                .find(|card| card.id == id)
-                                .map(|card| card.rect)
-                        })
-                    });
-                    if let Some(rect) = rect {
-                        self.viewport =
-                            self.viewport.centred_on(&rect, Self::pane_size(self, window, cx));
-                        cx.notify();
-                    }
+                } else if let Some(id) = self.selected.clone() {
+                    self.centre_on(&id, window, cx);
                 }
             }
             Intent::Fit => {
@@ -1794,6 +1797,39 @@ mod tests {
             &rest[..end]
         }
 
+        // One `on_mouse_down(..)` call, not the bytes up to the next handler: unrelated
+        // press wiring added between the card and the surface must not reshape this gate.
+        fn mouse_down_handler<'a>(source: &'a str, at: usize) -> &'a str {
+            let open = at + ".on_mouse_down(".len() - 1;
+            let mut depth = 0i32;
+            let mut in_string = false;
+            let mut escaped = false;
+            for (offset, ch) in source[open..].char_indices() {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_string = true,
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &source[at..open + offset + 1];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("unbalanced on_mouse_down call");
+        }
+
         let view = production_source("view.rs");
         let render = function_source(&view, "fn render(");
         let key_down = render.find(".on_key_down(").expect("root on_key_down");
@@ -1826,20 +1862,15 @@ mod tests {
         let graph = production_source("graph_pane.rs");
         let pane = function_source(&graph, "fn render_pane(");
         let card = pane.find(".on_mouse_down(").expect("card press handler");
-        let surface = pane[card + 1..]
-            .find(".on_mouse_down(")
-            .map(|index| card + 1 + index)
-            .expect("graph surface mouse-down after the card handler");
-        let card_handler = &pane[card..surface];
+        let card_handler = mouse_down_handler(&pane, card);
         assert!(
             card_handler.contains("filters_open = false"),
             "pressing a card must close the filter menu: {card_handler:?}"
         );
-        let surface_end = pane[surface..]
-            .find(".on_mouse_move(")
-            .map(|index| surface + index)
-            .unwrap_or(pane.len());
-        let surface_handler = &pane[surface..surface_end];
+        let surface_at = pane.find(".id(\"graph-pane\")").expect("graph surface");
+        let surface = &pane[surface_at..];
+        let down = surface.find(".on_mouse_down(").expect("graph surface press handler");
+        let surface_handler = mouse_down_handler(surface, down);
         assert!(
             surface_handler.contains("filters_open = false"),
             "pressing the graph surface must close the filter menu: {surface_handler:?}"
@@ -4342,6 +4373,52 @@ mod tests {
             "the editor shortcuts promised by tooltips must reach their handlers: {editor_branch:?}"
         );
     }
+
+    /// The card menu calls `centre_on` directly, so the extracted method must keep
+    /// the rect lookup / notify that `Intent::Enter` used to do inline, while Enter
+    /// keeps its search handback and no-selection no-op.
+    #[test]
+    fn stage4_enter_keeps_its_guard_when_centring_is_extracted() {
+        let source = fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/view.rs"
+        ))
+        .expect("read view source");
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("start of test module");
+        let production = &source[..cut];
+        let enter = brace_block(production, "Intent::Enter => {");
+        assert!(
+            enter.contains("if self.search.active"),
+            "Enter must still hand search activation to the focused input: {enter:?}"
+        );
+        assert!(
+            enter.contains("else if let Some(id) = self.selected.clone()"),
+            "Enter must still no-op without a selection: {enter:?}"
+        );
+        assert!(
+            enter.contains("self.centre_on(&id, window, cx)"),
+            "Enter must delegate centring to the shared method: {enter:?}"
+        );
+        assert!(
+            !enter.contains("self.viewport"),
+            "Enter must not retain a second, divergent centring path: {enter:?}"
+        );
+        let centre = function_source(production, "pub(crate) fn centre_on(");
+        let compact: String = centre.chars().filter(|ch| !ch.is_whitespace()).collect();
+        for needle in [
+            "cards.iter().find(|card| card.id == id)",
+            "self.viewport.centred_on(",
+            "cx.notify()",
+        ] {
+            let needle: String = needle.chars().filter(|ch| !ch.is_whitespace()).collect();
+            assert!(
+                compact.contains(&needle),
+                "centre_on must preserve Enter's behaviour ({needle:?}): {centre:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4460,6 +4537,5 @@ mod keymap_tests {
         assert_eq!(next_in_order(&single, Some("solo"), false), Some("solo".into()));
         assert_eq!(next_in_order(&single, Some("other"), true), Some("solo".into()));
     }
-
 
 }

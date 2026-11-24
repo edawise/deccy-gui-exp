@@ -128,7 +128,8 @@ but the buttons are disabled and the feedback bar says `deccy binary not found; 
 ## Keys
 
 Buttons carry tooltips with their shortcut, and hovering a card shows its kind/type, full title,
-digest, findings and badges.
+digest, findings and badges. Right-clicking a card opens a menu (copy id, open claims, open
+rationale, validate, centre on card); right-clicking a claim row opens it or copies its path.
 
 The search field is a real text input from the component library (selection, mouse placement,
 paste, word deletion, IME), so while it has focus plain keys edit the query instead of firing
