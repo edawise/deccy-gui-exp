@@ -1302,8 +1302,8 @@ mod tests {
             );
             match file {
                 "theme" => assert!(
-                    !source.contains("\n#[cfg(test)]\nmod tests {"),
-                    "theme.rs must have no test module: the cut should be a no-op"
+                    production.contains("pub fn install("),
+                    "theme.rs production prefix must install the component theme"
                 ),
                 "graph_pane" => assert!(
                     production.contains("fn on_scroll("),

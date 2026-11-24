@@ -4,9 +4,10 @@
 //! the call site (`.bg(*theme::PANEL)`). The palette and chrome sizes are shared by the panes,
 //! so every surface scales its explicit px values the same way.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use gpui::{Rgba, rgb};
+use gpui::component::{Theme, ThemeMode};
+use gpui::{App, Hsla, Rgba, px, rgb, rgba};
 
 pub static BACKGROUND: LazyLock<Rgba> = LazyLock::new(|| rgb(0x11151b));
 pub static PANEL: LazyLock<Rgba> = LazyLock::new(|| rgb(0x171d26));
@@ -18,6 +19,18 @@ pub static ACCENT: LazyLock<Rgba> = LazyLock::new(|| rgb(0x6fb6ff));
 pub static WARN: LazyLock<Rgba> = LazyLock::new(|| rgb(0xf0b95c));
 pub static DANGER: LazyLock<Rgba> = LazyLock::new(|| rgb(0xff7070));
 pub static OK: LazyLock<Rgba> = LazyLock::new(|| rgb(0x61d39a));
+
+/// Hover/pressed chrome: one step above [`PANEL`].
+pub static RAISED: LazyLock<Rgba> = LazyLock::new(|| rgb(0x1e2631));
+
+/// Text selection and active-row fills built from [`ACCENT`].
+pub static SELECTION: LazyLock<Rgba> = LazyLock::new(|| rgba(0x6fb6ff2e));
+
+/// Modal backdrop.
+pub static OVERLAY: LazyLock<Rgba> = LazyLock::new(|| rgba(0x05070aa6));
+
+/// The current-line band in the editor.
+pub static ACTIVE_LINE: LazyLock<Rgba> = LazyLock::new(|| rgba(0xdce4ee0c));
 
 pub const TEXT_MONO: f32 = 11.;
 pub const TEXT_SMALL: f32 = 12.;
@@ -39,4 +52,180 @@ pub const MAX_ZOOM: f32 = 2.5;
 /// Scale one explicit px value by a clamped zoom.
 pub fn scale(value: f32, zoom: f32) -> f32 {
     value * zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
+fn hsla(color: Rgba) -> Hsla {
+    color.into()
+}
+
+/// Install the component library's dark theme in the app's palette.
+///
+/// gpui-component owns a global [`Theme`] and starts on its light default, which is why the
+/// editor rendered light against the dark panes. Everything the components paint — the editor
+/// background, gutter, line numbers, selection, caret, buttons, tabs, popovers, menus and
+/// scrollbars — reads from this one global, so installing it once at startup keeps them in step
+/// with the hand-drawn panes that still use the statics above.
+///
+/// The app is dark-only: this forces [`ThemeMode::Dark`] instead of following the system
+/// appearance.
+pub fn install(cx: &mut App) {
+    Theme::change(ThemeMode::Dark, None, cx);
+    Theme::update(cx, |theme| {
+        // Surfaces and text.
+        theme.colors.background = hsla(*BACKGROUND);
+        theme.colors.foreground = hsla(*TEXT);
+        theme.colors.border = hsla(*BORDER);
+        theme.colors.muted = hsla(*PANEL);
+        theme.colors.muted_foreground = hsla(*MUTED);
+        theme.colors.input = hsla(*BORDER);
+        theme.colors.ring = hsla(*ACCENT);
+        theme.colors.overlay = hsla(*OVERLAY);
+
+        // Accent and selection.
+        theme.colors.accent = hsla(*SELECTION);
+        theme.colors.accent_foreground = hsla(*ACCENT);
+        theme.colors.primary = hsla(*ACCENT);
+        theme.colors.primary_hover = hsla(*ACCENT);
+        theme.colors.primary_active = hsla(*ACCENT);
+        theme.colors.primary_foreground = hsla(*BACKGROUND);
+        theme.colors.link = hsla(*ACCENT);
+        theme.colors.link_hover = hsla(*TEXT);
+        theme.colors.link_active = hsla(*ACCENT);
+        theme.colors.caret = hsla(*ACCENT);
+        theme.colors.selection = hsla(*SELECTION);
+        theme.colors.drag_border = hsla(*ACCENT);
+        theme.colors.drop_target = hsla(*SELECTION);
+
+        // Panels, title/status bars and popovers.
+        theme.colors.sidebar = hsla(*PANEL);
+        theme.colors.sidebar_foreground = hsla(*TEXT);
+        theme.colors.sidebar_border = hsla(*BORDER);
+        theme.colors.sidebar_accent = hsla(*SELECTION);
+        theme.colors.sidebar_accent_foreground = hsla(*ACCENT);
+        theme.colors.sidebar_primary = hsla(*ACCENT);
+        theme.colors.title_bar = hsla(*PANEL);
+        theme.colors.title_bar_border = hsla(*BORDER);
+        theme.colors.status_bar = hsla(*BACKGROUND);
+        theme.colors.status_bar_border = hsla(*BORDER);
+        theme.colors.popover = hsla(*PANEL);
+        theme.colors.popover_foreground = hsla(*TEXT);
+
+        // Tabs.
+        theme.colors.tab_bar = hsla(*BACKGROUND);
+        theme.colors.tab_bar_segmented = hsla(*PANEL);
+        theme.colors.tab = hsla(*PANEL);
+        theme.colors.tab_active = hsla(*PANEL);
+        theme.colors.tab_active_foreground = hsla(*TEXT);
+        theme.colors.tab_foreground = hsla(*MUTED);
+
+        // Lists and tables.
+        theme.colors.list = hsla(*BACKGROUND);
+        theme.colors.list_even = hsla(*PANEL);
+        theme.colors.list_hover = hsla(*RAISED);
+        theme.colors.list_active = hsla(*SELECTION);
+        theme.colors.list_active_border = hsla(*ACCENT);
+        theme.colors.list_head = hsla(*BACKGROUND);
+        theme.colors.list_highlight_foreground = hsla(*BACKGROUND);
+        theme.colors.table = hsla(*BACKGROUND);
+        theme.colors.table_even = hsla(*PANEL);
+        theme.colors.table_hover = hsla(*RAISED);
+        theme.colors.table_active = hsla(*SELECTION);
+        theme.colors.table_active_border = hsla(*ACCENT);
+        theme.colors.table_head = hsla(*BACKGROUND);
+        theme.colors.table_head_foreground = hsla(*MUTED);
+        theme.colors.table_foot = hsla(*BACKGROUND);
+        theme.colors.table_foot_foreground = hsla(*MUTED);
+        theme.colors.table_row_border = hsla(*BORDER);
+
+        // Buttons.
+        theme.colors.button = hsla(*PANEL);
+        theme.colors.button_hover = hsla(*RAISED);
+        theme.colors.button_active = hsla(*BORDER);
+        theme.colors.button_foreground = hsla(*TEXT);
+        theme.colors.secondary = hsla(*PANEL);
+        theme.colors.secondary_hover = hsla(*RAISED);
+        theme.colors.secondary_active = hsla(*BORDER);
+        theme.colors.secondary_foreground = hsla(*TEXT);
+        theme.colors.danger = hsla(*DANGER);
+        theme.colors.danger_hover = hsla(*DANGER);
+        theme.colors.danger_active = hsla(*DANGER);
+        theme.colors.danger_foreground = hsla(*BACKGROUND);
+        theme.colors.warning = hsla(*WARN);
+        theme.colors.warning_hover = hsla(*WARN);
+        theme.colors.warning_active = hsla(*WARN);
+        theme.colors.warning_foreground = hsla(*BACKGROUND);
+        theme.colors.success = hsla(*OK);
+        theme.colors.success_hover = hsla(*OK);
+        theme.colors.success_active = hsla(*OK);
+        theme.colors.success_foreground = hsla(*BACKGROUND);
+        theme.colors.info = hsla(*ACCENT);
+        theme.colors.info_hover = hsla(*ACCENT);
+        theme.colors.info_active = hsla(*ACCENT);
+        theme.colors.info_foreground = hsla(*BACKGROUND);
+
+        // Controls.
+        theme.colors.switch = hsla(*BORDER);
+        theme.colors.switch_thumb = hsla(*TEXT);
+        theme.colors.slider_bar = hsla(*BORDER);
+        theme.colors.slider_thumb = hsla(*ACCENT);
+        theme.colors.progress_bar = hsla(*ACCENT);
+        theme.colors.skeleton = hsla(*RAISED);
+        theme.colors.scrollbar = hsla(*BACKGROUND);
+        theme.colors.scrollbar_thumb = hsla(*BORDER);
+        theme.colors.scrollbar_thumb_hover = hsla(*EDGE);
+
+        // Chrome metrics and fonts: the panes draw 4px corners, 11–13px Menlo.
+        theme.radius = px(4.);
+        theme.radius_lg = px(8.);
+        theme.font_size = px(TEXT_BASE);
+        theme.mono_font_size = px(TEXT_SMALL);
+
+        // The editor paints its own background, gutter, line numbers and caret from the
+        // highlight theme, which the dark default leaves on its own palette.
+        let mut highlight = (*theme.highlight_theme).clone();
+        highlight.style.editor_background = Some(hsla(*BACKGROUND));
+        highlight.style.editor_foreground = Some(hsla(*TEXT));
+        highlight.style.editor_gutter_background = Some(hsla(*PANEL));
+        highlight.style.editor_line_number = Some(hsla(*MUTED));
+        highlight.style.editor_active_line_number = Some(hsla(*TEXT));
+        highlight.style.editor_active_line = Some(hsla(*ACTIVE_LINE));
+        highlight.style.editor_invisible = Some(hsla(*BORDER));
+        theme.highlight_theme = Arc::new(highlight);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::component::highlighter::HighlightTheme;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn install_forces_a_dark_theme_in_the_app_palette(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            install(cx);
+            let theme = Theme::global(cx);
+            assert!(theme.is_dark(), "the app is dark-only");
+            assert_eq!(theme.background, hsla(*BACKGROUND));
+            assert_eq!(theme.foreground, hsla(*TEXT));
+            assert_eq!(theme.border, hsla(*BORDER));
+            assert_eq!(theme.caret, hsla(*ACCENT));
+            assert_eq!(theme.selection, hsla(*SELECTION));
+            assert_eq!(theme.sidebar, hsla(*PANEL));
+            assert_eq!(theme.mono_font_size, px(TEXT_SMALL));
+
+            let style = &theme.highlight_theme.style;
+            assert_eq!(style.editor_background, Some(hsla(*BACKGROUND)));
+            assert_eq!(style.editor_foreground, Some(hsla(*TEXT)));
+            assert_eq!(style.editor_gutter_background, Some(hsla(*PANEL)));
+            assert_eq!(style.editor_line_number, Some(hsla(*MUTED)));
+            assert_eq!(style.editor_active_line, Some(hsla(*ACTIVE_LINE)));
+            assert_ne!(
+                theme.highlight_theme.as_ref(),
+                HighlightTheme::default_light().as_ref(),
+                "the editor must not keep the light syntax theme"
+            );
+        });
+    }
 }

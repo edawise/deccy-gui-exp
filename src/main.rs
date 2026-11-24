@@ -75,6 +75,8 @@ fn main() {
         .with_assets(gpui::assets::Assets)
         .run(move |cx: &mut App| {
             gpui::init(cx);
+            // The component library starts light; the app is dark-only.
+            theme::install(cx);
             gpui::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -86,7 +88,11 @@ fn main() {
                 },
                 cx,
                 |window, cx| {
-                    cx.new(|cx| AppView::new(root.clone(), deccy_bin_flag.clone(), window, cx))
+                    let view =
+                        cx.new(|cx| AppView::new(root.clone(), deccy_bin_flag.clone(), window, cx));
+                    // The component Root renders dialogs, notifications and popovers above the
+                    // panes and keeps their input in step with the window focus.
+                    cx.new(|cx| gpui::component::Root::new(view, window, cx))
                 },
             )
             .expect("open window");
