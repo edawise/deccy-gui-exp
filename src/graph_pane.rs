@@ -17,7 +17,7 @@ use crate::model::Model;
 use crate::panels::{card_badges, ghost_dimmed, node_dimmed, search_ring, visible_neighbours};
 use crate::settings;
 use crate::theme;
-use crate::view::{rail_width, AppView};
+use crate::view::AppView;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
@@ -369,15 +369,36 @@ pub(crate) fn render_pane(
     cx: &mut Context<AppView>,
 ) -> AnyElement {
     if view.fit_pending {
-        if let Some(layout) = view.layout.as_ref() {
-            let size = window.viewport_size();
-            let rail_w = rail_width(fx(size.width), view.right_w);
-            let pane = (
-                (fx(size.width) - rail_w - theme::SPLIT_W).max(1.),
-                (fy(size.height) - theme::TOOLBAR_H - theme::STATUS_H).max(1.),
-            );
-            view.viewport = Viewport::fit(&layout.bounds, pane, &layout.zoom_to_fit);
-            view.fit_pending = false;
+        // Panel slots are registered during the first prepaint. Until then the measured
+        // sizes are empty; ask for a few more frames instead of fitting against zero
+        // width. The retry budget lives on the view and is re-checked inside the deferred
+        // callback, so a slot that never registers cannot notify itself forever.
+        if view.panes.read(cx).sizes().len() < 2 {
+            if view.fit_deferrals < 2 {
+                view.fit_deferrals += 1;
+                let attempt = view.fit_deferrals;
+                let this = cx.entity();
+                window.defer(cx, move |_, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.fit_pending
+                            && view.fit_deferrals == attempt
+                            && view.panes.read(cx).sizes().len() < 2
+                        {
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        } else {
+            view.fit_deferrals = 0;
+            if let Some(layout) = view.layout.as_ref() {
+                view.viewport = Viewport::fit(
+                    &layout.bounds,
+                    AppView::pane_size(view, window, cx),
+                    &layout.zoom_to_fit,
+                );
+                view.fit_pending = false;
+            }
         }
     }
 
@@ -1329,6 +1350,31 @@ mod tests {
     /// so it never scans view.rs's real pane geometry. Cover that production code here.
     #[test]
     fn view_pane_geometry_has_no_left_rail_offset() {
+        /// Match a whole `{ .. }` block rather than a byte window around the signature.
+        fn brace_block<'a>(source: &'a str, signature: &str) -> &'a str {
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("missing {signature}"));
+            let open = start
+                + source[start..]
+                    .find('{')
+                    .unwrap_or_else(|| panic!("no block for {signature}"));
+            let mut depth = 0i32;
+            for (offset, ch) in source[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &source[open..open + offset + 1];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("unbalanced block for {signature}");
+        }
+
         let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs"))
             .expect("read view source");
         let production = source
@@ -1339,21 +1385,28 @@ mod tests {
             production.contains("fn render(") && production.contains("fn pane_size("),
             "production prefix must include render and pane_size, not just imports"
         );
-        let pane_size = production
-            .split("fn pane_size(")
-            .nth(1)
-            .expect("pane_size function")
-            .split("\n    }")
-            .next()
-            .expect("end of pane_size");
+        let pane_size = brace_block(production, "fn pane_size(");
         assert!(
             !production.contains("LEFT_W") && !pane_size.contains("LEFT_W"),
             "view.rs production (including pane_size) must not subtract a left-rail width"
         );
         assert!(
-            pane_size.contains("rail_width(") && pane_size.contains("theme::SPLIT_W"),
-            "pane_size must subtract the clamped right rail plus the splitter"
+            pane_size.contains("sizes()"),
+            "pane_size must read the measured group sizes: {pane_size:?}"
         );
+        for needle in ["rail_width(", "SPLIT_W"] {
+            assert!(
+                !pane_size.contains(needle),
+                "pane_size must not reconstruct pane width ({needle:?}): {pane_size:?}"
+            );
+        }
+        // The pre-prepaint fallback may mirror the initial rail, but only as a fallback.
+        if pane_size.contains("theme::RIGHT_W") {
+            assert!(
+                pane_size.contains("unwrap_or_else") && pane_size.contains("sizes()"),
+                "the initial rail may only appear in the pre-prepaint fallback: {pane_size:?}"
+            );
+        }
     }
 
     /// Card clicks change selection only; copying remains an explicit button/shortcut action.

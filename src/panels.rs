@@ -19,11 +19,13 @@ use gpui::component::text::{TextView, TextViewStyle};
 use gpui::component::switch::Switch;
 use gpui::component::tab::{Tab, TabBar};
 use gpui::component::tag::{Tag, TagVariant};
-use gpui::component::{Disableable as _, Selectable as _, Sizable as _, WindowExt as _};
+use gpui::component::{
+    Disableable as _, ElementExt as _, Selectable as _, Sizable as _, WindowExt as _,
+};
 use gpui::prelude::*;
 use gpui::{
     div, font, px, rgb, relative, Anchor, AnyElement, App, Context, CursorStyle, Entity, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, Rgba, ScrollDelta, ScrollWheelEvent, StyledText,
+    KeyDownEvent, MouseButton, Rgba, ScrollDelta, ScrollWheelEvent, StyledText,
     TextRun, Window,
 };
 
@@ -959,25 +961,11 @@ fn push_terminal_run(
 /// Resizable drawer above the status bar: a live PTY on `Terminal`, the action log on `Outputs`.
 pub(crate) fn render_drawer(
     view: &mut AppView,
-    window: &mut Window,
+    _window: &mut Window,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
-    let resize = div()
-        .id("drawer-resize")
-        .h(px(4.))
-        .w_full()
-        .flex_none()
-        .cursor(CursorStyle::ResizeRow)
-        .hover(|style| style.bg(*theme::ACCENT))
-        .on_mouse_down(MouseButton::Left, cx.listener(|view, event: &MouseDownEvent, _, cx| {
-            view.terminal_focused = false;
-            view.card_drag = None;
-            view.rail_drag = None;
-            view.drawer_drag = Some((f32::from(event.position.y), view.drawer_h));
-            cx.stop_propagation();
-            cx.notify();
-        }));
-
+    // The group owns the drawer height; the PTY grid follows the measured pane bounds
+    // in the terminal body's prepaint instead of estimates from the window size.
     let selected = DRAWER_TABS
         .iter()
         .position(|tab| *tab == view.drawer_tab)
@@ -1027,15 +1015,9 @@ pub(crate) fn render_drawer(
         );
     }
 
+    let this = cx.entity();
     let body = match view.drawer_tab {
         DrawerTab::Terminal => {
-            let viewport = window.viewport_size();
-            let pane_width = (f32::from(viewport.width) - 32.).max(1.);
-            let pane_height = (view.drawer_h - 34.)
-                .min(f32::from(viewport.height) - theme::TOOLBAR_H - theme::STATUS_H - 34.)
-                .max(1.);
-            let size = terminal::grid_size(pane_width, pane_height, theme::TEXT_MONO);
-
             if view.terminal.is_none() && view.terminal_error.is_none() {
                 let shell_value = std::env::var("SHELL").ok();
                 let shell = terminal::shell_for(shell_value.as_deref());
@@ -1085,17 +1067,6 @@ pub(crate) fn render_drawer(
                     }
                 }
             }
-            if view.terminal_size != Some(size) {
-                match view.terminal.as_mut().map(|session| session.resize(size)) {
-                    Some(Ok(())) => view.terminal_size = Some(size),
-                    Some(Err(error)) => {
-                        view.terminal_error = Some(error);
-                        cx.notify();
-                    }
-                    None => {}
-                }
-            }
-
             let (_, cell_height) = terminal::cell_metrics(theme::TEXT_MONO);
             let mut pane = div()
                 .id("terminal-pane")
@@ -1130,7 +1101,37 @@ pub(crate) fn render_drawer(
                         .unwrap_or(0);
                     cx.notify();
                     cx.stop_propagation();
-                }));
+                }))
+                // Measure the pane itself: the group, not window-height arithmetic, owns
+                // the drawer size. Schedule the PTY resize outside prepaint.
+                .on_prepaint({
+                    let this = this.clone();
+                    move |bounds, window, cx| {
+                        let size = terminal::grid_size(
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
+                            theme::TEXT_MONO,
+                        );
+                        if this.read_with(cx, |view: &AppView, _| view.terminal_size == Some(size))
+                        {
+                            return;
+                        }
+                        let this = this.clone();
+                        window.defer(cx, move |_, cx| {
+                            this.update(cx, |view, cx| {
+                                if view.terminal_size != Some(size) {
+                                    if let Some(session) = view.terminal.as_mut() {
+                                        if let Err(error) = session.resize(size) {
+                                            view.terminal_error = Some(error);
+                                        }
+                                    }
+                                    view.terminal_size = Some(size);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }
+                });
             if let Some(error) = &view.terminal_error {
                 pane = pane.child(
                     div()
@@ -1259,8 +1260,8 @@ pub(crate) fn render_drawer(
 
     div()
         .id("drawer")
-        .h(px(view.drawer_h))
-        .flex_none()
+        .flex_1()
+        .min_h(px(0.))
         .flex()
         .flex_col()
         .border_t_1()
@@ -1268,7 +1269,6 @@ pub(crate) fn render_drawer(
         .bg(*theme::BACKGROUND)
         .font_family("Menlo")
         .text_size(px(theme::TEXT_MONO))
-        .child(resize)
         .child(tabs)
         .child(body)
         .into_any_element()
@@ -2998,6 +2998,96 @@ mod tests {
             production.contains("run.header()") && production.contains("run.body()"),
             "the outputs body must still render existing run entries"
         );
+    }
+
+    /// The PTY grid must follow the drawer's measured bounds, not window-height estimates.
+    #[test]
+    fn terminal_grid_follows_the_measured_drawer() {
+        fn production_source() -> String {
+            let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+                .expect("read panels source");
+            let cut = source
+                .find("\n#[cfg(test)]\nmod tests {")
+                .expect("test-module marker in panels.rs");
+            source[..cut]
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn brace_block<'a>(source: &'a str, signature: &str) -> &'a str {
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("missing {signature}"));
+            let open = start
+                + source[start..]
+                    .find('{')
+                    .unwrap_or_else(|| panic!("no block for {signature}"));
+            let mut depth = 0i32;
+            for (offset, ch) in source[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &source[open..open + offset + 1];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("unbalanced block for {signature}");
+        }
+
+        let production = production_source();
+        let drawer = brace_block(&production, "fn render_drawer(");
+        assert!(
+            !drawer.contains("view.drawer_h") && !drawer.contains("\"drawer-resize\""),
+            "the drawer must not size itself from hand-rolled state: {drawer:?}"
+        );
+        let terminal_at = drawer.find("DrawerTab::Terminal").expect("terminal arm");
+        let outputs_at = drawer.find("DrawerTab::Outputs").expect("outputs arm");
+        assert!(terminal_at < outputs_at, "terminal arm must precede outputs arm");
+        let terminal_arm = &drawer[terminal_at..outputs_at];
+        assert!(
+            !terminal_arm.contains("- 34.") && !terminal_arm.contains("- 32."),
+            "grid math must not use window-height constants: {terminal_arm:?}"
+        );
+
+        let prepaint_at = terminal_arm
+            .find(".on_prepaint(")
+            .expect("the terminal body must measure its own bounds");
+        let prepaint = brace_block(&terminal_arm[prepaint_at..], ".on_prepaint(");
+        for needle in [
+            "bounds", "grid_size(", "terminal_size", "window.defer(", "resize(", "cx.notify()",
+        ] {
+            assert!(
+                prepaint.contains(needle),
+                "the prepaint handler must contain {needle:?}: {prepaint:?}"
+            );
+        }
+        assert!(
+            !prepaint.contains("view.drawer_h")
+                && !prepaint.contains("- 34.")
+                && !prepaint.contains("- 32."),
+            "the measured grid must not fall back to window math: {prepaint:?}"
+        );
+        let defer_at = prepaint
+            .find("window.defer(")
+            .expect("the prepaint handler must defer the PTY resize");
+        let during_prepaint = &prepaint[..defer_at];
+        assert!(
+            during_prepaint.contains("read_with(") && !during_prepaint.contains("resize("),
+            "prepaint may read the cached grid but must not resize the PTY: {during_prepaint:?}"
+        );
+        let deferred = brace_block(&prepaint[defer_at..], "window.defer(");
+        for needle in ["if view.terminal_size != Some(size)", "session.resize(", "cx.notify()"] {
+            assert!(
+                deferred.contains(needle),
+                "the deferred resize must re-check the cache and only then resize: {needle:?} in {deferred:?}"
+            );
+        }
     }
 
     #[test]

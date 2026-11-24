@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use gpui::component::button::{Button, ButtonVariants as _};
 use gpui::component::input::{InputEvent, InputState};
 use gpui::component::label::Label;
+use gpui::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui::component::text::TextViewState;
 use gpui::component::Sizable as _;
 use gpui::component::WindowExt as _;
 use gpui::prelude::*;
 use gpui::*;
-use gpui::MouseButton::Left;
 
 use crate::actions::{self, Action, Run};
 use crate::graph_pane::{self, Viewport};
@@ -28,24 +28,6 @@ use crate::watch::{self, debounce_interval};
 
 gpui::actions!(deccy_gui, [Quit, SaveEditor, CloseEditor, ToggleWrap]);
 
-fn fx(value: Pixels) -> f32 {
-    f32::from(value)
-}
-
-/// Clamp a desired detail-rail width so the graph always keeps its minimum.
-pub(crate) fn rail_width(total: f32, desired: f32) -> f32 {
-    desired.clamp(
-        theme::MIN_RAIL_W,
-        (total - theme::SPLIT_W - theme::MIN_GRAPH_W).max(theme::MIN_RAIL_W),
-    )
-}
-
-/// Clamp the drawer height to a usable minimum and at most 60% of the window.
-pub(crate) fn drawer_height(window_h: f32, desired: f32) -> f32 {
-    let max = (window_h * 0.6).max(120.);
-    desired.clamp(120., max)
-}
-
 pub struct AppView {
     pub(crate) root: PathBuf,
     pub(crate) deccy_bin: Option<PathBuf>,
@@ -53,6 +35,11 @@ pub struct AppView {
     pub(crate) running: Option<String>,
     pub(crate) runs: Vec<Run>,
     pub(crate) drawer_open: bool,
+    /// Visibility the shell state was last synced to, and the drawer size to restore.
+    /// Toggles are detected in `render` so the programmatic resize is driven by the
+    /// toggle rather than by a prepaint hook.
+    pub(crate) shell_drawer_shown: bool,
+    pub(crate) drawer_restore_size: f32,
     pub(crate) toast: Option<String>,
     pub(crate) toast_task: Option<Task<()>>,
     pub(crate) model: Option<Model>,
@@ -71,6 +58,8 @@ pub struct AppView {
     pub(crate) positions: BTreeMap<String, (f32, f32)>,
     pub(crate) card_drag: Option<graph_pane::CardDrag>,
     pub(crate) fit_pending: bool,
+    /// Deferred first-fit re-checks already scheduled for this layout.
+    pub(crate) fit_deferrals: usize,
     pub(crate) filters: Filters,
     pub(crate) filters_open: bool,
     pub(crate) hide_connectors: bool,
@@ -82,8 +71,10 @@ pub struct AppView {
     /// Kept alive so `InputEvent`s keep driving `search` and the graph.
     pub(crate) search_sub: Option<Subscription>,
     pub(crate) detail_tab: DetailTab,
-    pub(crate) right_w: f32,
-    pub(crate) rail_drag: Option<(f32, f32)>,
+    /// Measured layout of the two horizontal panes, owned by the resizable group.
+    pub(crate) panes: Entity<ResizableState>,
+    /// Measured layout of the centre group and the drawer.
+    pub(crate) shell: Entity<ResizableState>,
     pub(crate) prose: Option<String>,
     pub(crate) prose_view: Option<ProseView>,
     pub(crate) prose_error: Option<String>,
@@ -102,8 +93,6 @@ pub struct AppView {
     pub(crate) terminal_size: Option<terminal::Size>,
     pub(crate) terminal_task: Option<Task<()>>,
     pub(crate) drawer_tab: DrawerTab,
-    pub(crate) drawer_h: f32,
-    pub(crate) drawer_drag: Option<(f32, f32)>,
     pub(crate) focus: FocusHandle,
 }
 
@@ -112,6 +101,11 @@ pub(crate) struct ProseView {
     pub(crate) path: PathBuf,
     pub(crate) source: String,
     pub(crate) state: Entity<TextViewState>,
+}
+
+/// Clamp a panel's preferred minimum to the space its group actually has.
+fn available_min(preferred: f32, available: f32) -> f32 {
+    preferred.min(available.max(0.))
 }
 
 impl AppView {
@@ -143,6 +137,8 @@ impl AppView {
         // The plain projection is layout_with(...) on an empty position map; rebuild_layout
         // applies that same projection while honouring the session's visibility toggle.
         let focus = cx.focus_handle();
+        let panes = cx.new(|_| ResizableState::default());
+        let shell = cx.new(|_| ResizableState::default());
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("search…"));
         window.focus(&focus, cx);
         cx.bind_keys([
@@ -161,6 +157,8 @@ impl AppView {
             running: None,
             runs: Vec::new(),
             drawer_open: false,
+            shell_drawer_shown: false,
+            drawer_restore_size: theme::DRAWER_H,
             toast: None,
             toast_task: None,
             model,
@@ -171,6 +169,7 @@ impl AppView {
             reload_state: watch::ReloadState::default(),
             load_task: None,
             fit_pending: false,
+            fit_deferrals: 0,
             layout: None,
             viewport: Viewport::new(),
             selected: None,
@@ -186,8 +185,8 @@ impl AppView {
             search_input,
             search_sub: None,
             detail_tab: DetailTab::default(),
-            right_w: theme::RIGHT_W,
-            rail_drag: None,
+            panes,
+            shell,
             prose: None,
             prose_view: None,
             prose_error: None,
@@ -204,8 +203,6 @@ impl AppView {
             terminal_size: None,
             terminal_task: None,
             drawer_tab: DrawerTab::default(),
-            drawer_h: theme::DRAWER_H,
-            drawer_drag: None,
             focus,
         };
         let settings_path = settings::path(&view.root);
@@ -633,13 +630,34 @@ impl AppView {
         cx.notify();
     }
 
-    fn pane_size(window: &mut Window, right_w: f32) -> (f32, f32) {
-        let size = window.viewport_size();
-        let total = f32::from(size.width);
-        (
-            (total - rail_width(total, right_w) - theme::SPLIT_W).max(1.),
-            (f32::from(size.height) - theme::TOOLBAR_H - theme::STATUS_H).max(1.),
-        )
+    /// Pane geometry as measured by the resizable groups. Before their first prepaint the
+    /// state is empty, so fall back to the initial rail/drawer sizes for that one frame.
+    pub(crate) fn pane_size(&self, window: &mut Window, cx: &App) -> (f32, f32) {
+        let viewport = window.viewport_size();
+        let pane_sizes = self.panes.read(cx).sizes();
+        let width = pane_sizes
+            .first()
+            .map(|size| f32::from(*size))
+            .unwrap_or_else(|| f32::from(viewport.width) - theme::RIGHT_W)
+            .max(1.);
+        // The shell's first slot is the painted centre. Deriving height from the
+        // viewport minus a drawer size double-counts the handle and drifts as soon
+        // as visibility changes; the group's own measurement is authoritative.
+        let shell_sizes = self.shell.read(cx).sizes();
+        let height = shell_sizes
+            .first()
+            .map(|size| f32::from(*size))
+            .unwrap_or_else(|| f32::from(viewport.height) - theme::TOOLBAR_H - theme::STATUS_H)
+            .max(1.);
+        (width, height)
+    }
+
+    /// Refit the graph after a handle drag settles; the groups own the sizes themselves.
+    fn refit_after_resize(&mut self, cx: &mut Context<Self>) {
+        if self.layout.is_some() {
+            self.fit_pending = true;
+            cx.notify();
+        }
     }
 
     pub(crate) fn clear_extras(&mut self) {
@@ -906,7 +924,7 @@ impl AppView {
                     });
                     if let Some(rect) = rect {
                         self.viewport =
-                            self.viewport.centred_on(&rect, Self::pane_size(window, self.right_w));
+                            self.viewport.centred_on(&rect, Self::pane_size(self, window, cx));
                         cx.notify();
                     }
                 }
@@ -915,7 +933,7 @@ impl AppView {
                 let fitted = self.layout.as_ref().map(|layout| {
                     Viewport::fit(
                         &layout.bounds,
-                        Self::pane_size(window, self.right_w),
+                        Self::pane_size(self, window, cx),
                         &layout.zoom_to_fit,
                     )
                 });
@@ -995,7 +1013,85 @@ impl Render for AppView {
             pane.into_any_element()
         };
 
-        let total = fx(window.viewport_size().width);
+        // A visibility flip must re-measure the shell. `sync_panel_visibility` restores
+        // the drawer's preferred size into `sizes`, but `update_panel_size` only replaces
+        // a slot still holding `PANEL_MIN_SIZE`; the centre therefore keeps its closed
+        // flex basis and both bases sum past the container. Programmatically resize the
+        // drawer through the group's own state (the same path a drag uses) once the
+        // newly visible panel has been measured. This is deliberately driven from the
+        // render/toggle path, not from prepaint: prepaint must only report bounds, never
+        // write state that the frame is currently laying out.
+        if self.drawer_open != self.shell_drawer_shown {
+            self.shell_drawer_shown = self.drawer_open;
+            if self.drawer_open {
+                let target = self.drawer_restore_size.max(120.);
+                let this = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        // A second toggle may have arrived before this frame settled.
+                        if !view.drawer_open {
+                            return;
+                        }
+                        view.shell.update(cx, |state, cx| {
+                            state.resize_panel(1, px(target), window, cx);
+                        });
+                        view.refit_after_resize(cx);
+                    });
+                });
+            } else {
+                // The drawer is still visible in the state until this frame's group
+                // render syncs it; collapse it now so the centre takes the whole shell.
+                if let Some(size) = self.shell.read(cx).sizes().get(1).copied() {
+                    if size > px(0.) {
+                        self.drawer_restore_size = size.into();
+                    }
+                }
+                self.shell.update(cx, |state, cx| {
+                    state.resize_panel(1, px(0.), window, cx);
+                });
+            }
+        } else if self.drawer_open {
+            if let Some(size) = self.shell.read(cx).sizes().get(1).copied() {
+                if size > px(0.) {
+                    self.drawer_restore_size = size.into();
+                }
+            }
+        }
+
+        let viewport = window.viewport_size();
+        let rail_w = self
+            .panes
+            .read(cx)
+            .sizes()
+            .get(1)
+            .copied()
+            .map(f32::from)
+            .unwrap_or(theme::RIGHT_W);
+        // Small-window policy: in each axis the flexible pane yields first. The rail
+        // keeps MIN_RAIL_W while it fits, but below MIN_GRAPH_W + MIN_RAIL_W the graph
+        // shrinks toward zero before the rail does; likewise a short window shrinks
+        // the centre before taking the drawer below its 120px floor. Minimums are
+        // clamped to the available space and maximums are clamped up to their minimum
+        // so the group can never overflow its container or declare min > max.
+        let width = f32::from(viewport.width);
+        let shell_h = (f32::from(viewport.height) - theme::TOOLBAR_H - theme::STATUS_H).max(0.);
+        let rail_min = available_min(theme::MIN_RAIL_W, width);
+        let graph_min = available_min(theme::MIN_GRAPH_W, width - rail_min);
+        let max_rail = (width - graph_min).max(rail_min);
+        let max_graph = (width - rail_min).max(graph_min);
+        let drawer_min = available_min(120., shell_h);
+        let center_min = available_min(theme::MIN_CENTER_H, shell_h - drawer_min);
+        let max_drawer = ((f32::from(viewport.height) * 0.6).max(120.))
+            .min(shell_h)
+            .max(drawer_min);
+        // With the drawer hidden the centre owns the whole shell; once it is shown the
+        // drawer's floor comes out of the centre's ceiling.
+        let max_center = if self.drawer_open {
+            shell_h - drawer_min
+        } else {
+            shell_h
+        }
+        .max(center_min);
         if self.editor_focus && self.editor.is_none() {
             window.focus(&self.focus, cx);
             self.editor_focus = false;
@@ -1012,7 +1108,6 @@ impl Render for AppView {
             .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
                 // Toolbar/rail/footer presses stop any card drag whose release missed the pane.
                 view.card_drag = None;
-                view.drawer_drag = None;
                 if view.terminal_focused {
                     view.terminal_focused = false;
                     cx.notify();
@@ -1024,37 +1119,6 @@ impl Render for AppView {
                 if view.search.active {
                     view.search.active = false;
                     view.blur_search(window, cx);
-                    cx.notify();
-                }
-            }))
-            .on_mouse_move(cx.listener(
-                |view: &mut AppView, event: &MouseMoveEvent, window: &mut Window, cx| {
-                    if let Some((start_x, start_w)) = view.rail_drag {
-                        if event.pressed_button != Some(Left) {
-                            // The release happened outside the window; abandon the drag.
-                            view.rail_drag = None;
-                            cx.notify();
-                            return;
-                        }
-                        let total = fx(window.viewport_size().width);
-                        view.right_w = rail_width(total, start_w - (fx(event.position.x) - start_x));
-                        cx.notify();
-                    }
-                    if let Some((start_y, start_h)) = view.drawer_drag {
-                        if event.pressed_button != Some(Left) {
-                            view.drawer_drag = None;
-                            cx.notify();
-                            return;
-                        }
-                        let window_h = fx(window.viewport_size().height);
-                        let desired = start_h - (fx(event.position.y) - start_y);
-                        view.drawer_h = drawer_height(window_h, desired);
-                        cx.notify();
-                    }
-                },
-            ))
-            .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| {
-                if view.rail_drag.take().is_some() || view.drawer_drag.take().is_some() {
                     cx.notify();
                 }
             }))
@@ -1074,43 +1138,81 @@ impl Render for AppView {
             .on_action(cx.listener(|view: &mut AppView, _: &ToggleWrap, window, cx| view.toggle_editor_wrap(window, cx)))
             .child(panels::render_toolbar(self, cx))
             .child(
+                // The group paints `size_full`; give it the free space between the
+                // toolbar and status bar instead of the whole window height.
                 div()
                     .flex_1()
-                    .flex()
                     .min_h(px(0.))
-                    .child(center)
-                    .child({
-                        let rail_w = rail_width(total, self.right_w);
-                        div()
-                            .flex_none()
-                            .flex()
-                            .child(
-                                div()
-                                    .id("rail-splitter")
-                                    .w(px(theme::SPLIT_W))
-                                    .flex_none()
-                                    .h_full()
-                                    .flex()
-                                    .justify_center()
-                                    .hover(|style| style.bg(*theme::PANEL))
-                                    .on_mouse_down(MouseButton::Left, cx.listener(
-                                        |view, event: &MouseDownEvent, _, cx| {
-                                            // Deliberately bubble: chrome presses clear menus and
-                                            // card-drag leftovers just like any other press.
-                                            view.rail_drag = Some((fx(event.position.x), view.right_w));
-                                            cx.notify();
-                                        },
-                                    ))
-                                    .child(div().w(px(1.)).h_full().bg(*theme::BORDER)),
-                            )
-                            .child(panels::render_right_rail(self, rail_w, window, cx))
-                    }),
+                    .flex()
+                    .child(
+                        v_resizable("shell")
+                        .with_state(&self.shell)
+                        .on_resize({
+                            let this = cx.entity();
+                            move |_, _, app| {
+                                let _ = this.update(app, |view, cx| view.refit_after_resize(cx));
+                            }
+                        })
+                        .child(
+                            resizable_panel()
+                                .size_range(
+                                    px(available_min(
+                                        theme::MIN_CENTER_H,
+                                        shell_h - available_min(120., shell_h),
+                                    ))..px(max_center),
+                                )
+                                .child(
+                                    h_resizable("panes")
+                                        .with_state(&self.panes)
+                                        .on_resize({
+                                            let this = cx.entity();
+                                            move |_, _, app| {
+                                                let _ = this.update(
+                                                    app,
+                                                    |view, cx| view.refit_after_resize(cx),
+                                                );
+                                            }
+                                        })
+                                        .child(
+                                            resizable_panel()
+                                                .size_range(
+                                                    px(available_min(
+                                                        theme::MIN_GRAPH_W,
+                                                        width - available_min(theme::MIN_RAIL_W, width),
+                                                    ))..px(max_graph),
+                                                )
+                                                .child(center),
+                                        )
+                                        .child(
+                                            resizable_panel()
+                                                .size(px(theme::RIGHT_W))
+                                                .size_range(
+                                                    px(available_min(theme::MIN_RAIL_W, width))..px(max_rail),
+                                                )
+                                                .flex_none()
+                                                .child(panels::render_right_rail(
+                                                    self, rail_w, window, cx,
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child({
+                            let drawer = if self.drawer_open {
+                                panels::render_drawer(self, window, cx)
+                            } else {
+                                div().into_any_element()
+                            };
+                            let view = &*self;
+                            resizable_panel()
+                                .size(px(theme::DRAWER_H))
+                                .size_range(
+                                    px(available_min(120., shell_h))..px(max_drawer),
+                                )
+                                .visible(view.drawer_open)
+                                .child(drawer)
+                        }),
+                    ),
             )
-            .child(if self.drawer_open {
-                panels::render_drawer(self, window, cx)
-            } else {
-                div().into_any_element()
-            })
             .child(
                 div()
                     .h(px(theme::STATUS_H))
@@ -1244,7 +1346,7 @@ mod tests {
 
     // A targeted import: `use super::*` would also import gpui's `test` attribute macro,
     // shadowing the built-in `#[test]` in this binary crate.
-    use super::{rail_width, Level, Model};
+    use super::{Level, Model};
     use crate::theme;
 
     /// Production source only: cut at the test module and drop `//` comments so guards
@@ -1299,20 +1401,56 @@ mod tests {
         &source[start..]
     }
 
-    /// The row that holds the graph, the splitter and the right rail.
-    fn content_row_and_rail_call<'a>(render: &'a str) -> (&'a str, &'a str) {
-        let start = render
-            .find(".child(center)")
-            .expect("graph pane child in content row");
-        let rest = &render[start..];
-        let (rail_at, _) = [".child(panels::render_right_rail(", ".child(render_right_rail("]
+    /// The full `{ .. }` body of a function/struct/if, not a byte window.
+    fn brace_block<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing {signature}"));
+        let open = start
+            + source[start..]
+                .find('{')
+                .unwrap_or_else(|| panic!("no block for {signature}"));
+        let mut depth = 0i32;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[open..open + offset + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced block for {signature}");
+    }
+
+    /// The `.child(..)` expression that mounts `needle`.
+    fn child_call_containing<'a>(source: &'a str, needle: &str) -> &'a str {
+        let at = source
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle}"));
+        let child = source[..at]
+            .rfind(".child(")
+            .unwrap_or_else(|| panic!("{needle} is not mounted by .child(..)"));
+        call_source(source, child + ".child".len())
+    }
+
+    /// Each `resizable_panel()` builder chain, up to the next panel builder.
+    fn panel_segments<'a>(source: &'a str) -> Vec<&'a str> {
+        let starts: Vec<usize> = source
+            .match_indices("resizable_panel()")
+            .map(|(index, _)| index)
+            .collect();
+        starts
             .iter()
-            .filter_map(|needle| rest.find(needle).map(|offset| (start + offset, *needle)))
-            .min_by_key(|(offset, _)| *offset)
-            .expect("right rail child in content row");
-        let call_start = rail_at + ".child(".len();
-        let call = call_source(render, call_start);
-        (&render[start..rail_at], call)
+            .enumerate()
+            .map(|(index, &start)| {
+                let end = starts.get(index + 1).copied().unwrap_or(source.len());
+                &source[start..end]
+            })
+            .collect()
     }
 
     #[test]
@@ -1781,204 +1919,193 @@ mod tests {
     }
 
     #[test]
-    fn rail_width_clamps_between_minimum_panel_and_minimum_graph() {
-        let cases = [
-            (1400., 100., theme::MIN_RAIL_W),
-            (1400., 5000., 1400. - theme::SPLIT_W - theme::MIN_GRAPH_W),
-            (1400., 500., 500.),
-            (700., 600., 700. - theme::SPLIT_W - theme::MIN_GRAPH_W),
-            (400., 900., theme::MIN_RAIL_W),
-        ];
-        for (total, desired, expected) in cases {
-            let actual = rail_width(total, desired);
-            assert!(actual.is_finite(), "rail_width({total}, {desired}) must be finite");
+    fn the_pane_split_is_a_resizable_group() {
+        let view = production_source("view.rs");
+        let render = function_source(&view, "fn render(");
+        let panes = child_call_containing(render, "h_resizable(\"panes\")");
+        assert!(
+            panes.contains(".with_state(&self.panes)"),
+            "the panes group must be bound to its state entity: {panes:?}"
+        );
+
+        let panels = panel_segments(panes);
+        assert_eq!(
+            panels.len(),
+            2,
+            "h_resizable(\"panes\") must have a centre and a rail panel: {panes:?}"
+        );
+        for (index, panel) in panels.iter().enumerate() {
             assert!(
-                actual >= theme::MIN_RAIL_W,
-                "rail_width({total}, {desired}) = {actual} below MIN_RAIL_W"
-            );
-            assert!(
-                (actual - expected).abs() < 1e-4,
-                "rail_width({total}, {desired}) = {actual}, expected {expected}"
+                panel.contains(".size_range("),
+                "pane {index} must declare its clamp: {panel:?}"
             );
         }
+        let centre = panels[0];
+        let rail = panels[1];
+        assert!(
+            centre.contains("theme::MIN_GRAPH_W"),
+            "the centre must keep MIN_GRAPH_W as its minimum: {centre:?}"
+        );
+        assert!(
+            rail.contains("theme::RIGHT_W") && rail.contains("theme::MIN_RAIL_W"),
+            "the rail starts at RIGHT_W and clamps at MIN_RAIL_W: {rail:?}"
+        );
+        assert!(
+            rail.contains(".flex_none()"),
+            "the rail panel must not shrink with the graph: {rail:?}"
+        );
+        assert!(
+            !render.contains("\"rail-splitter\""),
+            "the hand-drawn splitter must be gone: {render:?}"
+        );
+
+        let app_view = brace_block(&view, "pub struct AppView {");
+        for field in ["panes: Entity<ResizableState>", "shell: Entity<ResizableState>"] {
+            assert!(
+                app_view.contains(field),
+                "AppView must own {field:?}: {app_view:?}"
+            );
+        }
+        let new = brace_block(&view, "pub fn new(");
+        assert!(
+            new.matches("ResizableState").count() >= 2,
+            "AppView::new must create both resizable state entities: {new:?}"
+        );
     }
 
     #[test]
-    fn splitter_sits_between_graph_and_rail() {
+    fn the_drawer_is_a_resizable_panel() {
         let view = production_source("view.rs");
         let render = function_source(&view, "fn render(");
-        let (row, rail_call) = content_row_and_rail_call(render);
-        for needle in ["\"rail-splitter\"", "theme::SPLIT_W", "rail_width("] {
-            assert!(
-                row.contains(needle),
-                "the graph-to-rail row must contain {needle:?}: {row:?}"
-            );
-        }
-        let clamp = row.find("rail_width(").expect("clamped rail width");
-        let let_at = row[..clamp].rfind("let ");
-        let passes_binding = match let_at {
-            Some(index) => {
-                let binding = row[index + "let ".len()..clamp]
-                    .trim()
-                    .trim_end_matches('=')
-                    .trim()
-                    .split_whitespace()
-                    .next_back()
-                    .unwrap_or("");
-                !binding.is_empty() && rail_call.contains(binding)
-            }
-            None => false,
-        };
+        let shell = child_call_containing(render, "v_resizable(\"shell\")");
         assert!(
-            passes_binding || rail_call.contains("rail_width("),
-            "the rail child must receive the width computed by rail_width: {rail_call:?}"
+            shell.contains(".with_state(&self.shell)"),
+            "the shell group must be bound to its state entity: {shell:?}"
         );
         assert!(
-            !rail_call.contains("theme::RIGHT_W"),
-            "the rail child must not pass the fixed width: {rail_call:?}"
+            shell.contains("h_resizable(\"panes\")"),
+            "the shell must contain the horizontal panes group: {shell:?}"
+        );
+        assert_eq!(
+            render.matches("render_drawer(").count(),
+            1,
+            "render must mount exactly one drawer, not a hidden shadow copy: {render:?}"
+        );
+        assert_eq!(
+            render.matches(".visible(view.drawer_open)").count(),
+            1,
+            "only the single resizable drawer panel may follow drawer_open: {render:?}"
+        );
+        assert!(
+            !render.contains(".id(\"drawer\")"),
+            "the drawer element belongs to render_drawer, not a second branch of render"
+        );
+        assert!(
+            shell.contains("render_drawer("),
+            "the shell's drawer panel must still mount the drawer: {shell:?}"
+        );
+        let drawer = panel_segments(shell)
+            .into_iter()
+            .find(|panel| panel.contains(".visible(view.drawer_open)"))
+            .expect("the drawer must be a resizable panel whose visibility follows drawer_open");
+        // Exactly one `render_drawer(` in `render` plus the headless mount gate below
+        // rules out a second `if self.drawer_open` mounting a shadow drawer.
+        assert!(
+            shell.contains("render_drawer("),
+            "the shell's drawer panel must still mount the drawer: {shell:?}"
+        );
+        assert!(
+            drawer.contains(".size_range(") && drawer.contains("theme::DRAWER_H"),
+            "the drawer panel must clamp its initial DRAWER_H height: {drawer:?}"
+        );
+        assert!(
+            !render.contains(".h(px(view.drawer_h))"),
+            "the drawer must be sized by the group, not by a fixed element height"
         );
 
         let panels = production_source("panels.rs");
-        let rail = function_source(&panels, "fn render_right_rail(");
-        assert!(rail.contains("width: f32"), "render_right_rail must take width: f32");
+        let drawer_fn = function_source(&panels, "fn render_drawer(");
         assert!(
-            rail.contains(".w(px(width))"),
-            "render_right_rail must apply .w(px(width)): {rail:?}"
-        );
-        assert!(
-            !rail.contains(".w(px(theme::RIGHT_W))"),
-            "render_right_rail must not hard-code its width"
+            !drawer_fn.contains("\"drawer-resize\"") && !drawer_fn.contains("drawer_drag"),
+            "the drawer's hand-drawn resize strip must be gone: {drawer_fn:?}"
         );
     }
 
     #[test]
-    fn splitter_drag_tracks_the_pointer_and_clamps() {
+    fn the_shell_keeps_no_hand_rolled_split_state() {
+        for file in ["view.rs", "panels.rs", "graph_pane.rs"] {
+            let production = production_source(file);
+            for needle in [
+                "rail_drag", "drawer_drag", "rail_width(", "drawer_height(",
+                "SPLIT_W", "\"rail-splitter\"", "\"drawer-resize\"",
+            ] {
+                assert!(
+                    !production.contains(needle),
+                    "src/{file} must not keep the hand-rolled splitter token {needle:?}"
+                );
+            }
+        }
         let view = production_source("view.rs");
-        assert!(view.contains("right_w: f32"), "AppView must keep a live right_w");
+        let app_view = brace_block(&view, "pub struct AppView {");
         assert!(
-            view.contains("rail_drag: Option<(f32, f32)>"),
-            "AppView must keep (start x, start width) in rail_drag"
+            !app_view.contains("right_w") && !app_view.contains("drawer_h"),
+            "AppView must not carry live split sizes: {app_view:?}"
         );
-        let new = function_source(&view, "pub fn new(");
+        let new = brace_block(&view, "pub fn new(");
         assert!(
-            new.contains("right_w: theme::RIGHT_W"),
-            "right_w must default to theme::RIGHT_W"
+            !new.contains("right_w:") && !new.contains("drawer_h:"),
+            "AppView::new must not initialise live split sizes: {new:?}"
         );
-        assert!(new.contains("rail_drag: None"), "rail_drag must start unset");
+    }
 
-        let render = function_source(&view, "fn render(");
-        let (row, _) = content_row_and_rail_call(render);
-        let id = row.find("\"rail-splitter\"").expect("splitter id in content row");
-        let start = row[..id].rfind(".child(").expect("splitter child");
-        let end = row[id..]
-            .find(".child(")
-            .map(|offset| id + offset)
-            .unwrap_or(row.len());
-        let splitter = &row[start..end];
+    #[test]
+    fn pane_size_reads_the_measured_center() {
+        let view = production_source("view.rs");
+        let pane_size = brace_block(&view, "fn pane_size(");
         assert!(
-            splitter.contains("rail_drag = Some(("),
-            "pressing the splitter must record (cursor x, start width): {splitter:?}"
+            pane_size.contains("sizes()"),
+            "pane_size must read the group's measured sizes(): {pane_size:?}"
         );
         assert!(
-            splitter.contains("MouseButton::Left"),
-            "only a left press should start a rail drag: {splitter:?}"
+            pane_size.contains("viewport_size()"),
+            "pane_size must still use the viewport for the remaining height: {pane_size:?}"
         );
-
-        let anchor = render
-            .find(".track_focus(&self.focus)")
-            .expect("root focus anchor");
-        let toolbar = render
-            .find(".child(panels::render_toolbar")
-            .expect("toolbar child ends the root handler chain");
-        let root = &render[anchor..toolbar];
-        let move_at = root.find(".on_mouse_move(").expect("root on_mouse_move");
-        let up_at = root.find(".on_mouse_up(").expect("root on_mouse_up");
-        let move_end = [
-            root[move_at..].find(".on_mouse_up("),
-            root[move_at..].find(".on_key_down("),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|offset| move_at + offset)
-        .min()
-        .unwrap_or(root.len());
-        let move_handler = &root[move_at..move_end];
-        for needle in ["rail_drag", "rail_width(", "right_w ="] {
+        for needle in ["rail_width(", "SPLIT_W", "drawer_h"] {
             assert!(
-                move_handler.contains(needle),
-                "root mouse move must contain {needle:?} to clamp right_w: {move_handler:?}"
+                !pane_size.contains(needle),
+                "pane_size must not reconstruct the rail width ({needle:?}): {pane_size:?}"
             );
         }
-        assert!(
-            move_handler.contains("pressed_button")
-                && move_handler.contains("Some(Left)")
-                && move_handler.contains("!=")
-                && (move_handler.contains("rail_drag = None")
-                    || move_handler.contains("rail_drag.take(")),
-            "a stale rail drag must clear when the left button is no longer held: \
-             {move_handler:?}"
-        );
-        let up_end = [
-            root[up_at..].find(".on_mouse_move("),
-            root[up_at..].find(".on_key_down("),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|offset| up_at + offset)
-        .min()
-        .unwrap_or(root.len());
-        let up_handler = &root[up_at..up_end];
-        assert!(
-            up_handler.contains("rail_drag = None") || up_handler.contains("rail_drag.take("),
-            "root mouse up must clear rail_drag: {up_handler:?}"
-        );
-    }
-
-    #[test]
-    fn pane_size_and_fit_use_the_dynamic_rail_width() {
-        let view = production_source("view.rs");
-        let pane_size = function_source(&view, "fn pane_size(");
-        assert!(
-            pane_size.contains("right_w"),
-            "pane_size must take the live rail width: {pane_size:?}"
-        );
-        assert!(
-            pane_size.contains("rail_width("),
-            "pane_size must clamp the rail width: {pane_size:?}"
-        );
-        assert!(
-            pane_size.contains("theme::SPLIT_W"),
-            "pane_size must subtract the splitter: {pane_size:?}"
-        );
-        assert!(
-            !pane_size.contains("theme::RIGHT_W"),
-            "pane_size must not use the fixed rail width: {pane_size:?}"
-        );
+        // Before the groups' first prepaint there is no measurement, so the fallback may
+        // mirror the initial rail; it must stay a fallback and not the primary path.
+        if pane_size.contains("theme::RIGHT_W") {
+            assert!(
+                pane_size.contains("unwrap_or_else") && pane_size.contains("sizes()"),
+                "the initial rail may only appear in the pre-prepaint fallback: {pane_size:?}"
+            );
+        }
 
         let graph = production_source("graph_pane.rs");
-        let render = function_source(&graph, "fn render_pane(");
-        let fit_at = render
-            .find("if view.fit_pending")
-            .expect("fit block in render_pane");
-        let fit_end = render[fit_at..]
-            .find("let (Some(model)")
-            .map(|offset| fit_at + offset)
-            .unwrap_or(render.len());
-        let fit = &render[fit_at..fit_end];
-        for needle in ["rail_width(", "theme::SPLIT_W"] {
+        let pane = brace_block(&graph, "fn render_pane(");
+        let fit = brace_block(&pane, "if view.fit_pending");
+        assert!(
+            fit.contains("pane_size("),
+            "the first-frame fit must use the measured pane size: {fit:?}"
+        );
+        for needle in ["rail_width(", "SPLIT_W", "RIGHT_W"] {
             assert!(
-                fit.contains(needle),
-                "the render_pane fit block must contain {needle:?}: {fit:?}"
+                !fit.contains(needle),
+                "the fit block must not repeat rail arithmetic ({needle:?}): {fit:?}"
             );
         }
     }
 
     #[test]
-    fn split_and_minimum_widths_are_sane() {
-        assert_eq!(theme::SPLIT_W, 6.);
+    fn minimum_sizes_stay_stable() {
+        assert_eq!(theme::RIGHT_W, 380.);
+        assert_eq!(theme::DRAWER_H, 240.);
         assert_eq!(theme::MIN_RAIL_W, 240.);
         assert_eq!(theme::MIN_GRAPH_W, 320.);
-        assert!(theme::SPLIT_W > 0. && theme::SPLIT_W < 16.);
         assert!(theme::MIN_RAIL_W < theme::RIGHT_W);
         assert!(theme::MIN_GRAPH_W >= 200.);
     }
@@ -2127,8 +2254,6 @@ mod tests {
             "terminal_error: Option<String>",
             "terminal_focused: bool",
             "drawer_tab: DrawerTab",
-            "drawer_h: f32",
-            "drawer_drag: Option<(f32, f32)>",
         ] {
             assert!(fields.contains(field), "AppView must own {field:?}");
         }
@@ -2137,8 +2262,6 @@ mod tests {
             "terminal: None",
             "terminal_error: None",
             "terminal_focused: false",
-            "drawer_h: theme::DRAWER_H",
-            "drawer_drag: None",
         ] {
             assert!(new.contains(needle), "AppView::new must initialise {needle:?}");
         }
@@ -2258,37 +2381,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_spawns_lazily_and_resizes_with_the_drawer() {
-        assert_eq!(super::drawer_height(900., 240.), 240.);
-        assert_eq!(super::drawer_height(900., 10.), 120.);
-        let clamped = super::drawer_height(900., 10_000.);
-        assert!((clamped - 540.).abs() < 1e-4, "drawer height must cap at 60% of the window");
-        let tiny = super::drawer_height(100., 500.);
-        assert!(tiny.is_finite() && tiny >= 0. && tiny <= 120., "tiny windows must not panic");
-
-        let view = production_source("view.rs");
-        let render = function_source(&view, "fn render(");
-        let move_at = render.find(".on_mouse_move(").expect("root on_mouse_move");
-        let up_at = render.find(".on_mouse_up(").expect("root on_mouse_up");
-        let key_at = render.find(".on_key_down(").expect("root on_key_down");
-        assert!(move_at < up_at && up_at < key_at, "root mouse handlers must precede on_key_down");
-        let move_handler = &render[move_at..up_at];
-        for needle in ["drawer_height(", "drawer_drag", "pressed_button", "Some(Left)", "!="] {
-            assert!(
-                move_handler.contains(needle),
-                "root mouse move must contain {needle:?}: {move_handler:?}"
-            );
-        }
-        assert!(
-            move_handler.contains("drawer_drag = None") || move_handler.contains("drawer_drag.take("),
-            "a released drawer drag must be cleared: {move_handler:?}"
-        );
-        let up_handler = &render[up_at..key_at];
-        assert!(
-            up_handler.contains("drawer_drag = None") || up_handler.contains("drawer_drag.take("),
-            "root mouse up must clear drawer_drag: {up_handler:?}"
-        );
-
+    fn terminal_spawns_lazily_and_polls() {
         let panels = production_source("panels.rs");
         let drawer = function_source(&panels, "fn render_drawer(");
         assert!(
@@ -2306,15 +2399,6 @@ mod tests {
             "the terminal poll task must drain PTY bytes and notify the view"
         );
         assert!(panels.contains("30"), "the terminal poll interval must be about 30ms");
-        let resize_source = if drawer.contains("\"drawer-resize\"") { drawer } else { render };
-        let resize_at = resize_source
-            .find("\"drawer-resize\"")
-            .expect("drawer-resize handle");
-        let resize_handler = &resize_source[resize_at..(resize_at + 600).min(resize_source.len())];
-        assert!(
-            resize_handler.contains("drawer_drag = Some(("),
-            "pressing drawer-resize must start a drag: {resize_handler:?}"
-        );
     }
 
     /// The PTY task keeps running after the drawer closes; it must not repaint the whole
@@ -3681,6 +3765,425 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// Rendered element paths and bounds in the test window. `window.elements()` is the
+    /// only headless API that reports ids from the real AppView tree; these gates use it
+    /// instead of trusting source needles for layout.
+    fn rendered_stage2(cx: &mut gpui::VisualTestContext) -> Vec<(String, gpui::Bounds<gpui::Pixels>)> {
+        use gpui::test::TestQueryExt as _;
+        cx.update(|window, _| {
+            window
+                .elements()
+                .iter()
+                .map(|element| (format!("{:?}", element.path()), element.bounds()))
+                .collect()
+        })
+    }
+
+    fn stage2_bounds(
+        cx: &mut gpui::VisualTestContext,
+        needle: &str,
+    ) -> gpui::Bounds<gpui::Pixels> {
+        rendered_stage2(cx)
+            .into_iter()
+            .find(|(path, _)| path.contains(needle))
+            .map(|(_, bounds)| bounds)
+            .unwrap_or_else(|| panic!("no rendered element containing {needle:?}"))
+    }
+
+    fn shell_handle_bounds(cx: &mut gpui::VisualTestContext) -> gpui::Bounds<gpui::Pixels> {
+        rendered_stage2(cx)
+            .into_iter()
+            .find(|(path, _)| {
+                path.contains("Name(\"shell\")")
+                    && path.contains("NamedInteger(\"resizable-handle\", 0)")
+                    && !path.contains("Name(\"panes\")")
+            })
+            .map(|(_, bounds)| bounds)
+            .expect("the shell group must paint a drawer handle")
+    }
+
+    fn draw_stage2(cx: &mut gpui::VisualTestContext, frames: usize) {
+        for _ in 0..frames {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+    }
+
+    fn stage2_pane_size(
+        cx: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<super::AppView>,
+    ) -> (f32, f32) {
+        cx.update(|window, app| {
+            view.read_with(app, |view: &super::AppView, _| view.pane_size(window, app))
+        })
+    }
+
+    fn stage2_state(
+        cx: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<super::AppView>,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let panes = view.read_with(cx, |view: &super::AppView, app| {
+            view.panes.read(app).sizes().iter().map(|size| size.as_f32()).collect()
+        });
+        let shell = view.read_with(cx, |view: &super::AppView, app| {
+            view.shell.read(app).sizes().iter().map(|size| size.as_f32()).collect()
+        });
+        (panes, shell)
+    }
+
+    /// Drag the shell's drawer handle upward by `dy` in one update, as the library's own
+    /// drag tests do (simulate_* paints between events and hides stale listener state).
+    fn drag_drawer_handle(cx: &mut gpui::VisualTestContext, dy: f32) {
+        let handle = shell_handle_bounds(cx);
+        let y = handle.origin.y.as_f32() + handle.size.height.as_f32() / 2.;
+        cx.update(|window, cx| {
+            use gpui::InputEvent as _;
+            window.dispatch_event(
+                gpui::MouseDownEvent {
+                    position: gpui::point(gpui::px(900.), gpui::px(y - 2.)),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            for offset in [dy / 3., dy] {
+                window.dispatch_event(
+                    gpui::MouseMoveEvent {
+                        position: gpui::point(gpui::px(900.), gpui::px(y - offset)),
+                        pressed_button: Some(gpui::MouseButton::Left),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+            window.dispatch_event(
+                gpui::MouseUpEvent {
+                    position: gpui::point(gpui::px(900.), gpui::px(y - dy)),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        draw_stage2(cx, 3);
+    }
+
+    macro_rules! stage2_window {
+        ($cx:expr, $store:expr) => {{
+            use gpui::AppContext as _;
+            use std::cell::RefCell;
+            use std::rc::Rc;
+            let root = $store.root.clone();
+            let captured = Rc::new(RefCell::new(None));
+            let capture = captured.clone();
+            let (_, cx) = $cx.add_window_view(move |window, cx| {
+                let view = cx.new(|cx| super::AppView::new(root, None, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                gpui::component::Root::new(view, window, cx)
+            });
+            let view = captured.borrow().clone().expect("capture AppView");
+            (view, cx)
+        }};
+    }
+
+    fn init_stage2(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::theme::install(cx);
+        });
+    }
+
+    /// The drawer is one resizable panel: no second branch may mount a shadow copy.
+    /// A source gate alone can be satisfied by dead code, so check the painted tree too.
+    #[gpui::test]
+    fn stage2_only_one_drawer_is_mounted(cx: &mut gpui::TestAppContext) {
+        init_stage2(cx);
+        let store = Store::new();
+        let (view, mut cx) = stage2_window!(cx, store);
+        draw_stage2(&mut cx, 2);
+        fn drawer_paths(cx: &mut gpui::VisualTestContext) -> Vec<String> {
+            rendered_stage2(cx)
+                .into_iter()
+                .map(|(path, _)| path)
+                .filter(|path| path.contains("Name(\"drawer\")"))
+                .collect()
+        }
+        assert!(
+            drawer_paths(&mut cx).is_empty(),
+            "a closed drawer must not mount any drawer element"
+        );
+        view.update(cx, |view, cx| {
+            view.drawer_open = true;
+            cx.notify();
+        });
+        draw_stage2(&mut cx, 3);
+        let painted = drawer_paths(&mut cx);
+        assert!(!painted.is_empty(), "an open drawer must paint");
+        for path in painted {
+            assert!(
+                path.contains("Name(\"shell\")")
+                    && path.contains("NamedInteger(\"resizable-panel\", 1)"),
+                "the drawer may only be mounted by the shell's second panel: {path}"
+            );
+        }
+    }
+
+    /// Opening the drawer must keep the resizable state and the painted geometry in sync.
+    /// State that sums past the container makes `pane_size` fit the graph against a pane
+    /// the user cannot see, and makes the next drag start from the wrong size.
+    #[gpui::test]
+    fn stage2_opening_the_drawer_keeps_the_measured_pane_geometry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_stage2(cx);
+        let store = Store::new();
+        let (view, mut cx) = stage2_window!(cx, store);
+        draw_stage2(&mut cx, 2);
+
+        let centre_height = stage2_bounds(&mut cx, "Name(\"panes\")").size.height.as_f32();
+        assert_eq!(
+            stage2_pane_size(&mut cx, &view).1, centre_height,
+            "the closed shell must report its measured centre height"
+        );
+
+        view.update(cx, |view, cx| {
+            view.drawer_open = true;
+            cx.notify();
+        });
+        draw_stage2(&mut cx, 4);
+
+        let (_, shell) = stage2_state(&mut cx, &view);
+        assert_eq!(shell.len(), 2);
+        assert_eq!(shell[1], crate::theme::DRAWER_H, "state keeps the initial drawer height");
+        let handle = shell_handle_bounds(&mut cx);
+        let centre = stage2_bounds(&mut cx, "Name(\"panes\")");
+        assert_eq!(
+            stage2_pane_size(&mut cx, &view).1,
+            centre.size.height.as_f32(),
+            "pane_size must describe the painted centre pane, not stale state"
+        );
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let painted_height =
+            viewport.height.as_f32() - crate::theme::STATUS_H - handle.origin.y.as_f32();
+        assert!(
+            (painted_height - crate::theme::DRAWER_H).abs() <= 4.,
+            "the painted drawer must be DRAWER_H tall: got {painted_height}, state {:?}",
+            shell
+        );
+    }
+
+    /// A 60px drag of the shell handle must add ~60px to the drawer, including on the
+    /// first drag after opening it.
+    #[gpui::test]
+    fn stage2_first_drawer_drag_tracks_the_pointer(cx: &mut gpui::TestAppContext) {
+        init_stage2(cx);
+        let store = Store::new();
+        let (view, mut cx) = stage2_window!(cx, store);
+        draw_stage2(&mut cx, 2);
+        view.update(cx, |view, cx| {
+            view.drawer_open = true;
+            cx.notify();
+        });
+        draw_stage2(&mut cx, 3);
+        let before = stage2_state(&mut cx, &view).1[1];
+        let top_before = shell_handle_bounds(&mut cx).origin.y.as_f32();
+
+        drag_drawer_handle(&mut cx, 60.);
+
+        let after = stage2_state(&mut cx, &view).1[1];
+        let top_after = shell_handle_bounds(&mut cx).origin.y.as_f32();
+        assert!(
+            (top_before - top_after - 60.).abs() <= 4.,
+            "the painted divider must follow the pointer: {top_before} -> {top_after}"
+        );
+        assert!(
+            (after - before - 60.).abs() <= 6.,
+            "the measured drawer size must follow the pointer: {before} -> {after}"
+        );
+    }
+
+    /// Closing and reopening keeps the height the user dragged to.
+    #[gpui::test]
+    fn stage2_reopening_restores_the_dragged_drawer_height(cx: &mut gpui::TestAppContext) {
+        init_stage2(cx);
+        let store = Store::new();
+        let (view, mut cx) = stage2_window!(cx, store);
+        draw_stage2(&mut cx, 2);
+        view.update(cx, |view, cx| {
+            view.drawer_open = true;
+            cx.notify();
+        });
+        draw_stage2(&mut cx, 3);
+        drag_drawer_handle(&mut cx, 60.);
+        let dragged = stage2_state(&mut cx, &view).1[1];
+        let top = shell_handle_bounds(&mut cx).origin.y.as_f32();
+
+        view.update(cx, |view, cx| {
+            view.drawer_open = false;
+            cx.notify();
+        });
+        draw_stage2(&mut cx, 3);
+        assert_eq!(stage2_state(&mut cx, &view).1[1], 0., "closed drawer measures zero");
+        view.update(cx, |view, cx| {
+            view.drawer_open = true;
+            cx.notify();
+        });
+        draw_stage2(&mut cx, 3);
+        assert_eq!(
+            stage2_state(&mut cx, &view).1[1], dragged,
+            "reopening must restore the dragged height"
+        );
+        assert!(
+            (shell_handle_bounds(&mut cx).origin.y.as_f32() - top).abs() <= 4.,
+            "reopening must restore the painted divider too"
+        );
+    }
+
+    /// The PTY grid is measured from the terminal body, so a drawer drag must reflow it,
+    /// and the deferred resize must settle instead of notifying forever.
+    #[gpui::test]
+    fn stage2_terminal_grid_follows_the_drawer(cx: &mut gpui::TestAppContext) {
+        init_stage2(cx);
+        let store = Store::new();
+        let (view, mut cx) = stage2_window!(cx, store);
+        draw_stage2(&mut cx, 2);
+        view.update(cx, |view, cx| {
+            view.drawer_tab = crate::panels::DrawerTab::Terminal;
+            view.drawer_open = true;
+            cx.notify();
+        });
+        draw_stage2(&mut cx, 4);
+        let before = view.read_with(cx, |view: &super::AppView, _| view.terminal_size);
+        assert!(before.is_some_and(|size| size.rows > 0 && size.cols > 0));
+
+        drag_drawer_handle(&mut cx, 60.);
+        let after = view.read_with(cx, |view: &super::AppView, _| view.terminal_size);
+        assert!(
+            after.is_some_and(|size| size.rows > before.unwrap().rows + 2),
+            "a taller terminal body must reflow to more rows: {before:?} -> {after:?}"
+        );
+        draw_stage2(&mut cx, 3);
+        assert_eq!(
+            view.read_with(cx, |view: &super::AppView, _| view.terminal_size),
+            after,
+            "the deferred resize must dedupe once the bounds stop changing"
+        );
+    }
+
+    /// The first fit runs after the group's first prepaint and must use the measured
+    /// centre width/height, not `viewport - MIN_RAIL_W`.
+    #[gpui::test]
+    fn stage2_first_fit_uses_the_measured_panes(cx: &mut gpui::TestAppContext) {
+        init_stage2(cx);
+        let store = Store::new();
+        let id = "z".repeat(32);
+        fs::write(
+            store.root.join(".deccy/nodes").join(format!("{id}.json")),
+            format!(
+                "{{\"claims\":{{}},\"id\":\"{id}\",\"kind\":\"decision\",\"rationale\":null,\"title\":\"A\",\"type\":\"text\"}}\n"
+            ),
+        )
+        .expect("write fixture node");
+        let (view, mut cx) = stage2_window!(cx, store);
+        draw_stage2(&mut cx, 4);
+
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert!(view.model.is_some(), "fixture must load: {:?}", view.error);
+            assert!(!view.fit_pending, "the deferred first fit must complete");
+        });
+        let (panes, _) = stage2_state(&mut cx, &view);
+        let measured = stage2_pane_size(&mut cx, &view);
+        assert_eq!(measured.0, panes[0], "pane_size must use the measured rail width");
+        assert_eq!(
+            measured.0,
+            cx.update(|window, _| window.viewport_size()).width.as_f32()
+                - crate::theme::RIGHT_W,
+            "the settled centre must start at the initial RIGHT_W rail"
+        );
+        let fitted = view.read_with(cx, |view: &super::AppView, _| {
+            let layout = view.layout.as_ref().expect("fixture layout");
+            crate::graph_pane::Viewport::fit(&layout.bounds, measured, &layout.zoom_to_fit)
+                == view.viewport
+        });
+        assert!(fitted, "viewport must be fitted against the measured pane: {measured:?}");
+    }
+
+    /// `f` after opening the drawer must centre against the painted centre pane, not
+    /// against stale shell state.
+    #[gpui::test]
+    fn stage2_refit_after_drawer_toggle_uses_the_painted_pane(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt as _;
+        init_stage2(cx);
+        let store = Store::new();
+        let id = "z".repeat(32);
+        fs::write(
+            store.root.join(".deccy/nodes").join(format!("{id}.json")),
+            format!(
+                "{{\"claims\":{{}},\"id\":\"{id}\",\"kind\":\"decision\",\"rationale\":null,\"title\":\"A\",\"type\":\"text\"}}\n"
+            ),
+        )
+        .expect("write fixture node");
+        let (view, mut cx) = stage2_window!(cx, store);
+        draw_stage2(&mut cx, 3);
+        view.update(cx, |view, cx| {
+            view.drawer_open = true;
+            cx.notify();
+        });
+        draw_stage2(&mut cx, 3);
+        let (panes, _) = stage2_state(&mut cx, &view);
+        let painted = (
+            panes[0],
+            stage2_bounds(&mut cx, "Name(\"panes\")").size.height.as_f32(),
+        );
+        cx.update(|window, cx| window.press("f", cx));
+        draw_stage2(&mut cx, 2);
+        let fitted = view.read_with(cx, |view: &super::AppView, _| {
+            let layout = view.layout.as_ref().expect("fixture layout");
+            crate::graph_pane::Viewport::fit(&layout.bounds, painted, &layout.zoom_to_fit)
+                == view.viewport
+        });
+        assert!(fitted, "fit after toggle must use the painted pane {painted:?}");
+    }
+
+    /// `pane_size` can be called by `Enter`/`f` before the first prepaint; its fallback
+    /// must describe the rail that is actually about to be drawn, not a different clamp.
+    #[gpui::test]
+    fn stage2_pane_size_fallback_matches_the_initial_rail(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        init_stage2(cx);
+        let store = Store::new();
+        let root = store.root.clone();
+        let captured = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let fallback = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let capture_fallback = &fallback;
+        let capture = captured.clone();
+        let (_, mut cx) = cx.add_window_view(move |window, cx| {
+            let app: &mut gpui::App = cx;
+            let view = app.new(|cx| super::AppView::new(root, None, window, cx));
+            *capture_fallback.borrow_mut() =
+                Some(view.read_with(app, |view: &super::AppView, _| {
+                    view.pane_size(window, app)
+                }));
+            capture.replace(Some(view.clone()));
+            gpui::component::Root::new(view, window, cx)
+        });
+        let view = captured.borrow().clone().expect("capture AppView");
+        let before_first_paint = fallback.borrow().expect("measure before the first prepaint");
+        draw_stage2(&mut cx, 3);
+        let settled = stage2_pane_size(&mut cx, &view);
+        assert_eq!(
+            before_first_paint, settled,
+            "pre-first-prepaint geometry must not disagree with the painted rail"
+        );
+    }
+
 }
 
 #[cfg(test)]
