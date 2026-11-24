@@ -1,8 +1,8 @@
 //! Dark palette and the few fixed chrome sizes shared by the panes.
 //!
 //! Colors are statics because gpui's `rgb`/`rgba` helpers are not `const fn`; dereference them at
-//! the call site (`.bg(*theme::PANEL)`). The panes apply `scale` to every explicit px value so
-//! zoom needs no element transforms in gpui 0.2.2.
+//! the call site (`.bg(*theme::PANEL)`). The palette and chrome sizes are shared by the panes,
+//! so every surface scales its explicit px values the same way.
 
 use std::sync::LazyLock;
 
