@@ -1,11 +1,11 @@
 [package]
-name = "deccy-vis"
+name = "deccy-gui"
 version = "0.0.0"
 edition = "2021"
 
 [dependencies]
 gpui = "=0.2.2"
-deccy = { package = "deccy-git", path = "../deccy-git-hack" }
+deccy = { package = "deccy-cli-exp", path = "../deccy-cli-exp" }
 notify = "9"
 portable-pty = "0.9"
 vt100 = "0.15"

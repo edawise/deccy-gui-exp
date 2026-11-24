@@ -444,7 +444,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
                 .child(
                     div()
                         .text_size(px(theme::TEXT_LARGE))
-                        .child("deccy-vis"),
+                        .child("deccy-gui"),
                 )
                 .child(
                     div()
@@ -1561,7 +1561,7 @@ mod tests {
     impl TempStore {
         fn new(name: &str) -> TempStore {
             let unique = format!(
-                "deccy-vis-panels-{name}-{}-{}",
+                "deccy-gui-panels-{name}-{}-{}",
                 std::process::id(),
                 NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
             );

@@ -21,7 +21,7 @@ use crate::terminal;
 use crate::theme;
 use crate::watch::{self, debounce_interval};
 
-gpui::actions!(deccy_vis, [Quit]);
+gpui::actions!(deccy_gui, [Quit]);
 
 fn fx(value: Pixels) -> f32 {
     f32::from(value)
@@ -109,7 +109,7 @@ impl AppView {
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_else(|| root.display().to_string());
-        window.set_window_title(&format!("deccy-vis — {name}"));
+        window.set_window_title(&format!("deccy-gui — {name}"));
 
         let (model, error) = match Model::load(&root) {
             Ok(model) => (Some(model), None),
@@ -1274,7 +1274,7 @@ mod tests {
     impl Store {
         fn new() -> Store {
             let root = std::env::temp_dir().join(format!(
-                "deccy-vis-view-{}-{}",
+                "deccy-gui-view-{}-{}",
                 std::process::id(),
                 NEXT_STORE.fetch_add(1, Ordering::Relaxed)
             ));
