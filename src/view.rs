@@ -1230,6 +1230,7 @@ impl Render for AppView {
                             } else {
                                 "▴ open drawer"
                             })
+                            .tooltip("Toggle the terminal drawer")
                             .ghost()
                             .small()
                             .flex_none()
@@ -4184,6 +4185,163 @@ mod tests {
         );
     }
 
+
+    fn stage3_button_source<'a>(scope: &'a str, id: &str) -> &'a str {
+        let needle = format!("Button::new({id})");
+        let start = scope
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing control {id} in render: {scope:?}"));
+        let after = start + needle.len();
+        let end = [
+            scope[after..].find("Button::new("),
+            scope[after..].find(".child("),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|offset| after + offset)
+        .min()
+        .unwrap_or(scope.len());
+        &scope[start..end]
+    }
+
+    fn stage3_call<'a>(source: &'a str, marker: &str) -> Option<&'a str> {
+        let at = source.find(marker)?;
+        Some(call_source(source, at))
+    }
+
+    fn stage3_tooltip_calls(button: &str) -> Vec<&str> {
+        let mut found = Vec::new();
+        for marker in [".tooltip_with_action(", ".tooltip("] {
+            let mut rest = button;
+            while let Some(at) = rest.find(marker) {
+                let call = stage3_call(rest, marker)
+                    .unwrap_or_else(|| panic!("unclosed {marker} in {button:?}"));
+                found.push((at, call));
+                rest = &rest[at + call.len()..];
+            }
+        }
+        found.sort_by_key(|(at, _)| *at);
+        found.into_iter().map(|(_, call)| call).collect()
+    }
+
+    /// The status-bar drawer toggle is a component Button, so its affordance must be
+    /// the tooltip builder rather than a hand-rolled hover style.
+    #[test]
+    fn stage3_drawer_toggle_tooltip_names_the_action() {
+        let view = production_source("view.rs");
+        let render = function_source(&view, "fn render(");
+        let button = stage3_button_source(render, "\"drawer-toggle\"");
+        let calls = stage3_tooltip_calls(button);
+        assert_eq!(
+            calls.len(),
+            1,
+            "drawer-toggle must have exactly one tooltip builder: {button:?}"
+        );
+        let tooltip = calls[0];
+        let arg = tooltip
+            .find('(')
+            .map(|open| tooltip[open + 1..tooltip.len() - 1].trim())
+            .unwrap_or("");
+        assert!(
+            arg.starts_with('\"') && arg.len() > 2,
+            "drawer-toggle tooltip must be a non-empty string: {tooltip:?}"
+        );
+        assert!(
+            tooltip.to_lowercase().contains("drawer"),
+            "drawer-toggle tooltip must name the drawer action: {tooltip:?}"
+        );
+        let label = stage3_call(button, ".label(")
+            .expect("drawer-toggle must keep its visible label");
+        let label_arg = label
+            .find('(')
+            .map(|open| label[open + 1..label.len() - 1].trim())
+            .unwrap_or("");
+        assert!(
+            !label_arg.is_empty(),
+            "the visible label must not be deleted or empty: {label:?}"
+        );
+        assert!(
+            !label.contains("⌘") && !label.to_lowercase().contains("esc"),
+            "the visible label must not duplicate a shortcut chip: {label:?}"
+        );
+    }
+
+    /// Tooltips must not promise a key that does something else: check the prose against
+    /// the real `on_key` arms, the `intent` table and the registered Input actions.
+    #[test]
+    fn stage3_tooltips_match_the_real_key_handlers() {
+        let view = production_source("view.rs");
+        let panels = production_source("panels.rs");
+        let toolbar = function_source(&panels, "fn render_toolbar(");
+        let details = function_source(&panels, "fn render_details(");
+        let new = function_source(&view, "pub fn new(");
+        let on_key = function_source(&view, "fn on_key(");
+        let intent = function_source(&view, "pub fn intent(");
+
+        let settings = stage3_button_source(toolbar, "\"settings-button\"");
+        assert!(
+            stage3_tooltip_calls(settings)[0].contains("⌘,"),
+            "the settings tooltip must name the key ⌘,: {settings:?}"
+        );
+        let comma = on_key
+            .find("key == \",\"")
+            .expect("the platform-comma arm in on_key");
+        assert!(
+            on_key[comma..comma + 240].contains("toggle_settings("),
+            "⌘, must really toggle settings: {:?}",
+            &on_key[comma..comma + 240]
+        );
+
+        let reload = stage3_button_source(toolbar, "\"reload\"");
+        assert!(
+            stage3_tooltip_calls(reload)[0].contains("(r)"),
+            "the reload tooltip must name r: {reload:?}"
+        );
+        assert!(
+            intent.contains("\"r\" => Some(Intent::Reload)")
+                && on_key.contains("Intent::Reload => self.reload(cx)"),
+            "r must really reload the store"
+        );
+
+        let copy = stage3_button_source(details, "\"copy-id\"");
+        assert!(
+            stage3_tooltip_calls(copy)[0].contains("⌘c"),
+            "the copy tooltip must name ⌘c: {copy:?}"
+        );
+        assert!(
+            intent.contains("\"c\" => Some(Intent::Copy)")
+                && on_key.contains("Intent::Copy =>"),
+            "⌘c must really copy the id"
+        );
+        let copy_arm = on_key.find("Intent::Copy =>").expect("copy arm");
+        assert!(
+            on_key[copy_arm..copy_arm + 160].contains("self.copy_id("),
+            "the copy arm must call copy_id"
+        );
+
+        for binding in [
+            "KeyBinding::new(\"cmd-s\", SaveEditor, Some(\"Input\"))",
+            "KeyBinding::new(\"escape\", CloseEditor, Some(\"Input\"))",
+            "KeyBinding::new(\"alt-z\", ToggleWrap, Some(\"Input\"))",
+        ] {
+            assert!(
+                new.contains(binding),
+                "the editor keybinding {binding:?} must stay registered"
+            );
+        }
+        let editor_at = on_key
+            .find("if self.editor.is_some() && !self.terminal_focused")
+            .expect("editor branch of on_key");
+        let editor_branch = &on_key[editor_at..];
+        let editor_branch = &editor_branch[..editor_branch.find("if self.terminal_focused").unwrap_or(editor_branch.len())];
+        assert!(
+            editor_branch.contains("\"s\" if modifiers.platform")
+                && editor_branch.contains("self.save_editor(cx)")
+                && editor_branch.contains("\"escape\" => self.request_close_editor(cx)")
+                && editor_branch.contains("self.toggle_editor_wrap(window, cx)"),
+            "the editor shortcuts promised by tooltips must reach their handlers: {editor_branch:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4302,4 +4460,6 @@ mod keymap_tests {
         assert_eq!(next_in_order(&single, Some("solo"), false), Some("solo".into()));
         assert_eq!(next_in_order(&single, Some("other"), true), Some("solo".into()));
     }
+
+
 }

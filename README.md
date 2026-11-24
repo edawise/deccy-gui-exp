@@ -127,6 +127,9 @@ but the buttons are disabled and the feedback bar says `deccy binary not found; 
 
 ## Keys
 
+Buttons carry tooltips with their shortcut, and hovering a card shows its kind/type, full title,
+digest, findings and badges.
+
 The search field is a real text input from the component library (selection, mouse placement,
 paste, word deletion, IME), so while it has focus plain keys edit the query instead of firing
 shortcuts; `Esc` and `Enter` keep their search meanings and `⌘`-shortcuts still work there.
@@ -228,7 +231,8 @@ monospace. The header shows the path, a `saved`/`dirty` marker and `save` / `clo
 
 `⌘s` (or `save`) writes the buffer straight back to the file and shows `saved <path>`; a failed
 write keeps the buffer dirty and shows the error. `⌥z` toggles soft wrap and reports `wrap on` /
-`wrap off`. `Esc` (or `close`) leaves immediately when the buffer is clean; when dirty, the first
+`wrap off`; there is no wrap button in the editor header, so this stays a keyboard-only shortcut.
+`Esc` (or `close`) leaves immediately when the buffer is clean; when dirty, the first
 `Esc` shows `unsaved — esc again to discard` and the second discards. `⌘q` asks the same question
 (`unsaved — ⌘q again to quit`) when the buffer is dirty. `⌘s`, `⌥z` and `Esc` belong to the editor
 only while it has the keys: the terminal drawer and the search field keep theirs.
@@ -247,6 +251,10 @@ toolbar and editor actions are `Button`s, the filters menu is a `Popover` with `
 (`theme.rs`) onto it (surfaces, borders, accent/selection/caret, tabs, lists, buttons, scrollbars and the
 editor's gutter/active-line colours), so the components and the hand-drawn graph agree. The graph
 canvas, cards and terminal grid stay hand-drawn: they are the domain rendering, not chrome.
+
+Buttons carry tooltips naming their action and, where there is one, their shortcut. Hovering a
+graph card opens a popover with its kind/type, full title, digest, findings and badges — the
+details the clipped card cannot show.
 
 ## Settings
 
