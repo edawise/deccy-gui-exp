@@ -4,7 +4,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use gpui::component::input::InputEvent;
+use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::input::{InputEvent, InputState};
+use gpui::component::label::Label;
+use gpui::component::Sizable as _;
+use gpui::component::WindowExt as _;
 use gpui::prelude::*;
 use gpui::*;
 use gpui::MouseButton::Left;
@@ -15,7 +19,7 @@ use crate::layout::{self, Layout};
 use crate::model::{LoadError, Model};
 #[cfg(test)]
 use crate::model::Level;
-use crate::panels::{self, DetailTab, DrawerTab, Filters, HoverChrome, SearchState};
+use crate::panels::{self, DetailTab, DrawerTab, Filters, SearchState};
 use crate::settings;
 use crate::terminal;
 use crate::theme;
@@ -72,6 +76,10 @@ pub struct AppView {
     pub(crate) settings: crate::settings::Settings,
     pub(crate) settings_open: bool,
     pub(crate) search: SearchState,
+    /// Single-line component input backing the toolbar's search query.
+    pub(crate) search_input: Entity<InputState>,
+    /// Kept alive so `InputEvent`s keep driving `search` and the graph.
+    pub(crate) search_sub: Option<Subscription>,
     pub(crate) detail_tab: DetailTab,
     pub(crate) right_w: f32,
     pub(crate) rail_drag: Option<(f32, f32)>,
@@ -126,6 +134,7 @@ impl AppView {
         // The plain projection is layout_with(...) on an empty position map; rebuild_layout
         // applies that same projection while honouring the session's visibility toggle.
         let focus = cx.focus_handle();
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("search…"));
         window.focus(&focus, cx);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
@@ -165,6 +174,8 @@ impl AppView {
             settings: crate::settings::Settings::default(),
             settings_open: false,
             search: SearchState::default(),
+            search_input,
+            search_sub: None,
             detail_tab: DetailTab::default(),
             right_w: theme::RIGHT_W,
             rail_drag: None,
@@ -277,8 +288,84 @@ impl AppView {
     }
 
     pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus, cx);
+        let handle = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
         self.search.active = true;
+        cx.notify();
+    }
+
+    /// Leave search mode: drop focus from the component input and clear its query.
+    pub(crate) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.clear();
+        let handle = self.search_input.read(cx).focus_handle(cx);
+        if handle.is_focused(window) {
+            window.blur(cx);
+        }
+        // `set_value` is silent, so the Change subscriber cannot reactivate the field.
+        self.search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// A press outside the field leaves the query in place but hands focus back.
+    fn blur_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.search_input.read(cx).focus_handle(cx);
+        if handle.is_focused(window) {
+            window.blur(cx);
+        }
+        self.search.active = false;
+        cx.notify();
+    }
+
+    /// Mirror the component input's edits into the model used by the graph.
+    fn on_search_input(
+        &mut self,
+        _input: Entity<InputState>,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                let query = self.search_input.read(cx).value().to_string();
+                self.search.query = query;
+                self.search.active = true;
+                cx.notify();
+            }
+            InputEvent::PressEnter { secondary, shift } => {
+                // Enter cycles forward; Shift-Enter (and the secondary binding) back.
+                self.cycle_search(!shift && !secondary, cx);
+            }
+            InputEvent::Focus => {
+                self.search.active = true;
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                self.search.active = false;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Open the component settings dialog, or close the active one. `settings_open`
+    /// stays the single source of truth; the dialog's `on_close` writes it back.
+    pub(crate) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.settings_open = false;
+            self.terminal_focused = false;
+            if window.has_active_dialog(cx) {
+                window.close_dialog(cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.settings_open = true;
+        self.filters_open = false;
+        self.search.active = false;
+        self.terminal_focused = false;
+        let view = cx.entity();
+        window.open_dialog(cx, move |_, _, cx| {
+            panels::render_settings(view.clone(), cx)
+        });
         cx.notify();
     }
 
@@ -698,57 +785,43 @@ impl AppView {
             return;
         }
 
-        // While searching, the field owns backspace/printing keys; Esc and Enter also keep
-        // their search meanings here so the plain-intent path never double-handles them.
+        // The component input owns printing keys, backspace and word deletion; its
+        // Change subscriber keeps `search` in step. Escape and Enter keep their search
+        // meanings here for the case where focus is on the root rather than the field.
         if self.search.active {
             match key {
-                "backspace" => {
-                    self.search.backspace();
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
                 "escape" => {
-                    self.search.clear();
-                    cx.notify();
+                    self.close_search(window, cx);
                     cx.stop_propagation();
                     return;
                 }
                 "enter" => {
-                    self.cycle_search(!modifiers.shift, cx);
+                    // `InputEvent::PressEnter` already cycled the matches.
                     cx.stop_propagation();
                     return;
                 }
-                _ if !modifiers.platform && !modifiers.control && !modifiers.alt => {
-                    let mut typed = false;
-                    if let Some(chars) = event.keystroke.key_char.as_ref() {
-                        for ch in chars.chars() {
-                            self.search.push(ch);
-                            typed = true;
-                        }
-                    }
-                    if typed {
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
                 _ => {}
             }
+        }
+
+        // ⌘, toggles settings from anywhere the root still owns the keyboard.
+        if modifiers.platform && !modifiers.control && !modifiers.alt && key == "," {
+            self.toggle_settings(window, cx);
+            cx.stop_propagation();
+            return;
         }
 
         let Some(action) = intent(&modifiers, key, self.search.active) else {
             return;
         };
         match action {
-            Intent::Search => {
-                window.focus(&self.focus, cx);
-                self.search.active = true;
-                cx.notify();
-            }
+            Intent::Search => self.focus_search(window, cx),
             Intent::Escape => {
                 if self.settings_open {
                     self.settings_open = false;
+                    if window.has_active_dialog(cx) {
+                        window.close_dialog(cx);
+                    }
                 } else if self.filters_open {
                     self.filters_open = false;
                 } else if self.search.active {
@@ -781,7 +854,7 @@ impl AppView {
             }
             Intent::Enter => {
                 if self.search.active {
-                    self.cycle_search(!modifiers.shift, cx);
+                    // Handled by `InputEvent::PressEnter` from the focused field.
                 } else {
                     let rect = self.selected.as_deref().and_then(|id| {
                         self.layout.as_ref().and_then(|layout| {
@@ -829,6 +902,9 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.watch_task.is_none() {
             self.start_watch(cx);
+        }
+        if self.search_sub.is_none() {
+            self.search_sub = Some(cx.subscribe(&self.search_input, Self::on_search_input));
         }
         let (feedback, feedback_color) = if let Some(toast) = &self.toast {
             (toast.clone(), *theme::ACCENT)
@@ -894,7 +970,7 @@ impl Render for AppView {
             .bg(*theme::BACKGROUND)
             .text_color(*theme::TEXT)
             .track_focus(&self.focus)
-            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
                 // Toolbar/rail/footer presses stop any card drag whose release missed the pane.
                 view.card_drag = None;
                 view.drawer_drag = None;
@@ -908,6 +984,7 @@ impl Render for AppView {
                 }
                 if view.search.active {
                     view.search.active = false;
+                    view.blur_search(window, cx);
                     cx.notify();
                 }
             }))
@@ -945,7 +1022,16 @@ impl Render for AppView {
             .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(|view: &mut AppView, _: &Quit, _window, cx| view.request_quit(cx)))
             .on_action(cx.listener(|view: &mut AppView, _: &SaveEditor, _window, cx| view.save_editor(cx)))
-            .on_action(cx.listener(|view: &mut AppView, _: &CloseEditor, _window, cx| view.request_close_editor(cx)))
+            .on_action(cx.listener(|view: &mut AppView, _: &CloseEditor, window, cx| {
+                // The Input context binds Escape to CloseEditor. With no editor open that
+                // action is the input's Escape path, so close search instead of swallowing it.
+                if view.editor.is_some() {
+                    view.request_close_editor(cx);
+                } else if view.search.active {
+                    view.close_search(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|view: &mut AppView, _: &ToggleWrap, window, cx| view.toggle_editor_wrap(window, cx)))
             .child(panels::render_toolbar(self, cx))
             .child(
@@ -997,13 +1083,15 @@ impl Render for AppView {
                     .px_3()
                     .gap_3()
                     .child(
-                        div()
-                            .id("drawer-toggle")
-                            .hover_chrome()
+                        Button::new("drawer-toggle")
+                            .label(if self.drawer_open {
+                                "▾ close drawer"
+                            } else {
+                                "▴ open drawer"
+                            })
+                            .ghost()
+                            .small()
                             .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_2()
                             .font_family("Menlo")
                             .text_size(px(theme::TEXT_MONO))
                             .text_color(if self.drawer_open {
@@ -1011,13 +1099,7 @@ impl Render for AppView {
                             } else {
                                 *theme::MUTED
                             })
-                            .child(if self.drawer_open { "▾" } else { "▴" })
-                            .child(if self.drawer_open {
-                                "close drawer"
-                            } else {
-                                "open drawer"
-                            })
-                            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
+                            .on_click(cx.listener(|view, _, window, cx| {
                                 view.drawer_open = !view.drawer_open;
                                 if view.drawer_open {
                                     if view.drawer_tab == DrawerTab::Terminal {
@@ -1039,20 +1121,15 @@ impl Render for AppView {
                             .font_family("Menlo")
                             .text_size(px(theme::TEXT_MONO))
                             .text_color(feedback_color)
-                            .line_clamp(1)
-                            .child(feedback),
+                            .child(
+                                Label::new(feedback)
+                                    .font_family("Menlo")
+                                    .text_size(px(theme::TEXT_MONO))
+                                    .text_color(feedback_color)
+                                    .line_clamp(1),
+                            ),
                     ),
             )
-            .child(if self.filters_open {
-                panels::render_filters_menu(self, cx)
-            } else {
-                div().into_any_element()
-            })
-            .child(if self.settings_open {
-                panels::render_settings(self, cx)
-            } else {
-                div().into_any_element()
-            })
     }
 }
 
@@ -1374,11 +1451,11 @@ mod tests {
         }
         let toggle = render.find("open drawer").expect("open drawer label");
         let feedback = render
-            .find(".child(feedback)")
+            .find("Label::new(feedback)")
             .expect("feedback line in the footer");
         assert!(
             toggle < feedback,
-            "the `open drawer` control at {toggle} must precede `.child(feedback)` at {feedback}"
+            "the `open drawer` control at {toggle} must precede the feedback Label at {feedback}"
         );
         assert!(
             render.contains("justify_end"),
@@ -1909,26 +1986,49 @@ mod tests {
 
         let panels = production_source("panels.rs");
         let toolbar = function_source(&panels, "fn render_toolbar(");
-        for needle in ["\"settings-button\"", "\"settings\"", "settings_open = !", "stop_propagation"] {
+        for needle in [
+            "Button::new(\"settings-button\")",
+            "view.toggle_settings(window, cx)",
+            "stop_propagation",
+        ] {
             assert!(toolbar.contains(needle), "toolbar settings button needs {needle:?}: {toolbar:?}");
         }
-        assert!(panels.contains("fn render_settings("), "panels must define render_settings");
+        let settings = function_source(&panels, "fn render_settings(");
+        for needle in [
+            "Dialog::new(cx)",
+            "Switch::new(\"setting-hide-connectors\")",
+            "Button::new(\"settings-close\")",
+            "Button::new(\"open-settings-file\")",
+        ] {
+            assert!(settings.contains(needle), "component settings dialog needs {needle:?}");
+        }
+        let toggle = function_source(&view, "fn toggle_settings(");
+        for needle in [
+            "settings_open = true",
+            "filters_open = false",
+            "search.active = false",
+            "settings_open = false",
+            "window.open_dialog(cx,",
+            "window.close_dialog(cx)",
+        ] {
+            assert!(toggle.contains(needle), "toggle_settings needs {needle:?}: {toggle:?}");
+        }
 
         let render = function_source(&view, "fn render(");
-        let settings_at = render.find("render_settings(").expect("settings modal child in root");
-        let filters_at = render.find("render_filters_menu(").expect("filters menu child in root");
-        let child_at = render[..settings_at].rfind(".child(").expect("settings child in root chain");
         assert!(
-            render[child_at..settings_at].contains("self.settings_open"),
-            "render_settings must sit under .child(if self.settings_open ...): {render:?}"
+            render.contains(".child(panels::render_toolbar"),
+            "the toolbar (with the filters popover and settings button) stays first: {render:?}"
         );
-        assert!(filters_at < settings_at, "the settings modal must follow the filters menu");
         assert!(
-            !render[settings_at..].contains(".child("),
-            "the settings modal must be the LAST root child: {render:?}"
+            !render.contains("render_settings(") && !render.contains("render_filters_menu("),
+            "the Dialog and Popover mount through the dialog layer/toolbar, not as root children: {render:?}"
         );
 
         let on_key = function_source(&view, "fn on_key(");
+        assert!(
+            on_key.contains("key == \",\"") && on_key.contains("toggle_settings(window, cx)"),
+            "⌘, must toggle the settings dialog: {on_key:?}"
+        );
         let escape = on_key.find("Intent::Escape =>").expect("Escape arm in on_key");
         let arm = &on_key[escape..];
         let mut depth = 0i32;
@@ -2343,13 +2443,13 @@ mod tests {
         let view = production_source("view.rs");
         let render = function_source(&view, "fn render(");
         let id_at = render
-            .find(".id(\"drawer-toggle\")")
-            .expect("footer drawer-toggle id in render");
+            .find("Button::new(\"drawer-toggle\")")
+            .expect("footer drawer-toggle Button in render");
         let listener_at = id_at
             + render[id_at..]
-                .find(".on_mouse_down(")
-                .expect("drawer-toggle mouse-down handler");
-        let toggle = call_source(render, listener_at + ".on_mouse_down".len());
+                .find(".on_click(")
+                .expect("drawer-toggle click handler");
+        let toggle = call_source(render, listener_at + ".on_click".len());
 
         assert!(
             toggle.contains("DrawerTab::Terminal"),
@@ -2791,12 +2891,12 @@ mod tests {
         let view = production_source("view.rs");
         let render = function_source(&view, "fn render(");
         let id_at = render
-            .find(".id(\"drawer-toggle\")")
+            .find("Button::new(\"drawer-toggle\")")
             .expect("drawer-toggle in render");
         let listener_at = id_at
             + render[id_at..]
-                .find(".on_mouse_down(")
-                .expect("drawer-toggle mouse-down listener");
+                .find(".on_click(")
+                .expect("drawer-toggle click listener");
         let rest = &render[listener_at..];
         let end = rest.find("}))").unwrap_or(rest.len());
         let listener = &rest[..end];
@@ -3126,6 +3226,151 @@ mod tests {
             !tail.contains(".unwrap(") && !tail.contains(".expect("),
             "settings file I/O must be best effort: {tail:?}"
         );
+    }
+
+    /// The toolbar query is a component input: its edits drive the model through an
+    /// `InputEvent` subscription, Enter cycles matches and focus/close route through the
+    /// input entity rather than the old hand-rolled caret.
+    #[test]
+    fn search_input_component_wiring() {
+        let view = production_source("view.rs");
+        let struct_src = view
+            .split("pub struct AppView {")
+            .nth(1)
+            .expect("AppView struct")
+            .split("\n}")
+            .next()
+            .expect("end of AppView struct");
+        for field in [
+            "search: SearchState",
+            "search_input: Entity<InputState>",
+            "search_sub: Option<Subscription>",
+        ] {
+            assert!(struct_src.contains(field), "AppView must own {field:?}");
+        }
+        let new = function_source(&view, "pub fn new(");
+        assert!(
+            new.contains("InputState::new(window, cx).placeholder(\"search…\")"),
+            "the input entity must be created with the search placeholder: {new:?}"
+        );
+        let render = function_source(&view, "fn render(");
+        assert!(
+            render.contains("cx.subscribe(&self.search_input, Self::on_search_input)"),
+            "the view must subscribe to the input's InputEvents: {render:?}"
+        );
+        let on_input = function_source(&view, "fn on_search_input(");
+        for needle in [
+            "InputEvent::Change",
+            "InputEvent::PressEnter",
+            ".value()",
+            "self.search.query = query",
+            "self.search.active = true",
+            "cycle_search(",
+            "cx.notify()",
+        ] {
+            assert!(
+                on_input.contains(needle),
+                "the search input subscriber must do {needle:?}: {on_input:?}"
+            );
+        }
+        let focus = function_source(&view, "fn focus_search(");
+        assert!(
+            focus.contains("search_input.read(cx).focus_handle(cx)")
+                && focus.contains("window.focus("),
+            "focus_search must focus the input entity: {focus:?}"
+        );
+        let close = function_source(&view, "fn close_search(");
+        assert!(
+            close.contains("self.search.clear()")
+                && close.contains("window.blur(cx)")
+                && close.contains("set_value(\"\", window, cx)"),
+            "closing search must clear the model and blur/sync the input: {close:?}"
+        );
+        let on_key = function_source(&view, "fn on_key(");
+        for old in ["self.search.push(", "self.search.backspace("] {
+            assert!(
+                !on_key.contains(old),
+                "the input owns keystroke editing, so on_key must not call {old}: {on_key:?}"
+            );
+        }
+
+        let panels = production_source("panels.rs");
+        let toolbar = function_source(&panels, "fn render_toolbar(");
+        assert!(
+            toolbar.contains("TextInput::new(&view.search_input)"),
+            "the toolbar must render the component input: {toolbar:?}"
+        );
+    }
+
+    /// Headless round-trip: typing in the component input reaches `view.search`, Escape
+    /// clears it even though the Input context binds Escape to CloseEditor, and the settings
+    /// button opens a Dialog whose Escape dismissal writes `settings_open` back.
+    #[gpui::test]
+    fn component_search_and_settings_behaviour(cx: &mut gpui::TestAppContext) {
+        use gpui::test::TestWindowExt;
+        use gpui::AppContext as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::theme::install(cx);
+        });
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("deccy-components-{}-{unique}", std::process::id()));
+        let _ = fs::create_dir_all(&root);
+        let captured = Rc::new(RefCell::new(None));
+        let capture = captured.clone();
+        let window = cx.add_window(|window, cx| {
+            let app: &mut gpui::App = cx;
+            let view = app.new(|cx| super::AppView::new(root.clone(), None, window, cx));
+            *capture.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        let _ = cx.update_window(window.into(), |_, window, cx| window.render_frame(cx));
+        let _ = cx.update_window(window.into(), |_, window, cx| {
+            window.press("/", cx);
+            window.input("beta", cx);
+        });
+        let view = captured.borrow().clone().unwrap();
+        view.read_with(cx, |view: &super::AppView, app| {
+            assert_eq!(view.search.query, "beta", "typing must sync through Change");
+            assert_eq!(
+                view.search_input.read(app).value().as_ref(),
+                "beta",
+                "the toolbar input must show the query"
+            );
+        });
+        let _ = cx.update_window(window.into(), |_, window, cx| window.press("escape", cx));
+        view.read_with(cx, |view: &super::AppView, app| {
+            assert!(view.search.query.is_empty(), "escape must clear the query");
+            assert!(!view.search.active, "escape must leave search mode");
+            assert!(
+                view.search_input.read(app).value().is_empty(),
+                "the component input must be cleared too"
+            );
+        });
+        let _ = cx.update_window(window.into(), |_, window, cx| {
+            window.click("settings-button", cx);
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert!(view.settings_open, "the settings button must open the dialog")
+        });
+        let _ = cx.update_window(window.into(), |_, window, cx| {
+            use gpui::component::WindowExt as _;
+            assert!(window.has_active_dialog(cx), "the component dialog must be mounted");
+            window.render_frame(cx);
+            window.press("escape", cx);
+        });
+        let _ = cx.update_window(window.into(), |_, _, _| {});
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert!(!view.settings_open, "Escape must close the settings dialog")
+        });
+        let _ = fs::remove_dir_all(root);
     }
 
 }
