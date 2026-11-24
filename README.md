@@ -44,7 +44,9 @@ centre (Enter on a selection) both account for the current divider position. Car
 painted in front of edges on a canvas. The right rail has `Details` and
 `Rationale` tabs: Details puts the full id and the `copy id` button on one row under the title,
 claim paths with drift/missing badges, Head/Tail sections only for connectors, and the muted
-`kind · kind_type` line bottom-right. A status strip above the tab body lists the selected
+`kind · kind_type` line bottom-right. Markdown rationale (`.md`/`.mdx`/`.markdown`, any case)
+renders as selectable text with clickable links; other extensions stay whitespace-faithful
+monospace source. A status strip above the tab body lists the selected
 node's warnings — `stale n`, `drift n`, `unpinned n`, `dangling n`, `missing n`,
 `missing rationale`, `no rationale` — so they stay visible on the `Rationale` tab too. On the
 graph, cards with stale pins or drifted claims carry `stale n`/`drift n` chips and a warning
@@ -294,7 +296,8 @@ store recovers.
   embedded editor only saves the raw file you opened, so a hand-edited claim can break its digest
   until `deccy` repairs it. The rationale is edited in the built-in editor via `edit`
   (right-aligned in the Rationale tab); there is no `$EDITOR`/`$VISUAL` launch anywhere.
-- No markdown rendering: rationale is wrapped monospace text, extensions ignored.
+- Markdown rationale renders as formatted prose; non-markdown rationale stays wrapped monospace
+  text so its exact whitespace and characters are preserved.
 - The component library is used for chrome only; the graph canvas, node cards and the terminal
   grid are painted by this crate. `Esc` inside the focused search input closes the search through
   the shared `CloseEditor` action, so it never reaches the input's own escape handling.

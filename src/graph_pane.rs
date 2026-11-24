@@ -270,7 +270,7 @@ impl AppView {
             return;
         }
         self.selected = Some(id);
-        self.refresh_extras();
+        self.refresh_extras(cx);
         cx.notify();
     }
 

@@ -15,6 +15,7 @@ use gpui::component::dialog::Dialog;
 // the same control stays `TextInput`.
 use gpui::component::input::Input as TextInput;
 use gpui::component::popover::Popover;
+use gpui::component::text::{TextView, TextViewStyle};
 use gpui::component::switch::Switch;
 use gpui::component::tab::{Tab, TabBar};
 use gpui::component::tag::{Tag, TagVariant};
@@ -815,15 +816,20 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
 }
 
 fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
+    let markdown = view.prose_view.as_ref();
     let mut body = div()
         .id("prose-scroll")
         .flex_1()
         .min_h(px(0.))
-        .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap_2()
         .pt_2();
+    // A scrollable TextView owns its own vertical scroll area. Only give the outer
+    // container one when the content is a plain div, so wheel events have a single owner.
+    if markdown.is_none() {
+        body = body.overflow_y_scroll();
+    }
     if view.selected.is_none() {
         return body
             .child(
@@ -860,7 +866,21 @@ fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 ),
         );
     }
-    if let Some(error) = &view.prose_error {
+    let text = view.prose.as_ref().or(view.prose_error.as_ref());
+    if let Some(text) = text.filter(|_| markdown.is_none()) {
+        body = body.child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(theme::TEXT_BASE))
+                .text_color(if view.prose_error.is_some() {
+                    *theme::DANGER
+                } else {
+                    *theme::TEXT
+                })
+                .whitespace_normal()
+                .child(text.clone()),
+        );
+    } else if let Some(error) = &view.prose_error {
         body = body.child(
             div()
                 .font_family("Menlo")
@@ -869,14 +889,19 @@ fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .whitespace_normal()
                 .child(error.clone()),
         );
-    } else if let Some(text) = &view.prose {
+    } else if let Some(prose) = markdown.filter(|_| view.prose_error.is_none()) {
         body = body.child(
-            div()
-                .font_family("Menlo")
-                .text_size(px(theme::TEXT_BASE))
-                .text_color(*theme::TEXT)
-                .whitespace_normal()
-                .child(text.clone()),
+            TextView::new(&prose.state)
+                .selectable(true)
+                .scrollable(true)
+                .style(TextViewStyle {
+                    highlight_theme: theme::highlight_theme(cx),
+                    is_dark: true,
+                    ..Default::default()
+                })
+                .on_link_click(|href, _, _, cx| cx.open_url(&href.to_string()))
+                .flex_1()
+                .min_h(px(0.)),
         );
     } else {
         body = body.child(
@@ -3355,6 +3380,425 @@ mod tests {
         assert!(
             claims.contains("open_editor("),
             "claim paths must still open the built-in editor: {claims:?}"
+        );
+    }
+
+    // Stage-1 gates read production text only: comments are dropped so a prose comment
+    // cannot satisfy a rendering assertion.
+    fn prose_production(file: &str) -> String {
+        let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));
+        let source =
+            fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .unwrap_or(source.len());
+        source[..cut]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn prose_fn<'a>(production: &'a str, signature: &str) -> &'a str {
+        let start = production
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing {signature}"));
+        let rest = &production[start..];
+        let end = [
+            "\nfn ",
+            "\npub fn ",
+            "\npub(crate) fn ",
+            "\n    fn ",
+            "\n    pub fn ",
+            "\n    pub(crate) fn ",
+        ]
+        .iter()
+        .filter_map(|marker| rest.find(marker))
+        .min()
+        .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// Extract `fn prose_is_markdown` from one production file, brace-matching from the
+    /// function's own opening brace. The offset is relative to the match, not the file.
+    fn prose_helper_source_from(raw: &str) -> Option<String> {
+        let cut = raw
+            .find("\n#[cfg(test)]\nmod tests {")
+            .unwrap_or(raw.len());
+        let production = raw[..cut]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let at = production.find("fn prose_is_markdown(")?;
+        let open = at
+            + production[at..]
+                .find('{')
+                .unwrap_or_else(|| panic!("prose_is_markdown must be a function"));
+        let mut depth = 0i32;
+        for (offset, ch) in production[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(production[at..open + offset + 1].to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced prose_is_markdown");
+    }
+
+    fn prose_helper_source() -> String {
+        for file in ["editor.rs", "prose.rs", "panels.rs", "view.rs"] {
+            // The helper may live in a new module; a missing file is not a failure here.
+            let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));
+            let raw = match fs::read_to_string(&path) {
+                Ok(source) => source,
+                Err(_) => continue,
+            };
+            if let Some(helper) = prose_helper_source_from(&raw) {
+                return helper;
+            }
+        }
+        panic!(
+            "prose_is_markdown helper is missing (expected next to language_for_path \
+             or in src/prose.rs)"
+        );
+    }
+
+    /// The closing brace matching the opening brace at `open`.
+    fn prose_closing_brace(source: &str, open: usize) -> usize {
+        assert_eq!(source.as_bytes()[open], b'{', "expected an opening brace");
+        let mut depth = 0i32;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return open + offset;
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced braces in render_prose");
+    }
+
+    /// Top-level `if` / `else if` guards and bodies of a function, in source order.
+    fn prose_if_branches(function: &str) -> Vec<(String, String)> {
+        let mut branches = Vec::new();
+        let mut search = 0;
+        while let Some(relative) = function[search..].find("if ") {
+            let start = search + relative;
+            search = start + 3;
+            if branches
+                .iter()
+                .any(|(_, _, body_start, body_end)| start > *body_start && start < *body_end)
+            {
+                continue; // nested inside a branch we already captured
+            }
+            let open = start
+                + function[start..]
+                    .find('{')
+                    .unwrap_or_else(|| panic!("if at {start} has no body: {function:?}"));
+            let close = prose_closing_brace(function, open);
+            branches.push((
+                function[start..open].trim().to_string(),
+                function[open + 1..close].to_string(),
+                open,
+                close,
+            ));
+            search = close + 1;
+        }
+        branches
+            .into_iter()
+            .map(|(guard, body, _, _)| (guard, body))
+            .collect()
+    }
+
+    /// The expression passed to the first `.child(..)` in a branch body.
+    fn prose_child_expr(body: &str) -> String {
+        let at = body
+            .find(".child(")
+            .unwrap_or_else(|| panic!("branch has no child: {body:?}"))
+            + ".child(".len();
+        let mut depth = 1i32;
+        for (offset, ch) in body[at..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return body[at..at + offset].trim().to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced .child() in branch: {body:?}");
+    }
+
+    #[test]
+    fn prose_helper_source_extracts_its_own_function_after_earlier_braces() {
+        let raw = r#"//! Module docs with a brace { that is not code.
+use std::path::Path;
+fn unrelated() { let value = 1; let _ = value; }
+pub fn prose_is_markdown(path: &Path) -> bool {
+    let extension = path.extension().and_then(|v| v.to_str()).unwrap_or_default();
+    matches!(extension, "md" | "mdx" | "markdown")
+}
+fn later() {}
+"#;
+        let helper = prose_helper_source_from(raw).expect("helper should be found");
+        assert!(
+            helper.starts_with("fn prose_is_markdown("),
+            "must start at the helper, not an earlier brace: {helper:?}"
+        );
+        assert!(helper.contains("matches!"), "must include the real body: {helper:?}");
+        assert!(!helper.contains("unrelated"), "must stop at the helper's brace: {helper:?}");
+        assert!(!helper.contains("fn later"), "must not absorb later functions: {helper:?}");
+    }
+
+    #[test]
+    fn prose_is_markdown_accepts_only_markdown_extensions() {
+        use std::process::Command;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+        let cases = [
+            ("rationale/a.md", true),
+            ("rationale/a.MD", true),
+            ("rationale/a.Md", true),
+            ("rationale/a.mdx", true),
+            ("rationale/a.MDX", true),
+            ("rationale/a.mDx", true),
+            ("rationale/a.markdown", true),
+            ("rationale/a.MARKDOWN", true),
+            ("rationale/a.Markdown", true),
+            ("rationale/a.txt", false),
+            ("rationale/a.yaml", false),
+            ("rationale/a.yml", false),
+            ("rationale/a.json", false),
+            ("rationale/a.md.bak", false),
+            ("rationale/README", false),
+        ];
+        let mut program = String::from("use std::path::Path;\n");
+        program.push_str(&prose_helper_source());
+        program.push_str("\nfn main() {\n");
+        for (path, expected) in cases {
+            program.push_str(&format!(
+                "assert_eq!(prose_is_markdown(Path::new({path:?})), {expected}, {path:?});\n"
+            ));
+        }
+        program.push_str("}\n");
+
+        let dir = std::env::temp_dir().join(format!(
+            "deccy-prose-is-markdown-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("make helper check dir");
+        let source = dir.join("check.rs");
+        let binary = dir.join("check");
+        fs::write(&source, program).expect("write helper check");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let built = Command::new(rustc)
+            .arg("--edition=2021")
+            .arg("--crate-name")
+            .arg("prose_check")
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .expect("run rustc on the production helper");
+        assert!(
+            built.status.success(),
+            "prose_is_markdown must compile as a standalone pure helper: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let ran = Command::new(&binary).output().expect("run helper check");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            ran.status.success(),
+            "prose_is_markdown must accept only .md/.mdx/.markdown, any case: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+
+    #[test]
+    fn prose_renders_markdown_for_markdown_paths() {
+        let panels = prose_production("panels.rs");
+        let prose = prose_fn(&panels, "fn render_prose(");
+        let view = prose_production("view.rs");
+        let refresh = prose_fn(&view, "pub(crate) fn refresh_extras(");
+        let theme = prose_production("theme.rs");
+
+        assert!(
+            refresh.contains("prose_is_markdown("),
+            "rationale format must be chosen from the path: {refresh:?}"
+        );
+        assert!(
+            refresh.contains("TextViewState::markdown("),
+            "markdown rationale must get a markdown-parsed state: {refresh:?}"
+        );
+        assert!(
+            refresh.contains("cx.new(") && refresh.contains("prose_view"),
+            "the parsed state must be stored on AppView as a ProseView: {refresh:?}"
+        );
+
+        assert!(
+            prose.contains("prose_view"),
+            "the Rationale tab must render the cached ProseView for markdown: {prose:?}"
+        );
+        assert!(
+            prose.contains("TextView::new("),
+            "markdown rationale must render through component TextView, not a monospace div: {prose:?}"
+        );
+        assert!(
+            prose.contains(".selectable(true)") && prose.contains(".scrollable(true)"),
+            "rendered markdown must be selectable and scrollable: {prose:?}"
+        );
+        assert!(
+            prose.contains("TextViewStyle") && prose.contains("highlight_theme"),
+            "markdown code blocks must receive the app's dark highlight theme: {prose:?}"
+        );
+        assert!(
+            theme.contains("fn highlight_theme(")
+                && theme.contains("Theme::global(cx)")
+                && theme.contains("highlight_theme.clone()"),
+            "theme must expose the dark HighlightTheme installed by theme::install: {theme:?}"
+        );
+        assert!(
+            prose.contains("highlight_theme("),
+            "render_prose must ask theme.rs for the dark highlight theme: {prose:?}"
+        );
+        let link_at = prose
+            .find(".on_link_click(")
+            .expect("markdown links must have an explicit click handler");
+        assert!(
+            prose[link_at..].contains("cx.open_url("),
+            "markdown links must open in the browser through cx.open_url: {prose:?}"
+        );
+        assert!(
+            !prose.contains("FrontmatterPlugin") && !prose.contains("markdown_extensions("),
+            "stage 1 must not enable frontmatter plugins: {prose:?}"
+        );
+    }
+
+    #[test]
+    fn prose_keeps_plain_text_faithful() {
+        let panels = prose_production("panels.rs");
+        let prose = prose_fn(&panels, "fn render_prose(");
+        let view = prose_production("view.rs");
+        let refresh = prose_fn(&view, "pub(crate) fn refresh_extras(");
+
+        assert!(
+            refresh.contains("prose_is_markdown("),
+            "non-markdown rationale must skip the markdown parser: {refresh:?}"
+        );
+        assert!(
+            refresh.contains("self.prose ="),
+            "non-markdown text must still take the plain-text path: {refresh:?}"
+        );
+        assert!(
+            prose.contains("prose_view"),
+            "the markdown branch must be conditional on a cached ProseView: {prose:?}"
+        );
+        for needle in [
+            "\"prose-scroll\"",
+            "Button::new(\"edit-rationale\")",
+            "\"select a node\"",
+            "view.prose_error",
+        ] {
+            assert!(
+                prose.contains(needle),
+                "render_prose must keep {needle}: {prose:?}"
+            );
+        }
+        // Inspect the real branch bodies, not a byte window around `Menlo`: a renamed
+        // local must not be enough to move markdown tokens out of a gate.
+        let branches = prose_if_branches(prose);
+        let plain = branches
+            .iter()
+            .find(|(_, body)| {
+                body.contains(".font_family(\"Menlo\")")
+                    && body.contains(".text_size(px(theme::TEXT_BASE))")
+                    && !body.contains("TextView::new(")
+            })
+            .unwrap_or_else(|| panic!("plain monospace branch missing from {branches:?}"));
+        for needle in [".font_family(\"Menlo\")", ".whitespace_normal()"] {
+            assert!(
+                plain.1.contains(needle),
+                "plain rationale must stay whitespace-faithful via {needle}: {:?}",
+                plain.1
+            );
+        }
+        let child = prose_child_expr(&plain.1);
+        let source_is_prose = child.contains("view.prose")
+            || prose.lines().any(|line| {
+                let line = line.trim();
+                let alias = child.strip_suffix(".clone()").unwrap_or(&child);
+                line.strip_prefix(&format!("let {alias} =")).is_some_and(|rhs| {
+                    rhs.contains("view.prose")
+                        && (!rhs.contains("prose_error") || rhs.contains("view.prose"))
+                })
+            });
+        assert!(
+            source_is_prose,
+            "the monospace branch must render the read prose, not an unrelated value: {child:?}"
+        );
+        for forbidden in ["TextView::new(", "TextViewState::markdown(", "prose_view"] {
+            assert!(
+                !plain.0.contains(forbidden) && !plain.1.contains(forbidden),
+                "the monospace branch must not parse or render markdown ({forbidden}): {plain:?}"
+            );
+        }
+    }
+
+    /// The unreadable-file message keeps the old whitespace-faithful monospace styling, and a
+    /// cached markdown view must never shadow a fresh read error.
+    #[test]
+    fn prose_error_keeps_the_original_monospace_styling() {
+        let panels = prose_production("panels.rs");
+        let prose = prose_fn(&panels, "fn render_prose(");
+        let branches = prose_if_branches(prose);
+        let error = branches
+            .iter()
+            .find(|(guard, _)| guard.contains("prose_error"))
+            .unwrap_or_else(|| panic!("error branch missing from {branches:?}"));
+        for needle in [
+            ".font_family(\"Menlo\")",
+            ".text_size(px(theme::TEXT_BASE))",
+            ".whitespace_normal()",
+        ] {
+            assert!(
+                error.1.contains(needle),
+                "unreadable-file error must keep its original styling ({needle}): {:?}",
+                error.1
+            );
+        }
+        assert!(
+            error.1.contains("error.clone()")
+                || error.1.contains(".child("),
+            "error branch must show the error text: {:?}",
+            error.1
+        );
+        let markdown = branches
+            .iter()
+            .find(|(_, body)| body.contains("TextView::new("))
+            .unwrap_or_else(|| panic!("markdown branch missing from {branches:?}"));
+        assert!(
+            !error.1.contains("TextView::new("),
+            "an error must not fall through to the cached markdown view: {:?}",
+            error.1
+        );
+        assert!(
+            markdown.0.contains("markdown") || markdown.0.contains("prose_view"),
+            "only a cached markdown view may render TextView: {:?}",
+            markdown.0
         );
     }
 }
