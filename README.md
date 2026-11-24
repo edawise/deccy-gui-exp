@@ -5,7 +5,7 @@ every node and pin as a directed graph that flows top to bottom (premises above 
 conclusion below), and lets you inspect nodes, claims, rationale and
 drift/stale badges. The viewer reads the store; structural mutations (repins, claim refreshes) go
 through the `deccy` CLI, which remains the writer of record structure and the only thing that knows
-the file format. A claim or rationale file can also be opened in an embedded native editor and
+the file format. A claim or rationale file can also be opened in an embedded code editor and
 saved back to disk explicitly. One window, one store, read-mostly.
 
 Screenshot pending: macOS screen-recording permission was unavailable while building.
@@ -88,7 +88,8 @@ Clicking the terminal pane captures typing; clicking any other pane or control r
 
 Prerequisites:
 
-- Rust (the crate pins gpui to `=0.2.2`) and Xcode 26 on macOS. gpui's build script needs the
+- Rust (the crate uses gpui through `gpui-kit 0.11`, which pins the `gpui-pre 0.3.14` snapshot) and
+  Xcode 26 on macOS. gpui's build script needs the
   Metal toolchain; install it once with `xcodebuild -downloadComponent MetalToolchain` and check
   with `xcrun metal --version`.
 - A built `deccy` binary. If the usual sibling checkout is not built:
@@ -213,23 +214,25 @@ implemented yet.
 
 Clicking a claim row in the Details tab opens that claim file in the built-in editor; `edit` in
 the Rationale tab opens the record's rationale pointer in that same built-in editor when it has
-one. The `edit` button is right-aligned in the tab. The graph pane is replaced by
-a native AppKit `NSTextView` inside a scroll view, so selection, mouse placement, clipboard,
-undo/redo, IME/dead keys, spell-check and the standard macOS editing keys behave exactly as in any
-other text control. A left gutter shows 1-based logical line numbers (wrapped continuations stay
-unnumbered) and tracks scrolling and edits; its width grows with the digit count. The header shows
-the path, a `saved`/`dirty` marker and `save` / `close` buttons.
-
-On macOS that AppKit view is the in-pane editor. Other platforms have no in-pane text view:
-opening a file launches `$VISUAL`, otherwise `$EDITOR`, otherwise `vi` on it, and quitting that
-editor reloads the store (the pane is otherwise inert).
+one. The `edit` button is right-aligned in the tab. The graph pane is replaced by gpui-kit's code
+editor, so selection, mouse placement, clipboard, undo/redo, IME/dead keys and the standard editing
+keys come from the toolkit on every platform — there is no AppKit view and no `$VISUAL`/`$EDITOR`
+launch. A left gutter shows 1-based logical line numbers (wrapped continuations stay unnumbered)
+and grows with the digit count, and the buffer is highlighted with tree-sitter for markdown
+(`.md`/`.mdx`, so claims and rationale) and JSON (`.deccy/settings.json`); anything else is plain
+monospace. The header shows the path, a `saved`/`dirty` marker and `save` / `close` buttons.
 
 `⌘s` (or `save`) writes the buffer straight back to the file and shows `saved <path>`; a failed
-write keeps the buffer dirty and shows the error. `Esc` (or `close`) leaves immediately when the
-buffer is clean; when dirty, the first `Esc` shows `unsaved — esc again to discard` and the second
-discards. The editor writes only the file you opened: editing a claim file can break its digest,
-and the watcher will then surface the resulting findings — the `deccy` CLI is still the tool that
-repairs record structure. Closing the editor returns focus to the viewer.
+write keeps the buffer dirty and shows the error. `⌥z` toggles soft wrap and reports `wrap on` /
+`wrap off`. `Esc` (or `close`) leaves immediately when the buffer is clean; when dirty, the first
+`Esc` shows `unsaved — esc again to discard` and the second discards. `⌘q` asks the same question
+(`unsaved — ⌘q again to quit`) when the buffer is dirty. `⌘s`, `⌥z` and `Esc` belong to the editor
+only while it has the keys: the terminal drawer and the search field keep theirs.
+
+The editor writes only the file you opened: editing a claim file can break its digest, and the
+watcher will then surface the resulting findings — the `deccy` CLI is still the tool that repairs
+record structure. Closing the editor returns focus to the viewer; closing the terminal drawer
+returns it to the editor when one is open.
 
 ## Settings
 
@@ -278,19 +281,21 @@ store recovers.
 - Structural authoring (`new`, `describe`, `rationale`, `claim`, `link`) stays in the CLI; the
   embedded editor only saves the raw file you opened, so a hand-edited claim can break its digest
   until `deccy` repairs it. The rationale is edited in the built-in editor via `edit`
-  (right-aligned in the Rationale tab); there is no `$EDITOR`/`$VISUAL` launch.
+  (right-aligned in the Rationale tab); there is no `$EDITOR`/`$VISUAL` launch anywhere.
 - No markdown rendering: rationale is wrapped monospace text, extensions ignored.
 - No VCS log/diff/merge UI; `validate --merge` output is the merge story.
-- The in-pane AppKit editor is macOS-only; on other platforms the editor falls back to `$VISUAL`,
-  otherwise `$EDITOR`, otherwise `vi`, launched on the file and reloaded when it exits (no in-pane
-  text view, wrap, gutter or focus routing there). Those non-macOS builds are untested: the
-  platform gating, terminal shell and shortcut selection compile, but only macOS is exercised.
+- The editor is gpui-kit's code editor on every platform, so the macOS/`$EDITOR` split is gone;
+  only markdown and JSON grammars are compiled in (`tree-sitter-markdown`), so other file types
+  open as plain text. `Esc` always means "close the editor" here, so it does not dismiss an editor
+  popup first. Windows and Linux are not exercised: the shell and shortcut selection compile, but
+  only macOS is tested.
 - Single window; no persistence of window size or viewport.
 - Manual card positions are memory-only and lost on restart; the store is never changed by them.
 - The app writes the store only through the editor's explicit `save` (⌘s or the button); it never
   rewrites records on its own, and all structural edits still go through the `deccy` CLI.
-- gpui is pinned to 0.2.2; the embedded terminal additionally depends on `portable-pty 0.9` and
-  `vt100 0.15`. Terminal mouse text selection is not implemented yet.
+- gpui comes from `gpui-kit 0.11` (lib name `gpui`, upstream pin `gpui-pre =0.3.14`); the embedded
+  terminal additionally depends on `portable-pty 0.9` and `vt100 0.15`. Terminal mouse text
+  selection is not implemented yet.
 
 ## Acceptance
 
