@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, font, px, rgb, AnyElement, Context, CursorStyle, Hsla, MouseButton, MouseDownEvent, Rgba,
-    ScrollDelta, ScrollWheelEvent, StyledText, TextRun, Window,
+    div, font, px, rgb, relative, AnyElement, Context, CursorStyle, Hsla, MouseButton,
+    MouseDownEvent, Rgba, ScrollDelta, ScrollWheelEvent, StyledText, TextRun, Window,
 };
 
 use crate::graph_pane::neighbours;
@@ -1046,9 +1046,12 @@ pub(crate) fn render_drawer(
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(if active { *theme::ACCENT } else { *theme::MUTED })
                 .child(label)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, cx| {
+                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
                     view.drawer_tab = tab;
                     view.terminal_focused = false;
+                    if tab != DrawerTab::Terminal {
+                        view.focus_keys(window, cx);
+                    }
                     cx.notify();
                 })),
         );
@@ -1157,7 +1160,7 @@ pub(crate) fn render_drawer(
                 .line_height(px(cell_height))
                 .whitespace_nowrap()
                 .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
-                    window.focus(&view.focus);
+                    window.focus(&view.focus, cx);
                     view.terminal_focused = true;
                     view.search.active = false;
                     view.filters_open = false;
@@ -1324,13 +1327,13 @@ pub(crate) fn render_drawer(
         .into_any_element()
 }
 
-/// Header and body placeholder for the native editor; AppKit draws the text view over the body.
+/// Header and embedded gpui code editor; the session owns the text state.
 pub(crate) fn render_editor(
     view: &AppView,
     _window: &mut Window,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
-    let Some(session) = view.native_editor.as_ref() else {
+    let Some(session) = view.editor.as_ref() else {
         return div().into_any_element();
     };
     let dirty = session.is_dirty();
@@ -1365,7 +1368,7 @@ pub(crate) fn render_editor(
             div()
                 .id("editor-warn")
                 .text_color(*theme::WARN)
-                .child("unsaved — esc again to discard"),
+                .child(crate::editor::UNSAVED_NOTICE),
         );
     }
     header = header
@@ -1380,10 +1383,8 @@ pub(crate) fn render_editor(
                 .border_color(if dirty { *theme::ACCENT } else { *theme::BORDER })
                 .text_color(*theme::TEXT)
                 .child("save")
-                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, _cx| {
-                    if let Some(session) = view.native_editor.as_ref() {
-                        session.queue(crate::editor::Command::Save);
-                    }
+                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                    view.save_editor(cx);
                 })),
         )
         .child(
@@ -1397,10 +1398,8 @@ pub(crate) fn render_editor(
                 .border_color(*theme::BORDER)
                 .text_color(*theme::TEXT)
                 .child("close")
-                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, _cx| {
-                    if let Some(session) = view.native_editor.as_ref() {
-                        session.queue(crate::editor::Command::Close);
-                    }
+                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                    view.request_close_editor(cx);
                 })),
         );
     div()
@@ -1415,7 +1414,10 @@ pub(crate) fn render_editor(
                 .flex_1()
                 .min_h(px(0.))
                 .cursor(CursorStyle::IBeam)
-                .bg(*theme::BACKGROUND),
+                .bg(*theme::BACKGROUND)
+                .child(
+                    session.element().bordered(false).p_0().h(relative(1.)).font_family("Menlo").text_size(px(theme::TEXT_MONO)).into_any_element(),
+                ),
         )
         .into_any_element()
 }
@@ -3000,12 +3002,25 @@ mod tests {
             "render_editor must take the view/window/context and return AnyElement: {editor:?}"
         );
         for needle in [
-            "\"editor-save\"", "\"editor-close\"", "\"editor-warn\"",
-            "warn()", "is_dirty()", "\"dirty\"", ".flex_1()", "min_h(px(0.))",
+            "\"editor-header\"", "\"editor-save\"", "\"editor-close\"",
+            "\"editor-warn\"", "warn()", "is_dirty()", "\"dirty\"",
+            "\"saved\"", "save_editor(",
+            "request_close_editor(", ".flex_1()", "min_h(px(0.))",
         ] {
             assert!(
                 editor.contains(needle),
                 "render_editor must contain {needle:?} for the header/body: {editor:?}"
+            );
+        }
+        assert!(
+            editor.contains("UNSAVED_NOTICE")
+                || editor.contains("unsaved — esc again to discard"),
+            "the warning row must show the shared unsaved notice: {editor:?}"
+        );
+        for banned in [".queue(", "Command::", "native_editor"] {
+            assert!(
+                !editor.contains(banned),
+                "render_editor must call the view directly, not {banned:?}: {editor:?}"
             );
         }
     }
@@ -3031,12 +3046,17 @@ mod tests {
             "editor-body must use the I-beam cursor so gpui sets it over the editor: {cursor:?}"
         );
         assert!(
-            !body_chain.contains("mouseDown") && !body_chain.contains("on_mouse_down"),
-            "editor-body must not intercept mouse down; gpui hit-testing owns buttons: {body_chain:?}"
+            body_chain.contains(".child(")
+                && (body_chain.contains("session.element()") || body_chain.contains("Editor::new(")),
+            "editor-body must render the gpui component editor element, not an empty div: {body_chain:?}"
         );
         assert!(
-            !production.contains("mouseDown:"),
-            "do not add a custom mouseDown: override; let AppKit and gpui handle clicks"
+            !body_chain.contains("mouseDown") && !body_chain.contains("on_mouse_down"),
+            "editor-body must not intercept mouse down; the gpui editor owns its own hit testing: {body_chain:?}"
+        );
+        assert!(
+            !production.contains("mouseDown:") && !production.contains("AppKit"),
+            "do not add a custom mouseDown override or AppKit view to the gpui element tree"
         );
     }
 

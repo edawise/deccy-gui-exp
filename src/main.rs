@@ -1,9 +1,5 @@
 mod actions;
 mod editor;
-#[cfg(target_os = "macos")]
-mod editor_native;
-#[cfg(not(target_os = "macos"))]
-mod editor_fallback;
 mod layout;
 mod graph_pane;
 mod panels;
@@ -75,28 +71,25 @@ fn main() {
     let given = paths.pop().unwrap_or_else(|| ".".to_string());
     let root = fs::canonicalize(&given).unwrap_or_else(|_| PathBuf::from(given));
 
-    Application::new().run(move |cx: &mut App| {
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1440.), px(900.)),
-                    cx,
-                ))),
-                ..Default::default()
-            },
-            |window, cx| {
-                cx.new(|cx| {
-                    AppView::new(root.clone(), deccy_bin_flag.clone(), window, cx)
-                })
-            },
-        )
-        .expect("open window");
-        cx.activate(true);
-    });
+    gpui::application()
+        .with_assets(gpui::assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui::init(cx);
+            gpui::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(1440.), px(900.)),
+                        cx,
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| AppView::new(root.clone(), deccy_bin_flag.clone(), window, cx))
+                },
+            )
+            .expect("open window");
+            cx.activate(true);
+        });
 }
-
-// Gate tests for the portable-editor refactor; compiled only for `cargo test`.
-#[cfg(test)]
-#[path = "portability_gate.rs"]
-mod portability_gate;

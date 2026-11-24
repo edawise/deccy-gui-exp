@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
+use gpui::component::input::InputEvent;
 use gpui::prelude::*;
 use gpui::*;
 use gpui::MouseButton::Left;
@@ -21,7 +21,7 @@ use crate::terminal;
 use crate::theme;
 use crate::watch::{self, debounce_interval};
 
-gpui::actions!(deccy_gui, [Quit]);
+gpui::actions!(deccy_gui, [Quit, SaveEditor, CloseEditor, ToggleWrap]);
 
 fn fx(value: Pixels) -> f32 {
     f32::from(value)
@@ -82,12 +82,11 @@ pub struct AppView {
     pub(crate) terminal_error: Option<String>,
     pub(crate) terminal_exited: bool,
     pub(crate) terminal_focused: bool,
-    /// Native AppKit editor over the graph pane; `None` shows the graph.
-    pub(crate) native_editor: Option<crate::editor::Session>,
-    pub(crate) editor_poll: Option<Task<()>>,
-    /// Set when focus should return to gpui (closed editor) or just before one opens.
+    /// gpui code editor replacing the graph pane; `None` shows the graph.
+    pub(crate) editor: Option<crate::editor::Session>,
+    pub(crate) editor_sub: Option<Subscription>,
+    /// Set when focus should return to gpui after an editor closes.
     pub(crate) editor_focus: bool,
-    pub(crate) editor_dirty: bool,
     pub(crate) terminal_scroll: usize,
     pub(crate) terminal_scroll_rem: f32,
     pub(crate) terminal_size: Option<terminal::Size>,
@@ -127,9 +126,16 @@ impl AppView {
         // The plain projection is layout_with(...) on an empty position map; rebuild_layout
         // applies that same projection while honouring the session's visibility toggle.
         let focus = cx.focus_handle();
-        window.focus(&focus);
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        window.focus(&focus, cx);
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            // These belong to the editor: the terminal and the search field keep their keys.
+            KeyBinding::new("cmd-s", SaveEditor, Some("Input")),
+            KeyBinding::new("alt-z", ToggleWrap, Some("Input")),
+            // The editor binds `escape` inside its own "Input" key context; binding it after
+            // `gpui::init` wins the later-registration tie for that context.
+            KeyBinding::new("escape", CloseEditor, Some("Input")),
+        ]);
         let mut view = Self {
             root,
             deccy_bin,
@@ -169,10 +175,9 @@ impl AppView {
             terminal_error: None,
             terminal_exited: false,
             terminal_focused: false,
-            native_editor: None,
-            editor_poll: None,
+            editor: None,
+            editor_sub: None,
             editor_focus: false,
-            editor_dirty: false,
             terminal_scroll: 0,
             terminal_scroll_rem: 0.,
             terminal_size: None,
@@ -272,7 +277,7 @@ impl AppView {
     }
 
     pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.search.active = true;
         cx.notify();
     }
@@ -399,14 +404,14 @@ impl AppView {
     }
 
 
-    /// Open `path` in the embedded AppKit editor, replacing the graph pane.
+    /// Open `path` in the gpui code editor, replacing the graph pane.
     pub(crate) fn open_editor(
         &mut self,
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(session) = self.native_editor.as_ref() {
+        if let Some(session) = self.editor.as_ref() {
             if crate::editor::replace_decision(session.is_dirty())
                 == crate::editor::ReplaceDecision::Refuse
             {
@@ -424,172 +429,111 @@ impl AppView {
                 return;
             }
         };
-        // Cancel the old poll and drop the old session while no new text view exists,
-        // so its Drop restores gpui's first responder before the replacement is built.
-        self.editor_poll = None;
-        self.native_editor = None;
-        match crate::editor::Session::open(path.clone(), text) {
-            Ok(session) => {
-                self.native_editor = Some(session);
-                self.editor_focus = true;
-                self.editor_dirty = false;
+        // Drop the old subscription and session before the replacement is built.
+        self.editor_sub = None;
+        self.editor = None;
+        let session = crate::editor::Session::open(path.clone(), text, window, cx);
+        self.editor_sub = Some(cx.subscribe(session.state(), |view, _, _: &InputEvent, cx| {
+            view.editor_changed(cx);
+        }));
+        session.focus(window, cx);
+        self.editor = Some(session);
+        self.editor_focus = false;
+        self.notice = None;
+        self.search.active = false;
+        self.filters_open = false;
+        self.settings_open = false;
+        self.terminal_focused = false;
+        self.toast = Some(format!("editing {}", path.display()));
+        cx.notify();
+    }
+
+    /// Repaint only when the dirty marker actually changes; clear a stale notice when clean.
+    fn editor_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.editor.as_mut() else {
+            return;
+        };
+        let changed = session.refresh_dirty(cx);
+        if !session.is_dirty() {
+            self.notice = None;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn save_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.editor.as_mut() else {
+            return;
+        };
+        match session.save(cx) {
+            Ok(()) => {
+                let label = session.path().display().to_string();
                 self.notice = None;
-                self.search.active = false;
-                self.filters_open = false;
-                self.settings_open = false;
-                self.terminal_focused = false;
-                self.toast = Some(format!("editing {}", path.display()));
-                self.start_editor_poll(window, cx);
+                self.toast = Some(format!("saved {label}"));
+                self.reload(cx);
             }
-            Err(error) => {
-                self.notice = Some(error);
-            }
+            Err(error) => self.notice = Some(error),
         }
         cx.notify();
     }
 
-    /// Poll the AppKit key monitor for commands the viewer owns.
-    /// Returns whether a queued command was handled, so the caller can repaint.
-    fn poll_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(command) = self.native_editor.as_ref().and_then(|session| session.take_command())
-        else {
-            return false;
+    pub(crate) fn request_close_editor(&mut self, cx: &mut Context<Self>) {
+        let decision = {
+            let Some(session) = self.editor.as_ref() else {
+                return;
+            };
+            crate::editor::esc_action(session.is_dirty(), session.warn())
         };
-        match command {
-            crate::editor::Command::Save => {
-                let saved = self.native_editor.as_mut().map(|session| session.save());
-                match saved {
-                    Some(Ok(())) => {
-                        let label = self
-                            .native_editor
-                            .as_ref()
-                            .map(|session| session.path().display().to_string())
-                            .unwrap_or_default();
-                        self.editor_dirty = false;
-                        self.notice = None;
-                        self.toast = Some(format!("saved {label}"));
-                        self.reload(cx);
-                    }
-                    Some(Err(error)) => self.notice = Some(error),
-                    None => {}
+        match decision {
+            crate::editor::Esc::Warn => {
+                if let Some(session) = self.editor.as_mut() {
+                    session.arm_warning();
                 }
+                self.notice = Some(crate::editor::UNSAVED_NOTICE.into());
+                self.toast = None;
             }
-            crate::editor::Command::Close => {
-                let Some(session) = self.native_editor.as_ref() else {
-                    return false;
-                };
-                match crate::editor::esc_action(session.is_dirty(), session.warn()) {
-                    crate::editor::Esc::Warn => {
-                        if let Some(session) = self.native_editor.as_mut() {
-                            session.arm_warning();
-                        }
-                        self.notice = Some("unsaved — esc again to discard".into());
-                        self.toast = None;
-                    }
-                    crate::editor::Esc::Close => self.close_editor(cx),
-                }
-            }
-            crate::editor::Command::Quit => {
-                let Some(session) = self.native_editor.as_ref() else {
-                    return false;
-                };
-                match crate::editor::quit_action(session.is_dirty(), session.warn()) {
-                    crate::editor::Esc::Warn => {
-                        if let Some(session) = self.native_editor.as_mut() {
-                            session.arm_warning();
-                        }
-                        self.notice =
-                            Some("unsaved — ⌘q again to quit (esc again to discard)".into());
-                        self.toast = None;
-                    }
-                    crate::editor::Esc::Close => cx.quit(),
-                }
-            }
-            crate::editor::Command::ToggleWrap => {
-                let Some(session) = self.native_editor.as_mut() else {
-                    return false;
-                };
-                session.toggle_wrap();
-                let state = if session.wrap_enabled() { "on" } else { "off" };
-                self.toast = Some(format!("wrap {state}"));
-            }
-            crate::editor::Command::FocusEditor => {
-                self.terminal_focused = false;
-                cx.notify();
-            }
-            crate::editor::Command::ToggleTerminal => {
-                self.toggle_terminal(window, cx);
-            }
+            crate::editor::Esc::Close => self.close_editor(cx),
         }
-        true
+        cx.notify();
     }
 
-    /// Drop the AppKit session and hand focus back to gpui on the next render.
+    /// `⌘q` follows the same confirm-then-proceed rule as `Esc`.
+    fn request_quit(&mut self, cx: &mut Context<Self>) {
+        let decision = self
+            .editor
+            .as_ref()
+            .map(|session| crate::editor::quit_action(session.is_dirty(), session.warn()));
+        match decision {
+            Some(crate::editor::Esc::Warn) => {
+                if let Some(session) = self.editor.as_mut() {
+                    session.arm_warning();
+                }
+                self.notice = Some(crate::editor::UNSAVED_QUIT_NOTICE.into());
+                self.toast = None;
+                cx.notify();
+            }
+            None | Some(crate::editor::Esc::Close) => cx.quit(),
+        }
+    }
+
+    pub(crate) fn toggle_editor_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.editor.as_mut() else {
+            return;
+        };
+        session.toggle_wrap(window, cx);
+        let state = if session.wrap_enabled() { "on" } else { "off" };
+        self.toast = Some(format!("wrap {state}"));
+        cx.notify();
+    }
+
+    /// Drop the gpui session and hand focus back to the rest of the window.
     fn close_editor(&mut self, cx: &mut Context<Self>) {
-        // Dropping the task handle cancels the poll, so a later open starts a fresh one.
-        self.editor_poll = None;
-        self.native_editor = None;
-        self.editor_dirty = false;
+        self.editor_sub = None;
+        self.editor = None;
         self.editor_focus = true;
         self.notice = None;
         cx.notify();
-    }
-
-    /// Poll for `⌘s`/`Esc` from the native key monitor about every 90ms.
-    fn start_editor_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor_poll.is_some() {
-            return;
-        }
-        let handle = window.window_handle();
-        self.editor_poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(90))
-                    .await;
-                let alive = cx.update_window(handle, |_, window, app| {
-                    this.update(app, |view, cx| {
-                    if view.native_editor.is_none() {
-                        view.editor_poll = None;
-                        return false;
-                    }
-                    let handled = view.poll_editor(window, cx);
-                    if let Some(session) = view.native_editor.as_ref() {
-                        session.refresh_ruler(false);
-                    }
-                    let dirty = view
-                        .native_editor
-                        .as_ref()
-                        .is_some_and(|session| session.is_dirty());
-                    if dirty != view.editor_dirty {
-                        view.editor_dirty = dirty;
-                        cx.notify();
-                    }
-                    if handled {
-                        cx.notify();
-                    }
-                        view.native_editor.is_some()
-                    })
-                });
-                if !matches!(alive.ok().and_then(|alive| alive.ok()), Some(true)) {
-                    break;
-                }
-            }
-        }));
-    }
-
-    /// Place the AppKit subview over the pane area (below the editor header).
-    fn layout_editor(&self, window: &mut Window) {
-        let size = window.viewport_size();
-        let total = f32::from(size.width);
-        let content_h = f32::from(size.height);
-        let top = theme::TOOLBAR_H + theme::EDITOR_HEADER_H;
-        let drawer = if self.drawer_open { self.drawer_h } else { 0. };
-        let height = (content_h - top - theme::STATUS_H - drawer).max(1.);
-        let width = (total - rail_width(total, self.right_w) - theme::SPLIT_W).max(1.);
-        if let Some(session) = self.native_editor.as_ref() {
-            session.layout(0., top, width, height);
-            session.sync_focus(self.terminal_focused);
-        }
     }
 
     fn pane_size(window: &mut Window, right_w: f32) -> (f32, f32) {
@@ -643,21 +587,31 @@ impl AppView {
         }
     }
 
-    /// Open or close the terminal drawer; shared by the keyboard and native-editor polls.
+    /// Hand the keyboard to the open editor, or back to the root view when none is open.
+    pub(crate) fn focus_keys(&self, window: &mut Window, cx: &mut App) {
+        if let Some(session) = self.editor.as_ref() {
+            session.focus(window, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// Open or close the terminal drawer; shared by the keyboard and the drawer toggle.
     fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.drawer_open && self.drawer_tab == DrawerTab::Terminal {
             self.drawer_open = false;
             self.terminal_focused = false;
+            self.focus_keys(window, cx);
         } else {
             self.drawer_open = true;
             self.drawer_tab = DrawerTab::Terminal;
             self.terminal_focused = true;
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }
 
-    /// Mode-aware key handling on the focused root; only cmd-q remains a global action.
+    /// Mode-aware key handling on the focused root; viewer commands arrive as actions.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
@@ -679,7 +633,7 @@ impl AppView {
                 self.drawer_open = true;
                 self.drawer_tab = DrawerTab::Terminal;
                 self.terminal_focused = true;
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
             } else {
                 self.drawer_open = false;
                 self.terminal_focused = false;
@@ -689,16 +643,15 @@ impl AppView {
             return;
         }
 
-        // cmd-q must quit even when the terminal owns the rest of the keyboard.
-        if modifiers.platform && key == "q" {
-            cx.quit();
-            cx.stop_propagation();
-            return;
-        }
-
-        // With the native editor open AppKit owns typing, selection and navigation; the
-        // monitor forwards only save/close/quit, so gpui must not interpret the keys too.
-        if self.native_editor.is_some() && !self.terminal_focused {
+        // The editor owns typing, selection and navigation. The root may hold focus while
+        // it is open, so handle the editor's shortcuts here as well as on the element tree.
+        if self.editor.is_some() && !self.terminal_focused {
+            match key {
+                "escape" => self.request_close_editor(cx),
+                "s" if modifiers.platform && !modifiers.alt && !modifiers.control => self.save_editor(cx),
+                "z" if modifiers.alt && !modifiers.platform => self.toggle_editor_wrap(window, cx),
+                _ => {}
+            }
             return;
         }
 
@@ -706,6 +659,7 @@ impl AppView {
             match key {
                 "escape" => {
                     self.terminal_focused = false;
+                    self.focus_keys(window, cx);
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -788,7 +742,7 @@ impl AppView {
         };
         match action {
             Intent::Search => {
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
                 self.search.active = true;
                 cx.notify();
             }
@@ -893,7 +847,7 @@ impl Render for AppView {
             (String::new(), *theme::MUTED)
         };
 
-        let center = if self.native_editor.is_some() {
+        let center = if self.editor.is_some() {
             panels::render_editor(self, window, cx)
         } else if self.model.is_some() {
             graph_pane::render_pane(self, window, cx).into_any_element()
@@ -927,9 +881,8 @@ impl Render for AppView {
         };
 
         let total = fx(window.viewport_size().width);
-        self.layout_editor(window);
-        if self.editor_focus && self.native_editor.is_none() {
-            window.focus(&self.focus);
+        if self.editor_focus && self.editor.is_none() {
+            window.focus(&self.focus, cx);
             self.editor_focus = false;
         }
 
@@ -990,6 +943,10 @@ impl Render for AppView {
                 }
             }))
             .on_key_down(cx.listener(Self::on_key))
+            .on_action(cx.listener(|view: &mut AppView, _: &Quit, _window, cx| view.request_quit(cx)))
+            .on_action(cx.listener(|view: &mut AppView, _: &SaveEditor, _window, cx| view.save_editor(cx)))
+            .on_action(cx.listener(|view: &mut AppView, _: &CloseEditor, _window, cx| view.request_close_editor(cx)))
+            .on_action(cx.listener(|view: &mut AppView, _: &ToggleWrap, window, cx| view.toggle_editor_wrap(window, cx)))
             .child(panels::render_toolbar(self, cx))
             .child(
                 div()
@@ -1065,10 +1022,11 @@ impl Render for AppView {
                                 if view.drawer_open {
                                     if view.drawer_tab == DrawerTab::Terminal {
                                         view.terminal_focused = true;
-                                        window.focus(&view.focus);
+                                        window.focus(&view.focus, cx);
                                     }
                                 } else {
                                     view.terminal_focused = false;
+                                    view.focus_keys(window, cx);
                                 }
                                 cx.notify();
                             })),
@@ -2402,7 +2360,7 @@ mod tests {
             "opening via the footer drawer-toggle must set terminal_focused = true"
         );
         assert!(
-            toggle.contains("window.focus(&view.focus)"),
+            toggle.contains("window.focus(&view.focus, cx)"),
             "opening via the footer drawer-toggle must focus the view for terminal input"
         );
         assert!(
@@ -2442,7 +2400,7 @@ mod tests {
             "ctrl-backquote opening must switch to DrawerTab::Terminal"
         );
         assert!(
-            open_branch.contains("terminal_focused = true") && open_branch.contains("window.focus(&self.focus)"),
+            open_branch.contains("terminal_focused = true") && open_branch.contains("window.focus(&self.focus, cx)"),
             "ctrl-backquote opening must set terminal_focused = true and focus the view"
         );
         assert!(
@@ -2465,7 +2423,7 @@ mod tests {
     }
 
     #[test]
-    fn native_editor_opens_replaces_the_pane_and_owns_the_keys() {
+    fn gpui_editor_opens_replaces_the_pane_and_owns_the_keys() {
         let header = theme::EDITOR_HEADER_H;
         assert!(
             (28.0..=34.0).contains(&header),
@@ -2477,66 +2435,54 @@ mod tests {
         let struct_end = struct_at + view[struct_at..].find("\n}").expect("end of AppView struct");
         let fields = &view[struct_at..struct_end];
         for field in [
-            "native_editor: Option<crate::editor::Session>",
-            "editor_poll: Option<Task<()>>",
-            "editor_focus: bool",
+            "pub(crate) editor: Option<crate::editor::Session>",
+            "pub(crate) editor_sub: Option<Subscription>",
+            "pub(crate) editor_focus: bool",
         ] {
             assert!(fields.contains(field), "AppView must own {field:?}");
         }
+        for old in ["native_editor", "editor_poll", "editor_dirty"] {
+            assert!(!fields.contains(old), "AppView must drop the old {old:?} field: {fields:?}");
+        }
         let new = function_source(&view, "pub fn new(");
-        for needle in ["native_editor: None", "editor_poll: None", "editor_focus: false"] {
+        for needle in ["editor: None", "editor_sub: None", "editor_focus: false"] {
             assert!(new.contains(needle), "AppView::new must initialise {needle:?}");
         }
+        assert!(
+            !new.contains("on_action(") && !new.contains("Command::"),
+            "AppView::new must use element-level actions, not global action handlers"
+        );
 
         let open = function_source(&view, "fn open_editor(");
         for needle in [
             "path: PathBuf", "window: &mut Window", "cx: &mut Context<Self>",
-            "read_to_string(", "self.notice", "Session::open(",
-            "self.native_editor = ", "editor_focus = true",
-            "search.active = false", "start_editor_poll(",
+            "replace_decision(", "read_to_string(", "self.notice",
+            "editor_sub = None", "editor = None", "Session::open(",
+            "cx.subscribe(", "InputEvent", "session.focus(",
+            "editor_focus = false", "search.active = false",
+            "filters_open = false", "settings_open = false",
+            "terminal_focused = false", "editing ",
         ] {
             assert!(open.contains(needle), "open_editor must do {needle:?}: {open:?}");
         }
 
         let render = function_source(&view, "fn render(");
-        let editor_at = render.find("if self.native_editor.is_some()").expect("editor pane choice");
+        let editor_at = render.find("if self.editor.is_some()").expect("editor pane choice");
         let panel_at = render.find("panels::render_editor(").expect("editor header in render");
         let graph_at = render.find("graph_pane::render_pane(").expect("graph fallback");
         assert!(
             editor_at < panel_at && panel_at < graph_at,
-            "render must choose the native editor pane before the model/graph pane"
+            "render must choose the gpui editor pane before the model/graph pane"
         );
-        assert!(render.contains("layout_editor(window)"), "render must place the AppKit view");
+        assert!(
+            !render.contains("layout_editor("),
+            "the gpui editor is an element; render must not place an AppKit subview"
+        );
         let focus_at = render.find("if self.editor_focus").expect("editor focus handoff in render");
         let handoff = &render[focus_at..(focus_at + 400).min(render.len())];
         assert!(
-            handoff.contains("window.focus(&self.focus)") && handoff.contains("editor_focus = false"),
+            handoff.contains("window.focus(&self.focus, cx)") && handoff.contains("editor_focus = false"),
             "a pending editor_focus must focus gpui once and clear the flag: {handoff:?}"
-        );
-
-        let layout = function_source(&view, "fn layout_editor(");
-        let toolbar_at = layout.find("theme::TOOLBAR_H").expect("toolbar offset");
-        let header_at = layout[toolbar_at..].find("theme::EDITOR_HEADER_H").expect("header offset");
-        assert!(
-            layout[toolbar_at..].contains("+") && header_at > 0,
-            "editor frame top must be TOOLBAR_H + EDITOR_HEADER_H: {layout:?}"
-        );
-        assert!(layout.contains("session.layout("), "layout_editor must set the AppKit frame");
-
-        let on_key = function_source(&view, "fn on_key(");
-        let quit_at = on_key.find("key == \"q\"").expect("cmd-q guard in on_key");
-        let editor_at = on_key.find("if self.native_editor.is_some()").expect("editor key guard");
-        let terminal_at = on_key.find("if self.terminal_focused").expect("terminal key routing");
-        let search_at = on_key.find("if self.search.active").expect("search key routing");
-        let intent_at = on_key.find("intent(&modifiers").expect("gpui intent parsing");
-        let handoff_end = terminal_at.min(search_at).min(intent_at);
-        assert!(
-            quit_at < editor_at && editor_at < handoff_end,
-            "AppKit must own typing after the cmd-q guard, before gpui routing"
-        );
-        assert!(
-            on_key[editor_at..handoff_end].contains("return;"),
-            "an open native editor must early-return from on_key"
         );
     }
 
@@ -2544,36 +2490,26 @@ mod tests {
     fn open_editor_drops_the_previous_session_before_opening() {
         let view = production_source("view.rs");
         let open = function_source(&view, "fn open_editor(");
-        let direct_drop_at = |source: &str| {
-            ["native_editor.take()", "native_editor = None"]
-                .iter()
-                .filter_map(|needle| source.find(needle))
-                .min()
-        };
-        let drop_at = direct_drop_at(open).or_else(|| {
-            (0..open.len()).find_map(|at| {
-                let rest = open.get(at..)?;
-                let name_len = rest
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                    .count();
-                if name_len == 0 || !rest[name_len..].starts_with('(') {
-                    return None;
-                }
-                let signature = format!("fn {}(", &rest[..name_len]);
-                view.find(&signature)?;
-                direct_drop_at(function_source(&view, &signature)).map(|_| at)
-            })
-        });
+        let drop_at = ["editor_sub = None", "editor = None"]
+            .iter()
+            .filter_map(|needle| open.find(needle))
+            .max();
         let session_open_at = open.find("Session::open(");
+        let subscribe_at = open.find("cx.subscribe(");
+        let focus_at = open.find("session.focus(");
         assert!(
             matches!((drop_at, session_open_at), (Some(drop), Some(next)) if drop < next),
-            "the old session must be dropped before Session::open; otherwise its Drop restores the previous first responder over the new text view: {open:?}"
+            "the old subscription/session must be dropped before Session::open: {open:?}"
+        );
+        assert!(
+            matches!((session_open_at, subscribe_at, focus_at),
+                (Some(open_at), Some(sub), Some(focus)) if open_at < sub && sub < focus),
+            "open, subscribe to InputEvent, then focus the new editor: {open:?}"
         );
         let guard_at = open
             .find("replace_decision(")
             .zip(open.find("is_dirty()"))
-            .map(|(decision, dirty)| decision.min(dirty));
+            .map(|(decision, dirty)| decision.max(dirty));
         assert!(
             matches!((guard_at, drop_at), (Some(guard), Some(drop)) if guard < drop),
             "the replace_decision/is_dirty guard must run before dropping the old session so dirty buffers are refused: {open:?}"
@@ -2581,63 +2517,93 @@ mod tests {
     }
 
     #[test]
-    fn native_editor_poll_saves_and_confirms_discard() {
+    fn editor_actions_save_confirm_discard_and_quit() {
         let view = production_source("view.rs");
-        let poll = function_source(&view, "fn poll_editor(");
+        let save = function_source(&view, "fn save_editor(");
         for needle in [
-            "take_command()", "Command::Save", ".save()", "self.reload(cx)",
-            "self.notice", "Command::Close", "esc_action(", "is_dirty()",
-            "warn()", "Esc::Warn", "arm_warning()", "Esc::Close",
-            "close_editor(", "Command::Quit", "cx.quit()",
+            "self.editor", ".save(cx)", "saved ", "self.notice = None",
+            "self.reload(cx)", "self.notice = Some(", "cx.notify()",
         ] {
-            assert!(poll.contains(needle), "poll_editor must handle {needle:?}: {poll:?}");
+            assert!(save.contains(needle), "save_editor must do {needle:?}: {save:?}");
         }
-        let save_at = poll.find(".save()").expect("session save");
-        let reload_at = poll.find("self.reload(cx)").expect("reload after save");
-        let notice_at = poll.find("self.notice").expect("save failure notice");
+        let write_at = save.find(".save(cx)").expect("session save");
+        let notice_at = save.find("self.notice = None").expect("cleared notice");
+        let reload_at = save.find("self.reload(cx)").expect("reload after save");
         assert!(
-            save_at < reload_at && save_at < notice_at,
-            "save must happen before reload/notice: {poll:?}"
+            write_at < notice_at && notice_at < reload_at,
+            "save, then clear the notice, then reload: {save:?}"
+        );
+        assert!(
+            !save.contains("close_editor(") && !save.contains("editor = None"),
+            "a failed save must keep the buffer open and dirty: {save:?}"
+        );
+
+        let close = function_source(&view, "fn request_close_editor(");
+        for needle in [
+            "esc_action(", "is_dirty()", "warn()", "Esc::Warn",
+            "arm_warning()", "UNSAVED_NOTICE", "Esc::Close",
+            "close_editor(", "cx.notify()",
+        ] {
+            assert!(close.contains(needle), "request_close_editor must do {needle:?}: {close:?}");
+        }
+        let warn_at = close.find("Esc::Warn").expect("warn arm");
+        let discard_at = close.find("Esc::Close").expect("discard arm");
+        assert!(warn_at < discard_at, "warn before discard: {close:?}");
+
+        let quit = function_source(&view, "fn request_quit(");
+        for needle in [
+            "quit_action(", "UNSAVED_QUIT_NOTICE", "Esc::Warn",
+            "arm_warning()", "Esc::Close", "cx.quit()", "None",
+        ] {
+            assert!(quit.contains(needle), "request_quit must do {needle:?}: {quit:?}");
+        }
+        assert!(
+            quit.find("cx.quit()").unwrap() > quit.find("Esc::Close").unwrap(),
+            "quit only after the confirmation action allows it: {quit:?}"
         );
 
         let close = function_source(&view, "fn close_editor(");
-        assert!(
-            close.contains("native_editor = None") || close.contains("native_editor.take()"),
-            "close_editor must drop the AppKit session: {close:?}"
-        );
-        assert!(
-            close.contains("editor_focus = true"),
-            "close_editor must hand focus back to gpui: {close:?}"
-        );
-
-        let start = function_source(&view, "fn start_editor_poll(");
-        for needle in ["editor_poll = Some(", "cx.spawn(", "timer(", "90", "cx.notify()"] {
-            assert!(start.contains(needle), "start_editor_poll must do {needle:?}: {start:?}");
+        for needle in ["editor_sub = None", "editor = None", "editor_focus = true", "notice = None"] {
+            assert!(close.contains(needle), "close_editor must do {needle:?}: {close:?}");
         }
+    }
+
+    #[test]
+    fn quit_confirmation_must_repaint() {
+        // The first ⌘q on a dirty buffer only arms the confirmation. GPUI does not
+        // invalidate a view just because an element-level action ran, so the warn arm
+        // must notify; otherwise the notice/warning badge stays invisible until an
+        // unrelated repaint and a second ⌘q quits without a visible prompt.
+        let view = production_source("view.rs");
+        let quit = function_source(&view, "fn request_quit(");
+        let warn_at = quit.find("Esc::Warn").expect("warn arm in request_quit");
+        let close_at = quit.find("Esc::Close").expect("close arm in request_quit");
+        assert!(warn_at < close_at, "warn arm must precede quit: {quit:?}");
+        let warn_arm = &quit[warn_at..close_at];
         assert!(
-            start.contains("native_editor.is_none()") || start.contains("native_editor.is_some()"),
-            "the poll must stop when the session is gone: {start:?}"
-        );
-        assert!(
-            start.contains("break") || start.contains("return"),
-            "the poll loop must exit once stopped: {start:?}"
+            warn_arm.contains("cx.notify()"),
+            "arming the quit confirmation must repaint the app view: {warn_arm:?}"
         );
     }
 
     #[test]
-    fn editor_poll_notifies_only_on_change() {
+    fn editor_changed_notifies_only_when_dirty_marker_changes() {
         let view = production_source("view.rs");
-        let start = function_source(&view, "fn start_editor_poll(");
+        let changed = function_source(&view, "fn editor_changed(");
+        for needle in ["refresh_dirty(", "self.notice = None", "cx.notify()"] {
+            assert!(
+                changed.contains(needle),
+                "editor_changed must do {needle:?}: {changed:?}"
+            );
+        }
 
         // Mechanically track brace scopes: a notify is legal only when an enclosing `if`
-        // mentions the dirty flag or a handled command. A bare notify after
-        // `view.poll_editor(cx);` has no such scope and is reported with its line number.
-        let change_tokens = [
-            "editor_dirty", "take_command", "poll_editor", "handled", "changed", "is_some()", "Some(",
-        ];
+        // mentions the refresh result. A bare notify outside that scope would repaint on
+        // every keystroke even when the dirty marker did not change.
+        let change_tokens = ["refresh_dirty", "changed", "dirty"];
         let mut scopes = vec![false];
         let mut unguarded = Vec::new();
-        for (number, line) in start.lines().enumerate() {
+        for (number, line) in changed.lines().enumerate() {
             let if_at = line.find("if ");
             let guard = if_at.is_some()
                 && change_tokens.iter().any(|token| line.contains(token));
@@ -2663,77 +2629,30 @@ mod tests {
         }
         assert!(
             unguarded.is_empty(),
-            "every cx.notify() in the timer loop must sit inside an editor_dirty or handled-command check, not fire unconditionally after view.poll_editor(cx); unguarded line(s): {unguarded:?}: {start:?}"
+            "every cx.notify() in editor_changed must sit inside a refresh_dirty/changed guard: {unguarded:?}: {changed:?}"
         );
     }
 
     #[test]
-    fn editor_poll_handles_the_wrap_toggle() {
+    fn toggle_editor_wrap_toasts_on_and_off() {
         let view = production_source("view.rs");
-        let poll = function_source(&view, "fn poll_editor(");
-        let wrap_at = poll
-            .find("Command::ToggleWrap")
-            .expect("poll_editor must match Command::ToggleWrap");
-        let next_arm = poll[wrap_at + "Command::ToggleWrap".len()..]
-            .find("Command::")
-            .map(|offset| wrap_at + "Command::ToggleWrap".len() + offset)
-            .unwrap_or(poll.len());
-        let arm = &poll[wrap_at..next_arm];
-        assert!(arm.contains("toggle_wrap()"), "ToggleWrap must toggle the session: {arm:?}");
-        let toast_at = arm
-            .find("self.toast = Some(")
-            .expect("ToggleWrap must show a toast: {arm:?}");
-        let toast = &arm[toast_at..];
-        assert!(toast.contains("wrap"), "the toast must mention wrap: {toast:?}");
+        let wrap = function_source(&view, "fn toggle_editor_wrap(");
+        for needle in [
+            "window: &mut Window", "cx: &mut Context<Self>",
+            "toggle_wrap(window, cx)", "wrap_enabled()",
+            "wrap ", "\"on\"", "\"off\"", "cx.notify()",
+        ] {
+            assert!(
+                wrap.contains(needle),
+                "toggle_editor_wrap must do {needle:?}: {wrap:?}"
+            );
+        }
+        let toggle_at = wrap.find("toggle_wrap(window, cx)").expect("session wrap toggle");
+        let toast_at = wrap.find("self.toast = Some(").expect("wrap toast");
+        assert!(toggle_at < toast_at, "toggle before reporting the new state: {wrap:?}");
         assert!(
-            arm.contains("\"on\"") && arm.contains("\"off\""),
-            "the toast must say wrap on/wrap off: {arm:?}"
-        );
-        let tail = poll.trim_end().trim_end_matches('}').trim_end();
-        assert!(tail.ends_with("true"), "ToggleWrap must count as handled: {poll:?}");
-
-        let editor = production_source("editor_native.rs");
-        assert!(
-            editor.contains("pub fn wrap_shortcut("),
-            "the native editor must expose the wrap shortcut helper"
-        );
-        let open = function_source(&editor, "pub fn open(");
-        let focused_at = open.find("firstResponder()").expect("focus check in the monitor");
-        let wrap_at = open.find("wrap_shortcut(").expect("the monitor must use wrap_shortcut");
-        let queue_at = open
-            .find("Command::ToggleWrap")
-            .expect("the monitor must queue Command::ToggleWrap");
-        let editing_at = open.find("editing_action(").expect("editing selector fallback");
-        let keydown_at = open.find("keyDown(").expect("keyDown fallback");
-        assert!(
-            focused_at < wrap_at
-                && wrap_at < queue_at
-                && queue_at < editing_at
-                && editing_at < keydown_at,
-            "queue ToggleWrap while focused, before editing selectors and keyDown: {open:?}"
-        );
-        let wrap_call = call_source(&open, wrap_at);
-        assert_eq!(
-            wrap_call.matches(',').count(),
-            2,
-            "wrap_shortcut must receive chars, Alt and Command: {wrap_call:?}"
-        );
-        assert!(
-            wrap_call.to_ascii_lowercase().contains("alt"),
-            "wrap_shortcut must receive the Alt flag: {wrap_call:?}"
-        );
-        assert!(
-            open.contains("NSEventModifierFlags::Option"),
-            "the monitor must read the Alt/Option modifier: {open:?}"
-        );
-        let queued = &open[queue_at..editing_at];
-        assert!(
-            queued.contains("borrow_mut()") || queued.contains("queue("),
-            "ToggleWrap must be queued for the poll: {queued:?}"
-        );
-        assert!(
-            queued.contains("null_mut()"),
-            "a consumed ⌥Z must not fall through to typing: {queued:?}"
+            !wrap.contains("Command::") && !wrap.contains("queue("),
+            "the gpui editor handles its own keys; no command queue is needed: {wrap:?}"
         );
     }
 
@@ -2742,27 +2661,42 @@ mod tests {
         let view = production_source("view.rs");
         let on_key = function_source(&view, "fn on_key(");
         let at = on_key
-            .find("native_editor.is_some()")
-            .expect("native-editor guard in on_key");
+            .find("if self.editor.is_some()")
+            .expect("editor guard in on_key");
         let open = on_key[at..]
             .find('{')
             .map(|index| at + index)
-            .expect("native-editor guard body");
-        let guard: String = on_key[at..open]
+            .expect("editor guard body");
+        let guard: String = on_key[at..=open]
             .chars()
             .filter(|ch| !ch.is_whitespace())
             .collect();
-        assert!(guard.contains("&&"), "the guard needs both conditions: {guard:?}");
+        assert_eq!(
+            guard, "ifself.editor.is_some()&&!self.terminal_focused{",
+            "the editor must own keys unless the terminal is focused: {guard:?}"
+        );
+        let body: String = on_key[open..(open + 400).min(on_key.len())]
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
         assert!(
-            guard.contains("!self.terminal_focused"),
-            "gpui must keep handling keys when the terminal is focused: {guard:?}"
+            body.contains("\"escape\"")
+                && body.contains("request_close_editor(")
+                && body.contains("return;"),
+            "Escape must request a close and every editor-owned key must return before terminal/search/intent routing: {body:?}"
+        );
+        let terminal_at = on_key.find("if self.terminal_focused").expect("terminal routing");
+        let search_at = on_key.find("if self.search.active").expect("search routing");
+        let intent_at = on_key.find("intent(&modifiers").expect("intent routing");
+        assert!(
+            at < terminal_at.min(search_at).min(intent_at),
+            "the editor guard must run before terminal/search/intent routing"
         );
     }
 
     #[test]
-    fn poll_editor_handles_terminal_focus_commands() {
+    fn terminal_toggle_helper_survives_the_editor_refactor() {
         let view = production_source("view.rs");
-        let poll = function_source(&view, "fn poll_editor(");
         let on_key = function_source(&view, "fn on_key(");
         let needs = [
             "drawer_open = true",
@@ -2780,7 +2714,6 @@ mod tests {
                 .collect();
             let body = function_source(&view, &format!("fn {name}("));
             if needs.iter().all(|needle| body.contains(needle))
-                && poll.contains(&format!("{name}("))
                 && on_key.contains(&format!("{name}("))
             {
                 Some(name)
@@ -2788,59 +2721,175 @@ mod tests {
                 None
             }
         }).unwrap_or_else(|| {
-            panic!("extract a terminal-toggle helper shared by poll_editor and on_key: {view:?}")
+            panic!("extract a terminal-toggle helper shared by on_key and the shortcut: {view:?}")
         });
-
-        let focus_at = poll
-            .find("Command::FocusEditor")
-            .expect("poll_editor must handle Command::FocusEditor");
-        let focus_end = poll[focus_at + 1..]
-            .find("Command::")
-            .map(|index| focus_at + 1 + index)
-            .unwrap_or(poll.len());
-        let focus_arm = &poll[focus_at..focus_end];
-        let unfocus_at = focus_arm
-            .find("terminal_focused = false")
-            .expect("a text click must give focus to the editor");
-        let notify_at = focus_arm
-            .find("cx.notify()")
-            .expect("FocusEditor must repaint");
-        assert!(unfocus_at < notify_at, "notify after changing focus: {focus_arm:?}");
-
-        let toggle_at = poll
-            .find("Command::ToggleTerminal")
-            .expect("poll_editor must handle Command::ToggleTerminal");
-        let toggle_end = poll[toggle_at + 1..]
-            .find("Command::")
-            .map(|index| toggle_at + 1 + index)
-            .unwrap_or(poll.len());
-        let toggle_arm = &poll[toggle_at..toggle_end];
+        let toggle = function_source(&view, &format!("fn {helper}("));
         assert!(
-            toggle_arm.contains(&helper),
-            "ToggleTerminal must call {helper}: {toggle_arm:?}"
+            toggle.contains("window.focus(&self.focus, cx)"),
+            "the terminal toggle must focus the view with the new gpui signature: {toggle:?}"
         );
         assert!(
-            on_key.contains(&helper),
-            "the Ctrl-` branch in on_key must call the shared {helper} helper"
+            !view.contains("window.focus(&self.focus)")
+                && !view.contains("window.focus(&view.focus)"),
+            "every window.focus call in src/view.rs must pass cx"
         );
     }
 
     #[test]
-    fn render_syncs_appkit_focus() {
+    fn closing_the_terminal_hands_the_keys_back_to_the_editor() {
         let view = production_source("view.rs");
-        let bodies = [
-            function_source(&view, "fn layout_editor("),
-            function_source(&view, "fn render("),
-        ];
-        let compact: Vec<String> = bodies
-            .iter()
-            .map(|body| body.chars().filter(|ch| !ch.is_whitespace()).collect())
-            .collect();
+        let toggle = function_source(&view, "fn toggle_terminal(");
+        let close_at = toggle
+            .find("drawer_open = false")
+            .expect("toggle_terminal must close the drawer");
+        let open_at = toggle
+            .find("drawer_open = true")
+            .expect("toggle_terminal must open the drawer");
+        let close_branch = &toggle[close_at..open_at.min(toggle.len())];
         assert!(
-            compact
-                .iter()
-                .any(|body| body.contains("sync_focus(self.terminal_focused)")),
-            "the render/layout path must call session.sync_focus(self.terminal_focused) each frame: {compact:?}"
+            close_branch.contains("focus_keys("),
+            "closing the terminal must hand the keys back: {close_branch:?}"
+        );
+
+        // One helper decides where the keys go, so every release path agrees.
+        let helper = function_source(&view, "fn focus_keys(");
+        for needle in [
+            "self.editor.as_ref()", "session.focus(window, cx)", "window.focus(&self.focus, cx)",
+        ] {
+            assert!(
+                helper.contains(needle),
+                "focus_keys must prefer the open editor and otherwise the root view: missing {needle:?}: {helper:?}"
+            );
+        }
+
+        // Releasing the terminal with Esc must not strand the keyboard on the root.
+        let on_key = function_source(&view, "fn on_key(");
+        let terminal_at = on_key
+            .find("if self.terminal_focused")
+            .expect("terminal branch in on_key");
+        let terminal_branch = &on_key[terminal_at..];
+        let escape_end = terminal_branch
+            .find("\"v\"")
+            .unwrap_or(terminal_branch.len());
+        assert!(
+            terminal_branch[..escape_end].contains("focus_keys("),
+            "Esc in the terminal must hand the keys back: {terminal_branch:?}"
+        );
+
+        // Switching the drawer away from the terminal is the same release.
+        let panels = production_source("panels.rs");
+        assert!(
+            panels.contains("focus_keys("),
+            "the drawer tab switch must hand the keys back too"
+        );
+    }
+
+    #[test]
+    fn footer_drawer_close_returns_keys_to_an_open_editor() {
+        // The footer toggle is a second way to close the terminal drawer; it must hand
+        // the keys back exactly like toggle_terminal does, or typing lands on the root.
+        let view = production_source("view.rs");
+        let render = function_source(&view, "fn render(");
+        let id_at = render
+            .find(".id(\"drawer-toggle\")")
+            .expect("drawer-toggle in render");
+        let listener_at = id_at
+            + render[id_at..]
+                .find(".on_mouse_down(")
+                .expect("drawer-toggle mouse-down listener");
+        let rest = &render[listener_at..];
+        let end = rest.find("}))").unwrap_or(rest.len());
+        let listener = &rest[..end];
+        let open_at = listener
+            .find("if view.drawer_open")
+            .expect("footer toggle open branch");
+        let else_at = listener[open_at..]
+            .find("} else {")
+            .map(|offset| open_at + offset)
+            .expect("footer toggle close branch");
+        let close_branch = &listener[else_at..];
+        let returns_focus = close_branch.contains("focus_keys(")
+            || close_branch.contains("toggle_terminal(window, cx)");
+        assert!(
+            returns_focus,
+            "closing the drawer with the footer toggle must focus an open editor: {close_branch:?}"
+        );
+    }
+
+    #[test]
+    fn editor_actions_and_keybindings_move_to_the_element_tree() {
+        let view = production_source("view.rs");
+        let actions = view
+            .lines()
+            .find(|line| line.contains("gpui::actions!"))
+            .unwrap_or_else(|| panic!("src/view.rs must declare gpui actions"));
+        for name in ["Quit", "SaveEditor", "CloseEditor", "ToggleWrap"] {
+            assert!(actions.contains(name), "actions! must declare {name:?}: {actions:?}");
+        }
+
+        let new = function_source(&view, "pub fn new(");
+        let at = new.find("cx.bind_keys(").expect("keybindings in AppView::new");
+        let bindings = &new[at..(at + 900).min(new.len())];
+        for token in [
+            "cmd-q", "Quit", "cmd-s", "SaveEditor", "alt-z", "ToggleWrap",
+            "escape", "CloseEditor", "\"Input\"", "KeyBinding::new",
+        ] {
+            assert!(bindings.contains(token), "bind_keys must map {token:?}: {bindings:?}");
+        }
+        for (key, action) in [
+            ("cmd-s", "SaveEditor"),
+            ("alt-z", "ToggleWrap"),
+            ("escape", "CloseEditor"),
+        ] {
+            let scoped = format!(
+                "KeyBinding::new(\"{key}\", {action}, Some(\"Input\"))"
+            );
+            assert!(
+                bindings.contains(&scoped),
+                "{key} must only act while the editor owns the keys: {bindings:?}"
+            );
+        }
+        assert!(
+            !view.contains("cx.on_action("),
+            "actions must be handled on the render root, not globally"
+        );
+
+        let render = function_source(&view, "fn render(");
+        assert_eq!(
+            render.matches(".on_action(").count(),
+            4,
+            "render must attach exactly four element-level action handlers"
+        );
+        for handler in ["request_quit", "save_editor", "request_close_editor", "toggle_editor_wrap"] {
+            let at = render
+                .find(handler)
+                .unwrap_or_else(|| panic!("render root must handle {handler:?}"));
+            let before = &render[..at];
+            assert!(
+                before.rfind(".on_action(").is_some_and(|action| at - action < 200),
+                "{handler:?} must be wired through .on_action(cx.listener(...)): {render:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn old_editor_plumbing_is_gone() {
+        let view = production_source("view.rs");
+        for banned in [
+            "native_editor", "editor_poll", "editor_dirty",
+            "poll_editor", "start_editor_poll", "layout_editor",
+            "sync_focus", "take_command", "Command::", "queue(",
+            "editor_native", "editor_fallback", "NSTextView",
+        ] {
+            assert!(
+                !view.contains(banned),
+                "src/view.rs must not contain {banned:?} after the gpui editor refactor"
+            );
+        }
+        let panels = production_source("panels.rs");
+        assert!(
+            !panels.contains("native_editor") && !panels.contains("Command::"),
+            "src/panels.rs must drive the gpui Session directly"
         );
     }
 
