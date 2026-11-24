@@ -4,6 +4,7 @@ mod layout;
 mod graph_pane;
 mod panels;
 mod model;
+mod prose;
 mod settings;
 mod theme;
 mod terminal;

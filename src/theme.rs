@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+use gpui::component::highlighter::HighlightTheme;
 use gpui::component::{Theme, ThemeMode};
 use gpui::{App, Hsla, Rgba, px, rgb, rgba};
 
@@ -56,6 +57,11 @@ pub fn scale(value: f32, zoom: f32) -> f32 {
 
 fn hsla(color: Rgba) -> Hsla {
     color.into()
+}
+
+/// The dark syntax theme installed by [`install`], shared with rendered prose.
+pub fn highlight_theme(cx: &App) -> Arc<HighlightTheme> {
+    Theme::global(cx).highlight_theme.clone()
 }
 
 /// Install the component library's dark theme in the app's palette.

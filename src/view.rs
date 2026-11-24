@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use gpui::component::button::{Button, ButtonVariants as _};
 use gpui::component::input::{InputEvent, InputState};
 use gpui::component::label::Label;
+use gpui::component::text::TextViewState;
 use gpui::component::Sizable as _;
 use gpui::component::WindowExt as _;
 use gpui::prelude::*;
@@ -84,6 +85,7 @@ pub struct AppView {
     pub(crate) right_w: f32,
     pub(crate) rail_drag: Option<(f32, f32)>,
     pub(crate) prose: Option<String>,
+    pub(crate) prose_view: Option<ProseView>,
     pub(crate) prose_error: Option<String>,
     pub(crate) notice: Option<String>,
     pub(crate) terminal: Option<terminal::Session>,
@@ -103,6 +105,13 @@ pub struct AppView {
     pub(crate) drawer_h: f32,
     pub(crate) drawer_drag: Option<(f32, f32)>,
     pub(crate) focus: FocusHandle,
+}
+
+/// A parsed rationale, rebuilt only when its path or source text changes.
+pub(crate) struct ProseView {
+    pub(crate) path: PathBuf,
+    pub(crate) source: String,
+    pub(crate) state: Entity<TextViewState>,
 }
 
 impl AppView {
@@ -180,6 +189,7 @@ impl AppView {
             right_w: theme::RIGHT_W,
             rail_drag: None,
             prose: None,
+            prose_view: None,
             prose_error: None,
             notice: None,
             terminal: None,
@@ -418,7 +428,7 @@ impl AppView {
                 self.rebuild_layout();
                 self.fit_pending = false;
                 if keep {
-                    self.refresh_extras();
+                    self.refresh_extras(cx);
                 }
             }
             Err(failure) => {
@@ -634,24 +644,53 @@ impl AppView {
 
     pub(crate) fn clear_extras(&mut self) {
         self.prose = None;
+        self.prose_view = None;
         self.prose_error = None;
     }
 
     /// Read the selected node's per-node extras; never read during reload.
-    pub(crate) fn refresh_extras(&mut self) {
-        self.clear_extras();
+    pub(crate) fn refresh_extras(&mut self, cx: &mut Context<Self>) {
+        self.prose = None;
+        self.prose_error = None;
         let Some(model) = self.model.as_ref() else {
+            self.prose_view = None;
             return;
         };
         let Some(id) = self.selected.as_deref() else {
+            self.prose_view = None;
             return;
         };
         let Some(node) = model.nodes.get(id) else {
+            self.prose_view = None;
             return;
         };
         match panels::read_rationale(&model.root, node.rationale.as_deref()) {
-            Ok(text) => self.prose = text,
-            Err(error) => self.prose_error = Some(error),
+            Ok(text) => {
+                self.prose = text;
+                let path = node.rationale.as_deref().map(|pointer| {
+                    model.root.join(".deccy").join(pointer)
+                });
+                let markdown_path = path.filter(|path| crate::prose::prose_is_markdown(path));
+                if let (Some(source), Some(path)) = (&self.prose, markdown_path) {
+                    let unchanged = self.prose_view.as_ref().is_some_and(|prose| {
+                        prose.path == path && prose.source.as_str() == source.as_str()
+                    });
+                    if !unchanged {
+                        let state = cx.new(|cx| TextViewState::markdown(source, cx));
+                        self.prose_view = Some(ProseView {
+                            path,
+                            source: source.clone(),
+                            state,
+                        });
+                    }
+                } else {
+                    self.prose_view = None;
+                }
+            }
+            Err(error) => {
+                self.prose_error = Some(error);
+                self.prose_view = None;
+            }
         }
     }
 
@@ -3373,6 +3412,275 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn prose_view_is_cached_by_path_and_source() {
+        let view = production_source("view.rs");
+        let struct_at = view.find("pub struct AppView {").expect("AppView struct");
+        let struct_end = struct_at + view[struct_at..].find("\n}").expect("end of AppView struct");
+        let fields = &view[struct_at..struct_end];
+        assert!(
+            fields.contains("prose_view: Option<ProseView>"),
+            "AppView must own the optional ProseView cache: {fields:?}"
+        );
+
+        let prose_at = view.find("struct ProseView").expect("ProseView struct");
+        let prose_end = prose_at + view[prose_at..].find("\n}").expect("end of ProseView struct");
+        let prose_struct = &view[prose_at..prose_end];
+        for field in [
+            "path: PathBuf",
+            "source: String",
+            "state: Entity<TextViewState>",
+        ] {
+            assert!(
+                prose_struct.contains(field),
+                "ProseView must keep {field:?} for cache invalidation: {prose_struct:?}"
+            );
+        }
+
+        let new = function_source(&view, "pub fn new(");
+        assert!(new.contains("prose_view: None"), "a fresh view has no prose state: {new:?}");
+        let clear = function_source(&view, "fn clear_extras(");
+        assert!(
+            clear.contains("self.prose_view = None"),
+            "clear_extras must drop the prose state with the other extras: {clear:?}"
+        );
+
+        let refresh = function_source(&view, "pub(crate) fn refresh_extras(");
+        assert!(
+            refresh.contains("cx"),
+            "refresh_extras needs a context to create the TextViewState entity: {refresh:?}"
+        );
+        assert!(
+            !refresh.contains("clear_extras("),
+            "refresh_extras must not clear the cached state on every read: {refresh:?}"
+        );
+        let build_at = refresh
+            .find("TextViewState::markdown(")
+            .expect("markdown state construction in refresh_extras");
+        let before = &refresh[..build_at];
+        assert!(
+            before.contains("prose_view") && before.contains("path") && before.contains("source"),
+            "the markdown state must be built only after comparing path and source: {before:?}"
+        );
+        assert!(
+            before.contains("==") || before.contains("!="),
+            "refresh_extras must compare the cached path/source before rebuilding: {before:?}"
+        );
+        assert_eq!(
+            refresh.matches("TextViewState::markdown(").count(),
+            1,
+            "refresh_extras must have a single rebuild site: {refresh:?}"
+        );
+        assert!(
+            !view.contains("refresh_extras()"),
+            "every refresh_extras call site must pass the context: {view:?}"
+        );
+    }
+
+    /// Headless cache transitions. Source-text gates cannot see whether the entity is actually
+    /// reused, so drive `select` / `refresh_extras` against a real store in a test window.
+    #[gpui::test]
+    fn prose_view_cache_follows_path_source_and_errors(cx: &mut gpui::TestAppContext) {
+        use gpui::test::{TestQueryExt, TestWindowExt};
+        use gpui::AppContext as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            crate::theme::install(cx);
+        });
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos() as usize);
+        let root = std::env::temp_dir()
+            .join(format!("deccy-prose-cache-{}-{unique}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".deccy/nodes")).expect("nodes dir");
+        fs::create_dir_all(root.join(".deccy/rationale")).expect("rationale dir");
+
+        // `deccy`'s graph loader rejects some id shapes; z/y/x are used by the model tests.
+        let id = |letter: char| {
+            let hash_letter = match letter {
+                'a' => 'z',
+                'b' => 'y',
+                'c' => 'x',
+                other => panic!("unmapped fixture node {other}"),
+            };
+            hash_letter.to_string().repeat(32)
+        };
+        let node = |letter: char, pointer: &str| {
+            format!(
+                "{{\n  \"claims\": {{}},\n  \"id\": \"{}\",\n  \"kind\": \"decision\",\n  \"rationale\": \"{pointer}\",\n  \"title\": \"node {letter}\",\n  \"type\": \"text\"\n}}\n",
+                id(letter)
+            )
+        };
+        let node_path = |letter: char| {
+            root.join(".deccy/nodes")
+                .join(format!("{}.json", id(letter)))
+        };
+        fs::write(node_path('a'), node('a', "rationale/a.md")).expect("node a");
+        fs::write(node_path('b'), node('b', "rationale/b.md")).expect("node b");
+        fs::write(node_path('c'), node('c', "rationale/c.txt")).expect("node c");
+        fs::write(root.join(".deccy/rationale/a.md"), "# same\n")
+            .expect("rationale a");
+        fs::write(root.join(".deccy/rationale/b.md"), "# same\n")
+            .expect("rationale b");
+        fs::write(root.join(".deccy/rationale/c.txt"), "# same\n")
+            .expect("rationale c");
+
+        let direct = Model::load(&root).expect("direct fixture load");
+        assert_eq!(
+            direct.nodes.len(),
+            3,
+            "fixture JSON: {:?}",
+            fs::read_to_string(node_path('a')).unwrap()
+        );
+        let captured = Rc::new(RefCell::new(None));
+        let capture = captured.clone();
+        let store = root.clone();
+        let window = cx.add_window(|window, app| {
+            let view = app.new(|cx| super::AppView::new(store, None, window, cx));
+            *capture.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, app)
+        });
+        let _ = cx.update_window(window.into(), |_, window, app| window.render_frame(app));
+        let view = captured.borrow().clone().expect("captured AppView");
+        // `Entity::update` takes `&mut App`; no window is needed for these state transitions.
+
+        // State transitions are inlined: a closure holding `cx` would borrow it for the
+        // whole test and prevent the read-back assertions.
+        macro_rules! select {
+            ($letter:expr) => {
+                let _ = cx.update_window(window.into(), |_, _, app| {
+                    view.update(app, |view, cx| view.select(id($letter), cx));
+                });
+            };
+        }
+        macro_rules! refresh {
+            () => {
+                let _ = cx.update_window(window.into(), |_, _, app| {
+                    view.update(app, |view, cx| view.refresh_extras(cx));
+                });
+            };
+        }
+        let state = |view: &super::AppView| {
+            view.prose_view.as_ref().map(|prose| {
+                (
+                    prose.path.clone(),
+                    prose.source.clone(),
+                    prose.state.entity_id(),
+                )
+            })
+        };
+
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert!(view.model.is_some(), "test store must load: {:?}", view.error);
+            assert!(
+                view.model.as_ref().unwrap().nodes.contains_key(&id('a')),
+                "node ids: {:?}",
+                view.model.as_ref().unwrap().nodes.keys().collect::<Vec<_>>()
+            );
+        });
+        // Same node twice: the parsed entity is reused, not rebuilt.
+        select!('a');
+        let first = view.read_with(cx, |view: &super::AppView, _| state(view));
+        let first = first.expect("markdown rationale must build a cached view");
+        assert_eq!(first.0, root.join(".deccy/rationale/a.md"));
+        let _ = cx.update_window(window.into(), |_, _, app| {
+            view.update(app, |view, _| view.detail_tab = crate::panels::DetailTab::Prose);
+        });
+        let _ = cx.update_window(window.into(), |_, window, app| window.render_frame(app));
+        let markdown_elements = cx
+            .update_window(window.into(), |_, window, _| {
+                window
+                    .elements()
+                    .iter()
+                    .map(|element| format!("{:?}", element.path()))
+                    .collect::<Vec<_>>()
+            })
+            .expect("update the test window");
+        assert!(
+            markdown_elements.iter().any(|path| path.contains("prose-scroll")),
+            "rendered markdown must keep the prose-scroll identity: {markdown_elements:?}"
+        );
+        assert!(
+            markdown_elements.iter().any(|path| path.contains("edit-rationale")),
+            "rendered markdown must keep the edit button: {markdown_elements:?}"
+        );
+        select!('a');
+        let again = view.read_with(cx, |view: &super::AppView, _| state(view));
+        assert_eq!(again.as_ref().map(|s| s.2), Some(first.2), "unchanged path/source must reuse the state");
+
+        // Same path with new text: the state must be rebuilt and hold the new source.
+        fs::write(root.join(".deccy/rationale/a.md"), "# changed\n")
+            .expect("rewrite rationale a");
+        refresh!();
+        let changed = view
+            .read_with(cx, |view: &super::AppView, _| state(view))
+            .expect("source change must keep a prose view");
+        assert_ne!(changed.2, first.2, "new source text must rebuild the state");
+        assert_eq!(changed.1, "# changed\n");
+
+        // Different path with identical text: the path is part of the cache key.
+        select!('b');
+        let other = view
+            .read_with(cx, |view: &super::AppView, _| state(view))
+            .expect("switching to another markdown node");
+        assert_eq!(other.1, first.1, "fixture has identical text");
+        assert_ne!(other.0, changed.0);
+        assert_ne!(other.2, changed.2, "new path must rebuild even with identical text");
+
+        // A plain-text node clears the parsed state but keeps the source readable.
+        select!('c');
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert!(state(view).is_none(), "plain path must not keep a markdown state");
+            assert_eq!(view.prose.as_deref(), Some("# same\n"));
+        });
+        let _ = cx.update_window(window.into(), |_, window, app| window.render_frame(app));
+        let plain_elements = cx
+            .update_window(window.into(), |_, window, _| {
+                window
+                    .elements()
+                    .iter()
+                    .map(|element| format!("{:?}", element.path()))
+                    .collect::<Vec<_>>()
+            })
+            .expect("update the test window");
+        assert!(
+            plain_elements.iter().any(|path| path.contains("prose-scroll"))
+                && plain_elements.iter().any(|path| path.contains("edit-rationale")),
+            "plain rationale must keep the same scroll/edit identities: {plain_elements:?}"
+        );
+
+        // Read error clears the state; fixing the file and reloading rebuilds it.
+        fs::remove_file(root.join(".deccy/rationale/b.md")).expect("remove rationale b");
+        select!('b');
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert!(state(view).is_none(), "unreadable rationale must clear the markdown state");
+            assert!(view.prose_error.is_some(), "unreadable rationale must report an error");
+        });
+        fs::write(root.join(".deccy/rationale/b.md"), "# back\n").expect("restore b");
+        refresh!();
+        let recovered = view
+            .read_with(cx, |view: &super::AppView, _| state(view))
+            .expect("restored rationale must rebuild");
+        assert_eq!(recovered.1, "# back\n");
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert!(view.prose_error.is_none(), "success must clear the read error");
+        });
+
+        // Clearing the selection drops every prose field, including the cached entity.
+        let _ = cx.update_window(window.into(), |_, _, app| {
+            view.update(app, |view, _| view.clear_extras());
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert!(state(view).is_none(), "clearing extras must drop the cache");
+            assert!(view.prose.is_none() && view.prose_error.is_none());
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
