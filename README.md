@@ -125,8 +125,9 @@ but the buttons are disabled and the feedback bar says `deccy binary not found; 
 
 ## Keys
 
-Typing while the search field is active appends to the query instead of firing shortcuts;
-`Esc` and `Enter` keep their search meanings and `⌘`-shortcuts still work there.
+The search field is a real text input from the component library (selection, mouse placement,
+paste, word deletion, IME), so while it has focus plain keys edit the query instead of firing
+shortcuts; `Esc` and `Enter` keep their search meanings and `⌘`-shortcuts still work there.
 
 | key | action |
 | --- | --- |
@@ -139,6 +140,7 @@ Typing while the search field is active appends to the query instead of firing s
 | `f` | fit the graph to the centre pane at any time |
 | `r` | manually reload the store (a refused load shows the error in the drawer) |
 | `v` | run `deccy validate` |
+| `⌘,` | open or close the settings dialog |
 | `⌘s` (editor open) | save the open file back to disk |
 | `Esc` (editor open) | close the editor; on a dirty buffer, the first press warns and the second discards |
 | `⌘c` | copy the selected node's full id and show a 2s toast |
@@ -234,6 +236,16 @@ watcher will then surface the resulting findings — the `deccy` CLI is still th
 record structure. Closing the editor returns focus to the viewer; closing the terminal drawer
 returns it to the editor when one is open.
 
+## Components
+
+The chrome is gpui-component 0.11 (through `gpui-kit`): the search field is its `Input`, the
+toolbar and editor actions are `Button`s, the filters menu is a `Popover` with `Checkbox` rows,
+`settings` opens a `Dialog` with a `Switch`, the drawer and rail tabs are `TabBar`s, and badges are
+`Tag`s. `theme.rs::install` forces the library's dark theme at startup and maps this crate's palette
+(`theme.rs`) onto it (surfaces, borders, accent/selection/caret, tabs, lists, buttons, scrollbars and the
+editor's gutter/active-line colours), so the components and the hand-drawn graph agree. The graph
+canvas, cards and terminal grid stay hand-drawn: they are the domain rendering, not chrome.
+
 ## Settings
 
 The store's `.deccy/settings.json` holds two things:
@@ -283,6 +295,9 @@ store recovers.
   until `deccy` repairs it. The rationale is edited in the built-in editor via `edit`
   (right-aligned in the Rationale tab); there is no `$EDITOR`/`$VISUAL` launch anywhere.
 - No markdown rendering: rationale is wrapped monospace text, extensions ignored.
+- The component library is used for chrome only; the graph canvas, node cards and the terminal
+  grid are painted by this crate. `Esc` inside the focused search input closes the search through
+  the shared `CloseEditor` action, so it never reaches the input's own escape handling.
 - No VCS log/diff/merge UI; `validate --merge` output is the merge story.
 - The editor is gpui-kit's code editor on every platform, so the macOS/`$EDITOR` split is gone;
   only markdown and JSON grammars are compiled in (`tree-sitter-markdown`), so other file types
