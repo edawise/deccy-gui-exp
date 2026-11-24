@@ -8,10 +8,22 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::checkbox::Checkbox;
+use gpui::component::dialog::Dialog;
+// gpui-component 0.11 calls its single-line component `Input`; the app's name for
+// the same control stays `TextInput`.
+use gpui::component::input::Input as TextInput;
+use gpui::component::popover::Popover;
+use gpui::component::switch::Switch;
+use gpui::component::tab::{Tab, TabBar};
+use gpui::component::tag::{Tag, TagVariant};
+use gpui::component::{Disableable as _, Selectable as _, Sizable as _, WindowExt as _};
 use gpui::prelude::*;
 use gpui::{
-    div, font, px, rgb, relative, AnyElement, Context, CursorStyle, Hsla, MouseButton,
-    MouseDownEvent, Rgba, ScrollDelta, ScrollWheelEvent, StyledText, TextRun, Window,
+    div, font, px, rgb, relative, Anchor, AnyElement, App, Context, CursorStyle, Entity, Hsla,
+    KeyDownEvent, MouseButton, MouseDownEvent, Rgba, ScrollDelta, ScrollWheelEvent, StyledText,
+    TextRun, Window,
 };
 
 use crate::graph_pane::neighbours;
@@ -76,20 +88,6 @@ pub struct SearchState {
 }
 
 impl SearchState {
-    /// Append; no-op when not active.
-    pub fn push(&mut self, ch: char) {
-        if self.active {
-            self.query.push(ch);
-        }
-    }
-
-    /// Remove the last char; no-op on empty.
-    pub fn backspace(&mut self) {
-        if self.active {
-            self.query.pop();
-        }
-    }
-
     /// Empty the query and leave search mode.
     pub fn clear(&mut self) {
         self.query.clear();
@@ -240,26 +238,19 @@ impl FilterKey {
     }
 }
 
-/// Shared affordance for clickable chrome: a pointing cursor and a panel hover fill.
-pub(crate)
-trait HoverChrome: Styled + InteractiveElement {
-    fn hover_chrome(self) -> Self {
-        self.cursor(CursorStyle::PointingHand)
-            .hover(|style| style.bg(*theme::EDGE))
-    }
-}
-
-impl<T: Styled + InteractiveElement> HoverChrome for T {}
 
 fn badge(text: impl Into<gpui::SharedString>, color: gpui::Rgba) -> AnyElement {
     let mut background = color;
     background.a = 0.18;
-    div()
-        .px_1()
-        .rounded(px(3.))
-        .bg(background)
-        .text_color(color)
-        .text_size(px(theme::TEXT_MONO))
+    let mut border = color;
+    border.a = 0.;
+    Tag::new()
+        .small()
+        .with_variant(TagVariant::Custom {
+            color: background.into(),
+            foreground: color.into(),
+            border: border.into(),
+        })
         .child(text.into())
         .into_any_element()
 }
@@ -275,22 +266,10 @@ fn section(text: &str) -> AnyElement {
 }
 
 pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
-    let search_text = if view.search.active {
-        div()
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(*theme::TEXT)
-            .child(format!("{}▏", view.search.query))
-    } else if view.search.is_empty() {
-        div()
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(*theme::MUTED)
-            .child("search…")
-    } else {
-        div()
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(*theme::TEXT)
-            .child(view.search.query.clone())
-    };
+    // The component owns text editing (including word deletion); the Change subscriber
+    // mirrors its value into `view.search`. The handlers here only own focus and chrome.
+    // `Input` renders text and handles editing but is not itself interactive, so the
+    // surrounding frame carries the compact 180×28 look and the focus/key routing.
     let field = div()
         .id("search-field")
         .w(px(180.))
@@ -315,115 +294,75 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
             cx.stop_propagation();
             cx.notify();
         }))
-        .child(search_text);
+        .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+            if view.editor.is_some() || view.terminal_focused {
+                return;
+            }
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    view.close_search(window, cx);
+                    cx.stop_propagation();
+                }
+                // `InputEvent::PressEnter` cycles the matches; stop the root from doing it twice.
+                "enter" => cx.stop_propagation(),
+                _ => {}
+            }
+        }))
+        .child(
+            TextInput::new(&view.search_input)
+                .appearance(false)
+                .with_size(px(28.))
+                .w_full()
+                .text_size(px(theme::TEXT_SMALL)),
+        );
 
-    let active = view.filters.active_count();
-    let filters_button = div()
-        .id("filters-menu")
-        .hover_chrome()
-        .flex()
-        .items_center()
-        .gap_1()
-        .px_2()
-        .py_1()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(if active > 0 {
-            *theme::ACCENT
-        } else {
-            *theme::BORDER
-        })
-        .bg(if view.filters_open {
-            *theme::PANEL
-        } else {
-            *theme::BACKGROUND
-        })
-        .text_size(px(theme::TEXT_SMALL))
-        .text_color(if active > 0 {
-            *theme::ACCENT
-        } else {
-            *theme::TEXT
-        })
-        .child(if active > 0 {
-            format!("filters {active}")
-        } else {
-            "filters".to_string()
-        })
-        .child("▾")
-        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
-            view.filters_open = !view.filters_open;
-            view.search.active = false;
-            view.terminal_focused = false;
-            cx.stop_propagation();
-            cx.notify();
-        }));
+    let view_entity = cx.entity();
+    let settings_view = view_entity.clone();
+    let settings_button = Button::new("settings-button")
+        .label("settings")
+        .ghost()
+        .outline()
+        .small()
+        .selected(view.settings_open)
+        .toggled(view.settings_open)
+        .text_color(*theme::TEXT)
+        // The press stops at the button; the click opens the component dialog.
+        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        .on_click(move |_, window, cx| {
+            settings_view
+                .update(cx, |view, cx| view.toggle_settings(window, cx));
+        });
+    let reload_view = view_entity.clone();
+    let reset_view = view_entity.clone();
 
     let mut actions = div()
         .flex()
         .items_center()
         .gap_3()
         .child(field)
-        .child(filters_button)
+        .child(render_filters_menu(view, cx))
+        .child(settings_button)
         .child(
-            div()
-                .id("settings-button")
-                .hover_chrome()
-                .flex()
-                .items_center()
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(*theme::BORDER)
-                .bg(if view.settings_open {
-                    *theme::PANEL
-                } else {
-                    *theme::BACKGROUND
-                })
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::TEXT)
-                .child("settings")
-                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
-                    view.filters_open = false;
-                    view.search.active = false;
-                    view.terminal_focused = false;
-                    view.settings_open = !view.settings_open;
-                    cx.stop_propagation();
-                    cx.notify();
-                })),
-        )
-        .child(
-            div()
-                .id("reload")
-                .hover_chrome()
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(*theme::BORDER)
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::TEXT)
-                .child("reload")
-                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
-                    view.reload(cx);
-                })),
+            Button::new("reload")
+                .label("reload")
+                .ghost()
+                .outline()
+                .small()
+                .on_click(move |_, _, cx| {
+                    reload_view.update(cx, |view, cx| view.reload(cx));
+                }),
         );
     if !view.positions.is_empty() {
         actions = actions.child(
-            div()
-                .id("reset-layout")
-                .hover_chrome()
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(*theme::BORDER)
-                .text_size(px(theme::TEXT_SMALL))
+            Button::new("reset-layout")
+                .label("reset layout")
+                .ghost()
+                .outline()
+                .small()
                 .text_color(*theme::MUTED)
-                .child("reset layout")
-                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
-                    view.reset_positions(cx);
-                })),
+                .on_click(move |_, _, cx| {
+                    reset_view.update(cx, |view, cx| view.reset_positions(cx));
+                }),
         );
     }
 
@@ -458,173 +397,183 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         .into_any_element()
 }
 
-/// Root-level popover holding the independent filter toggles.
+/// Controlled component popover holding the independent filter toggles. The
+/// button is its trigger, so the popover owns opening, outside dismissal and
+/// propagation; `view.filters_open` remains the state the rest of the app reads.
 pub(crate) fn render_filters_menu(
     view: &mut AppView,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
-    let mut menu = div()
-        .id("filters-popover")
-        .absolute()
-        .top(px(theme::TOOLBAR_H + 4.))
-        .right(px(16.))
-        .w(px(180.))
-        .bg(*theme::PANEL)
-        .border_1()
-        .border_color(*theme::BORDER)
-        .rounded(px(6.))
-        .p(px(8.))
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
-            view.terminal_focused = false;
-            cx.stop_propagation();
-        }));
-    for (id, label, key) in [
-        ("filter-stale", "stale", FilterKey::Stale),
-        ("filter-drift", "drift", FilterKey::Drift),
-        ("filter-problems", "problems", FilterKey::Problems),
-    ] {
-        let active = key.get(&view.filters);
-        menu = menu.child(
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(if active { *theme::ACCENT } else { *theme::TEXT })
-                .hover_chrome()
-                .child(
-                    div()
-                        .w(px(10.))
-                        .flex_none()
-                        .child(if active { "✓" } else { "" }),
-                )
-                .child(label)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, cx| {
-                    FilterKey::toggle(key, &mut view.filters);
+    let active = view.filters.active_count();
+    let label = if active > 0 {
+        format!("filters {active}")
+    } else {
+        "filters".to_string()
+    };
+    let rows = [
+        ("filter-stale", "stale", FilterKey::Stale, view.filters.stale),
+        ("filter-drift", "drift", FilterKey::Drift, view.filters.drift),
+        ("filter-problems", "problems", FilterKey::Problems, view.filters.problems),
+    ];
+    let view_entity = cx.entity();
+    let filters_button = Button::new("filters-menu")
+        .label(label)
+        .ghost()
+        .outline()
+        .small()
+        .dropdown_caret(true)
+        .selected(active > 0 || view.filters_open)
+        .open(view.filters_open)
+        .toggled(view.filters_open)
+        .aria_expanded(view.filters_open)
+        .text_color(if active > 0 { *theme::ACCENT } else { *theme::TEXT })
+        .border_color(if active > 0 { *theme::ACCENT } else { *theme::BORDER });
+
+    let popover_view = view_entity.clone();
+    Popover::new("filters-popover")
+        .anchor(Anchor::TopRight)
+        .offset(px(4.))
+        .open(view.filters_open)
+        .trigger(filters_button)
+        .on_open_change(move |open, _, cx| {
+            let open = *open;
+            popover_view
+                .update(cx, move |view, cx| {
+                    view.filters_open = open;
                     view.search.active = false;
                     view.terminal_focused = false;
-                    cx.stop_propagation();
                     cx.notify();
-                })),
-        );
-    }
-    menu.into_any_element()
-}
-
-/// Session-only settings overlay. The backdrop owns dismissal; the panel and its rows stop
-/// their presses so interacting with them never closes the modal.
-pub(crate) fn render_settings(
-    view: &mut AppView,
-    cx: &mut Context<AppView>,
-) -> AnyElement {
-    div()
-        .id("settings-backdrop")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(Rgba { a: 0.6, ..*theme::BACKGROUND })
-        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
-            view.settings_open = false;
-            view.terminal_focused = false;
-            cx.stop_propagation();
-            cx.notify();
-        }))
-        .child(
-            div()
-                .id("settings-panel")
-                .w(px(320.))
-                .bg(*theme::PANEL)
-                .border_1()
-                .border_color(*theme::BORDER)
-                .rounded(px(6.))
-                .p_4()
+                });
+        })
+        .content(move |_, _, _| {
+            let mut menu = div()
+                .w(px(180.))
                 .flex()
                 .flex_col()
-                .gap_3()
-                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
-                    view.terminal_focused = false;
-                    cx.stop_propagation();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(theme::TEXT_LARGE))
-                        .text_color(*theme::TEXT)
-                        .child("settings")
-                        .child(
-                            div()
-                                .id("settings-close")
-                                .hover_chrome()
-                                .text_size(px(theme::TEXT_LARGE))
-                                .text_color(*theme::MUTED)
-                                .child("×")
-                                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
-                                    view.settings_open = false;
+                .gap(px(4.));
+            for (id, label, key, checked) in rows {
+                let row_view = view_entity.clone();
+                menu = menu.child(
+                    Checkbox::new(id)
+                        .label(label)
+                        .checked(checked)
+                        .small()
+                        .on_click(move |requested, _, cx| {
+                            let requested = *requested;
+                            cx.stop_propagation();
+                            row_view
+                                .update(cx, move |view, cx| {
+                                    // The checkbox reports the requested value; apply it
+                                    // through the same filter axis the pure helpers use.
+                                    if requested != key.get(&view.filters) {
+                                        FilterKey::toggle(key, &mut view.filters);
+                                    }
+                                    view.search.active = false;
                                     view.terminal_focused = false;
-                                    cx.stop_propagation();
                                     cx.notify();
-                                })),
-                        ),
+                                });
+                        }),
+                );
+            }
+            menu
+        })
+        .into_any_element()
+}
+
+/// Session-only settings dialog. The dialog shell owns the dimmed backdrop, Escape and
+/// backdrop dismissal; every close path writes `settings_open = false` through `on_close`.
+pub(crate) fn render_settings(view: Entity<AppView>, cx: &mut App) -> Dialog {
+    let hide_connectors = view.read(cx).hide_connectors;
+    let close_view = view.clone();
+    let switch_view = view.clone();
+    let file_view = view.clone();
+    let footer_view = view.clone();
+    Dialog::new(cx)
+        .title("settings")
+        .w(px(320.))
+        .centered()
+        .overlay(true)
+        .overlay_closable(true)
+        .keyboard(true)
+        .close_button(true)
+        .on_close(move |_, _, cx| {
+            let view = close_view.clone();
+            // Defer so closing the dialog never re-enters its own render/update.
+            cx.defer(move |cx| {
+                view.update(cx, |view, cx| {
+                    view.settings_open = false;
+                    view.terminal_focused = false;
+                    cx.notify();
+                });
+            });
+        })
+        .child(
+            Switch::new("setting-hide-connectors")
+                .label("hide connectors")
+                .checked(hide_connectors)
+                .small()
+                .on_click(move |_, _, cx| {
+                    let view = switch_view.clone();
+                    cx.stop_propagation();
+                    view.update(cx, |view, cx| {
+                        view.terminal_focused = false;
+                        view.toggle_hide_connectors(cx);
+                    });
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    Button::new("open-settings-file")
+                        .label("open settings.json")
+                        .ghost()
+                        .small()
+                        .on_click(move |_, window, cx| {
+                            let view = file_view.clone();
+                            cx.stop_propagation();
+                            window.close_dialog(cx);
+                            view.update(cx, move |view, cx| {
+                                let path = settings::path(&view.root);
+                                if !path.exists() {
+                                    if let Some(parent) = path.parent() {
+                                        let _ = fs::create_dir_all(parent);
+                                    }
+                                    if let Err(error) =
+                                        fs::write(&path, settings::render(&view.settings))
+                                    {
+                                        view.notice = Some(format!(
+                                            "could not create {}: {error}",
+                                            path.display()
+                                        ));
+                                    }
+                                }
+                                view.settings_open = false;
+                                view.terminal_focused = false;
+                                view.open_editor(path, window, cx);
+                                cx.notify();
+                            });
+                        }),
                 )
                 .child(
-                    div()
-                        .id("setting-hide-connectors")
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(4.))
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::TEXT)
-                        .hover_chrome()
-                        .child(if view.hide_connectors { "☑" } else { "☐" })
-                        .child("hide connectors")
-                        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
-                            view.terminal_focused = false;
-                            view.toggle_hide_connectors(cx);
+                    Button::new("settings-close")
+                        .label("close")
+                        .ghost()
+                        .small()
+                        .on_click(move |_, window, cx| {
+                            let view = footer_view.clone();
                             cx.stop_propagation();
-                        })),
-                )
-                .child(
-                    div()
-                        .id("open-settings-file")
-                        .hover_chrome()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::MUTED)
-                        .child("open settings.json")
-                        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
-                            let path = settings::path(&view.root);
-                            if !path.exists() {
-                                if let Some(parent) = path.parent() {
-                                    let _ = fs::create_dir_all(parent);
-                                }
-                                if let Err(error) = fs::write(&path, settings::render(&view.settings)) {
-                                    view.notice = Some(format!(
-                                        "could not create {}: {error}",
-                                        path.display()
-                                    ));
-                                }
-                            }
-                            view.settings_open = false;
-                            view.terminal_focused = false;
-                            view.open_editor(path, window, cx);
-                            cx.stop_propagation();
-                        })),
+                            window.close_dialog(cx);
+                            view.update(cx, |view, cx| {
+                                view.settings_open = false;
+                                view.terminal_focused = false;
+                                cx.notify();
+                            });
+                        }),
                 ),
         )
-        .into_any_element()
 }
 
 fn kind_label(kind: deccy::record::Kind) -> String {
@@ -723,31 +672,18 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
     let actions_enabled = view.deccy_bin.is_some() && view.action_task.is_none();
     let mut action_buttons = div().flex().flex_col().gap_2().pb_1();
     for (index, action) in actions.iter().enumerate() {
-        let mut button = div()
-            .id(("action", index))
-            .hover_chrome()
-            .px_2()
-            .py_1()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(*theme::BORDER)
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(if actions_enabled {
-                *theme::ACCENT
-            } else {
-                *theme::MUTED
-            })
-            .child(action.label());
-        if actions_enabled {
-            let click_action = action.clone();
-            button = button.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, _, _, cx| {
+        let click_action = action.clone();
+        action_buttons = action_buttons.child(
+            Button::new(("action", index))
+                .label(action.label())
+                .secondary()
+                .outline()
+                .small()
+                .disabled(!actions_enabled)
+                .on_click(cx.listener(move |view, _, _, cx| {
                     view.start_actions(vec![click_action.clone()], cx);
-                }),
-            );
-        }
-        action_buttons = action_buttons.child(button);
+                })),
+        );
     }
     if view.deccy_bin.is_none() {
         action_buttons = action_buttons.child(
@@ -799,18 +735,12 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                         .child(node.id.clone()),
                 )
                 .child(
-                    div()
-                        .id("copy-id")
-                        .hover_chrome()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(*theme::BORDER)
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::TEXT)
-                        .child("copy id")
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, cx| {
+                    Button::new("copy-id")
+                        .label("copy id")
+                        .secondary()
+                        .outline()
+                        .small()
+                        .on_click(cx.listener(move |view, _, _, cx| {
                             view.copy_id(&copy_target, cx);
                         })),
                 ),
@@ -918,19 +848,13 @@ fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .w_full()
                 .flex()
                 .justify_end()
-                .id("edit-rationale")
                 .child(
-                    div()
-                        .hover_chrome()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(*theme::BORDER)
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::TEXT)
-                        .child("edit")
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
+                    Button::new("edit-rationale")
+                        .label("edit")
+                        .secondary()
+                        .outline()
+                        .small()
+                        .on_click(cx.listener(move |view, _, window, cx| {
                             view.open_editor(edit_path.clone(), window, cx);
                         })),
                 ),
@@ -1029,46 +953,44 @@ pub(crate) fn render_drawer(
             cx.notify();
         }));
 
-    let mut tabs = div().flex().flex_none().items_center().gap_3().px_3().pb_1();
-    for (id, label, tab) in [
-        ("drawer-tab-terminal", "Terminal", DRAWER_TABS[0]),
-        ("drawer-tab-outputs", "Outputs", DRAWER_TABS[1]),
-    ] {
-        let active = view.drawer_tab == tab;
-        tabs = tabs.child(
-            div()
-                .id(id)
-                .hover_chrome()
-                .px_2()
-                .py_1()
-                .border_b_2()
-                .border_color(if active { *theme::ACCENT } else { *theme::BORDER })
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(if active { *theme::ACCENT } else { *theme::MUTED })
-                .child(label)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
-                    view.drawer_tab = tab;
-                    view.terminal_focused = false;
-                    if tab != DrawerTab::Terminal {
-                        view.focus_keys(window, cx);
-                    }
-                    cx.notify();
-                })),
-        );
-    }
-    tabs = tabs.child(div().flex_1());
+    let selected = DRAWER_TABS
+        .iter()
+        .position(|tab| *tab == view.drawer_tab)
+        .unwrap_or(0);
+    let mut tabs = TabBar::new("drawer-tabs")
+        .underline()
+        .small()
+        .flex_none()
+        .px_3()
+        .pb_1()
+        .children([
+            Tab::new()
+                .label("Terminal")
+                .child(div().id("drawer-tab-terminal").w_0().h_0())
+                .small(),
+            Tab::new()
+                .label("Outputs")
+                .child(div().id("drawer-tab-outputs").w_0().h_0())
+                .small(),
+        ])
+        .selected_index(selected)
+        .on_click(cx.listener(|view, index: &usize, window, cx| {
+            let tab = DRAWER_TABS[*index];
+            view.drawer_tab = tab;
+            view.terminal_focused = false;
+            if tab != DrawerTab::Terminal {
+                view.focus_keys(window, cx);
+            }
+            cx.notify();
+        }));
     if view.terminal_scroll > 0 {
         let count = view.terminal_scroll;
-        tabs = tabs.child(
-            div()
-                .id("terminal-scroll-bottom")
-                .hover_chrome()
-                .px_2()
-                .py_1()
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::ACCENT)
-                .child(format!("↓ bottom ({count})"))
-                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+        tabs = tabs.suffix(
+            Button::new("terminal-scroll-bottom")
+                .label(format!("↓ bottom ({count})"))
+                .ghost()
+                .small()
+                .on_click(cx.listener(|view, _, _, cx| {
                     view.terminal_scroll = 0;
                     view.terminal_scroll_rem = 0.;
                     if let Some(session) = view.terminal.as_mut() {
@@ -1364,41 +1286,43 @@ pub(crate) fn render_editor(
             .child(path),
     );
     if warn {
+        let mut background = *theme::WARN;
+        background.a = 0.18;
+        let mut border = *theme::WARN;
+        border.a = 0.;
         header = header.child(
-            div()
-                .id("editor-warn")
-                .text_color(*theme::WARN)
-                .child(crate::editor::UNSAVED_NOTICE),
+            div().id("editor-warn").child(
+                Tag::new()
+                    .small()
+                    .with_variant(TagVariant::Custom {
+                        color: background.into(),
+                        foreground: (*theme::WARN).into(),
+                        border: border.into(),
+                    })
+                    .child(crate::editor::UNSAVED_NOTICE),
+            ),
         );
     }
     header = header
         .child(
-            div()
-                .id("editor-save")
-                .hover_chrome()
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(if dirty { *theme::ACCENT } else { *theme::BORDER })
-                .text_color(*theme::TEXT)
-                .child("save")
-                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+            Button::new("editor-save")
+                .label("save")
+                .with_variant(if dirty {
+                    gpui::component::button::ButtonVariant::Primary
+                } else {
+                    gpui::component::button::ButtonVariant::Secondary
+                })
+                .small()
+                .on_click(cx.listener(|view, _, _, cx| {
                     view.save_editor(cx);
                 })),
         )
         .child(
-            div()
-                .id("editor-close")
-                .hover_chrome()
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(*theme::BORDER)
-                .text_color(*theme::TEXT)
-                .child("close")
-                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+            Button::new("editor-close")
+                .label("close")
+                .ghost()
+                .small()
+                .on_click(cx.listener(|view, _, _, cx| {
                     view.request_close_editor(cx);
                 })),
         );
@@ -1428,29 +1352,35 @@ pub(crate) fn render_right_rail(
     _window: &mut Window,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
-    let mut bar = div().flex().items_center().gap_3().pb_1();
-    for (id, label, tab) in [
-        ("tab-details", "Details", DetailTab::Details),
-        ("tab-prose", "Rationale", DetailTab::Prose),
-    ] {
-        let active = view.detail_tab == tab;
-        bar = bar.child(
-            div()
-                .id(id)
-                .hover_chrome()
-                .px_1()
-                .pb_1()
-                .border_b_2()
-                .border_color(if active { *theme::ACCENT } else { *theme::BORDER })
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(if active { *theme::ACCENT } else { *theme::MUTED })
-                .child(label)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, _, cx| {
-                    view.detail_tab = tab;
-                    cx.notify();
-                })),
-        );
-    }
+    let bar = div().flex().items_center().gap_3().pb_1().child(
+        TabBar::new("rail-tabs")
+            .underline()
+            .small()
+            .flex_none()
+            .children([
+                Tab::new()
+                    .label("Details")
+                    .child(div().id("tab-details").w_0().h_0())
+                    .small(),
+                Tab::new()
+                    .label("Rationale")
+                    .child(div().id("tab-prose").w_0().h_0())
+                    .small(),
+            ])
+            .selected_index(if view.detail_tab == DetailTab::Details {
+                0
+            } else {
+                1
+            })
+            .on_click(cx.listener(|view, index: &usize, _, cx| {
+                view.detail_tab = if *index == 0 {
+                    DetailTab::Details
+                } else {
+                    DetailTab::Prose
+                };
+                cx.notify();
+            })),
+    );
     // The status strip lives above the tab body so drift and staleness stay visible on the
     // Rationale ("draft") tab too.
     let strip_badges = view
@@ -1775,38 +1705,21 @@ mod tests {
     }
 
     #[test]
-    fn search_state_editing() {
+    fn search_state_owns_activation_and_clearing_only() {
+        // Text editing belongs to the component Input now; the state keeps the query,
+        // the active flag and the clear/close semantics the viewer routes on.
         let mut search = SearchState::default();
         assert!(search.is_empty());
         assert!(!search.active);
 
-        search.push('a');
-        search.push('é');
-        assert_eq!(search.query, "", "push before activation is a no-op");
-        assert!(search.is_empty());
-
+        search.query = "aé".to_string();
         search.active = true;
-        search.push('a');
-        search.push('é');
-        assert_eq!(search.query, "aé");
         assert!(!search.is_empty());
 
-        search.backspace();
-        assert_eq!(search.query, "a");
-        search.backspace();
-        assert_eq!(search.query, "");
-        assert!(search.is_empty());
-        search.backspace();
-        assert_eq!(search.query, "", "backspace on empty is a no-op");
-
-        search.push('é');
-        assert_eq!(search.query, "é", "unicode char round-trips");
         search.clear();
         assert_eq!(search.query, "");
         assert!(!search.active);
         assert!(search.is_empty());
-        search.push('x');
-        assert_eq!(search.query, "", "clear also leaves the field inactive");
     }
 
     #[test]
@@ -2162,6 +2075,40 @@ mod tests {
         );
     }
 
+    /// Chips keep the deccy tint but get their shape and text style from `Tag`.
+    #[test]
+    fn badges_render_as_tinted_tags() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the panels test module");
+        let badge = production
+            .split("fn badge(")
+            .nth(1)
+            .expect("badge helper")
+            .split("\n}")
+            .next()
+            .expect("end of badge helper");
+        for needle in [
+            "Tag::new()",
+            "TagVariant::Custom",
+            "background.a = 0.18",
+            "foreground: color.into()",
+            ".child(text.into())",
+        ] {
+            assert!(
+                badge.contains(needle),
+                "badge() must render a tinted Tag ({needle:?}): {badge:?}"
+            );
+        }
+        assert!(
+            !badge.contains("div()"),
+            "badge() must not hand-draw its chip: {badge:?}"
+        );
+    }
+
     /// The drawer now lives in the footer; the toolbar only keeps search, filters and reload.
     #[test]
     fn toolbar_drops_the_drawer_button_but_keeps_reload() {
@@ -2320,8 +2267,8 @@ mod tests {
         );
     }
 
-    /// Clicking the search field refocuses it and stops propagation, so the window-level
-    /// mouse-down cannot immediately deactivate search.
+    /// The component input renders the query; its surrounding frame keeps the compact
+    /// 180×28 look and stops the press from reaching the window-level deactivation.
     #[test]
     fn search_field_click_stops_propagation() {
         let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
@@ -2333,7 +2280,15 @@ mod tests {
             .split("\nfn ")
             .next()
             .expect("end of render_toolbar");
+        let input = toolbar
+            .find("TextInput::new(&view.search_input)")
+            .expect("toolbar must render the component TextInput bound to search_input");
         let field = toolbar.find("\"search-field\"").expect("search field id");
+        assert!(field < input, "the input must sit inside the search field frame");
+        assert!(
+            toolbar[input..].contains(".appearance(false)"),
+            "the component must not draw a second border over the field frame"
+        );
         let mouse_down = toolbar[field..]
             .find(".on_mouse_down(")
             .map(|index| field + index)
@@ -2376,7 +2331,7 @@ mod tests {
         }
     }
 
-    /// The filter controls must move into a root-level popover, not merely gain an alias.
+    /// The filter controls live inside a controlled component Popover, not inline chips.
     #[test]
     fn filter_dropdown_replaces_inline_chips() {
         fn production_source(name: &str) -> String {
@@ -2415,12 +2370,14 @@ mod tests {
             &rest[..end]
         }
 
-        let panels = production_source("panels.rs");
-        let toolbar = function_source(&panels, "fn render_toolbar(");
+        let panels_src = production_source("panels.rs");
+        let toolbar = function_source(&panels_src, "fn render_toolbar(");
         for (needle, why) in [
-            ("\"filters-menu\"", "toolbar must expose one filters-menu button"),
-            ("filters_open", "the button must flip the dropdown state"),
-            ("active_count(", "the button must show the active-filter count"),
+            ("render_filters_menu(view, cx)", "the toolbar must mount the filters popover"),
+            ("TextInput::new(&view.search_input)", "the query must use the component input"),
+            ("Button::new(\"settings-button\")", "settings must be a component button"),
+            ("Button::new(\"reload\")", "reload must be a component button"),
+            ("Button::new(\"reset-layout\")", "reset layout must be a component button"),
         ] {
             assert!(
                 toolbar.contains(needle),
@@ -2437,15 +2394,22 @@ mod tests {
             );
         }
 
-        let menu = function_source(&panels, "fn render_filters_menu(");
+        let menu = function_source(&panels_src, "fn render_filters_menu(");
         for (needle, why) in [
             ("fn render_filters_menu(", "the dropdown renderer must exist"),
             ("view: &mut AppView", "the renderer must receive the mutable view"),
             ("cx: &mut Context<AppView>", "the renderer must receive the context"),
             ("AnyElement", "the renderer must return an element"),
+            ("Popover::new(\"filters-popover\")", "the dropdown must be a component Popover"),
+            (".open(view.filters_open)", "the popover must follow the view state"),
+            (".trigger(filters_button)", "the filters button must anchor the popover"),
+            (".on_open_change(", "open/close and outside presses must update the view"),
+            (".content(", "the filter controls must live in the popover content"),
+            ("Button::new(\"filters-menu\")", "the trigger must be a component Button"),
             ("\"filter-stale\"", "the stale row must live in the menu"),
             ("\"filter-drift\"", "the drift row must live in the menu"),
             ("\"filter-problems\"", "the problems row must live in the menu"),
+            ("Checkbox::new(id)", "rows must be component Checkboxes"),
             ("FilterKey::toggle", "each row must toggle its filter axis"),
             ("stop_propagation", "a row press must not close the menu"),
         ] {
@@ -2454,41 +2418,26 @@ mod tests {
                 "render_filters_menu must contain {needle:?}: {why}; got {menu:?}"
             );
         }
-        let compact: String = menu.chars().filter(|ch| !ch.is_whitespace()).collect();
         assert!(
-            menu.contains(".absolute()") && menu.contains(".top(") && menu.contains(".right("),
-            "the filter menu must be an absolute popover with top/right offsets: {menu:?}"
-        );
-        assert!(
-            compact.contains("TOOLBAR_H+4"),
-            "the popover's top offset must be TOOLBAR_H + 4: {menu:?}"
-        );
-        assert!(
-            compact.contains(".right(px(16"),
-            "the popover's right offset must be 16px: {menu:?}"
+            !menu.contains(".absolute()") && !menu.contains("TOOLBAR_H+4"),
+            "the hand-drawn absolute overlay must be replaced by Popover anchoring: {menu:?}"
         );
 
         let view = production_source("view.rs");
         let render = function_source(&view, "fn render(");
-        for (needle, why) in [
-            ("if self.filters_open", "mount the popover only while it is open"),
-            ("render_filters_menu(", "render must draw the dropdown"),
-            (".relative()", "the root must anchor the absolute popover"),
-        ] {
-            assert!(
-                render.contains(needle),
-                "view::render must contain {needle:?}: {why}; got {render:?}"
-            );
-        }
-        let footer = render
-            .find(".child(feedback)")
-            .expect("footer feedback line in view::render");
-        let popover = render
-            .find("if self.filters_open")
-            .expect("conditional filter popover in view::render");
         assert!(
-            footer < popover,
-            "the filter popover at {popover} must render after the footer at {footer}"
+            render.contains(".child(panels::render_toolbar"),
+            "the toolbar (and its popover) must remain the first root child: {render:?}"
+        );
+        assert!(
+            !render.contains("render_filters_menu(") && !render.contains("render_settings("),
+            "the popover and dialog mount from the toolbar/dialog layer, not as root children: {render:?}"
+        );
+        // Outside presses still close the menu: the root mouse-down clears the same state,
+        // and the popover's own outside dismissal reports back through on_open_change.
+        assert!(
+            render.contains("filters_open = false"),
+            "the root mouse-down must still close the filter menu: {render:?}"
         );
     }
 
@@ -2530,19 +2479,20 @@ mod tests {
             .find("\n#[cfg(test)]\nmod tests {")
             .expect("start of the panels test module");
         let production = &source[..cut];
-        let toolbar = function_source(production, "fn render_toolbar(");
+        let menu = function_source(production, "fn render_filters_menu(");
         assert!(
-            toolbar.contains("active_count("),
-            "the filters-menu button label must use active_count(): {toolbar:?}"
+            menu.contains("active_count("),
+            "the filters-menu button label must use active_count(): {menu:?}"
         );
         assert!(
-            toolbar.contains("\"filters-menu\""),
-            "the counted button must be the filters-menu control: {toolbar:?}"
+            menu.contains("Button::new(\"filters-menu\")")
+                && menu.contains("format!(\"filters {active}\")"),
+            "the counted button must be the filters-menu control: {menu:?}"
         );
     }
 
-    /// The filters button and dropdown rows must leave search mode themselves: their
-    /// stop_propagation keeps the root handler from seeing those clicks.
+    /// Opening the popover or toggling a filter row leaves search mode; the popover's
+    /// trigger stops the press before the root handler can see it.
     #[test]
     fn filter_menu_controls_leave_search_mode() {
         let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
@@ -2552,54 +2502,49 @@ mod tests {
             .next()
             .expect("start of the panels test module");
 
-        let toolbar = production
-            .split("fn render_toolbar(")
-            .nth(1)
-            .expect("render_toolbar function")
-            .split("\nfn ")
-            .next()
-            .expect("end of render_toolbar");
-        let button = toolbar
-            .find(".id(\"filters-menu\")")
-            .expect("filters-menu button");
-        let mouse_down = toolbar[button..]
-            .find(".on_mouse_down(")
-            .map(|index| button + index)
-            .expect("filters-menu button handler");
-        let end = toolbar[mouse_down..]
-            .find("}));")
-            .map(|index| mouse_down + index + 4)
-            .unwrap_or(toolbar.len());
-        let handler = &toolbar[mouse_down..end];
-        for needle in ["search.active = false", "stop_propagation"] {
+        fn scoped<'a>(source: &'a str, signature: &str) -> &'a str {
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("missing {signature}"));
+            let end = source[start..]
+                .find("\nfn ")
+                .map(|index| start + index)
+                .unwrap_or(source.len());
+            &source[start..end]
+        }
+
+        let menu = scoped(production, "fn render_filters_menu(");
+        let change = menu
+            .find(".on_open_change(")
+            .expect("popover open-change handler");
+        let content = menu[change..]
+            .find(".content(")
+            .map(|index| change + index)
+            .expect("popover content follows its open-change handler");
+        let open_handler = &menu[change..content];
+        for needle in [
+            "view.filters_open = open",
+            "view.search.active = false",
+            "view.terminal_focused = false",
+            "cx.notify()",
+        ] {
             assert!(
-                handler.contains(needle),
-                "filters-menu handler must contain {needle:?}: {handler:?}"
+                open_handler.contains(needle),
+                "opening/closing the popover must do {needle:?}: {open_handler:?}"
             );
         }
 
-        let menu = production
-            .split("fn render_filters_menu(")
-            .nth(1)
-            .expect("render_filters_menu function")
-            .split("\nfn ")
-            .next()
-            .expect("end of render_filters_menu");
         let toggle = menu
             .find("FilterKey::toggle(")
             .expect("filter row toggle");
-        let mouse_down = menu[..toggle]
-            .rfind(".on_mouse_down(")
+        let onclick = menu[..toggle]
+            .rfind(".on_click(")
             .expect("filter row handler");
-        let end = menu[mouse_down..]
-            .find("}));")
-            .map(|index| mouse_down + index + 4)
-            .unwrap_or(menu.len());
-        let handler = &menu[mouse_down..end];
+        let row_handler = &menu[onclick..];
         for needle in ["search.active = false", "stop_propagation"] {
             assert!(
-                handler.contains(needle),
-                "render_filters_menu row handler must contain {needle:?}: {handler:?}"
+                row_handler.contains(needle),
+                "render_filters_menu row handler must contain {needle:?}: {row_handler:?}"
             );
         }
     }
@@ -2733,6 +2678,8 @@ mod tests {
         );
     }
 
+    /// A component Dialog owns the dimmed backdrop, Escape and backdrop dismissal; its
+    /// content is component controls and every close path clears `settings_open`.
     #[test]
     fn settings_modal_closes_on_backdrop_but_not_panel() {
         fn function_source<'a>(source: &'a str, signature: &str) -> &'a str {
@@ -2766,62 +2713,81 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let modal = function_source(&production, "fn render_settings(");
-        assert!(modal.contains("view: &mut AppView"), "render_settings needs the mutable view");
-        assert!(modal.contains("AnyElement"), "render_settings returns AnyElement");
-        assert!(modal.contains("\"settings\""), "the panel needs a settings title: {modal:?}");
         assert!(
-            modal.contains(".items_center()") && modal.contains(".justify_center()"),
-            "the modal must be centred: {modal:?}"
+            modal.contains("view: Entity<AppView>"),
+            "the dialog builder needs the AppView entity: {modal:?}"
         );
-
-        let backdrop = modal.find("\"settings-backdrop\"").expect("backdrop id");
-        let panel_child = modal[backdrop..]
-            .find(".child(")
-            .map(|offset| backdrop + offset)
-            .expect("panel child of the backdrop");
-        let overlay = &modal[backdrop..panel_child];
-        for needle in [".absolute()", ".inset_0()", ".bg(", "on_mouse_down", "settings_open = false"] {
-            assert!(overlay.contains(needle), "backdrop needs {needle:?}: {overlay:?}");
+        assert!(modal.contains("cx: &mut App"), "Dialog::new needs App: {modal:?}");
+        assert!(modal.contains("-> Dialog"), "render_settings must return a component Dialog");
+        assert!(modal.contains(".title(\"settings\")"), "the dialog needs a settings title: {modal:?}");
+        for needle in [
+            "Dialog::new(cx)",
+            ".w(px(320.))",
+            ".centered()",
+            ".overlay(true)",
+            ".overlay_closable(true)",
+            ".keyboard(true)",
+        ] {
+            assert!(
+                modal.contains(needle),
+                "the Dialog shell must supply {needle:?} (dimmed backdrop, Escape and\n                 backdrop dismissal): {modal:?}"
+            );
         }
-        assert!(
-            overlay.contains("0.") || overlay.contains("alpha"),
-            "backdrop background must be dimmed: {overlay:?}"
-        );
+        for hand_drawn in ["settings-backdrop", "settings-panel", ".on_mouse_down("] {
+            assert!(
+                !modal.contains(hand_drawn),
+                "the hand-drawn modal must be replaced by Dialog: {hand_drawn:?}"
+            );
+        }
 
-        let panel = &modal[panel_child..];
-        let down = panel.find(".on_mouse_down(").expect("panel press handler");
-        let handler = &panel[down..];
-        let next = handler[".on_mouse_down(".len()..]
-            .find(".on_mouse_down(")
-            .map(|offset| ".on_mouse_down(".len() + offset)
-            .unwrap_or(handler.len());
-        assert!(
-            handler[..next].contains("stop_propagation"),
-            "pressing the panel must not reach the backdrop: {:?}",
-            &handler[..next]
-        );
-
-        let close = modal.find("\"settings-close\"").expect("close button id");
+        let close = modal.find(".on_close(").expect("dialog on_close handler");
         let close_src = &modal[close..];
-        assert!(close_src.contains("×"), "close button must show ×: {close_src:?}");
         assert!(
             close_src.contains("settings_open = false"),
-            "× must close settings: {close_src:?}"
+            "every close path must clear settings_open: {close_src:?}"
         );
 
-        let row = modal.find("\"setting-hide-connectors\"").expect("toggle row id");
-        let row_src = &modal[row..];
-        for needle in ["☑", "☐", "\"hide connectors\"", "hide_connectors"] {
-            assert!(row_src.contains(needle), "toggle row needs {needle:?}: {row_src:?}");
+        let toggle = modal.find("Switch::new(\"setting-hide-connectors\")").expect("component switch");
+        let toggle_src = &modal[toggle..];
+        for needle in [".label(\"hide connectors\")", ".checked(", "toggle_hide_connectors(", "stop_propagation"] {
+            assert!(
+                toggle_src.contains(needle),
+                "the hide-connectors switch must do {needle:?}: {toggle_src:?}"
+            );
         }
-        let row_down = row_src.find(".on_mouse_down(").expect("toggle row handler");
-        let row_handler = &row_src[row_down..];
+
+        let close_button = modal.find("Button::new(\"settings-close\")").expect("close button id");
+        let close_button_src = &modal[close_button..];
         assert!(
-            row_handler.contains("toggle_hide_connectors(") && row_handler.contains("stop_propagation"),
-            "the row must flip the toggle without closing the modal: {row_handler:?}"
+            close_button_src.contains("window.close_dialog(cx)")
+                && close_button_src.contains("settings_open = false"),
+            "the close button must dismiss the dialog and clear state: {close_button_src:?}"
+        );
+
+        let file = modal.find("Button::new(\"open-settings-file\")").expect("settings file button");
+        let file_src = &modal[file..];
+        for needle in [
+            "settings::path(",
+            "exists(",
+            "fs::create_dir_all(",
+            "fs::write(",
+            "settings::render(",
+            "view.open_editor(path, window, cx)",
+            "settings_open = false",
+        ] {
+            assert!(
+                file_src.contains(needle),
+                "open settings.json must still do {needle:?}: {file_src:?}"
+            );
+        }
+        assert!(
+            !file_src.contains(".unwrap(") && !file_src.contains(".expect("),
+            "settings file I/O must stay best effort: {file_src:?}"
         );
     }
 
+    /// The settings Button hands off to the view helper, which closes competing state
+    /// before opening the dialog so only one surface is up at a time.
     #[test]
     fn opening_settings_from_the_toolbar_closes_the_filters_menu() {
         let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
@@ -2835,20 +2801,53 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let start = production
-            .find("\"settings-button\"")
-            .expect("settings-button id in the toolbar");
+            .find("Button::new(\"settings-button\")")
+            .expect("settings Button in the toolbar");
         let end = production[start..]
-            .find("\"reload\"")
+            .find("Button::new(\"reload\")")
             .map(|offset| start + offset)
             .expect("next toolbar button after settings");
         let button = &production[start..end];
-        assert!(button.contains("settings_open = !"), "this must be the settings toggle: {button:?}");
-        // The button's stop_propagation keeps the root mouse-down handler from closing the
-        // filters menu, so opening settings must close it explicitly: only one modal at a time.
         assert!(
-            button.contains("stop_propagation") && button.contains("filters_open = false"),
-            "pressing settings while the filters menu is open must not leave both modals up: {button:?}"
+            button.contains("view.toggle_settings(window, cx)"),
+            "this must open/close settings through the view helper: {button:?}"
         );
+        // The button's stop_propagation keeps the root mouse-down handler from closing the
+        // filters menu, so the helper must close it explicitly: only one modal at a time.
+        assert!(
+            button.contains("stop_propagation"),
+            "the settings button press must not reach the root handler: {button:?}"
+        );
+
+        let view = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs"))
+            .expect("read view source");
+        let production_view = view
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the view test module");
+        let helper_at = production_view
+            .find("fn toggle_settings(")
+            .expect("settings toggle helper in view.rs");
+        let helper = &production_view[helper_at..];
+        let helper_end = helper[1..]
+            .find("\n    fn ")
+            .map(|offset| offset + 1)
+            .unwrap_or(helper.len());
+        let helper = &helper[..helper_end];
+        for needle in [
+            "settings_open = true",
+            "filters_open = false",
+            "search.active = false",
+            "terminal_focused = false",
+            "window.open_dialog(cx,",
+            "settings_open = false",
+            "window.close_dialog(cx)",
+        ] {
+            assert!(
+                helper.contains(needle),
+                "toggle_settings must do {needle:?}: {helper:?}"
+            );
+        }
     }
 
     #[test]
@@ -2943,8 +2942,20 @@ mod tests {
             "render_drawer must take the view, window and context: {drawer:?}"
         );
         assert!(drawer.contains("match view.drawer_tab"), "drawer must switch on its tab");
-        for needle in ["\"drawer-tab-terminal\"", "\"drawer-tab-outputs\""] {
-            assert!(drawer.contains(needle), "render_drawer must render tab id {needle:?}");
+        for needle in [
+            "TabBar::new(\"drawer-tabs\")",
+            "Tab::new()",
+            "\"drawer-tab-terminal\"",
+            "\"drawer-tab-outputs\"",
+            "view.drawer_tab = tab",
+            "view.terminal_focused = false",
+            "if tab != DrawerTab::Terminal",
+            "view.focus_keys(window, cx)",
+        ] {
+            assert!(
+                drawer.contains(needle),
+                "render_drawer must use a TabBar with the tab ids and focus handback ({needle:?})"
+            );
         }
         let terminal_at = drawer.find("DrawerTab::Terminal").expect("terminal tab arm");
         let outputs_at = drawer.find("DrawerTab::Outputs").expect("outputs tab arm");
@@ -3002,8 +3013,9 @@ mod tests {
             "render_editor must take the view/window/context and return AnyElement: {editor:?}"
         );
         for needle in [
-            "\"editor-header\"", "\"editor-save\"", "\"editor-close\"",
-            "\"editor-warn\"", "warn()", "is_dirty()", "\"dirty\"",
+            "\"editor-header\"", "Button::new(\"editor-save\")",
+            "Button::new(\"editor-close\")", "\"editor-warn\"", "Tag::new()",
+            "warn()", "is_dirty()", "\"dirty\"",
             "\"saved\"", "save_editor(",
             "request_close_editor(", ".flex_1()", "min_h(px(0.))",
         ] {
@@ -3118,7 +3130,7 @@ mod tests {
 
         let rationale = function_source(&production, "fn render_prose(");
         for needle in [
-            "\"edit-rationale\"", ".child(\"edit\")", "on_mouse_down(",
+            "Button::new(\"edit-rationale\")", ".label(\"edit\")", "on_click(",
             "open_editor(", "if let Some(", "rationale", "\".deccy\"",
         ] {
             assert!(
@@ -3134,17 +3146,13 @@ mod tests {
                 "Rationale tab must not contain the external editor button: {forbidden:?}"
             );
         }
-        let button_at = rationale.find("\"edit-rationale\"").expect("edit-rationale id");
-        let block_start = rationale[..button_at]
-            .rfind(".child(")
-            .expect("edit button container in render_prose");
-        let edit_block = &rationale[block_start..];
-        let edit_block = &edit_block[..edit_block.find(");").unwrap_or(edit_block.len())];
-        assert!(
-            edit_block.contains("justify_end()"),
-            "rationale edit button must be right-flushed with justify_end() in its own block: {edit_block:?}"
-        );
+        let button_at = rationale.find("Button::new(\"edit-rationale\")").expect("edit button");
         let pointer_at = rationale.find("if let Some(").expect("pointer guard");
+        let wrapper = &rationale[pointer_at..button_at];
+        assert!(
+            wrapper.contains("justify_end()"),
+            "rationale edit button must be right-flushed with justify_end() in its own block: {wrapper:?}"
+        );
         assert!(
             pointer_at < button_at,
             "edit-rationale must render only when the node has a rationale pointer"
@@ -3208,69 +3216,8 @@ mod tests {
         None
     }
 
-    fn hover_trait_body<'a>(source: &'a str, trait_start: usize) -> &'a str {
-        let open = source[trait_start..]
-            .find('{')
-            .expect("HoverChrome trait body");
-        let open = trait_start + open;
-        let mut depth = 0i32;
-        for (offset, ch) in source[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return &source[open..open + offset + 1];
-                    }
-                }
-                _ => {}
-            }
-        }
-        panic!("unterminated HoverChrome trait body");
-    }
-
     #[test]
-    fn hover_chrome_gives_buttons_a_pointer_and_a_fill() {
-        // Compile-time tether: this is one shared trait, callable from view.rs as well.
-        #[allow(dead_code)]
-        fn hover_chrome_is_shared<T: super::HoverChrome>() {}
-
-        let source = hover_production_source("panels.rs");
-        let at = source
-            .find("trait HoverChrome")
-            .expect("HoverChrome trait in src/panels.rs");
-        assert!(
-            source[..at]
-                .lines()
-                .rev()
-                .take(2)
-                .any(|line| line.trim().starts_with("pub(crate)")),
-            "HoverChrome must be pub(crate) so view.rs can use the shared helper"
-        );
-        assert!(
-            source.contains("HoverChrome for"),
-            "HoverChrome must be shared via a blanket impl instead of per-button copies"
-        );
-        let body = hover_trait_body(&source, at);
-        for needle in ["CursorStyle::PointingHand", "theme::EDGE", ".hover("] {
-            assert!(
-                body.contains(needle),
-                "HoverChrome must apply a pointing hand and a hover EDGE fill; missing {needle:?}: {body:?}"
-            );
-        }
-        assert!(
-            !body.contains("theme::PANEL"),
-            "HoverChrome must not use an invisible PANEL hover fill: {body:?}"
-        );
-        assert_eq!(
-            body.matches(".hover(").count(),
-            1,
-            "HoverChrome must apply exactly one hover style: {body:?}"
-        );
-    }
-
-    #[test]
-    fn every_button_uses_hover_chrome() {
+    fn component_controls_own_their_affordances() {
         let panels = hover_production_source("panels.rs");
         let view = hover_production_source("view.rs");
         let toolbar = hover_function_source(&panels, "fn render_toolbar(");
@@ -3282,75 +3229,72 @@ mod tests {
         let editor = hover_function_source(&panels, "fn render_editor(");
         let rail = hover_function_source(&panels, "fn render_right_rail(");
 
-        for (id, scope) in [
-            ("filters-menu", toolbar),
-            ("settings-button", toolbar),
-            ("reload", toolbar),
-            ("reset-layout", toolbar),
-            ("settings-close", settings),
-            ("setting-hide-connectors", settings),
-            ("copy-id", details),
-            ("edit-rationale", prose),
-            ("terminal-scroll-bottom", drawer),
-            ("editor-save", editor),
-            ("editor-close", editor),
+        // Toolbar and dialog controls are library components now: they get their pointer
+        // cursor and hover fill from gpui-component instead of HoverChrome.
+        for (needle, why) in [
+            ("Button::new(\"settings-button\")", "settings trigger"),
+            ("Button::new(\"reload\")", "reload button"),
+            ("Button::new(\"reset-layout\")", "reset button"),
         ] {
-            let needle = format!(".id(\"{id}\")");
-            let chain = hover_chain(scope, &needle, id);
             assert!(
-                chain.contains(".hover_chrome()"),
-                "{id} must call .hover_chrome(): {chain:?}"
+                toolbar.contains(needle),
+                "render_toolbar must render the component {why}: {toolbar:?}"
             );
-            assert_eq!(
-                chain.matches(".hover(").count(),
-                0,
-                "{id} must not add a second hover style: {chain:?}"
+        }
+        assert!(
+            filters.contains("Button::new(\"filters-menu\")"),
+            "the filters popover must anchor to a component Button: {filters:?}"
+        );
+        assert!(
+            !toolbar.contains(".hover_chrome()") && !filters.contains(".hover_chrome()"),
+            "component toolbar/filter controls must not use HoverChrome: {toolbar:?}"
+        );
+        for (needle, why) in [
+            ("Switch::new(\"setting-hide-connectors\")", "hide connectors switch"),
+            ("Button::new(\"settings-close\")", "close button"),
+            ("Button::new(\"open-settings-file\")", "open settings button"),
+        ] {
+            assert!(
+                settings.contains(needle),
+                "render_settings must render the component {why}: {settings:?}"
+            );
+        }
+        assert!(
+            !settings.contains(".hover_chrome()"),
+            "component dialog controls must not use HoverChrome: {settings:?}"
+        );
+
+        // These controls use the component library's own hover/press states.
+        for (needle, scope, label) in [
+            ("Button::new(\"copy-id\")", details, "copy id"),
+            ("Button::new((\"action\", index))", details, "action buttons"),
+            ("Button::new(\"edit-rationale\")", prose, "edit rationale"),
+            ("TabBar::new(\"drawer-tabs\")", drawer, "drawer tabs"),
+            ("Tab::new()", drawer, "drawer tabs"),
+            ("Button::new(\"terminal-scroll-bottom\")", drawer, "scroll bottom"),
+            ("Button::new(\"editor-save\")", editor, "save"),
+            ("Button::new(\"editor-close\")", editor, "close"),
+            ("Tag::new()", editor, "warning chip"),
+        ] {
+            assert!(
+                scope.contains(needle),
+                "{label} must use {needle}: {scope:?}"
+            );
+            assert!(
+                !scope.contains(".hover_chrome()"),
+                "{label} must let the component supply its hover affordance: {scope:?}"
             );
         }
 
         for id in ["filter-stale", "filter-drift", "filter-problems"] {
             assert!(
                 filters.contains(&format!("\"{id}\"")),
-                "render_filters_menu must still declare the {id} row"
+                "render_filters_menu must still declare the {id} component row"
             );
         }
-        let filter_row = hover_chain(filters, ".id(id)", "filter-popover rows");
         assert!(
-            filter_row.contains(".hover_chrome()"),
-            "every filter-popover row must call .hover_chrome(): {filter_row:?}"
-        );
-        assert_eq!(
-            filter_row.matches(".hover(").count(),
-            0,
-            "filter-popover rows must not add a second hover style: {filter_row:?}"
-        );
-
-        let action_button = hover_chain(details, ".id((\"action\", index))", "action buttons");
-        assert!(
-            action_button.contains(".hover_chrome()"),
-            "every action button must call .hover_chrome(): {action_button:?}"
-        );
-        assert_eq!(
-            action_button.matches(".hover(").count(),
-            0,
-            "action buttons must not add a second hover style: {action_button:?}"
-        );
-
-        for id in ["drawer-tab-terminal", "drawer-tab-outputs"] {
-            assert!(
-                drawer.contains(&format!("\"{id}\"")),
-                "render_drawer must still declare the {id} tab"
-            );
-        }
-        let drawer_tab = hover_chain(drawer, ".id(id)", "drawer tab buttons");
-        assert!(
-            drawer_tab.contains(".hover_chrome()"),
-            "both drawer tab buttons must call .hover_chrome(): {drawer_tab:?}"
-        );
-        assert_eq!(
-            drawer_tab.matches(".hover(").count(),
-            0,
-            "drawer tab buttons must not add a second hover style: {drawer_tab:?}"
+            filters.contains("Checkbox::new(id)"),
+            "filter rows must be component Checkboxes: {filters:?}"
         );
 
         for id in ["tab-details", "tab-prose"] {
@@ -3359,26 +3303,24 @@ mod tests {
                 "render_right_rail must still declare the {id} tab"
             );
         }
-        let rail_tab = hover_chain(rail, ".id(id)", "right rail tab buttons");
         assert!(
-            rail_tab.contains(".hover_chrome()"),
-            "both right rail tab buttons must call .hover_chrome(): {rail_tab:?}"
+            rail.contains("TabBar::new(\"rail-tabs\")")
+                && rail.contains("view.detail_tab = if *index == 0"),
+            "the rail tabs must be a component TabBar that switches detail_tab: {rail:?}"
         );
-        assert_eq!(
-            rail_tab.matches(".hover(").count(),
-            0,
-            "right rail tab buttons must not add a second hover style: {rail_tab:?}"
+        assert!(
+            !rail.contains(".hover_chrome()"),
+            "the rail tabs must not add a hand-drawn hover affordance: {rail:?}"
         );
 
-        let toggle = hover_chain(&view, ".id(\"drawer-toggle\")", "drawer-toggle");
+        let toggle = hover_function_source(&view, "fn render(");
         assert!(
-            toggle.contains(".hover_chrome()"),
-            "drawer-toggle in src/view.rs must call .hover_chrome(): {toggle:?}"
+            toggle.contains("Button::new(\"drawer-toggle\")"),
+            "the drawer-toggle must be a component Button: {toggle:?}"
         );
-        assert_eq!(
-            toggle.matches(".hover(").count(),
-            0,
-            "drawer-toggle must not add a second hover style: {toggle:?}"
+        assert!(
+            !toggle.contains(".hover_chrome()"),
+            "the drawer-toggle must not add a hand-drawn hover affordance: {toggle:?}"
         );
     }
 
