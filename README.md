@@ -1,4 +1,4 @@
-# deccy-vis
+# deccy-gui
 
 A small native gpui viewer for one deccy store. It opens a directory containing `.deccy/`, draws
 every node and pin as a directed graph that flows top to bottom (premises above the connector,
@@ -14,7 +14,7 @@ Screenshot pending: macOS screen-recording permission was unavailable while buil
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────┐
-│ deccy-vis  ../deccy-new  [/ search… ][filters ▾][settings][reload][reset layout]│ 44px
+│ deccy-gui  ../deccy-new  [/ search… ][filters ▾][settings][reload][reset layout]│ 44px
 ├──────────────────────────────────────────────────────────────┬───────────────────────┤
 │                                                              │  E-decision-details   │
 │                    ┌───────────┐                             │
@@ -92,33 +92,33 @@ Prerequisites:
   Metal toolchain; install it once with `xcodebuild -downloadComponent MetalToolchain` and check
   with `xcrun metal --version`.
 - A built `deccy` binary. If the usual sibling checkout is not built:
-  `cargo build --manifest-path ../deccy-git-hack/Cargo.toml --bin deccy`.
+  `cargo build --manifest-path ../deccy-cli-exp/Cargo.toml --bin deccy`.
 - The first gpui build compiles roughly 700 crates and takes about 5–10 minutes; later builds
   are quick. `cargo build` output is otherwise unremarkable.
 
 ```sh
 cargo run --                 # open the current directory (default PATH is .)
-cargo run -- /path/to/store  # or: deccy-vis /path/to/store
+cargo run -- /path/to/store  # or: deccy-gui /path/to/store
 cargo run --release --       # release build, same default store
 cargo test                   # headless test suite
 ```
 
-Flags (exactly what `deccy-vis --help` prints):
+Flags (exactly what `deccy-gui --help` prints):
 
 ```
-usage: deccy-vis [PATH] [--deccy-bin PATH] [--help] [--version]
+usage: deccy-gui [PATH] [--deccy-bin PATH] [--help] [--version]
 
   PATH            store directory (default: .)
   --deccy-bin     deccy CLI to use for actions (overrides $DECCY_BIN)
 ```
 
 `-h` and `-V` are aliases for `--help` and `--version`. At most one PATH is accepted; unknown
-flags exit 2 with the usage line. The window title is `deccy-vis — <store basename>`.
+flags exit 2 with the usage line. The window title is `deccy-gui — <store basename>`.
 
 The CLI used by action buttons is discovered once at startup in this order: `--deccy-bin PATH`,
 `$DECCY_BIN`, then executable `deccy` on `PATH`. There is no source-tree guess: install the CLI
-(`cargo install --path ../deccy-git-hack` builds the `deccy` binary from the same crate this
-viewer links as a path dependency, since `deccy-git` is not published). Candidates must be
+(`cargo install --path ../deccy-cli-exp` builds the `deccy` binary from the same crate this
+viewer links as a path dependency, since `deccy-cli-exp` is not published). Candidates must be
 executable files, not directories. If none is found the viewer still opens,
 but the buttons are disabled and the feedback bar says `deccy binary not found; set DECCY_BIN`.
 
@@ -300,7 +300,7 @@ classes at once (stale and drift, `/tmp/vis-demo`); this script is meant to be p
 directory:
 
 ```sh
-DECCY=/Users/galen/projects/verrific/deccy-git-hack/target/debug/deccy
+DECCY=/Users/galen/projects/verrific/deccy-cli-exp/target/debug/deccy
 rm -rf /tmp/vis-demo && mkdir -p /tmp/vis-demo && cd /tmp/vis-demo
 $DECCY init                         # deccy init: create the store
 printf 'alpha\n' > alpha.md; printf 'beta\n' > beta.md

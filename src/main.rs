@@ -24,7 +24,7 @@ use gpui::*;
 
 use crate::view::AppView;
 
-const USAGE: &str = "usage: deccy-vis [PATH] [--deccy-bin PATH] [--help] [--version]\n\n  PATH            store directory (default: .)\n  --deccy-bin     deccy CLI to use for actions (overrides $DECCY_BIN)\n";
+const USAGE: &str = "usage: deccy-gui [PATH] [--deccy-bin PATH] [--help] [--version]\n\n  PATH            store directory (default: .)\n  --deccy-bin     deccy CLI to use for actions (overrides $DECCY_BIN)\n";
 
 fn main() {
     let mut paths = Vec::new();
@@ -39,7 +39,7 @@ fn main() {
                 Some(value) => deccy_bin_flag = Some(PathBuf::from(value)),
                 None => {
                     eprint!("{USAGE}");
-                    eprintln!("deccy-vis: --deccy-bin needs a PATH");
+                    eprintln!("deccy-gui: --deccy-bin needs a PATH");
                     exit(2);
                 }
             },
@@ -58,17 +58,17 @@ fn main() {
         return;
     }
     if version {
-        println!("deccy-vis 0.0.0");
+        println!("deccy-gui 0.0.0");
         return;
     }
     if let Some(flag) = unknown {
         eprint!("{USAGE}");
-        eprintln!("deccy-vis: unknown flag {flag}");
+        eprintln!("deccy-gui: unknown flag {flag}");
         exit(2);
     }
     if paths.len() > 1 {
         eprint!("{USAGE}");
-        eprintln!("deccy-vis: expected at most one PATH, got {}", paths.len());
+        eprintln!("deccy-gui: expected at most one PATH, got {}", paths.len());
         exit(2);
     }
 

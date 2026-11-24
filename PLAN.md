@@ -1,4 +1,4 @@
-# deccy-vis: a small gpui viewer for a deccy store
+# deccy-gui: a small gpui viewer for a deccy store
 
 A native, read-mostly GUI over one `.deccy/` directory. It draws the decision graph, lets you
 inspect nodes, claims, rationale and findings, and runs the four safe maintenance verbs through the
@@ -12,7 +12,7 @@ M-series Mac with Xcode 26). Windows and Linux are untested; gpui makes them pla
 
 In:
 
-- open a store (`deccy-vis [PATH]`, default `.`)
+- open a store (`deccy-gui [PATH]`, default `.`)
 - draw every node and every pin as a directed graph; pan and zoom; select
 - copy a node id on click, open its record or rationale in `$EDITOR`
 - detail panel: kind, type, title, digest, rationale prose, claims, pins, findings
@@ -37,7 +37,7 @@ Out (deliberately):
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────┐
-│ deccy-vis  ../deccy-new   [/ search…      ]  [stale][drift][problems]  [drawer] [reload]│  44px
+│ deccy-gui  ../deccy-new   [/ search…      ]  [stale][drift][problems]  [drawer] [reload]│  44px
 ├────────────────┬─────────────────────────────────────────────┬───────────────────────┤
 │ NODES 7        │                                             │  E-decision-details   │
 │ ● lmlpxunw…    │    ┌───────────┐         ┌───────────┐      │  connector · non-con  │
@@ -123,25 +123,25 @@ step 1 until that window opens. First gpui build is 5–10 minutes, ~700 crates;
 seconds.
 
 Other prerequisites already present: Rust 1.99, Xcode 26, and
-`../deccy-git-hack/target/debug/deccy` built. If the binary is missing:
+`../deccy-cli-exp/target/debug/deccy` built. If the binary is missing:
 
 ```sh
-cargo build --manifest-path ../deccy-git-hack/Cargo.toml --bin deccy
+cargo build --manifest-path ../deccy-cli-exp/Cargo.toml --bin deccy
 ```
 
 ## 3. Crate
 
-`/Users/galen/projects/verrific/deccy-vis`, standalone (not a workspace member), binary crate.
+`/Users/galen/projects/verrific/deccy-gui`, standalone (not a workspace member), binary crate.
 
 ```toml
 [package]
-name = "deccy-vis"
+name = "deccy-gui"
 version = "0.0.0"
 edition = "2021"
 
 [dependencies]
 gpui = "=0.2.2"
-deccy = { package = "deccy-git", path = "../deccy-git-hack" }
+deccy = { package = "deccy-cli-exp", path = "../deccy-cli-exp" }
 notify = "9"
 
 [profile.dev]
@@ -340,7 +340,7 @@ is safe to drive from a viewer without a way to edit text.
 1. `--deccy-bin PATH`
 2. `$DECCY_BIN`
 3. `deccy` on `PATH` (stat + executable bit, same rule as `vcs::binary_on_path`)
-4. `env!("CARGO_MANIFEST_DIR")/../deccy-git-hack/target/debug/deccy`, then `.../release/deccy`
+4. `env!("CARGO_MANIFEST_DIR")/../deccy-cli-exp/target/debug/deccy`, then `.../release/deccy`
 
 Missing: action buttons render disabled with the tooltip "deccy binary not found; set DECCY_BIN",
 and the status bar says so. The viewer still works.
@@ -443,7 +443,7 @@ Confirmed against the vendored source and examples (`~/.cargo/registry/src/*/gpu
   window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))),
   ..Default::default() }, |window, cx| cx.new(|cx| AppView::new(window, cx))).expect("window");
   cx.activate(true) })`. The window title is `window.set_window_title(&title)` on the first render
-  (`deccy-vis — <store basename>`).
+  (`deccy-gui — <store basename>`).
 - there is **no** element transform/scale in `Style`, so zoom is manual: multiply every explicit
   `px(...)` — card width, height, font size, gaps, bezier control offsets, stroke width — by
   `zoom`. Every size therefore goes through `theme::scale`; never hard-code a px in the pane.
@@ -496,7 +496,7 @@ Each step ends with something visible and verifiable.
 4. **Panels** — toolbar, search, filters, detail tabs + prose + record, status bar, findings list.
 5. **Actions** — discovery, runner, buttons, drawer, clipboard, `$EDITOR`.
 6. **Watcher + keys + empty/error states** — notify, reload state machine, keymap, no-store pane.
-7. **Polish** — README with the run recipe and keymap, window title `deccy-vis — <store basename>`,
+7. **Polish** — README with the run recipe and keymap, window title `deccy-gui — <store basename>`,
    screenshot, and the acceptance script below recorded in the README.
 
 If step 2's `Graph::load` call fights the path dependency, the fallback is to shell out to
@@ -513,7 +513,7 @@ decisions, 2 connectors, 6 pins/edges, prose for every node, no findings. Use it
 `/tmp/vis-demo` (script below) has all three work-item classes at once:
 
 ```sh
-DECCY=/Users/galen/projects/verrific/deccy-git-hack/target/debug/deccy
+DECCY=/Users/galen/projects/verrific/deccy-cli-exp/target/debug/deccy
 rm -rf /tmp/vis-demo && mkdir -p /tmp/vis-demo && cd /tmp/vis-demo
 $DECCY init
 printf 'alpha\n' > alpha.md; printf 'beta\n' > beta.md
@@ -606,7 +606,7 @@ the `repin` button should prove.
 | dropped `Task` cancels work | all tasks live in named `Option<Task<…>>` fields |
 | two actions racing one store | single-slot runner; buttons disabled while `task.is_some()` |
 | watcher storms on editor save | 150ms tick plus a second drain before loading; only events touching `.deccy/nodes` or `.deccy/rationale` are considered |
-| path dependency breaks when deccy-git reformats records | that is the point — a format change is a compile error or a visible diff, not a silent misread |
+| path dependency breaks when deccy-cli-exp reformats records | that is the point — a format change is a compile error or a visible diff, not a silent misread |
 | huge stores (1k+ nodes) | edges and cards are culled against the viewport; left rail switches to `uniform_list` if it gets slow; culling is a `retain` on a precomputed rect list, no change to the model |
 
 ## 13. Later, if it earns it

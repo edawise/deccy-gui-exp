@@ -664,7 +664,7 @@ mod tests {
     impl Store {
         fn new(name: &str) -> Store {
             let unique = format!(
-                "deccy-vis-model-{name}-{}-{}",
+                "deccy-gui-model-{name}-{}-{}",
                 std::process::id(),
                 NEXT_STORE.fetch_add(1, Ordering::Relaxed)
             );

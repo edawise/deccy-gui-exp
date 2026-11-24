@@ -119,8 +119,8 @@ mod tests {
         let irrelevant = [
             ".deccy/format/format.json",
             "nodes/x.json",
-            "target/debug/deccy-vis",
-            "/store/target/debug/deccy-vis",
+            "target/debug/deccy-gui",
+            "/store/target/debug/deccy-gui",
             ".deccy/nodes-old/x.json",
         ];
         for path in irrelevant {
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn notify_watcher_delivers_node_writes_and_ignores_format_writes() {
         let root = std::env::temp_dir().join(format!(
-            "deccy-vis-watch-{}-{}",
+            "deccy-gui-watch-{}-{}",
             std::process::id(),
             NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
         ));

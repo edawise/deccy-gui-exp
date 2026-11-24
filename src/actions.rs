@@ -374,7 +374,7 @@ mod tests {
     impl TempDir {
         fn new(test: &str) -> TempDir {
             let unique = format!(
-                "deccy-vis-actions-{test}-{}-{}",
+                "deccy-gui-actions-{test}-{}-{}",
                 std::process::id(),
                 NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
             );
@@ -816,7 +816,7 @@ mod tests {
 
         let production = discovery_production_source();
         for token in [
-            "deccy-git-hack",
+            "deccy-cli-exp",
             "manifest_dir",
             "CARGO_MANIFEST_DIR",
             "target/debug",
