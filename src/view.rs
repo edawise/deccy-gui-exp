@@ -668,14 +668,6 @@ impl AppView {
         }
     }
 
-    /// Refit the graph after a handle drag settles; the groups own the sizes themselves.
-    fn refit_after_resize(&mut self, cx: &mut Context<Self>) {
-        if self.layout.is_some() {
-            self.fit_pending = true;
-            cx.notify();
-        }
-    }
-
     pub(crate) fn clear_extras(&mut self) {
         self.prose = None;
         self.prose_view = None;
@@ -1038,7 +1030,9 @@ impl Render for AppView {
                         view.shell.update(cx, |state, cx| {
                             state.resize_panel(1, px(target), window, cx);
                         });
-                        view.refit_after_resize(cx);
+                        // Resizing keeps the graph where the user left it: only an explicit
+                        // fit (`f`), a load or a layout change may move the viewport.
+                        cx.notify();
                     });
                 });
             } else {
@@ -1150,12 +1144,6 @@ impl Render for AppView {
                     .child(
                         v_resizable("shell")
                         .with_state(&self.shell)
-                        .on_resize({
-                            let this = cx.entity();
-                            move |_, _, app| {
-                                let _ = this.update(app, |view, cx| view.refit_after_resize(cx));
-                            }
-                        })
                         .child(
                             resizable_panel()
                                 .size_range(
@@ -1167,15 +1155,6 @@ impl Render for AppView {
                                 .child(
                                     h_resizable("panes")
                                         .with_state(&self.panes)
-                                        .on_resize({
-                                            let this = cx.entity();
-                                            move |_, _, app| {
-                                                let _ = this.update(
-                                                    app,
-                                                    |view, cx| view.refit_after_resize(cx),
-                                                );
-                                            }
-                                        })
                                         .child(
                                             resizable_panel()
                                                 .size_range(
@@ -4036,6 +4015,83 @@ mod tests {
         assert!(
             (after - before - 60.).abs() <= 6.,
             "the measured drawer size must follow the pointer: {before} -> {after}"
+        );
+    }
+
+    /// Resizing a pane keeps the graph where the user left it. Only `f`, a load and a layout
+    /// change may fit the viewport; a handle drag must not recentre or rescale the graph.
+    #[gpui::test]
+    fn resizing_a_pane_keeps_the_graph_viewport(cx: &mut gpui::TestAppContext) {
+        init_stage2(cx);
+        let store = Store::new();
+        let id = "z".repeat(32);
+        fs::write(
+            store.root.join(".deccy/nodes").join(format!("{id}.json")),
+            format!(
+                "{{\"claims\":{{}},\"id\":\"{id}\",\"kind\":\"decision\",\"rationale\":null,\"title\":\"A\",\"type\":\"text\"}}\n"
+            ),
+        )
+        .expect("write fixture node");
+        let (view, mut cx) = stage2_window!(cx, store);
+        draw_stage2(&mut cx, 3);
+
+        // A zoom/pan the user produced, not a fit.
+        let viewport = crate::graph_pane::Viewport { pan: (123., -45.), zoom: 1.75 };
+        view.update(cx, |view, cx| {
+            view.viewport = viewport;
+            cx.notify();
+        });
+        draw_stage2(&mut cx, 1);
+        let width_before = stage2_state(&mut cx, &view).0[0];
+
+        // 1. A real gesture on the shell's drawer handle.
+        view.update(cx, |view, cx| {
+            view.drawer_open = true;
+            cx.notify();
+        });
+        draw_stage2(&mut cx, 3);
+        drag_drawer_handle(&mut cx, 60.);
+        let drawer_after = stage2_state(&mut cx, &view).1[1];
+        assert!(drawer_after > 0., "the drawer drag must have resized the shell");
+
+        // 2. A rail resize through the group's own state (the drag path's effect).
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.panes.update(cx, |state, cx| {
+                    let target = gpui::px(state.sizes()[1].as_f32() + 40.);
+                    state.resize_panel(1, target, window, cx);
+                });
+                cx.notify();
+            });
+        });
+        draw_stage2(&mut cx, 2);
+        let width_after = stage2_state(&mut cx, &view).0[0];
+        assert!(
+            (width_after - width_before).abs() > 10.,
+            "the rail resize must have changed the centre width: {width_before} -> {width_after}"
+        );
+
+        let kept = view.read_with(cx, |view: &super::AppView, _| view.viewport);
+        assert_eq!(
+            (kept.pan, kept.zoom),
+            (viewport.pan, viewport.zoom),
+            "resizing must not refit the graph"
+        );
+    }
+
+    /// Nothing in `render` may re-fit on a resize: the refit only belongs to loads, `f` and
+    /// layout changes, so no `on_resize` handler and no `refit_after_resize` helper survive.
+    #[test]
+    fn render_does_not_refit_when_a_pane_resizes() {
+        let view = production_source("view.rs");
+        assert!(
+            !view.contains("refit_after_resize"),
+            "the resize refit helper must stay deleted"
+        );
+        let render = brace_block(&view, "fn render(");
+        assert!(
+            !render.contains("on_resize("),
+            "a resizable group must not refit the graph on resize: {render:?}"
         );
     }
 
