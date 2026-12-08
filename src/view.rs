@@ -63,6 +63,10 @@ pub struct AppView {
     pub(crate) fit_pending: bool,
     /// Deferred first-fit re-checks already scheduled for this layout.
     pub(crate) fit_deferrals: usize,
+    /// The pending fit was asked for by a state change rather than by a render: it lands on
+    /// the frame after that change is painted, so the frame that shows the new graph does not
+    /// also move the viewport under it.
+    pub(crate) fit_hold: bool,
     pub(crate) filters: Filters,
     pub(crate) filters_open: bool,
     pub(crate) hide_connectors: bool,
@@ -110,6 +114,10 @@ pub struct AppView {
     /// The refusal text this diff state last wrote into `notice`, so a later successful
     /// recompute clears only the notice it wrote itself.
     diff_refusal: Option<String>,
+    /// The working-tree model while an augmented projection is displayed.
+    pub(crate) base_model: Option<Model>,
+    /// A user-initiated compute should refit when it lands.
+    pub(crate) diff_refit: bool,
 }
 
 /// A parsed rationale, rebuilt only when its path or source text changes.
@@ -187,6 +195,7 @@ impl AppView {
             load_task: None,
             fit_pending: false,
             fit_deferrals: 0,
+            fit_hold: false,
             layout: None,
             viewport: Viewport::new(),
             selected: None,
@@ -227,6 +236,8 @@ impl AppView {
             diff_revision_input,
             diff_revisions_task: None,
             diff_refusal: None,
+            base_model: None,
+            diff_refit: false,
         };
         let settings_path = settings::path(&view.root);
         view.apply_settings_to(&settings_path);
@@ -277,6 +288,56 @@ impl AppView {
         self.layout = self.model.as_ref().map(|model| {
             layout::layout_visible(model, &self.positions, self.hide_connectors)
         });
+    }
+
+    /// The working-tree model: `base_model` while an augmented projection is displayed,
+    /// otherwise `model`.
+    pub(crate) fn working_model(&self) -> Option<&Model> {
+        self.base_model.as_ref().or(self.model.as_ref())
+    }
+
+    /// Rebuild `self.model` from `working_model()` plus the live diff result.
+    ///
+    /// While a comparison has been answered the displayed model is the working tree projected
+    /// through `with_removed`, and the working tree itself is stashed in `base_model`; with no
+    /// result (diff mode off, still computing, or refused) the working tree is the displayed
+    /// model again and nothing is stashed.
+    fn display_model(&mut self) {
+        let working = match self.base_model.take() {
+            Some(stashed) => stashed,
+            None => match self.model.take() {
+                Some(model) => model,
+                None => return,
+            },
+        };
+        let result = self.diff.as_ref().and_then(|diff| diff.result.clone());
+        match result {
+            Some(result) => {
+                self.model = Some(crate::model::with_removed(&working, &result.from_snapshot));
+                self.base_model = Some(working);
+            }
+            None => self.model = Some(working),
+        }
+    }
+
+    /// Drop a selection the rebuilt displayed model no longer holds, with its extras.
+    ///
+    /// Every path that rebuilds `self.model` through `display_model()` owes this rule: an id
+    /// that left the displayed model would otherwise leave the rail, the neighbourhood and the
+    /// dimming reading a node that is not on the canvas. `apply_load` and
+    /// `toggle_hide_connectors` already drop such a selection; a selection that survived the
+    /// rebuild — and `None` — are left untouched, extras included.
+    fn drop_selection_that_left_the_displayed_model(&mut self) {
+        let left = self.selected.as_ref().is_some_and(|id| {
+            !self
+                .model
+                .as_ref()
+                .is_some_and(|model| model.nodes.contains_key(id))
+        });
+        if left {
+            self.selected = None;
+            self.clear_extras();
+        }
     }
 
     /// Hide or show connectors, refitting so the condensed graph stays in view.
@@ -422,20 +483,10 @@ impl AppView {
     fn apply_load(&mut self, result: Result<Model, LoadError>, cx: &mut Context<Self>) {
         match result {
             Ok(model) => {
-                let keep = self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|id| model.nodes.contains_key(id));
-                if !keep {
-                    self.selected = None;
-                    self.clear_extras();
-                }
-                self.positions.retain(|id, _| {
-                    model.nodes.contains_key(id) || model.ghosts.contains_key(id)
-                });
                 let settings_path = settings::path(&model.root);
-                // Keep the manual centres (the layout_with(...) case) through the toggle-aware
-                // projection rather than bypassing it.
+                // The freshly loaded store is the working tree; a live overlay is re-projected
+                // from it below, so nothing is stashed yet.
+                self.base_model = None;
                 self.model = Some(model);
                 self.error = None;
                 self.notice = None;
@@ -445,6 +496,40 @@ impl AppView {
                 }
 
                 self.apply_settings_to(&settings_path);
+                self.display_model();
+                // Manual centres survive for ids the working tree still knows, its ghosts, and
+                // the ids the live comparison reports as removed — those cards are on screen
+                // again through the overlay projection.
+                let removed = self
+                    .diff
+                    .as_ref()
+                    .and_then(|diff| diff.result.as_ref())
+                    .map(|result| {
+                        result
+                            .graph
+                            .removed
+                            .iter()
+                            .map(|entry| entry.id.clone())
+                            .collect::<Vec<String>>()
+                    })
+                    .unwrap_or_default();
+                let working = self.base_model.as_ref().or(self.model.as_ref());
+                self.positions.retain(|id, _| {
+                    working.is_some_and(|model| {
+                        model.nodes.contains_key(id) || model.ghosts.contains_key(id)
+                    }) || removed.contains(id)
+                });
+                let keep = self.selected.as_ref().is_some_and(|id| {
+                    self.model
+                        .as_ref()
+                        .is_some_and(|model| model.nodes.contains_key(id))
+                });
+                if !keep {
+                    self.selected = None;
+                    self.clear_extras();
+                }
+                // Keep the manual centres (the layout_with(...) case) through the toggle-aware
+                // projection rather than bypassing it.
                 self.rebuild_layout();
                 self.fit_pending = false;
                 if keep {
@@ -485,6 +570,11 @@ impl AppView {
             to: diff_engine::DiffSide::WorkingTree,
         }));
         self.detail_tab = DetailTab::Diff;
+        // The user asked for this comparison, so the graph refits when its answer lands, and
+        // the augmented projection is what the pane must frame from the first frame on.
+        self.diff_refit = true;
+        self.fit_pending = true;
+        self.fit_hold = true;
         self.refresh_diff(cx);
         cx.notify();
     }
@@ -495,8 +585,16 @@ impl AppView {
         self.diff_task = None;
         self.diff_revisions_task = None;
         self.diff_refusal = None;
+        self.diff_refit = false;
         // The dropped task can no longer report back, so the coalescing slot is released here.
         self.diff_reload = watch::ReloadState::default();
+        // The overlay's cards leave with the comparison: the working tree is displayed again,
+        // and a selection that named one of those cards leaves with them.
+        self.display_model();
+        self.drop_selection_that_left_the_displayed_model();
+        self.rebuild_layout();
+        self.fit_pending = true;
+        self.fit_hold = true;
         if self.detail_tab == DetailTab::Diff {
             self.detail_tab = DetailTab::Details;
         }
@@ -590,6 +688,8 @@ impl AppView {
         }
         diff.picker = None;
         diff.resolve_default = false;
+        // Pointing a side is the user's own request, so its answer refits the graph.
+        self.diff_refit = true;
         self.refresh_diff(cx);
         cx.notify();
     }
@@ -655,6 +755,16 @@ impl AppView {
             None => false,
         };
         if applied {
+            // The answer owns the projection: a result adds the removed cards, a refusal drops
+            // them again — and a selection naming a card the new projection dropped goes too.
+            // Only a compute the user asked for refits the graph.
+            self.display_model();
+            self.drop_selection_that_left_the_displayed_model();
+            self.rebuild_layout();
+            if std::mem::take(&mut self.diff_refit) {
+                self.fit_pending = true;
+                self.fit_hold = true;
+            }
             match self.diff.as_ref().and_then(|diff| diff.error.clone()) {
                 Some(text) => {
                     self.notice = Some(text.clone());

@@ -198,17 +198,29 @@ pub(crate) fn visible_neighbours(
     result
 }
 
-/// True when a real node should drop to 0.55: search miss, filter miss, or outside the
-/// selected node's visible neighbourhood.
+/// True when a real node should drop to 0.55: search miss, filter miss, outside the
+/// selected node's visible neighbourhood, or an id the live overlay left unmarked.
 pub(crate) fn node_dimmed(view: &AppView, model: &Model, id: &str) -> bool {
     let search_miss = !view.search.is_empty()
         && !search_matches(model, &view.search.query).contains(id);
     let filter_miss = view.filters.any_active() && !view.filters.matches(model, id);
-    let neighbour_miss = match view.selected.as_deref() {
-        Some(selected) => !visible_neighbours(model, selected, view.hide_connectors).contains(id),
-        None => false,
-    };
-    search_miss || filter_miss || neighbour_miss
+    let neighbourhood = view
+        .selected
+        .as_deref()
+        .map(|selected| visible_neighbours(model, selected, view.hide_connectors));
+    let outside = neighbourhood.as_ref().is_some_and(|set| !set.contains(id));
+    let inside = neighbourhood.as_ref().is_some_and(|set| set.contains(id));
+    // An answered overlay is what the pane is about: a marked id stays bright even outside the
+    // selected node's neighbourhood, and an unmarked one drops to 0.55 unless that
+    // neighbourhood — the exemption filters and search already honour — covers it.
+    let overlay_on = view
+        .diff
+        .as_ref()
+        .is_some_and(|diff| diff.overlay && diff.result.is_some());
+    let marked = diff_mark(view, id).is_some();
+    let neighbour_miss = outside && !(overlay_on && marked);
+    let overlay_miss = overlay_on && !marked && !inside;
+    search_miss || filter_miss || neighbour_miss || overlay_miss
 }
 
 /// Real (non-ghost) search hits get the accent ring; selection rings are applied by the pane.
@@ -216,9 +228,40 @@ pub(crate) fn search_ring(view: &AppView, model: &Model, id: &str) -> bool {
     !view.search.is_empty() && search_matches(model, &view.search.query).contains(id)
 }
 
-/// Ghosts have no searchable or filterable fields, so any active query/filter dims them.
+/// Ghosts have no searchable or filterable fields, so any active query/filter dims them;
+/// the overlay dims them too, since a ghost is never a node the comparison could mark.
 pub(crate) fn ghost_dimmed(view: &AppView) -> bool {
-    !view.search.is_empty() || view.filters.any_active()
+    !view.search.is_empty()
+        || view.filters.any_active()
+        || view.diff.as_ref().is_some_and(|diff| diff.overlay)
+}
+
+/// The diff mark of one id, or `None` when diff mode is off, its overlay is off, no result has
+/// arrived, or the id carries no mark.
+pub(crate) fn diff_mark(view: &AppView, id: &str) -> Option<crate::diff_engine::Mark> {
+    view.diff
+        .as_ref()
+        .filter(|diff| diff.overlay)
+        .and_then(|diff| diff.result.as_ref())
+        .and_then(|result| result.marks.get(id).copied())
+}
+
+/// `Some(Mark::Removed)` when either endpoint is a removed node, otherwise `None`. A self-pin
+/// is a flag rather than an edge, so a pair whose two ends are one id is never marked.
+pub(crate) fn diff_edge_mark(
+    view: &AppView,
+    from: &str,
+    to: &str,
+) -> Option<crate::diff_engine::Mark> {
+    if from == to {
+        return None;
+    }
+    let removed = |id: &str| diff_mark(view, id) == Some(crate::diff_engine::Mark::Removed);
+    if removed(from) || removed(to) {
+        Some(crate::diff_engine::Mark::Removed)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -666,6 +709,41 @@ pub(crate) fn status_badges(node: &crate::model::VisNode) -> Vec<(String, Rgba)>
         badges.push(("no rationale".to_string(), *theme::MUTED));
     }
     badges
+}
+
+/// The one chip a mark contributes, in the colour that mark reads in everywhere else.
+fn diff_chip(mark: crate::diff_engine::Mark) -> (String, Rgba) {
+    match mark {
+        crate::diff_engine::Mark::Added => ("+ added".to_string(), *theme::OK),
+        crate::diff_engine::Mark::Changed => ("~ changed".to_string(), *theme::ACCENT),
+        crate::diff_engine::Mark::Removed => ("\u{2212} removed".to_string(), *theme::DANGER),
+    }
+}
+
+/// The diff chip (when there is a mark) followed by `card_badges(node)`.
+pub(crate) fn card_chips(
+    node: &crate::model::VisNode,
+    mark: Option<crate::diff_engine::Mark>,
+) -> Vec<(String, Rgba)> {
+    let mut chips = Vec::new();
+    if let Some(mark) = mark {
+        chips.push(diff_chip(mark));
+    }
+    chips.extend(card_badges(node));
+    chips
+}
+
+/// The diff chip (when there is a mark) followed by `status_badges(node)`.
+pub(crate) fn status_chips(
+    node: &crate::model::VisNode,
+    mark: Option<crate::diff_engine::Mark>,
+) -> Vec<(String, Rgba)> {
+    let mut chips = Vec::new();
+    if let Some(mark) = mark {
+        chips.push(diff_chip(mark));
+    }
+    chips.extend(status_badges(node));
+    chips
 }
 
 fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
@@ -1481,8 +1559,15 @@ pub(crate) fn render_right_rail(
     let strip_badges = view
         .selected
         .as_deref()
-        .and_then(|id| view.model.as_ref()?.nodes.get(id))
-        .map(|node| status_badges(node))
+        .and_then(|id| {
+            let node = view.model.as_ref()?.nodes.get(id)?;
+            // A live comparison leads the strip with its own chip; an unmarked node keeps the
+            // plain status badge list.
+            Some(match diff_mark(view, id) {
+                Some(mark) => status_chips(node, Some(mark)),
+                None => status_badges(node),
+            })
+        })
         .unwrap_or_default();
     let strip = strip_badges.into_iter().fold(
         div().flex().flex_wrap().items_center().gap_1().pb_1(),
@@ -1606,6 +1691,13 @@ mod tests {
             self.root.join(".deccy/rationale").join(name)
         }
 
+        fn write_node(&self, id: &str, json: &str) {
+            fs::write(
+                self.root.join(".deccy/nodes").join(format!("{id}.json")),
+                json,
+            )
+            .expect("write node record");
+        }
     }
 
     impl Drop for TempStore {
@@ -5073,5 +5165,715 @@ fn later() {}
             cx.debug_bounds("scrollbar-overlay").is_none(),
             "the markdown branch must not paint a second, themed scrollbar"
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The diff overlay's pure helpers, read through a mounted view.
+
+    /// A decision record with no claims and no prose.
+    fn overlay_decision(id: &str, title: &str) -> String {
+        format!(
+            "{{\"claims\":{{}},\"id\":\"{id}\",\"kind\":\"decision\",\"rationale\":null,\"title\":\"{title}\",\"type\":\"text\"}}\n"
+        )
+    }
+
+    /// A connector record whose ends pin `head` and `tail` at the zero digest.
+    fn overlay_connector(id: &str, title: &str, head: &[&str], tail: &[&str]) -> String {
+        let pins = |ids: &[&str]| {
+            ids.iter()
+                .map(|target| format!("{{\"at\":\"{}\",\"id\":\"{target}\"}}", "0".repeat(64)))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        format!(
+            "{{\"claims\":{{}},\"id\":\"{id}\",\"kind\":\"connector\",\"rationale\":null,\"title\":\"{title}\",\"type\":\"review-criteria\",\"head\":[{}],\"tail\":[{}]}}\n",
+            pins(head),
+            pins(tail)
+        )
+    }
+
+    /// `(a, b, c, d, e)`: `c` is a connector joining the decisions `a` and `b`; `d` and `e`
+    /// are decisions nothing connects.
+    fn overlay_fixture(store: &TempStore) -> (String, String, String, String, String) {
+        let a = id('k');
+        let b = id('l');
+        let c = id('m');
+        let d = id('n');
+        let e = id('p');
+        store.write_node(&a, &overlay_decision(&a, "Premise"));
+        store.write_node(&b, &overlay_decision(&b, "Conclusion"));
+        store.write_node(&c, &overlay_connector(&c, "Check", &[&b], &[&a]));
+        store.write_node(&d, &overlay_decision(&d, "Loose one"));
+        store.write_node(&e, &overlay_decision(&e, "Loose two"));
+        (a, b, c, d, e)
+    }
+
+    /// An answered comparison carrying exactly `marks`, with empty snapshots.
+    fn overlay_result(
+        marks: &[(&str, crate::diff_engine::Mark)],
+    ) -> crate::diff_engine::DiffResult {
+        let mut map = std::collections::BTreeMap::new();
+        for (id, mark) in marks {
+            map.insert((*id).to_string(), *mark);
+        }
+        crate::diff_engine::DiffResult {
+            from: crate::diff_engine::DiffSide::WorkingTree,
+            to: crate::diff_engine::DiffSide::WorkingTree,
+            graph: deccy::diff::diff(&deccy::diff::Snapshot::new(), &deccy::diff::Snapshot::new()),
+            from_snapshot: deccy::diff::Snapshot::new(),
+            to_snapshot: deccy::diff::Snapshot::new(),
+            marks: map,
+        }
+    }
+
+    /// A finished comparison holding `result`, or a still-running one when it is `None`.
+    fn overlay_state(
+        result: Option<crate::diff_engine::DiffResult>,
+        overlay: bool,
+    ) -> crate::diff_view::DiffState {
+        crate::diff_view::DiffState {
+            request: crate::diff_engine::DiffRequest {
+                from: crate::diff_engine::DiffSide::WorkingTree,
+                to: crate::diff_engine::DiffSide::WorkingTree,
+            },
+            running: result.is_none(),
+            result: result.map(std::rc::Rc::new),
+            error: None,
+            generation: 0,
+            overlay,
+            picker: None,
+            revisions: None,
+            resolve_default: false,
+        }
+    }
+
+    #[gpui::test]
+    fn diff_mark_reads_the_results_marks_and_the_overlay_switch(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let store = TempStore::new("diff-mark");
+        let (a, b, c, d, _e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+
+        let result = overlay_result(&[
+            (&a, crate::diff_engine::Mark::Added),
+            (&b, crate::diff_engine::Mark::Changed),
+            (&c, crate::diff_engine::Mark::Removed),
+        ]);
+        let mark_of = |cx: &mut gpui::VisualTestContext, id: &str| {
+            cx.update(|_, app| view.read_with(app, |view: &AppView, _| diff_mark(view, id)))
+        };
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(result.clone()), true));
+            cx.notify();
+        });
+        assert_eq!(
+            mark_of(&mut cx, &a),
+            Some(crate::diff_engine::Mark::Added),
+            "an added id carries Mark::Added"
+        );
+        assert_eq!(
+            mark_of(&mut cx, &b),
+            Some(crate::diff_engine::Mark::Changed),
+            "a changed id carries Mark::Changed"
+        );
+        assert_eq!(
+            mark_of(&mut cx, &c),
+            Some(crate::diff_engine::Mark::Removed),
+            "a removed id carries Mark::Removed"
+        );
+        assert_eq!(
+            mark_of(&mut cx, &d),
+            None,
+            "an id with no difference carries no mark"
+        );
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(result.clone()), false));
+            cx.notify();
+        });
+        for id in [&a, &b, &c] {
+            assert_eq!(
+                mark_of(&mut cx, id),
+                None,
+                "the overlay switch is the single on/off for marks ({id})"
+            );
+        }
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(None, true));
+            cx.notify();
+        });
+        for id in [&a, &b, &c] {
+            assert_eq!(
+                mark_of(&mut cx, id),
+                None,
+                "no result has arrived yet, so nothing is marked ({id})"
+            );
+        }
+
+        view.update(cx, |view, cx| {
+            view.diff = None;
+            cx.notify();
+        });
+        for id in [&a, &b, &c] {
+            assert_eq!(
+                mark_of(&mut cx, id),
+                None,
+                "diff mode is off, so nothing is marked ({id})"
+            );
+        }
+    }
+
+    #[test]
+    fn card_chips_puts_the_diff_chip_first_then_exactly_card_badges() {
+        let mut card = node(&id('k'));
+        card.bad.stale = 2;
+        card.bad.drift = 1;
+        let badges = card_badges(&card);
+        assert_eq!(
+            badges
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            ["stale 2", "drift 1"],
+            "fixture: the card badge list"
+        );
+
+        for (mark, label, color) in [
+            (crate::diff_engine::Mark::Added, "+ added", *theme::OK),
+            (
+                crate::diff_engine::Mark::Changed,
+                "~ changed",
+                *theme::ACCENT,
+            ),
+            (
+                crate::diff_engine::Mark::Removed,
+                "\u{2212} removed",
+                *theme::DANGER,
+            ),
+        ] {
+            let chips = card_chips(&card, Some(mark));
+            assert_eq!(
+                chips.len(),
+                badges.len() + 1,
+                "one diff chip plus the card badges: {chips:?}"
+            );
+            assert_eq!(
+                chips[0],
+                (label.to_string(), color),
+                "the diff chip comes first, with its own label and colour: {chips:?}"
+            );
+            assert_eq!(
+                &chips[1..],
+                &badges[..],
+                "the card badges follow, unchanged: {chips:?}"
+            );
+        }
+
+        assert_eq!(
+            card_chips(&card, None),
+            badges,
+            "with no mark the chip list is exactly card_badges"
+        );
+
+        let fresh = node(&id('k'));
+        assert!(
+            card_badges(&fresh).is_empty(),
+            "fixture: a fresh node has no card badges"
+        );
+        assert_eq!(
+            card_chips(&fresh, Some(crate::diff_engine::Mark::Removed)),
+            vec![("\u{2212} removed".to_string(), *theme::DANGER)],
+            "a fresh node's only chip is the diff chip"
+        );
+    }
+
+    #[test]
+    fn status_chips_puts_the_diff_chip_first_then_exactly_status_badges() {
+        let mut card = node(&id('k'));
+        card.bad.stale = 1;
+        card.bad.drift = 2;
+        card.bad.unpinned = 1;
+        card.bad.dangling = 2;
+        card.bad.missing_claim = 1;
+        card.bad.missing_rationale = true;
+        card.bad.no_rationale = true;
+        let badges = status_badges(&card);
+        assert_eq!(
+            badges.len(),
+            7,
+            "fixture: the status badge list: {badges:?}"
+        );
+
+        for (mark, label, color) in [
+            (crate::diff_engine::Mark::Added, "+ added", *theme::OK),
+            (
+                crate::diff_engine::Mark::Changed,
+                "~ changed",
+                *theme::ACCENT,
+            ),
+            (
+                crate::diff_engine::Mark::Removed,
+                "\u{2212} removed",
+                *theme::DANGER,
+            ),
+        ] {
+            let chips = status_chips(&card, Some(mark));
+            assert_eq!(
+                chips.len(),
+                badges.len() + 1,
+                "one diff chip plus the status badges: {chips:?}"
+            );
+            assert_eq!(
+                chips[0],
+                (label.to_string(), color),
+                "the diff chip comes before every status badge: {chips:?}"
+            );
+            assert_eq!(
+                &chips[1..],
+                &badges[..],
+                "the status badges follow, unchanged: {chips:?}"
+            );
+        }
+
+        assert_eq!(
+            status_chips(&card, None),
+            badges,
+            "with no mark the chip list is exactly status_badges"
+        );
+    }
+
+    #[gpui::test]
+    fn the_overlay_dims_unmarked_ids_and_keeps_the_selected_neighbourhood_bright(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        stage5_init(cx);
+        let store = TempStore::new("diff-dim");
+        let (a, b, c, d, e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+        let model = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.model.clone().expect("the fixture must load")
+            })
+        });
+
+        let dimmed = |cx: &mut gpui::VisualTestContext, id: &str| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| node_dimmed(view, &model, id))
+            })
+        };
+        let ghost_dim = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, app| view.read_with(app, |view: &AppView, _| ghost_dimmed(view)))
+        };
+
+        // Nothing selected, overlay on with a result: unmarked ids drop to 0.55.
+        let result = overlay_result(&[
+            (&a, crate::diff_engine::Mark::Added),
+            (&b, crate::diff_engine::Mark::Changed),
+            (&c, crate::diff_engine::Mark::Removed),
+        ]);
+        view.update(cx, |view, cx| {
+            view.selected = None;
+            view.diff = Some(overlay_state(Some(result.clone()), true));
+            cx.notify();
+        });
+        for id in [&a, &b, &c] {
+            assert!(!dimmed(&mut cx, id), "a marked id stays bright ({id})");
+        }
+        assert!(dimmed(&mut cx, &d), "an unmarked id is dimmed (d)");
+        assert!(dimmed(&mut cx, &e), "an unmarked id is dimmed (e)");
+        assert!(
+            ghost_dim(&mut cx),
+            "ghosts are dimmed while the overlay is on"
+        );
+
+        // The same result with the overlay switched off changes nothing.
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(result.clone()), false));
+            cx.notify();
+        });
+        for id in [&a, &b, &c, &d, &e] {
+            assert!(
+                !dimmed(&mut cx, id),
+                "with the overlay off nothing is dimmed ({id})"
+            );
+        }
+        assert!(
+            !ghost_dim(&mut cx),
+            "with the overlay off ghosts are not dimmed"
+        );
+
+        // Diff mode off: nothing changes either.
+        view.update(cx, |view, cx| {
+            view.diff = None;
+            cx.notify();
+        });
+        for id in [&a, &b, &c, &d, &e] {
+            assert!(
+                !dimmed(&mut cx, id),
+                "with diff mode off nothing is dimmed ({id})"
+            );
+        }
+        assert!(
+            !ghost_dim(&mut cx),
+            "with diff mode off ghosts are not dimmed"
+        );
+
+        // Overlay on, one id marked and the connector selected: its unmarked neighbours stay
+        // bright exactly as filters and search already exempt them.
+        let sparse = overlay_result(&[(&d, crate::diff_engine::Mark::Removed)]);
+        view.update(cx, |view, cx| {
+            view.selected = Some(c.clone());
+            view.diff = Some(overlay_state(Some(sparse), true));
+            cx.notify();
+        });
+        for id in [&a, &b, &c] {
+            assert!(
+                !dimmed(&mut cx, id),
+                "an unmarked neighbour of the selected node stays bright ({id})"
+            );
+        }
+        assert!(!dimmed(&mut cx, &d), "the marked id stays bright (d)");
+        assert!(
+            dimmed(&mut cx, &e),
+            "an unmarked id outside the neighbourhood is dimmed (e)"
+        );
+    }
+
+    #[gpui::test]
+    fn diff_edge_mark_is_removed_when_either_endpoint_is(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let store = TempStore::new("diff-edge-mark");
+        let (a, b, c, d, e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+
+        let result = overlay_result(&[(&c, crate::diff_engine::Mark::Removed)]);
+        let edge_mark = |cx: &mut gpui::VisualTestContext, from: &str, to: &str| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| diff_edge_mark(view, from, to))
+            })
+        };
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(result.clone()), true));
+            cx.notify();
+        });
+        assert_eq!(
+            edge_mark(&mut cx, &c, &a),
+            Some(crate::diff_engine::Mark::Removed),
+            "a removed `from` endpoint marks the edge"
+        );
+        assert_eq!(
+            edge_mark(&mut cx, &a, &c),
+            Some(crate::diff_engine::Mark::Removed),
+            "a removed `to` endpoint marks the edge"
+        );
+        for (from, to) in [(&a, &b), (&d, &e), (&c, &c)] {
+            assert_eq!(
+                edge_mark(&mut cx, from, to),
+                None,
+                "an edge with no removed endpoint carries no mark ({from} -> {to})"
+            );
+        }
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(result.clone()), false));
+            cx.notify();
+        });
+        assert_eq!(
+            edge_mark(&mut cx, &c, &a),
+            None,
+            "with the overlay off no edge is marked"
+        );
+
+        view.update(cx, |view, cx| {
+            view.diff = None;
+            cx.notify();
+        });
+        assert_eq!(
+            edge_mark(&mut cx, &c, &a),
+            None,
+            "with diff mode off no edge is marked"
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Judge additions: overlay dimming precedence and the condensed-connector overlay.
+
+    #[gpui::test]
+    fn a_marked_id_is_still_dimmed_by_a_search_miss_and_by_a_filter_miss(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        stage5_init(cx);
+        let store = TempStore::new("judge-marked-dim");
+        let (a, b, c, d, _e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+        let model = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.model.clone().expect("the fixture must load")
+            })
+        });
+        let dimmed = |cx: &mut gpui::VisualTestContext, id: &str| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| node_dimmed(view, &model, id))
+            })
+        };
+
+        let result = overlay_result(&[
+            (&a, crate::diff_engine::Mark::Added),
+            (&b, crate::diff_engine::Mark::Changed),
+            (&c, crate::diff_engine::Mark::Removed),
+            (&d, crate::diff_engine::Mark::Removed),
+        ]);
+
+        // Search: `a` is the only hit, and it is marked.
+        view.update(cx, |view, cx| {
+            view.selected = None;
+            view.search.query = "Premise".to_string();
+            view.diff = Some(overlay_state(Some(result.clone()), true));
+            cx.notify();
+        });
+        assert!(!dimmed(&mut cx, &a), "a marked search hit stays bright");
+        assert!(
+            dimmed(&mut cx, &b),
+            "a marked id that misses the query is still dimmed by search"
+        );
+        assert!(
+            dimmed(&mut cx, &c),
+            "a marked id that misses the query is still dimmed by search"
+        );
+        assert!(
+            dimmed(&mut cx, &d),
+            "a marked id that misses the query is still dimmed by search"
+        );
+
+        // Filters: `c` is the connector the fixture wires, and its pins are stale, so the
+        // `stale` axis keeps exactly `c`.
+        view.update(cx, |view, cx| {
+            view.search.query = String::new();
+            view.filters = Filters {
+                stale: true,
+                drift: false,
+                problems: false,
+            };
+            cx.notify();
+        });
+        assert!(
+            !dimmed(&mut cx, &c),
+            "a marked id the filter keeps stays bright"
+        );
+        for id in [&a, &b, &d] {
+            assert!(
+                dimmed(&mut cx, id),
+                "a marked id the filter drops is still dimmed ({id})"
+            );
+        }
+
+        // With no query and no filter the marked ids are bright and the unmarked one is not.
+        view.update(cx, |view, cx| {
+            view.filters = Filters::default();
+            cx.notify();
+        });
+        for id in [&a, &b, &c, &d] {
+            assert!(!dimmed(&mut cx, id), "a marked id stays bright ({id})");
+        }
+        assert!(dimmed(&mut cx, &_e), "an unmarked id is dimmed");
+    }
+
+    #[gpui::test]
+    fn a_removed_connector_under_hide_connectors_leaves_no_marked_card_and_select_refuses_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        stage5_init(cx);
+        let store = TempStore::new("judge-condense");
+        let (a, b, c, _d, _e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+
+        // `c` joins `a` and `b`; the overlay marks it removed.
+        let result = overlay_result(&[(&c, crate::diff_engine::Mark::Removed)]);
+        view.update(cx, |view, cx| {
+            view.hide_connectors = false;
+            view.diff = Some(overlay_state(Some(result.clone()), true));
+            view.rebuild_layout();
+            cx.notify();
+        });
+        let shown = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let layout = view.layout.clone().expect("a layout");
+                (
+                    layout.cards.iter().any(|card| card.id == c),
+                    layout
+                        .edges
+                        .iter()
+                        .any(|edge| edge.from == c || edge.to == c),
+                )
+            })
+        });
+        assert!(shown.0, "with connectors shown the removed connector is a card");
+        assert!(shown.1, "and its own edges are drawn");
+
+        view.update(cx, |view, cx| {
+            view.hide_connectors = true;
+            view.rebuild_layout();
+            cx.notify();
+        });
+        let (card, condensed, edge_mark) = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let layout = view.layout.clone().expect("a layout");
+                (
+                    layout.cards.iter().any(|card| card.id == c),
+                    layout
+                        .edges
+                        .iter()
+                        .map(|edge| (edge.from.clone(), edge.to.clone()))
+                        .collect::<Vec<_>>(),
+                    diff_edge_mark(view, &a, &b),
+                )
+            })
+        });
+        assert!(
+            !card,
+            "hide connectors condenses the removed connector away, exactly like a live one"
+        );
+        assert_eq!(
+            condensed,
+            vec![(a.clone(), b.clone())],
+            "its two hops collapse into one premise -> conclusion arrow"
+        );
+        assert_eq!(
+            edge_mark, None,
+            "the condensed arrow's endpoints are live, so it carries no removed styling: \
+             this is the overlay's one blind spot under `hide connectors`"
+        );
+
+        // `select` must still refuse a hidden connector, removed or not.
+        view.update(cx, |view, cx| view.select(c.clone(), cx));
+        let selected = cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.selected.clone()));
+        assert_eq!(
+            selected, None,
+            "select must refuse a hidden connector even when the overlay marks it removed"
+        );
+    }
+
+    #[gpui::test]
+    fn an_overlay_mark_for_an_id_no_snapshot_holds_is_inert(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let store = TempStore::new("judge-phantom-mark");
+        let (a, _b, _c, _d, _e) = overlay_fixture(&store);
+        let phantom = id('q');
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+        let model = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.model.clone().expect("the fixture must load")
+            })
+        });
+
+        let result = overlay_result(&[
+            (&phantom, crate::diff_engine::Mark::Removed),
+            (&a, crate::diff_engine::Mark::Added),
+        ]);
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(result.clone()), true));
+            cx.notify();
+        });
+
+        assert_eq!(
+            diff_mark_of(&mut cx, &view, &phantom),
+            Some(crate::diff_engine::Mark::Removed),
+            "the mark is read straight out of the result"
+        );
+        assert!(
+            !model.nodes.contains_key(&phantom),
+            "the id is in no snapshot, so no card carries it"
+        );
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &phantom, &a),
+            Some(crate::diff_engine::Mark::Removed),
+            "an edge rule over a phantom endpoint still answers"
+        );
+        // Nothing panics and the live marked id is unaffected.
+        assert!(!node_dimmed_of(&mut cx, &view, &model, &a));
+    }
+
+    fn diff_mark_of(
+        cx: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<AppView>,
+        id: &str,
+    ) -> Option<crate::diff_engine::Mark> {
+        cx.update(|_, app| view.read_with(app, |view: &AppView, _| diff_mark(view, id)))
+    }
+
+    fn diff_edge_mark_of(
+        cx: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<AppView>,
+        from: &str,
+        to: &str,
+    ) -> Option<crate::diff_engine::Mark> {
+        cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| diff_edge_mark(view, from, to))
+        })
+    }
+
+    fn node_dimmed_of(
+        cx: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<AppView>,
+        model: &crate::model::Model,
+        id: &str,
+    ) -> bool {
+        cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| node_dimmed(view, model, id))
+        })
+    }
+
+    #[test]
+    fn the_rail_status_strip_leads_with_the_diff_chip_for_a_marked_selection() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of the panels test module");
+        let rail = production
+            .split("fn render_right_rail(")
+            .nth(1)
+            .expect("render_right_rail function");
+        let strip = rail.find("let strip_badges").expect("strip built in rail");
+        let body = rail
+            .find("let body = match view.detail_tab")
+            .expect("tab body match in rail");
+        let strip_code = &rail[strip..body];
+
+        // The strip must ask the overlay for this id's mark and lead with the diff chip.
+        assert!(
+            strip_code.contains("diff_mark(view, id)"),
+            "the strip must read the mark of the selected id: {strip_code:?}"
+        );
+        assert!(
+            strip_code.contains("status_chips(node, Some(mark))"),
+            "a marked selection's strip must be status_chips(node, Some(mark)): {strip_code:?}"
+        );
+        assert!(
+            strip_code.contains("status_badges(node)"),
+            "an unmarked selection keeps the plain status_badges list: {strip_code:?}"
+        );
+        let chips_at = strip_code
+            .find("status_chips(")
+            .expect("status_chips call in the strip");
+        let plain_at = strip_code
+            .find("status_badges(node)")
+            .expect("status_badges call in the strip");
+        assert!(
+            chips_at < plain_at,
+            "the marked arm must come first: {strip_code:?}"
+        );
+
+        // And the composition it names really does lead with the chip.
+        let mut card = node(&id('k'));
+        card.bad.stale = 1;
+        let badges = status_badges(&card);
+        let chips = status_chips(&card, Some(crate::diff_engine::Mark::Removed));
+        assert_eq!(chips[0], ("\u{2212} removed".to_string(), *theme::DANGER));
+        assert_eq!(&chips[1..], &badges[..]);
     }
 }

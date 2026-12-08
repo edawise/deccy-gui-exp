@@ -17,7 +17,10 @@ use gpui::{
 
 use crate::layout::{Card, EdgeFlags, Rect, ZoomToFit};
 use crate::model::Model;
-use crate::panels::{card_badges, ghost_dimmed, node_dimmed, search_ring, visible_neighbours};
+use crate::panels::{
+    card_badges, card_chips, diff_edge_mark, diff_mark, ghost_dimmed, node_dimmed, search_ring,
+    visible_neighbours,
+};
 use crate::settings;
 use crate::theme;
 use crate::view::AppView;
@@ -384,11 +387,24 @@ pub(crate) fn render_pane(
     cx: &mut Context<AppView>,
 ) -> AnyElement {
     if view.fit_pending {
-        // Panel slots are registered during the first prepaint. Until then the measured
-        // sizes are empty; ask for a few more frames instead of fitting against zero
-        // width. The retry budget lives on the view and is re-checked inside the deferred
-        // callback, so a slot that never registers cannot notify itself forever.
-        if view.panes.read(cx).sizes().len() < 2 {
+        if view.fit_hold {
+            // A fit asked for from outside a render frames the change that asked for it: this
+            // frame paints the new layout and the fit lands on the next one. Wake that frame
+            // without dirtying this one, so nothing is drawn twice for the same change.
+            view.fit_hold = false;
+            let this = cx.entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    if view.fit_pending {
+                        cx.notify();
+                    }
+                });
+            });
+        } else if view.panes.read(cx).sizes().len() < 2 {
+            // Panel slots are registered during the first prepaint. Until then the measured
+            // sizes are empty; ask for a few more frames instead of fitting against zero
+            // width. The retry budget lives on the view and is re-checked inside the deferred
+            // callback, so a slot that never registers cannot notify itself forever.
             if view.fit_deferrals < 2 {
                 view.fit_deferrals += 1;
                 let attempt = view.fit_deferrals;
@@ -446,14 +462,21 @@ pub(crate) fn render_pane(
         let dim = highlighted.as_ref().map_or(false, |set| {
             !set.contains(&geometry.from) && !set.contains(&geometry.to)
         });
+        // An edge with a removed endpoint is what the overlay is pointing at: it is drawn
+        // dashed in the removal colour, whatever its own derived flags say.
+        let removed = diff_edge_mark(view, &geometry.from, &geometry.to).is_some();
         edges.push(EdgeDraw {
             start: viewport.screen(geometry.start),
             c1: viewport.screen(geometry.c1),
             c2: viewport.screen(geometry.c2),
             end: viewport.screen(geometry.end),
-            color: edge_color_flags(flags, dim),
+            color: if removed {
+                *theme::DANGER
+            } else {
+                edge_color_flags(flags, dim)
+            },
             width: edge_width,
-            dashed: flags.unpinned || flags.dangling || flags.stale,
+            dashed: flags.unpinned || flags.dangling || flags.stale || removed,
             // Every edge gets a head, including back edges: the c2 -> end tangent is
             // the local travel direction even where a loop bends backwards.
             arrow: Some(arrowhead(
@@ -478,6 +501,15 @@ pub(crate) fn render_pane(
             ghosts.push(GhostDraw {
                 rect: screen_rect(&card.rect, &viewport),
                 color,
+                width: ghost_width,
+            });
+        }
+        // A removed card is a real card again, so its removal is painted around the card's own
+        // screen rect through the same dashed outline the ghost path draws.
+        if diff_mark(view, &card.id) == Some(crate::diff_engine::Mark::Removed) {
+            ghosts.push(GhostDraw {
+                rect: screen_rect(&card.rect, &viewport),
+                color: *theme::DANGER,
                 width: ghost_width,
             });
         }
@@ -610,6 +642,26 @@ pub(crate) fn render_pane(
         if !selected && !search_ring(view, model, &card.id) && !badges.is_empty() {
             element = element.border_color(*theme::WARN);
         }
+        // The overlay's own tint never overrides the selection/search accent above: an added
+        // card reads green, a removed card red, and a removed card's title in that same red.
+        let mark = diff_mark(view, &card.id);
+        let chips = card_chips(node, mark);
+        if !selected && !search_ring(view, model, &card.id) {
+            match mark {
+                Some(crate::diff_engine::Mark::Added) => {
+                    element = element.border_color(*theme::OK);
+                }
+                Some(crate::diff_engine::Mark::Removed) => {
+                    element = element.border_color(*theme::DANGER);
+                }
+                Some(crate::diff_engine::Mark::Changed) | None => {}
+            }
+        }
+        let title_color = match mark {
+            Some(crate::diff_engine::Mark::Removed) => *theme::DANGER,
+            _ if custom_color.is_some() => contrast,
+            _ => *theme::TEXT,
+        };
         if node_dimmed(view, model, &card.id) {
             element = element.opacity(0.55);
         }
@@ -653,9 +705,9 @@ pub(crate) fn render_pane(
                     .text_color(if custom_color.is_some() { contrast } else { *theme::MUTED })
                     .child(node.short.clone()),
             );
-        if !badges.is_empty() {
+        if !chips.is_empty() {
             top = top.child(div().flex_1());
-            for (label, color) in &badges {
+            for (label, color) in &chips {
                 let (background, badge_text) = match custom_color {
                     Some(_) => (Rgba { a: 0.16, ..contrast }, contrast),
                     None => {
@@ -678,13 +730,13 @@ pub(crate) fn render_pane(
         element = element.child(top);
         // The card's full title and warnings are clipped on the graph; carry them here.
         let mut hover_node = hover_node;
-        hover_node.badges = badges.clone();
+        hover_node.badges = chips.clone();
         element = element.child(
             div()
                 .text_size(small)
                 .line_height(line)
                 .line_clamp(1)
-                .text_color(if custom_color.is_some() { contrast } else { *theme::TEXT })
+                .text_color(title_color)
                 .child(node.title.clone()),
         );
         // A stable element id gives this card's context menu its own state. The menu is

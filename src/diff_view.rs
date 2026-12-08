@@ -396,10 +396,12 @@ fn node_row(
         title,
         summary,
     } = text;
-    let known = view
-        .model
-        .as_ref()
-        .is_some_and(|model| model.nodes.contains_key(id));
+    let model = view.model.as_ref();
+    let working = view.working_model();
+    let known = model.is_some_and(|model| model.nodes.contains_key(id));
+    // The muted note answers a different question from the click rule: an overlay card is in
+    // the displayed model and still gone from the working tree.
+    let gone = !working.is_some_and(|model| model.nodes.contains_key(id));
     let mut row = div()
         .id(format!("diff-node:{id}"))
         .test_support()
@@ -441,7 +443,8 @@ fn node_row(
     if known {
         let id = id.to_string();
         row = row.on_click(cx.listener(move |view, _, _, cx| view.select(id.clone(), cx)));
-    } else {
+    }
+    if gone {
         row = row.child(
             Label::new("not in the working tree")
                 .id(format!("diff-node-gone:{id}"))
@@ -823,6 +826,7 @@ pub(crate) fn render_diff_tab(
 
     let header = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_2()
         .child(render_revision_picker(view, PickerSide::From, cx))
@@ -843,7 +847,11 @@ pub(crate) fn render_diff_tab(
                 .ghost()
                 .outline()
                 .small()
-                .on_click(cx.listener(|view, _, _, cx| view.refresh_diff(cx))),
+                .on_click(cx.listener(|view, _, _, cx| {
+                    // The tab's own refresh is a user-initiated compute: it refits when it lands.
+                    view.diff_refit = true;
+                    view.refresh_diff(cx)
+                })),
         )
         .child(
             Button::new("diff-close")
@@ -6127,6 +6135,2307 @@ mod tests {
             selected,
             Some(changed_id.clone()),
             "a changed row whose id is in the model selects it"
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The diff overlay: the model swap, the refit rule and the canvas marks.
+
+    /// A fresh, still-running comparison, so `apply_diff` is the code path that answers it.
+    fn overlay_running_state() -> DiffState {
+        DiffState {
+            request: self_request(),
+            result: None,
+            error: None,
+            running: true,
+            generation: 0,
+            overlay: true,
+            picker: None,
+            revisions: None,
+            resolve_default: false,
+        }
+    }
+
+    /// `node.model`, `node.base_model.is_some()`, `node.fit_pending`, `node.layout` card count.
+    fn overlay_state_of(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (Option<crate::model::Model>, bool, bool, usize) {
+        cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.model.clone(),
+                    view.base_model.is_some(),
+                    view.fit_pending,
+                    view.layout.as_ref().map_or(0, |layout| layout.cards.len()),
+                )
+            })
+        })
+    }
+
+    /// Whether `id` is a node of the displayed model and of the working-tree model.
+    fn displayed_and_working(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+        id: &str,
+    ) -> (bool, bool) {
+        cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.model
+                        .as_ref()
+                        .is_some_and(|model| model.nodes.contains_key(id)),
+                    view.working_model()
+                        .is_some_and(|model| model.nodes.contains_key(id)),
+                )
+            })
+        })
+    }
+
+    /// The `from` snapshot of a store plus one extra decision record.
+    fn from_with(root: &Path, extra: &[Node]) -> deccy::diff::Snapshot {
+        let mut snapshot = snapshot(root, Side::From);
+        for node in extra {
+            snapshot.insert(node.clone()).expect("insert an extra node");
+        }
+        snapshot
+    }
+
+    #[gpui::test]
+    fn entering_diff_mode_augments_the_model_and_leaving_restores_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = Store::new("overlay-swap");
+        let kept = id('k');
+        let gone = id('w');
+        store.write(&decision(&kept, "Stays"));
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        let working = cx
+            .update(|_, app| {
+                view.read_with(app, |view: &AppView, _| {
+                    view.model.clone().expect("the fixture must load")
+                })
+            })
+            .clone();
+        assert!(
+            !working.nodes.contains_key(&gone),
+            "the working tree must not hold the removed id"
+        );
+
+        let from = from_with(store.path(), &[decision(&gone, "Gone from the tree")]);
+        let to = snapshot(store.path(), Side::To);
+        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
+        assert_eq!(
+            result.marks.get(&gone),
+            Some(&diff_engine::Mark::Removed),
+            "fixture: the extra id is removed"
+        );
+
+        // Before the first result the working-tree model is still the displayed one.
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.detail_tab = DetailTab::Diff;
+            cx.notify();
+        });
+        let before = overlay_state_of(&view, &mut cx);
+        assert_eq!(
+            before.0.as_ref(),
+            Some(&working),
+            "before the first result the working-tree model is displayed"
+        );
+        assert!(!before.1, "before the first result base_model is None");
+
+        // The applied result augments the displayed model and stashes the working one.
+        view.update(cx, |view, cx| {
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        let after = overlay_state_of(&view, &mut cx);
+        let (displayed, in_working) = displayed_and_working(&view, &mut cx, &gone);
+        assert!(
+            displayed,
+            "the removed id must be a node of the displayed model"
+        );
+        assert!(
+            !in_working,
+            "the working-tree model must still lack the removed id"
+        );
+        assert!(
+            after.1,
+            "base_model must hold the working-tree model while the overlay is displayed"
+        );
+        assert_eq!(
+            after.3,
+            working.nodes.len() + 1,
+            "the layout must be rebuilt over the augmented model"
+        );
+
+        // Leaving diff mode restores the working-tree model.
+        view.update(cx, |view, cx| view.close_diff(cx));
+        let left = overlay_state_of(&view, &mut cx);
+        assert_eq!(
+            left.0.as_ref(),
+            Some(&working),
+            "leaving diff mode restores the working-tree model"
+        );
+        assert!(!left.1, "leaving diff mode clears base_model");
+        assert!(left.2, "leaving diff mode must refit");
+        assert_eq!(
+            left.3,
+            working.nodes.len(),
+            "leaving diff mode rebuilds the layout"
+        );
+
+        // Entering diff mode refits too.
+        view.update(cx, |view, cx| {
+            view.fit_pending = false;
+            view.toggle_diff(cx);
+        });
+        let entered = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (view.diff.is_some(), view.fit_pending)
+            })
+        });
+        assert!(entered.0, "toggle_diff must enter diff mode");
+        assert!(entered.1, "entering diff mode must refit");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_removed_overlay_card_can_be_selected_and_its_row_still_says_it_is_gone(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt as _;
+        diff_init(cx);
+        let store = Store::new("overlay-select");
+        let kept = id('k');
+        let gone = id('w');
+        store.write(&decision(&kept, "Stays"));
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        let from = from_with(store.path(), &[decision(&gone, "Gone from the tree")]);
+        let to = snapshot(store.path(), Side::To);
+        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
+        assert_eq!(
+            result.marks.get(&gone),
+            Some(&diff_engine::Mark::Removed),
+            "fixture: the extra id is removed"
+        );
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.detail_tab = DetailTab::Diff;
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+
+        // The overlay card can be selected directly.
+        view.update(cx, |view, cx| view.select(gone.clone(), cx));
+        let selected =
+            cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.selected.clone()));
+        assert_eq!(
+            selected,
+            Some(gone.clone()),
+            "a removed overlay card can be selected"
+        );
+
+        // Its Diff tab row selects it too.
+        view.update(cx, |view, cx| {
+            view.selected = None;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        cx.update(|window, cx| window.click(format!("diff-node:{gone}"), cx));
+        let clicked =
+            cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.selected.clone()));
+        assert_eq!(
+            clicked,
+            Some(gone.clone()),
+            "the Diff tab row of a removed node selects its overlay card"
+        );
+
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, &format!("diff-node-gone:{gone}")).is_some(),
+            "the row still registers its muted gone note: {:?}",
+            diff_paths(&mut cx)
+        );
+        let texts = diff_painted_texts(&mut cx);
+        assert!(
+            texts.iter().any(|text| text == "not in the working tree"),
+            "a removed node's row still says it is gone from the working tree: {texts:?}"
+        );
+        assert!(
+            diff_element_strings(&mut cx, &format!("diff-node-title:{gone}"))
+                .contains("Gone from the tree"),
+            "the row paints the from snapshot's title"
+        );
+
+        // The Details tab renders the overlay card from the displayed model.
+        view.update(cx, |view, cx| {
+            view.detail_tab = DetailTab::Details;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "copy-id").is_some(),
+            "the Details tab must render the selected overlay card: {:?}",
+            diff_paths(&mut cx)
+        );
+    }
+
+    #[gpui::test]
+    fn a_store_reload_while_the_overlay_is_on_re_augments_from_the_new_working_model(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let store = Store::new("overlay-reload");
+        let stays = id('k');
+        let gone = id('w');
+        let fresh = id('x');
+        store.write(&decision(&stays, "Stays"));
+        store.write(&decision(&gone, "Committed then deleted"));
+        git(store.path(), &["init", "--initial-branch=main", "."]);
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "first subject"]);
+        fs::write(store.path().join("second.txt"), b"two\n").expect("second file");
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "second subject"]);
+        fs::remove_file(
+            store
+                .path()
+                .join(".deccy/nodes")
+                .join(format!("{gone}.json")),
+        )
+        .expect("delete the committed node from the working tree");
+
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        cx.run_until_parked();
+        cx.run_until_parked();
+
+        let mark = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.diff
+                    .as_ref()
+                    .and_then(|diff| diff.result.as_ref())
+                    .and_then(|result| result.marks.get(&gone).copied())
+            })
+        });
+        assert_eq!(
+            mark,
+            Some(diff_engine::Mark::Removed),
+            "the fixture must compare against the first commit"
+        );
+        let (displayed, in_working) = displayed_and_working(&view, &mut cx, &gone);
+        assert!(displayed, "the removed id must be in the displayed model");
+        assert!(!in_working, "the working tree still lacks it");
+
+        view.update(cx, |view, cx| {
+            view.select(gone.clone(), cx);
+            view.fit_pending = false;
+        });
+        store.write(&decision(&fresh, "Written after the commit"));
+        view.update(cx, |view, cx| view.reload(cx));
+        cx.run_until_parked();
+        cx.run_until_parked();
+
+        let (displayed_gone, working_gone) = displayed_and_working(&view, &mut cx, &gone);
+        let (displayed_fresh, working_fresh) = displayed_and_working(&view, &mut cx, &fresh);
+        assert!(
+            displayed_gone,
+            "the reload must re-augment from the new working model"
+        );
+        assert!(!working_gone, "the working tree still lacks the removed id");
+        assert!(
+            displayed_fresh && working_fresh,
+            "a node added on disk shows up in both models ({displayed_fresh}/{working_fresh})"
+        );
+        let (selected, fit_pending) = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (view.selected.clone(), view.fit_pending)
+            })
+        });
+        assert_eq!(
+            selected,
+            Some(gone.clone()),
+            "the selection survives a reload while the id is in the displayed model"
+        );
+        assert!(!fit_pending, "a reload never refits");
+    }
+
+    #[gpui::test]
+    fn a_side_change_refits_and_a_reload_driven_recompute_does_not(cx: &mut gpui::TestAppContext) {
+        use gpui::test::TestWindowExt as _;
+        diff_init(cx);
+        let store = self_store("overlay-refit");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        cx.run_until_parked();
+
+        // A user-initiated side change refits when its result lands.
+        view.update(cx, |view, cx| {
+            view.fit_pending = false;
+            view.set_diff_side(PickerSide::From, DiffSide::WorkingTree, cx);
+        });
+        cx.run_until_parked();
+        let after_side =
+            cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.fit_pending));
+        assert!(
+            after_side,
+            "a side change is a user-initiated compute and must refit when it lands"
+        );
+
+        // The recompute a reload triggers must not.
+        view.update(cx, |view, cx| {
+            view.fit_pending = false;
+            view.reload(cx);
+        });
+        cx.run_until_parked();
+        cx.run_until_parked();
+        let after_reload =
+            cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.fit_pending));
+        assert!(
+            !after_reload,
+            "the recompute a reload triggers must never refit"
+        );
+
+        // The tab's refresh button is a user-initiated compute.
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            view.fit_pending = false;
+        });
+        cx.update(|window, cx| window.click("diff-refresh", cx));
+        cx.run_until_parked();
+        let after_refresh =
+            cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.fit_pending));
+        assert!(
+            after_refresh,
+            "the Diff tab's refresh button is a user-initiated compute and must refit"
+        );
+    }
+
+    #[gpui::test]
+    fn an_applied_error_drops_the_overlay_cards_and_shows_the_refusal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = Store::new("overlay-error");
+        let kept = id('k');
+        let gone = id('w');
+        store.write(&decision(&kept, "Stays"));
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        let working = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.model.clone().expect("the fixture must load")
+            })
+        });
+
+        let from = from_with(store.path(), &[decision(&gone, "Gone from the tree")]);
+        let to = snapshot(store.path(), Side::To);
+        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.detail_tab = DetailTab::Diff;
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        let (displayed, _) = displayed_and_working(&view, &mut cx, &gone);
+        assert!(
+            displayed,
+            "the fixture must first display the removed overlay card"
+        );
+
+        // A stray file in `.deccy/nodes/` makes the comparison refuse.
+        let stray = Store::new("overlay-error-stray");
+        stray.write(&decision(&id('k'), "Only node"));
+        fs::write(
+            stray.path().join(".deccy/nodes/stray.txt"),
+            b"not a node record\n",
+        )
+        .expect("write the stray file");
+        let refusal = match diff_engine::compute(stray.path(), &path_var(), &self_request()) {
+            Ok(_) => panic!("a stray file in .deccy/nodes must not compute"),
+            Err(error) => error,
+        };
+
+        view.update(cx, |view, cx| {
+            let generation = view.diff.as_ref().expect("diff mode is on").generation;
+            view.apply_diff(generation, self_request(), Err(refusal.clone()), cx);
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+
+        let after = overlay_state_of(&view, &mut cx);
+        assert_eq!(
+            after.0.as_ref(),
+            Some(&working),
+            "an applied error drops the removed cards and displays the working model again"
+        );
+        assert!(!after.1, "an applied error clears base_model");
+        let (displayed, _) = displayed_and_working(&view, &mut cx, &gone);
+        assert!(!displayed, "the removed card is gone again");
+        let texts = diff_painted_texts(&mut cx);
+        assert!(
+            texts.iter().any(|text| text.contains("stray.txt")),
+            "the refusal must be shown: {texts:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_overlay_paints_diff_chips_and_replaces_the_ghost_of_a_removed_node(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = Store::new("overlay-paint");
+        let check = id('k');
+        let stays = id('l');
+        let added = id('m');
+        let changed = id('n');
+        let gone = id('w');
+        let zero = "0".repeat(64);
+        store.write(&connector(
+            &check,
+            "Check",
+            vec![deccy::record::Pin::new(gone.clone(), zero.clone())],
+            Vec::new(),
+        ));
+        store.write(&decision(&stays, "Stays"));
+        store.write(&decision(&added, "Brand new"));
+        store.write(&decision(&changed, "After"));
+
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, &format!("ghost-missing-{gone}")).is_some(),
+            "before the result lands the pinned id is a ghost card: {:?}",
+            diff_paths(&mut cx)
+        );
+
+        // The `from` side holds everything but `added`, and titles `changed` differently.
+        let mut from = deccy::diff::Snapshot::new();
+        from.insert(connector(
+            &check,
+            "Check",
+            vec![deccy::record::Pin::new(gone.clone(), zero.clone())],
+            Vec::new(),
+        ))
+        .expect("insert the connector");
+        from.insert(decision(&stays, "Stays"))
+            .expect("insert the unchanged node");
+        from.insert(decision(&changed, "Before"))
+            .expect("insert the changed node");
+        from.insert(decision(&gone, "Gone from the tree"))
+            .expect("insert the removed node");
+        let to = snapshot(store.path(), Side::To);
+        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
+        assert_eq!(
+            result.marks.get(&gone),
+            Some(&diff_engine::Mark::Removed),
+            "fixture: one removed id"
+        );
+        assert_eq!(
+            result.marks.get(&added),
+            Some(&diff_engine::Mark::Added),
+            "fixture: one added id"
+        );
+        assert_eq!(
+            result.marks.get(&changed),
+            Some(&diff_engine::Mark::Changed),
+            "fixture: one changed id"
+        );
+        assert_eq!(result.marks.get(&stays), None, "fixture: one unmarked id");
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.detail_tab = DetailTab::Diff;
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, &format!("ghost-missing-{gone}")).is_none(),
+            "the removed card replaces the ghost the working tree drew: {:?}",
+            diff_paths(&mut cx)
+        );
+
+        // The canvas itself records no text and no element: the chips, the borders and the
+        // dashed outline are gated at source level instead.
+        let production = production_source("graph_pane.rs");
+        let pane = production
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function");
+        let node_at = pane
+            .find("let Some(node) = model.nodes.get(&card.id)")
+            .expect("non-ghost card block");
+        let card = &pane[node_at..];
+        assert!(
+            card.contains("card_chips("),
+            "the card block must build its chip list from card_chips(: {card:?}"
+        );
+        assert!(
+            card.contains("diff_mark(view, &card.id)"),
+            "the card block must ask diff_mark for this card's mark: {card:?}"
+        );
+        assert!(
+            card.contains("card_badges(node)"),
+            "the amber warn border must still read card_badges(node): {card:?}"
+        );
+        assert!(
+            card.contains("*theme::OK"),
+            "an added card's border is theme::OK: {card:?}"
+        );
+        assert!(
+            card.contains("*theme::DANGER"),
+            "a removed card's border and title are theme::DANGER: {card:?}"
+        );
+
+        let selected_at = card
+            .find("view.selected.as_deref() == Some(card.id.as_str())")
+            .expect("selection branch in the card block");
+        let accent_at = selected_at
+            + card[selected_at..]
+                .find("border_color(*theme::ACCENT)")
+                .expect("ACCENT selection border");
+        let warn_at = card
+            .find("border_color(*theme::WARN)")
+            .expect("the amber warn border must still exist");
+        let ok_at = card
+            .find("*theme::OK")
+            .expect("theme::OK in the card block");
+        let danger_at = card
+            .find("*theme::DANGER")
+            .expect("theme::DANGER in the card block");
+        assert!(
+            accent_at < warn_at && accent_at < ok_at && accent_at < danger_at,
+            "the selection / search accent ring must win over every other border: \
+             accent at {accent_at}, warn at {warn_at}, ok at {ok_at}, danger at {danger_at}"
+        );
+
+        let condition = &card[..warn_at];
+        let if_at = condition
+            .rfind("if ")
+            .expect("the amber border must stay conditional");
+        let guard = &condition[if_at..];
+        assert!(
+            guard.contains("badges"),
+            "the amber border must still depend on the stale / drift badge list: {guard:?}"
+        );
+        assert!(
+            !guard.contains("card_chips(") && !guard.contains("diff_mark("),
+            "a diff chip must never tint a card amber: {guard:?}"
+        );
+
+        let ghosts_at = pane
+            .find("let mut ghosts = Vec::new();")
+            .expect("ghost draw loop in render_pane");
+        assert!(
+            pane[..ghosts_at].contains("diff_edge_mark("),
+            "every edge with a removed endpoint must be marked through diff_edge_mark("
+        );
+        assert!(
+            pane[..ghosts_at].contains("*theme::DANGER"),
+            "an edge with a removed endpoint is drawn in theme::DANGER"
+        );
+        let draws_at = pane
+            .find("let draws = CanvasDraws {")
+            .expect("canvas draws in render_pane");
+        assert!(
+            pane[ghosts_at..draws_at].contains("diff_mark("),
+            "a dashed theme::DANGER outline must be painted around a removed card's screen rect"
+        );
+    }
+
+    #[test]
+    fn the_overlay_is_wired_through_the_panes_the_view_and_the_diff_tab() {
+        let pane = production_source("graph_pane.rs");
+        let render_pane = pane
+            .split("fn render_pane(")
+            .nth(1)
+            .expect("render_pane function");
+        let node_at = render_pane
+            .find("let Some(node) = model.nodes.get(&card.id)")
+            .expect("non-ghost card block");
+        let card = &render_pane[node_at..];
+        let chips_at = card
+            .find("card_chips(")
+            .expect("the card block must call card_chips(");
+        let selected_at = card
+            .find("view.selected.as_deref() == Some(card.id.as_str())")
+            .expect("selection branch in the card block");
+        let accent_at = selected_at
+            + card[selected_at..]
+                .find("border_color(*theme::ACCENT)")
+                .expect("ACCENT selection border");
+        let warn_at = card
+            .find("border_color(*theme::WARN)")
+            .expect("the amber warn border must still exist");
+        let handler_at = card.find(".on_mouse_down(").expect("card click handler");
+        assert!(
+            selected_at < accent_at && accent_at < warn_at && warn_at < handler_at,
+            "selection branch before badge tinting before the click handler: \
+             selected {selected_at}, accent {accent_at}, warn {warn_at}, handler {handler_at}"
+        );
+        assert!(
+            chips_at < handler_at,
+            "card_chips must be built in the card render block before the handler"
+        );
+
+        let panels = production_source("panels.rs");
+        for (signature, needle, why) in [
+            (
+                "fn node_dimmed(",
+                "diff_mark(",
+                "node_dimmed must read the diff state through diff_mark",
+            ),
+            (
+                "fn ghost_dimmed(",
+                "view.diff",
+                "ghost_dimmed must read the diff state",
+            ),
+            (
+                "fn diff_mark(",
+                "overlay",
+                "diff_mark must honour the overlay switch",
+            ),
+            (
+                "fn diff_mark(",
+                "marks",
+                "diff_mark must read the answered result's marks",
+            ),
+            (
+                "fn diff_edge_mark(",
+                "Removed",
+                "diff_edge_mark must answer Mark::Removed",
+            ),
+            (
+                "fn card_chips(",
+                "card_badges(",
+                "card_chips must fall back to card_badges",
+            ),
+            (
+                "fn status_chips(",
+                "status_badges(",
+                "status_chips must fall back to status_badges",
+            ),
+        ] {
+            let function = function_source(&panels, signature);
+            assert!(
+                function.contains(needle),
+                "{why} ({needle:?} in {signature}): {function:?}"
+            );
+        }
+
+        let view = production_source("view.rs");
+        let display = function_source(&view, "fn display_model(");
+        assert!(
+            display.contains("with_removed("),
+            "display_model must project through with_removed: {display:?}"
+        );
+        let working = function_source(&view, "fn working_model(");
+        assert!(
+            working.contains("base_model"),
+            "working_model must read base_model: {working:?}"
+        );
+        for signature in ["fn apply_load(", "fn apply_diff(", "fn close_diff("] {
+            let function = function_source(&view, signature);
+            assert!(
+                function.contains("display_model()"),
+                "{signature} must re-run display_model(): {function:?}"
+            );
+        }
+        for field in ["base_model: Option<Model>", "diff_refit: bool"] {
+            assert!(view.contains(field), "AppView must own {field:?}");
+        }
+
+        let tab = production_source("diff_view.rs");
+        let row = function_source(&tab, "fn node_row(");
+        let model_at = row
+            .find("view.model")
+            .expect("the clickable rule must read the displayed model");
+        let working_at = row
+            .find("view.working_model()")
+            .expect("the muted suffix must read the working-tree model");
+        let click_at = row.find(".on_click(").expect("the row's click handler");
+        let gone_at = row
+            .find("\"not in the working tree\"")
+            .expect("the row's muted gone note");
+        assert!(
+            model_at < click_at,
+            "a row is clickable when its id is in the displayed model: {row:?}"
+        );
+        assert!(
+            working_at < gone_at,
+            "the muted suffix must be decided by the working-tree model: {row:?}"
+        );
+        let body = function_source(&tab, "fn diff_body(");
+        assert!(
+            body.contains("view.model"),
+            "impact rows select by the displayed-model rule: {body:?}"
+        );
+        assert!(
+            !body.contains("view.working_model()"),
+            "impact rows must not read the working-tree model: {body:?}"
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Judge additions: the overlay's selection rule, its inert paths and its refit hold.
+
+    /// A decision record with one claim and a rationale pointer, both named for the from side.
+    fn judged_decision(id: &str, title: &str, claim: &str, rationale: &str) -> Node {
+        let mut claims = BTreeMap::new();
+        claims.insert(claim.to_string(), "0".repeat(64));
+        let record = Record::new(
+            claims,
+            id,
+            Kind::Decision,
+            "text",
+            Some(rationale.to_string()),
+            title,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("valid decision record");
+        Node {
+            record,
+            rationale: None,
+        }
+    }
+
+    /// A one-node store plus the ids the overlay fixtures use.
+    fn judged_store(name: &str) -> (Store, String, String) {
+        let store = Store::new(name);
+        let kept = id('k');
+        let gone = id('w');
+        store.write(&decision(&kept, "Stays"));
+        (store, kept, gone)
+    }
+
+    /// The comparison that removes `gone`, optionally with a richer from-side record.
+    fn judged_result(store: &Store, gone: &str, extra: Option<Node>) -> DiffResult {
+        let node = extra.unwrap_or_else(|| decision(gone, "Gone from the tree"));
+        let from = from_with(store.path(), &[node]);
+        let to = snapshot(store.path(), Side::To);
+        from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to)
+    }
+
+    /// `(selected, is the live id dimmed)`.
+    fn judged_selection_state(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+        live: &str,
+    ) -> (Option<String>, bool) {
+        cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let model = view.model.clone().expect("a model");
+                (
+                    view.selected.clone(),
+                    crate::panels::node_dimmed(view, &model, live),
+                )
+            })
+        })
+    }
+
+    #[gpui::test]
+    fn close_diff_drops_a_selection_that_left_the_displayed_model(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let (store, kept, gone) = judged_store("judge-close-select");
+        let result = judged_result(&store, &gone, None);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.detail_tab = DetailTab::Details;
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(gone.clone(), cx));
+        let (selected, dimmed) = judged_selection_state(&view, &mut cx, &kept);
+        assert_eq!(
+            selected,
+            Some(gone.clone()),
+            "fixture: the removed card is selected"
+        );
+        assert!(
+            dimmed,
+            "fixture: with the removed card selected the live id is outside its neighbourhood"
+        );
+
+        view.update(cx, |view, cx| view.close_diff(cx));
+
+        let (selected, dimmed) = judged_selection_state(&view, &mut cx, &kept);
+        let in_model = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                v.model
+                    .as_ref()
+                    .is_some_and(|m| m.nodes.contains_key(&gone))
+            })
+        });
+        assert!(!in_model, "close_diff restored the working-tree model");
+
+        // `apply_load` and `toggle_hide_connectors` both drop a selection that leaves the
+        // displayed model; leaving diff mode must not be the one path that keeps it.
+        assert_eq!(
+            selected, None,
+            "close_diff must drop a selection that left the displayed model, exactly as \
+             apply_load does: {selected:?}"
+        );
+        assert!(
+            !dimmed,
+            "a selection naming no node must not dim every card on the canvas"
+        );
+
+        diff_paint(&mut cx);
+        let texts = diff_painted_texts(&mut cx);
+        assert!(
+            texts.iter().any(|text| text == "validate"),
+            "a dropped selection must leave the store-wide actions painted: {texts:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn an_applied_refusal_drops_a_selection_that_left_the_displayed_model(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (store, kept, gone) = judged_store("judge-refusal-select");
+        let result = judged_result(&store, &gone, None);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.detail_tab = DetailTab::Details;
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(gone.clone(), cx));
+        assert_eq!(
+            judged_selection_state(&view, &mut cx, &kept).0,
+            Some(gone.clone()),
+            "fixture: the removed card is selected"
+        );
+
+        view.update(cx, |view, cx| {
+            let generation = view.diff.as_ref().expect("diff mode is on").generation;
+            view.apply_diff(
+                generation,
+                self_request(),
+                Err(diff_engine::DiffError::NoRepository),
+                cx,
+            );
+            cx.notify();
+        });
+
+        let (selected, dimmed) = judged_selection_state(&view, &mut cx, &kept);
+        assert_eq!(
+            selected, None,
+            "an applied refusal drops the overlay cards, so it must drop the selection that \
+             named one: {selected:?}"
+        );
+        assert!(
+            !dimmed,
+            "a selection naming no node must not dim every card on the canvas"
+        );
+    }
+
+    #[gpui::test]
+    fn an_overlay_mark_for_an_id_no_snapshot_holds_never_panics(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let (store, kept, _) = judged_store("judge-phantom");
+        let phantom = id('w');
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        let mut marks = BTreeMap::new();
+        marks.insert(phantom.clone(), diff_engine::Mark::Removed);
+        marks.insert(id('q'), diff_engine::Mark::Added);
+        let result = DiffResult {
+            from: DiffSide::WorkingTree,
+            to: DiffSide::WorkingTree,
+            graph: deccy::diff::diff(&deccy::diff::Snapshot::new(), &deccy::diff::Snapshot::new()),
+            from_snapshot: deccy::diff::Snapshot::new(),
+            to_snapshot: deccy::diff::Snapshot::new(),
+            marks,
+        };
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.detail_tab = DetailTab::Details;
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+
+        let (mark, dimmed, displayed, base) = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                let model = v.model.clone().expect("a model");
+                (
+                    crate::panels::diff_mark(v, &phantom),
+                    crate::panels::node_dimmed(v, &model, &kept),
+                    model.nodes.contains_key(&phantom),
+                    v.base_model.is_some(),
+                )
+            })
+        });
+        assert_eq!(
+            mark,
+            Some(diff_engine::Mark::Removed),
+            "the mark is read straight out of the result"
+        );
+        assert!(
+            !displayed,
+            "no snapshot holds the id, so no card carries it"
+        );
+        assert!(
+            base,
+            "the working tree is still stashed behind the projection"
+        );
+        assert!(dimmed, "the live unmarked id is dimmed as usual");
+    }
+
+    #[gpui::test]
+    fn a_removed_cards_claim_and_rationale_paths_resolve_to_a_notice_never_a_panic(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (store, _kept, gone) = judged_store("judge-missing-paths");
+        let node = judged_decision(&gone, "Gone", "claims/gone.md", "rationale/gone.md");
+        let result = judged_result(&store, &gone, Some(node));
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.detail_tab = DetailTab::Details;
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(gone.clone(), cx));
+
+        let (claim_path, rationale_path, prose_error) = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                let model = v.model.clone().expect("a model");
+                let node = model.nodes.get(&gone).expect("the removed card");
+                (
+                    v.root.join(&node.claims[0].path),
+                    model
+                        .root
+                        .join(".deccy")
+                        .join(node.rationale.as_deref().expect("a pointer")),
+                    v.prose_error.clone(),
+                )
+            })
+        });
+        assert!(
+            !claim_path.exists(),
+            "fixture: the claim file is not on this side: {claim_path:?}"
+        );
+        assert!(
+            !rationale_path.exists(),
+            "fixture: the rationale file is not on this side: {rationale_path:?}"
+        );
+        assert!(
+            prose_error.is_some(),
+            "refresh_extras must report the missing rationale rather than panic"
+        );
+
+        for path in [claim_path, rationale_path] {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| view.open_editor(path.clone(), window, cx));
+            });
+            let (notice, editor) = cx.update(|_, app| {
+                view.read_with(app, |v: &AppView, _| (v.notice.clone(), v.editor.is_some()))
+            });
+            assert!(
+                !editor,
+                "a removed card's missing path must not open an editor: {path:?}"
+            );
+            assert!(
+                notice.is_some(),
+                "a removed card's missing path must leave a notice: {path:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_removed_card_offers_only_the_store_wide_actions(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let (store, _kept, gone) = judged_store("judge-actions");
+        let result = judged_result(&store, &gone, None);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.detail_tab = DetailTab::Details;
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(gone.clone(), cx));
+
+        let (labels, bad, findings) = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                let model = v.model.clone().expect("a model");
+                let node = model.nodes.get(&gone).expect("the removed card");
+                (
+                    crate::actions::available_actions(&model, v.selected.as_deref())
+                        .iter()
+                        .map(|action| action.label())
+                        .collect::<Vec<_>>(),
+                    node.bad.clone(),
+                    node.findings.len(),
+                )
+            })
+        });
+        assert_eq!(
+            labels,
+            vec!["validate".to_string(), "validate --merge".to_string()],
+            "a removed card's badness is default, so only the store-wide actions are offered"
+        );
+        assert_eq!(bad, crate::model::Badness::default());
+        assert_eq!(findings, 0);
+    }
+
+    #[gpui::test]
+    fn a_reload_that_restores_a_removed_node_keeps_the_selection_and_never_refits(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let store = Store::new("judge-restore");
+        let stays = id('k');
+        let gone = id('w');
+        store.write(&decision(&stays, "Stays"));
+        store.write(&decision(&gone, "Committed then deleted"));
+        git(store.path(), &["init", "--initial-branch=main", "."]);
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "first subject"]);
+        fs::write(store.path().join("second.txt"), b"two\n").expect("second file");
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "second subject"]);
+        fs::remove_file(
+            store
+                .path()
+                .join(".deccy/nodes")
+                .join(format!("{gone}.json")),
+        )
+        .expect("delete the committed node");
+
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        cx.run_until_parked();
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.select(gone.clone(), cx);
+            view.positions.insert(gone.clone(), (900., 400.));
+            view.rebuild_layout();
+            view.fit_pending = false;
+        });
+        let (displayed, in_working) = displayed_and_working(&view, &mut cx, &gone);
+        assert!(displayed && !in_working, "fixture: the id is removed");
+
+        // Restore it on disk: the removed set loses it.
+        store.write(&decision(&gone, "Committed then deleted"));
+        view.update(cx, |view, cx| view.reload(cx));
+        cx.run_until_parked();
+        cx.run_until_parked();
+
+        let (displayed, in_working) = displayed_and_working(&view, &mut cx, &gone);
+        assert!(
+            displayed && in_working,
+            "the restored node is in both models"
+        );
+        let (selected, position, fit_pending) = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.selected.clone(),
+                    v.positions.get(&gone).copied(),
+                    v.fit_pending,
+                )
+            })
+        });
+        assert_eq!(selected, Some(gone.clone()), "the selection survives");
+        assert_eq!(position, Some((900., 400.)), "its manual centre survives");
+        assert!(!fit_pending, "a reload never refits");
+    }
+
+    #[gpui::test]
+    fn a_removed_cards_manual_centre_survives_a_reload_and_never_refits(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let store = Store::new("judge-centre");
+        let stays = id('k');
+        let gone = id('w');
+        store.write(&decision(&stays, "Stays"));
+        store.write(&decision(&gone, "Committed then deleted"));
+        git(store.path(), &["init", "--initial-branch=main", "."]);
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "first subject"]);
+        fs::write(store.path().join("second.txt"), b"two\n").expect("second file");
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "second subject"]);
+        fs::remove_file(
+            store
+                .path()
+                .join(".deccy/nodes")
+                .join(format!("{gone}.json")),
+        )
+        .expect("delete the committed node");
+
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        cx.run_until_parked();
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.select(gone.clone(), cx);
+            view.positions.insert(gone.clone(), (900., 400.));
+            view.rebuild_layout();
+            view.fit_pending = false;
+        });
+        let rect_of = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, app| {
+                view.read_with(app, |v: &AppView, _| {
+                    v.layout
+                        .as_ref()
+                        .and_then(|l| l.cards.iter().find(|c| c.id == gone).map(|c| c.rect))
+                })
+            })
+        };
+        let before = rect_of(&mut cx).expect("the removed card is laid out");
+
+        store.write(&decision(&id('x'), "Written after the commit"));
+        view.update(cx, |view, cx| view.reload(cx));
+        cx.run_until_parked();
+        cx.run_until_parked();
+
+        let after = rect_of(&mut cx).expect("the removed card is still laid out");
+        assert_eq!(
+            before, after,
+            "a removed card's manual centre must survive a reload"
+        );
+        let (selected, fit_pending, displayed, in_working) = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.selected.clone(),
+                    v.fit_pending,
+                    v.model
+                        .as_ref()
+                        .is_some_and(|m| m.nodes.contains_key(&gone)),
+                    v.working_model()
+                        .is_some_and(|m| m.nodes.contains_key(&gone)),
+                )
+            })
+        });
+        assert_eq!(selected, Some(gone.clone()));
+        assert!(!fit_pending, "a reload never refits");
+        assert!(displayed && !in_working, "the removed set is unchanged");
+    }
+
+    #[gpui::test]
+    fn the_diff_tab_header_wraps_so_every_button_stays_inside_the_rail(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("judge-header");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        view.update(cx, |view, cx| {
+            view.diff = Some(DiffState {
+                request: self_request(),
+                result: None,
+                error: None,
+                running: true,
+                generation: 0,
+                overlay: true,
+                picker: None,
+                revisions: None,
+                resolve_default: false,
+            });
+            view.detail_tab = DetailTab::Diff;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let rail_left = f32::from(viewport.width) - crate::theme::RIGHT_W;
+        let mut rows: Vec<f32> = Vec::new();
+        for id in [
+            "diff-from",
+            "diff-to",
+            "diff-swap",
+            "diff-refresh",
+            "diff-close",
+        ] {
+            let element =
+                diff_element(&mut cx, id).unwrap_or_else(|| panic!("the header must paint {id}"));
+            let bounds = element.bounds();
+            assert!(
+                element.visible(),
+                "{id} must be visible at the default rail width"
+            );
+            let left = f32::from(bounds.origin.x);
+            let right = left + f32::from(bounds.size.width);
+            assert!(
+                left >= rail_left - 1.,
+                "{id} must start inside the rail ({left} vs rail left {rail_left})"
+            );
+            assert!(
+                right <= f32::from(viewport.width) + 1.,
+                "{id} must end inside the window ({right})"
+            );
+            let top = f32::from(bounds.origin.y);
+            if !rows.iter().any(|row| (row - top).abs() < 1.) {
+                rows.push(top);
+            }
+        }
+        assert!(
+            rows.len() >= 2,
+            "the header must wrap onto a second row rather than overflow: {rows:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn fit_hold_never_loses_or_doubles_a_refit_across_rapid_toggles(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = self_store("judge-fithold");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+
+        let state = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, app| {
+                view.read_with(app, |v: &AppView, _| {
+                    (v.fit_pending, v.fit_hold, v.fit_deferrals, v.diff.is_some())
+                })
+            })
+        };
+        let (pending, hold, _, _) = state(&mut cx);
+        assert!(!pending && !hold, "fixture: settled before the toggles");
+
+        // on / off / on inside one update, with no frame in between.
+        view.update(cx, |view, cx| {
+            view.toggle_diff(cx);
+            view.close_diff(cx);
+            view.toggle_diff(cx);
+        });
+        assert!(
+            state(&mut cx).0,
+            "the refit must survive three toggles in one update: {:?}",
+            state(&mut cx)
+        );
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(
+            !state(&mut cx).0,
+            "the refit must land exactly once: {:?}",
+            state(&mut cx)
+        );
+        assert!(!state(&mut cx).1, "fit_hold must not stay latched");
+
+        // `d` during a compute: leaving and re-entering must not strand the fit.
+        view.update(cx, |view, cx| {
+            view.toggle_diff(cx);
+            view.toggle_diff(cx);
+        });
+        cx.run_until_parked();
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let (pending, hold, deferrals, diff_on) = state(&mut cx);
+        assert!(diff_on, "diff mode is on again");
+        assert!(!pending, "the refit landed: {:?}", state(&mut cx));
+        assert!(!hold, "fit_hold must not stay latched");
+        assert_eq!(deferrals, 0, "the first-fit deferral budget is untouched");
+
+        // `reset layout` right after a toggle still refits.
+        view.update(cx, |view, cx| {
+            view.toggle_diff(cx);
+            view.reset_positions(cx);
+        });
+        diff_paint(&mut cx);
+        assert!(
+            !state(&mut cx).0,
+            "a reset-layout refit must land too: {:?}",
+            state(&mut cx)
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Judge round 2 — every path that rebuilds `self.model` through `display_model()` owes the
+    // same rule: afterwards the selection names a node of the displayed model or is `None`, and
+    // a dropped selection takes its extras with it.
+
+    /// A decision record carrying a rationale pointer and the prose bytes that pointer names.
+    fn judge2_prose_node(id: &str, title: &str, pointer: &str, prose: &[u8]) -> Node {
+        let record = Record::new(
+            BTreeMap::new(),
+            id,
+            Kind::Decision,
+            "text",
+            Some(pointer.to_string()),
+            title,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("valid decision record with a rationale pointer");
+        Node {
+            record,
+            rationale: Some(prose.to_vec()),
+        }
+    }
+
+    /// The digest a pin must record to be current for `node`.
+    fn judge2_digest(node: &Node) -> String {
+        node.record
+            .digest(node.rationale.as_deref().unwrap_or(&[]))
+            .expect("digest a fixture record")
+    }
+
+    /// `kept` (with prose), `linked`, `loose` and the connector `join` that pins both decisions,
+    /// so a selection has a live neighbour to keep bright and a non-neighbour to dim.
+    fn judge2_store(name: &str) -> (Store, String, String, String) {
+        let store = Store::new(name);
+        let kept = id('k');
+        let linked = id('l');
+        let loose = id('n');
+        let join = id('m');
+        let kept_node = judge2_prose_node(&kept, "Kept", "rationale/kept.md", b"kept prose\n");
+        let linked_node = decision(&linked, "Linked");
+        store.write(&kept_node);
+        store.write(&linked_node);
+        store.write(&decision(&loose, "Loose"));
+        store.write(&connector(
+            &join,
+            "Join",
+            vec![deccy::record::Pin::new(
+                linked.clone(),
+                judge2_digest(&linked_node),
+            )],
+            vec![deccy::record::Pin::new(
+                kept.clone(),
+                judge2_digest(&kept_node),
+            )],
+        ));
+        (store, kept, join, loose)
+    }
+
+    /// The comparison whose `from` side is the store plus `extra`, against the store itself.
+    fn judge2_result(store: &Store, extra: &[Node]) -> DiffResult {
+        let from = from_with(store.path(), extra);
+        let to = snapshot(store.path(), Side::To);
+        from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to)
+    }
+
+    /// The selection and the three extras fields, as the rail and the Prose tab read them.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Judge2Extras {
+        selected: Option<String>,
+        prose: Option<String>,
+        view: Option<(PathBuf, String)>,
+        error: Option<String>,
+    }
+
+    fn judge2_extras(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Judge2Extras {
+        cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| Judge2Extras {
+                selected: v.selected.clone(),
+                prose: v.prose.clone(),
+                view: v
+                    .prose_view
+                    .as_ref()
+                    .map(|prose| (prose.path.clone(), prose.source.clone())),
+                error: v.prose_error.clone(),
+            })
+        })
+    }
+
+    /// `(is the id dimmed, is it a node of the displayed model, is it a ghost of that model)`.
+    fn judge2_state_of(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+        id: &str,
+    ) -> (bool, bool, bool) {
+        cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                let model = v.model.clone().expect("a displayed model");
+                (
+                    crate::panels::node_dimmed(v, &model, id),
+                    model.nodes.contains_key(id),
+                    model.ghosts.contains_key(id),
+                )
+            })
+        })
+    }
+
+    /// The ids the app itself keeps bright for `selected`, through its own neighbourhood rule.
+    fn judge2_bright_ids(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+        selected: &str,
+    ) -> std::collections::BTreeSet<String> {
+        cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                let model = v.model.clone().expect("a displayed model");
+                crate::panels::visible_neighbours(&model, selected, v.hide_connectors)
+            })
+        })
+    }
+
+    /// The rule every `display_model()` path owes, asserted after one of them ran.
+    fn judge2_assert_invariant(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+        what: &str,
+    ) {
+        let (selected, in_model, extras) = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                let id = v.selected.clone().unwrap_or_default();
+                (
+                    v.selected.clone(),
+                    v.model
+                        .as_ref()
+                        .is_some_and(|model| model.nodes.contains_key(&id)),
+                    (
+                        v.prose.is_some(),
+                        v.prose_view.is_some(),
+                        v.prose_error.is_some(),
+                    ),
+                )
+            })
+        });
+        assert!(
+            selected.is_none() || in_model,
+            "{what}: the selection must name a node of the displayed model: {selected:?}"
+        );
+        if selected.is_none() {
+            assert_eq!(
+                extras,
+                (false, false, false),
+                "{what}: a dropped selection must take its extras with it"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn close_diff_keeps_a_live_selection_with_its_extras_and_its_neighbourhood(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (store, kept, join, loose) = judge2_store("judge2-close-live");
+        let gone = id('w');
+        let result = judge2_result(&store, &[decision(&gone, "Gone from the tree")]);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.detail_tab = DetailTab::Details;
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(kept.clone(), cx));
+        let before = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            before.selected,
+            Some(kept.clone()),
+            "fixture: a live node is selected"
+        );
+        assert!(
+            before
+                .prose
+                .as_deref()
+                .is_some_and(|text| text.contains("kept prose")),
+            "fixture: the live node carries prose: {before:?}"
+        );
+        assert!(
+            before.view.is_some(),
+            "fixture: markdown prose builds a prose view"
+        );
+        assert_eq!(before.error, None, "fixture: the prose read cleanly");
+
+        view.update(cx, |view, cx| view.close_diff(cx));
+
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            after, before,
+            "a selection that survived the rebuild keeps its extras untouched"
+        );
+        judge2_assert_invariant(&view, &mut cx, "close_diff with a live selection");
+
+        let (_, gone_in_model, _) = judge2_state_of(&view, &mut cx, &gone);
+        assert!(!gone_in_model, "close_diff restored the working tree");
+
+        let bright = judge2_bright_ids(&view, &mut cx, &kept);
+        assert!(
+            bright.contains(&join),
+            "fixture: the connector is a live neighbour of the selection: {bright:?}"
+        );
+        for id in &bright {
+            let (dimmed, in_model, _) = judge2_state_of(&view, &mut cx, id);
+            assert!(in_model, "{id} is a live node of the displayed model");
+            assert!(
+                !dimmed,
+                "{id} is in the selected neighbourhood and must stay bright — a dangling \
+                 selection dims the whole canvas"
+            );
+        }
+        let (dimmed_loose, _, _) = judge2_state_of(&view, &mut cx, &loose);
+        assert!(
+            dimmed_loose,
+            "the focus rule still dims a node outside the neighbourhood"
+        );
+
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "copy-id").is_some(),
+            "the Details tab paints the kept selection again: {:?}",
+            diff_paths(&mut cx)
+        );
+    }
+
+    #[gpui::test]
+    fn close_diff_drops_a_removed_selection_and_takes_its_extras_with_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (store, kept, _join, _loose) = judge2_store("judge2-close-removed");
+        let gone = id('w');
+        // The overlay card's prose is read from the working store's rationale directory.
+        fs::write(
+            store.path().join(".deccy/rationale/gone.md"),
+            b"gone prose\n",
+        )
+        .expect("write the removed card's prose");
+        let result = judge2_result(
+            &store,
+            &[judge2_prose_node(
+                &gone,
+                "Gone",
+                "rationale/gone.md",
+                b"gone prose\n",
+            )],
+        );
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(gone.clone(), cx));
+        let before = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            before.selected,
+            Some(gone.clone()),
+            "fixture: the removed card is selected"
+        );
+        assert!(
+            before.prose.is_some() && before.view.is_some(),
+            "fixture: it carries prose extras: {before:?}"
+        );
+
+        view.update(cx, |view, cx| view.close_diff(cx));
+
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            after.selected, None,
+            "a selection that left the displayed model is dropped"
+        );
+        assert_eq!(
+            after.prose, None,
+            "clear_extras must run when the selection is dropped"
+        );
+        assert_eq!(after.view, None, "the prose view goes with it");
+        assert_eq!(after.error, None, "so does a prose error");
+        judge2_assert_invariant(&view, &mut cx, "close_diff with a removed selection");
+
+        let (dimmed_kept, kept_in_model, _) = judge2_state_of(&view, &mut cx, &kept);
+        assert!(kept_in_model, "the working tree is displayed again");
+        assert!(!dimmed_kept, "no selection must not dim the canvas");
+    }
+
+    #[gpui::test]
+    fn close_diff_with_nothing_selected_leaves_an_extras_state_it_did_not_create(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (store, kept, _join, _loose) = judge2_store("judge2-close-empty");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            // Every production deselect site — Escape, a background click, apply_load and
+            // toggle_hide_connectors — clears the extras with the selection, so this state is
+            // unreachable; the helper must still leave alone what it did not create.
+            view.selected = None;
+            view.prose = Some("stale prose".into());
+            view.prose_error = Some("stale error".into());
+            view.close_diff(cx);
+        });
+
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(after.selected, None, "there was nothing to drop");
+        assert_eq!(
+            after.prose.as_deref(),
+            Some("stale prose"),
+            "a no-op path must not clear extras it did not create"
+        );
+        assert_eq!(after.error.as_deref(), Some("stale error"));
+        assert_eq!(after.view, None);
+        let (_, kept_in_model, _) = judge2_state_of(&view, &mut cx, &kept);
+        assert!(
+            kept_in_model,
+            "close_diff with diff mode already off leaves the model alone"
+        );
+    }
+
+    #[gpui::test]
+    fn close_diff_drops_a_selection_naming_a_ghost(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = Store::new("judge2-close-ghost");
+        let kept = id('k');
+        let ghost = id('w');
+        store.write(&decision(&kept, "Kept"));
+        // A connector pinning an id nobody owns: the working tree carries a ghost card for it.
+        store.write(&connector(
+            &id('m'),
+            "Dangling",
+            vec![deccy::record::Pin::new(ghost.clone(), "0".repeat(64))],
+            Vec::new(),
+        ));
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        let (_, _, is_ghost) = judge2_state_of(&view, &mut cx, &ghost);
+        assert!(
+            is_ghost,
+            "fixture: the pinned id is a ghost of the working model"
+        );
+
+        view.update(cx, |view, cx| {
+            // Ghost cards carry no click handler, so a ghost selection only ever arrives here.
+            view.selected = Some(ghost.clone());
+            view.close_diff(cx);
+        });
+
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            after.selected, None,
+            "a ghost is not a node of the displayed model, exactly as apply_load rules"
+        );
+        let (_, in_model, still_ghost) = judge2_state_of(&view, &mut cx, &ghost);
+        assert!(
+            !in_model && still_ghost,
+            "the ghost card itself stays on the canvas"
+        );
+        judge2_assert_invariant(&view, &mut cx, "close_diff with a ghost selection");
+    }
+
+    #[gpui::test]
+    fn close_diff_keeps_a_live_selection_under_hide_connectors(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let (store, kept, join, _loose) = judge2_store("judge2-close-hidden");
+        let gone = id('w');
+        let result = judge2_result(&store, &[decision(&gone, "Gone from the tree")]);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            view.hide_connectors = true;
+            view.rebuild_layout();
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(kept.clone(), cx));
+        let before = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            before.selected,
+            Some(kept.clone()),
+            "fixture: a decision is selected"
+        );
+        assert!(before.prose.is_some(), "fixture: prose extras: {before:?}");
+
+        view.update(cx, |view, cx| view.close_diff(cx));
+
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            after, before,
+            "a live selection survives close_diff with connectors hidden"
+        );
+        judge2_assert_invariant(&view, &mut cx, "close_diff under hide connectors");
+        let (dimmed, in_model, _) = judge2_state_of(&view, &mut cx, &kept);
+        assert!(in_model && !dimmed, "the selected decision stays bright");
+        let (_, join_in_model, _) = judge2_state_of(&view, &mut cx, &join);
+        assert!(
+            join_in_model,
+            "hide connectors condenses the layout, never the model the rule reads"
+        );
+    }
+
+    #[gpui::test]
+    fn an_applied_success_keeps_a_selection_the_new_projection_still_holds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (store, _kept, _join, _loose) = judge2_store("judge2-apply-keep");
+        let gone = id('w');
+        fs::write(
+            store.path().join(".deccy/rationale/gone.md"),
+            b"gone prose\n",
+        )
+        .expect("write the removed card's prose");
+        let first = judge2_result(
+            &store,
+            &[judge2_prose_node(
+                &gone,
+                "Gone",
+                "rationale/gone.md",
+                b"gone prose\n",
+            )],
+        );
+        let second = judge2_result(
+            &store,
+            &[judge2_prose_node(
+                &gone,
+                "Gone again",
+                "rationale/gone.md",
+                b"gone prose\n",
+            )],
+        );
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.apply_diff(0, self_request(), Ok(first.clone()), cx);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(gone.clone(), cx));
+        let before = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            before.selected,
+            Some(gone.clone()),
+            "fixture: the card is selected"
+        );
+        assert!(
+            before.prose.is_some(),
+            "fixture: the card carries prose: {before:?}"
+        );
+
+        view.update(cx, |view, cx| {
+            let generation = view.diff.as_ref().expect("diff mode is on").generation;
+            view.apply_diff(generation, self_request(), Ok(second.clone()), cx);
+            cx.notify();
+        });
+
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            after, before,
+            "a card the new projection still holds keeps its selection and its extras"
+        );
+        judge2_assert_invariant(&view, &mut cx, "an applied success that keeps the card");
+        let title = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                v.model
+                    .as_ref()
+                    .and_then(|model| model.nodes.get(&gone))
+                    .map(|node| node.title.clone())
+            })
+        });
+        assert_eq!(
+            title.as_deref(),
+            Some("Gone again"),
+            "fixture: the projection really did change under the selection"
+        );
+    }
+
+    #[gpui::test]
+    fn an_applied_success_keeps_a_selection_that_became_a_base_node(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let (store, _kept, _join, _loose) = judge2_store("judge2-apply-base");
+        let gone = id('w');
+        // The sides the second answer is built from, captured before the node comes back.
+        let from_without = snapshot(store.path(), Side::From);
+        let to_without = snapshot(store.path(), Side::To);
+        let first = judge2_result(&store, &[decision(&gone, "Gone from the tree")]);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.apply_diff(0, self_request(), Ok(first.clone()), cx);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(gone.clone(), cx));
+        assert_eq!(
+            judge2_extras(&view, &mut cx).selected,
+            Some(gone.clone()),
+            "fixture: the removed card is selected"
+        );
+
+        // A reload that restores the node: `apply_load` stashes the new working tree in
+        // `base_model` and re-projects, so the id is a base node from now on.
+        store.write(&decision(&gone, "Restored"));
+        let restored = crate::model::Model::load(store.path()).expect("reload the store");
+        assert!(
+            restored.nodes.contains_key(&gone),
+            "fixture: the node is back"
+        );
+        let second = from_snapshots(
+            DiffSide::WorkingTree,
+            DiffSide::WorkingTree,
+            &from_without,
+            &to_without,
+        );
+
+        view.update(cx, |view, cx| {
+            view.base_model = Some(restored);
+            let generation = view.diff.as_ref().expect("diff mode is on").generation;
+            view.apply_diff(generation, self_request(), Ok(second.clone()), cx);
+            cx.notify();
+        });
+
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            after.selected,
+            Some(gone.clone()),
+            "an id the new projection holds as a base node keeps its selection"
+        );
+        judge2_assert_invariant(
+            &view,
+            &mut cx,
+            "an applied success that turned the card into a base node",
+        );
+        let title = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                v.model
+                    .as_ref()
+                    .and_then(|model| model.nodes.get(&gone))
+                    .map(|node| node.title.clone())
+            })
+        });
+        assert_eq!(
+            title.as_deref(),
+            Some("Restored"),
+            "the base record is displayed, not the from side's"
+        );
+    }
+
+    #[gpui::test]
+    fn an_applied_success_drops_a_selection_the_new_from_side_no_longer_holds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (store, kept, _join, _loose) = judge2_store("judge2-apply-drop");
+        let gone = id('w');
+        fs::write(
+            store.path().join(".deccy/rationale/gone.md"),
+            b"gone prose\n",
+        )
+        .expect("write the removed card's prose");
+        let first = judge2_result(
+            &store,
+            &[judge2_prose_node(
+                &gone,
+                "Gone",
+                "rationale/gone.md",
+                b"gone prose\n",
+            )],
+        );
+        // The new answer's from side is the working tree alone: the card leaves the projection.
+        let second = judge2_result(&store, &[]);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.apply_diff(0, self_request(), Ok(first.clone()), cx);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(gone.clone(), cx));
+        let before = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            before.selected,
+            Some(gone.clone()),
+            "fixture: the card is selected"
+        );
+        assert!(
+            before.prose.is_some(),
+            "fixture: it carries prose: {before:?}"
+        );
+
+        view.update(cx, |view, cx| {
+            let generation = view.diff.as_ref().expect("diff mode is on").generation;
+            view.apply_diff(generation, self_request(), Ok(second.clone()), cx);
+            cx.notify();
+        });
+
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            after.selected, None,
+            "a card the new projection dropped takes the selection with it"
+        );
+        assert_eq!(after.prose, None, "and its extras");
+        assert_eq!(after.view, None);
+        assert_eq!(after.error, None);
+        judge2_assert_invariant(&view, &mut cx, "an applied success that dropped the card");
+        // The overlay is still on, so its own rule dims every unmarked id; what must be gone is
+        // the neighbourhood term a dangling selection used to add.
+        let (dimmed_kept, _, _) = judge2_state_of(&view, &mut cx, &kept);
+        let (overlay_on, marked) = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.diff
+                        .as_ref()
+                        .is_some_and(|diff| diff.overlay && diff.result.is_some()),
+                    crate::panels::diff_mark(v, &kept).is_some(),
+                )
+            })
+        });
+        assert!(
+            overlay_on && !marked,
+            "fixture: the overlay dims an unmarked id"
+        );
+        assert_eq!(
+            dimmed_kept,
+            overlay_on && !marked,
+            "with the selection dropped the only dimming left is the overlay's own rule"
+        );
+    }
+
+    #[gpui::test]
+    fn an_applied_error_keeps_a_live_selection_with_its_extras(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let (store, kept, _join, _loose) = judge2_store("judge2-error-keep");
+        let gone = id('w');
+        let result = judge2_result(&store, &[decision(&gone, "Gone from the tree")]);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(kept.clone(), cx));
+        let before = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            before.selected,
+            Some(kept.clone()),
+            "fixture: a live node is selected"
+        );
+        assert!(before.prose.is_some(), "fixture: prose extras: {before:?}");
+
+        view.update(cx, |view, cx| {
+            let generation = view.diff.as_ref().expect("diff mode is on").generation;
+            view.apply_diff(
+                generation,
+                self_request(),
+                Err(diff_engine::DiffError::NoRepository),
+                cx,
+            );
+            cx.notify();
+        });
+
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            after, before,
+            "a refusal drops the overlay cards, not a selection that named a working-tree node"
+        );
+        judge2_assert_invariant(&view, &mut cx, "an applied refusal with a live selection");
+        let (_, gone_in_model, _) = judge2_state_of(&view, &mut cx, &gone);
+        assert!(!gone_in_model, "the refusal dropped the overlay cards");
+        let (dimmed, in_model, _) = judge2_state_of(&view, &mut cx, &kept);
+        assert!(in_model && !dimmed, "the live selection stays bright");
+    }
+
+    #[gpui::test]
+    fn an_applied_error_with_nothing_selected_leaves_an_extras_state_it_did_not_create(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (store, _kept, _join, _loose) = judge2_store("judge2-error-empty");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.selected = None;
+            view.prose = Some("stale prose".into());
+            view.prose_error = Some("stale error".into());
+            view.apply_diff(
+                0,
+                self_request(),
+                Err(diff_engine::DiffError::NoRepository),
+                cx,
+            );
+            cx.notify();
+        });
+
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(after.selected, None, "there was nothing to drop");
+        assert_eq!(after.prose.as_deref(), Some("stale prose"));
+        assert_eq!(after.error.as_deref(), Some("stale error"));
+        assert_eq!(after.view, None);
+    }
+
+    #[gpui::test]
+    fn a_stale_outcome_leaves_the_selection_the_model_and_the_extras_untouched(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (store, _kept, _join, _loose) = judge2_store("judge2-stale");
+        let gone = id('w');
+        fs::write(
+            store.path().join(".deccy/rationale/gone.md"),
+            b"gone prose\n",
+        )
+        .expect("write the removed card's prose");
+        let first = judge2_result(
+            &store,
+            &[judge2_prose_node(
+                &gone,
+                "Gone",
+                "rationale/gone.md",
+                b"gone prose\n",
+            )],
+        );
+        let second = judge2_result(&store, &[]);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            let mut state = overlay_running_state();
+            state.generation = 7;
+            view.diff = Some(state);
+            view.apply_diff(7, self_request(), Ok(first.clone()), cx);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(gone.clone(), cx));
+        let before = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            before.selected,
+            Some(gone.clone()),
+            "fixture: the card is selected"
+        );
+        assert!(
+            before.prose.is_some(),
+            "fixture: it carries prose: {before:?}"
+        );
+
+        view.update(cx, |view, cx| {
+            view.apply_diff(6, self_request(), Ok(second.clone()), cx);
+            cx.notify();
+        });
+
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(after, before, "a stale answer writes nothing at all");
+        let (_, gone_in_model, _) = judge2_state_of(&view, &mut cx, &gone);
+        assert!(
+            gone_in_model,
+            "the stale answer must not re-project the model"
+        );
+        judge2_assert_invariant(&view, &mut cx, "a stale outcome");
+    }
+
+    #[gpui::test]
+    fn apply_diff_with_diff_mode_closed_leaves_everything_untouched(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let (store, kept, _join, _loose) = judge2_store("judge2-closed");
+        let gone = id('w');
+        let result = judge2_result(&store, &[decision(&gone, "Gone from the tree")]);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| view.select(kept.clone(), cx));
+        let before = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            before.selected,
+            Some(kept.clone()),
+            "fixture: a live node is selected"
+        );
+        let before_side = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.diff.is_some(),
+                    v.base_model.is_some(),
+                    v.runs.len(),
+                    v.notice.clone(),
+                )
+            })
+        });
+        assert_eq!(
+            before_side,
+            (false, false, 0, None),
+            "fixture: diff mode is off"
+        );
+
+        view.update(cx, |view, cx| {
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(after, before, "a closed diff mode answers nothing");
+        let (_, gone_in_model, _) = judge2_state_of(&view, &mut cx, &gone);
+        assert!(!gone_in_model, "a closed diff mode never projects");
+        let after_side = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.diff.is_some(),
+                    v.base_model.is_some(),
+                    v.runs.len(),
+                    v.notice.clone(),
+                )
+            })
+        });
+        assert_eq!(after_side, before_side, "and writes no state of its own");
+        judge2_assert_invariant(&view, &mut cx, "apply_diff with diff mode closed");
+    }
+
+    #[gpui::test]
+    fn close_diff_drops_a_selection_when_the_displayed_model_is_absent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (store, kept, _join, _loose) = judge2_store("judge2-no-model");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.select(kept.clone(), cx);
+            // A failed first load leaves no model at all, and nothing can be selected without
+            // one, so this only pins that the helper answers the same way instead of panicking.
+            view.model = None;
+            view.base_model = None;
+            view.prose = Some("stale prose".into());
+            view.prose_error = Some("stale error".into());
+            view.close_diff(cx);
+        });
+
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(
+            after.selected, None,
+            "an id no displayed model holds is dropped, exactly as apply_load rules"
+        );
+        assert_eq!(after.prose, None, "and its extras go with it");
+        assert_eq!(after.error, None);
+        let layout_is_none =
+            cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.layout.is_none()));
+        assert!(layout_is_none, "rebuild_layout still runs after the drop");
+    }
+
+    #[gpui::test]
+    fn selecting_a_node_after_a_dropped_selection_refreshes_its_extras(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (store, kept, _join, _loose) = judge2_store("judge2-reselect");
+        let gone = id('w');
+        fs::write(
+            store.path().join(".deccy/rationale/gone.md"),
+            b"gone prose\n",
+        )
+        .expect("write the removed card's prose");
+        let result = judge2_result(
+            &store,
+            &[judge2_prose_node(
+                &gone,
+                "Gone",
+                "rationale/gone.md",
+                b"gone prose\n",
+            )],
+        );
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(gone.clone(), cx));
+        view.update(cx, |view, cx| view.close_diff(cx));
+        assert_eq!(
+            judge2_extras(&view, &mut cx).selected,
+            None,
+            "fixture: the selection was dropped"
+        );
+
+        view.update(cx, |view, cx| view.select(kept.clone(), cx));
+        let after = judge2_extras(&view, &mut cx);
+        assert_eq!(after.selected, Some(kept.clone()));
+        assert!(
+            after
+                .prose
+                .as_deref()
+                .is_some_and(|text| text.contains("kept prose")),
+            "selecting after a drop reads the new node's extras: {after:?}"
+        );
+        assert!(
+            after
+                .view
+                .as_ref()
+                .is_some_and(|(path, _)| path.ends_with("rationale/kept.md")),
+            "and builds its prose view: {after:?}"
+        );
+        assert_eq!(after.error, None);
+    }
+
+    #[gpui::test]
+    fn reset_positions_hide_connectors_and_a_reload_never_leave_a_dangling_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (store, _kept, _join, _loose) = judge2_store("judge2-other-paths");
+        let gone = id('w');
+        let result = judge2_result(&store, &[decision(&gone, "Gone from the tree")]);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_running_state());
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.select(gone.clone(), cx));
+        assert_eq!(
+            judge2_extras(&view, &mut cx).selected,
+            Some(gone.clone()),
+            "fixture: the removed card is selected"
+        );
+
+        view.update(cx, |view, cx| view.reset_positions(cx));
+        assert_eq!(
+            judge2_extras(&view, &mut cx).selected,
+            Some(gone.clone()),
+            "reset_positions rebuilds the layout, never the model"
+        );
+        judge2_assert_invariant(&view, &mut cx, "reset_positions");
+
+        view.update(cx, |view, cx| view.toggle_hide_connectors(cx));
+        assert_eq!(
+            judge2_extras(&view, &mut cx).selected,
+            Some(gone.clone()),
+            "a removed decision is not a connector, so hiding connectors keeps it"
+        );
+        judge2_assert_invariant(&view, &mut cx, "toggle_hide_connectors");
+
+        view.update(cx, |view, cx| view.reload(cx));
+        cx.run_until_parked();
+        cx.run_until_parked();
+        judge2_assert_invariant(
+            &view,
+            &mut cx,
+            "a watcher reload and the recompute it starts",
+        );
+
+        view.update(cx, |view, cx| view.close_diff(cx));
+        judge2_assert_invariant(&view, &mut cx, "close_diff after a reload");
+        assert_eq!(
+            judge2_extras(&view, &mut cx).selected,
+            None,
+            "the recompute answered from the working tree, so the card — and its selection — \
+             are gone by the time diff mode closes"
         );
     }
 }
