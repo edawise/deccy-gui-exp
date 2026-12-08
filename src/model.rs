@@ -586,6 +586,142 @@ impl Model {
     }
 }
 
+/// The base model plus one card per node that exists only on the `from` side of a diff.
+///
+/// A removed node's facts come from the `from` snapshot's record: kind, type, title, digest,
+/// rationale pointer, claims (no drift / missing — those are working-tree facts) and pins
+/// (no stale / dangling derivation; a pin whose `at` is `"current"` is `unpinned`).
+/// Its `bad` is default and its `findings` empty. Edges are appended for every pin of a removed
+/// connector, skipping self-pins and merging into an existing `(from, to)` edge. Ghosts whose id
+/// a removed card now replaces are dropped. `order` is re-sorted decisions, connectors, then id,
+/// and every `short` is recomputed over nodes plus ghosts. `counts`, `findings`, `root` and `vcs`
+/// are the base's. The function is pure: `base` is never mutated, and applying it twice equals
+/// applying it once.
+pub fn with_removed(base: &Model, from: &deccy::diff::Snapshot) -> Model {
+    let mut out = base.clone();
+    // "From-only" is decided against the base's own nodes, never against the snapshot: an id
+    // the working tree already owns keeps the card it has.
+    let from_only: Vec<String> = from
+        .nodes
+        .keys()
+        .filter(|id| !base.nodes.contains_key(*id))
+        .cloned()
+        .collect();
+
+    let pin_row = |pin: &deccy::record::Pin| PinRow {
+        target: pin.id.clone(),
+        at: pin.at.clone(),
+        stale: None,
+        unpinned: pin.at == "current",
+        dangling: false,
+    };
+    for id in &from_only {
+        let Some(entry) = from.nodes.get(id) else {
+            continue;
+        };
+        let record = &entry.node.record;
+        out.nodes.insert(
+            id.clone(),
+            VisNode {
+                id: id.clone(),
+                // Filled in below, once every id the projection knows is settled.
+                short: String::new(),
+                kind: record.kind,
+                kind_type: record.kind_type.clone(),
+                title: record.title.clone(),
+                digest: entry.digest.clone(),
+                rationale: record.rationale.clone(),
+                claims: record
+                    .claims
+                    .iter()
+                    .map(|(path, at)| ClaimRow {
+                        path: path.clone(),
+                        at: at.clone(),
+                        drift: None,
+                        missing: None,
+                    })
+                    .collect(),
+                head: record.head.iter().map(pin_row).collect(),
+                tail: record.tail.iter().map(pin_row).collect(),
+                bad: Badness::default(),
+                findings: Vec::new(),
+            },
+        );
+    }
+
+    // A removed connector's pins draw the same pairs the working tree would have drawn.
+    for id in &from_only {
+        let Some(entry) = from.nodes.get(id) else {
+            continue;
+        };
+        let record = &entry.node.record;
+        if record.kind != deccy::record::Kind::Connector {
+            continue;
+        }
+        for (end, pins) in [
+            (End::Head, record.head.as_slice()),
+            (End::Tail, record.tail.as_slice()),
+        ] {
+            for pin in pins {
+                if pin.id == *id {
+                    continue; // self-pins are a flag, not an edge
+                }
+                let (from_id, to_id) = match end {
+                    End::Head => (id.clone(), pin.id.clone()),
+                    End::Tail => (pin.id.clone(), id.clone()),
+                };
+                let existing = out
+                    .edges
+                    .iter()
+                    .position(|edge| edge.from == from_id && edge.to == to_id);
+                match existing {
+                    // Merging only ever adds the end: an existing edge keeps its own flags.
+                    Some(index) => {
+                        if !out.edges[index].ends.contains(&end) {
+                            out.edges[index].ends.push(end);
+                        }
+                    }
+                    None => out.edges.push(VisEdge {
+                        from: from_id,
+                        to: to_id,
+                        ends: vec![end],
+                        stale: false,
+                        unpinned: false,
+                        cycle: false,
+                        dangling: false,
+                    }),
+                }
+            }
+        }
+    }
+
+    // The card a removed id now has makes its ghost redundant; every other ghost stays.
+    out.ghosts.retain(|id, _| !out.nodes.contains_key(id));
+
+    out.order.extend(from_only.iter().cloned());
+    let nodes = &out.nodes;
+    out.order.sort_by(|left, right| {
+        let rank = |id: &String| match nodes.get(id).map(|node| node.kind) {
+            Some(deccy::record::Kind::Decision) => 0u8,
+            Some(deccy::record::Kind::Connector) => 1u8,
+            None => 2u8,
+        };
+        rank(left).cmp(&rank(right)).then_with(|| left.cmp(right))
+    });
+
+    // Abbreviations must stay unique against ghosts too, not just loaded nodes.
+    let mut all_ids: Vec<String> = out.nodes.keys().chain(out.ghosts.keys()).cloned().collect();
+    all_ids.sort();
+    all_ids.dedup();
+    for (id, node) in out.nodes.iter_mut() {
+        node.short = deccy::ids::abbreviate(&all_ids, id);
+    }
+    for (id, ghost) in out.ghosts.iter_mut() {
+        ghost.short = deccy::ids::abbreviate(&all_ids, id);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1575,5 +1711,971 @@ mod tests {
         }
         assert!(model.nodes[&x].bad.in_cycle && model.nodes[&y].bad.in_cycle);
         assert_eq!(model.counts.cycles, 1, "counts: {:?}", model.counts);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The diff overlay's model projection: one card per node that exists only on the `from` side.
+
+    /// The `from` side of a comparison, read through `deccy`'s own root loader.
+    fn from_side(store: &Store) -> deccy::diff::Snapshot {
+        deccy::verbs::diff::load_root(deccy::verbs::diff::Side::From, store.path()).unwrap_or_else(
+            |error| {
+                panic!(
+                    "load {} as a from snapshot: {error}",
+                    store.path().display()
+                )
+            },
+        )
+    }
+
+    /// Every id a model abbreviates against: its nodes plus its ghosts, sorted and deduped.
+    fn known_ids(model: &Model) -> Vec<String> {
+        let mut ids: Vec<String> = model
+            .nodes
+            .keys()
+            .chain(model.ghosts.keys())
+            .cloned()
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// A base store with `kept` (decision) and `check` (connector), and a `from` store holding
+    /// the same two records plus the ids named by `from_only`.
+    fn removed_fixture(name: &str, from_only: &[(&str, String)]) -> (Store, Store, String, String) {
+        let base_store = Store::new(&format!("{name}-base"));
+        let from_store = Store::new(&format!("{name}-from"));
+        let kept = id('z');
+        let check = id('y');
+        for store in [&base_store, &from_store] {
+            store.write_node(&kept, &decision_json(&kept, "{}", None));
+            store.write_node(&check, &connector_json(&check, None, "[]", "[]"));
+        }
+        for (id, json) in from_only {
+            from_store.write_node(id, json);
+        }
+        (base_store, from_store, kept, check)
+    }
+
+    #[test]
+    fn with_removed_adds_one_card_per_from_only_id_with_the_records_own_facts() {
+        let gone_decision = id('x');
+        let gone_connector = id('w');
+        let claim_hash = "a".repeat(64);
+        let missing_target = id('v');
+
+        let base_store = Store::new("removed-facts-base");
+        let from_store = Store::new("removed-facts-from");
+        let kept = id('z');
+        let check = id('y');
+        for store in [&base_store, &from_store] {
+            store.write_node(&kept, &decision_json(&kept, "{}", None));
+            store.write_node(&check, &connector_json(&check, None, "[]", "[]"));
+        }
+        from_store.write_rationale("gone.md", "why it was there\n");
+        from_store.write_claim("gone.md", "gone\n");
+        from_store.write_node(
+            &gone_decision,
+            &record_json(
+                &gone_decision,
+                "decision",
+                "review-criteria",
+                "Only on the from side",
+                &format!("{{\"gone.md\": \"{claim_hash}\"}}"),
+                Some("rationale/gone.md"),
+                "[]",
+                "[]",
+            ),
+        );
+        from_store.write_node(
+            &gone_connector,
+            &record_json(
+                &gone_connector,
+                "connector",
+                "ears",
+                "Only on the from side too",
+                "{}",
+                None,
+                &pins_json(&[pin_json(&kept, &zero_digest())]),
+                // Ends are kept in id order: `v` before `x`.
+                &pins_json(&[
+                    pin_json(&missing_target, &zero_digest()),
+                    pin_json(&gone_decision, "current"),
+                ]),
+            ),
+        );
+
+        let base = load(&base_store);
+        let from = from_side(&from_store);
+        let out = with_removed(&base, &from);
+
+        assert_eq!(
+            out.nodes.len(),
+            base.nodes.len() + 2,
+            "exactly one card per from-only id: {:?}",
+            out.nodes.keys().collect::<Vec<_>>()
+        );
+        for id in [&gone_decision, &gone_connector] {
+            assert!(
+                out.nodes.contains_key(id),
+                "the from-only id {id} must get a card: {:?}",
+                out.nodes.keys().collect::<Vec<_>>()
+            );
+        }
+
+        let entry = from
+            .nodes
+            .get(&gone_decision)
+            .unwrap_or_else(|| panic!("the from snapshot holds {gone_decision}"));
+        let record = &entry.node.record;
+        let card = &out.nodes[&gone_decision];
+        assert_eq!(card.id, gone_decision, "card id: {card:?}");
+        assert_eq!(
+            card.kind, record.kind,
+            "kind comes from the from record: {card:?}"
+        );
+        assert_eq!(
+            card.kind_type, record.kind_type,
+            "type comes from the from record: {card:?}"
+        );
+        assert_eq!(
+            card.title, record.title,
+            "title comes from the from record: {card:?}"
+        );
+        assert_eq!(
+            card.digest, entry.digest,
+            "the digest is the from snapshot's own: {card:?}"
+        );
+        assert_eq!(
+            card.rationale, record.rationale,
+            "the rationale pointer comes from the from record: {card:?}"
+        );
+        assert_eq!(
+            card.claims,
+            vec![ClaimRow {
+                path: "gone.md".to_string(),
+                at: claim_hash.clone(),
+                drift: None,
+                missing: None,
+            }],
+            "a removed card's claims carry no drift and no missing: {:?}",
+            card.claims
+        );
+        assert!(
+            card.head.is_empty() && card.tail.is_empty(),
+            "a removed decision has no ends: {card:?}"
+        );
+        assert_eq!(card.bad, Badness::default(), "bad is default: {card:?}");
+        assert!(card.findings.is_empty(), "findings are empty: {card:?}");
+
+        let connector = &out.nodes[&gone_connector];
+        let connector_record = &from.nodes[&gone_connector].node.record;
+        assert_eq!(connector.kind, deccy::record::Kind::Connector);
+        assert_eq!(connector.kind_type, connector_record.kind_type);
+        assert_eq!(connector.title, connector_record.title);
+        assert_eq!(connector.digest, from.nodes[&gone_connector].digest);
+        assert_eq!(connector.bad, Badness::default());
+        assert!(connector.findings.is_empty());
+        assert_eq!(connector.head.len(), 1, "head rows: {:?}", connector.head);
+        let head = &connector.head[0];
+        assert_eq!(head.target, kept, "head row target: {head:?}");
+        assert_eq!(
+            head.at,
+            zero_digest(),
+            "head row keeps the pin's own `at`: {head:?}"
+        );
+        assert!(
+            head.stale.is_none() && !head.unpinned && !head.dangling,
+            "a removed card's pins are never derived: {head:?}"
+        );
+
+        let current = connector
+            .tail
+            .iter()
+            .find(|row| row.target == gone_decision)
+            .unwrap_or_else(|| panic!("no tail row for {gone_decision}: {:?}", connector.tail));
+        assert_eq!(
+            current.at, "current",
+            "tail row keeps the pin's own `at`: {current:?}"
+        );
+        assert!(
+            current.unpinned,
+            "a \"current\" pin is reported unpinned: {current:?}"
+        );
+        assert!(
+            current.stale.is_none() && !current.dangling,
+            "a \"current\" pin is neither stale nor dangling: {current:?}"
+        );
+
+        let dangling = connector
+            .tail
+            .iter()
+            .find(|row| row.target == missing_target)
+            .unwrap_or_else(|| panic!("no tail row for {missing_target}: {:?}", connector.tail));
+        assert!(
+            !dangling.dangling && dangling.stale.is_none() && !dangling.unpinned,
+            "a pin to an id nobody provides is not derived as dangling: {dangling:?}"
+        );
+
+        for (id, node) in &base.nodes {
+            let after = out
+                .nodes
+                .get(id)
+                .unwrap_or_else(|| panic!("base node {id} disappeared"));
+            let mut expected = node.clone();
+            expected.short = after.short.clone();
+            assert_eq!(
+                after, &expected,
+                "base node {id} must keep every fact but its abbreviation"
+            );
+        }
+    }
+
+    #[test]
+    fn with_removed_appends_an_edge_per_pin_of_a_removed_connector() {
+        let kept = id('z');
+        let other = id('y');
+        let check = id('x');
+        let gone = id('w');
+
+        let base_store = Store::new("removed-edges-base");
+        let from_store = Store::new("removed-edges-from");
+        // The working tree's connector head-pins `kept` and tail-pins `gone`, so the base
+        // already draws (check -> kept) and (gone -> check).
+        let check_json = connector_json(
+            &check,
+            None,
+            &pins_json(&[pin_json(&kept, &zero_digest())]),
+            &pins_json(&[pin_json(&gone, &zero_digest())]),
+        );
+        base_store.write_node(&kept, &decision_json(&kept, "{}", None));
+        base_store.write_node(&other, &decision_json(&other, "{}", None));
+        base_store.write_node(&check, &check_json);
+
+        from_store.write_node(&kept, &decision_json(&kept, "{}", None));
+        from_store.write_node(&other, &decision_json(&other, "{}", None));
+        from_store.write_node(&check, &check_json);
+        // A removed connector: a self-pin, a head pin that draws the pair the base already
+        // draws, a head pin to a fresh target and a tail pin to `kept`.
+        from_store.write_node(
+            &gone,
+            &record_json(
+                &gone,
+                "connector",
+                "non-contradiction",
+                "Only on the from side",
+                "{}",
+                None,
+                // Ends are kept in id order: w (self), x, y.
+                &pins_json(&[
+                    pin_json(&gone, &zero_digest()),
+                    pin_json(&check, &zero_digest()),
+                    pin_json(&other, &zero_digest()),
+                ]),
+                &pins_json(&[pin_json(&kept, &zero_digest())]),
+            ),
+        );
+
+        let base = load(&base_store);
+        let from = from_side(&from_store);
+        assert!(
+            base.ghosts.contains_key(&gone),
+            "the working tree sees the removed id as a ghost: {:?}",
+            base.ghosts
+        );
+        let base_edge = |from_id: &str, to_id: &str| {
+            base.edges
+                .iter()
+                .find(|edge| edge.from == from_id && edge.to == to_id)
+                .unwrap_or_else(|| {
+                    panic!("base has no edge {from_id} -> {to_id}: {:#?}", base.edges)
+                })
+                .clone()
+        };
+
+        let out = with_removed(&base, &from);
+        assert_eq!(
+            out.edges.len(),
+            base.edges.len() + 2,
+            "two new pairs, one merged and one self-pin skipped: {:#?}",
+            out.edges
+        );
+
+        let mut pairs: Vec<(String, String)> = out
+            .edges
+            .iter()
+            .map(|edge| (edge.from.clone(), edge.to.clone()))
+            .collect();
+        let unique = {
+            let mut sorted = pairs.clone();
+            sorted.sort();
+            sorted.dedup();
+            sorted
+        };
+        pairs.sort();
+        assert_eq!(
+            pairs, unique,
+            "no (from, to) pair may be drawn twice: {:#?}",
+            out.edges
+        );
+
+        let edge_of = |from_id: &str, to_id: &str| {
+            out.edges
+                .iter()
+                .find(|edge| edge.from == from_id && edge.to == to_id)
+                .unwrap_or_else(|| panic!("no edge {from_id} -> {to_id}: {:#?}", out.edges))
+        };
+        assert_eq!(
+            edge_of(&gone, &other).ends,
+            vec![End::Head],
+            "a head pin runs connector -> target: {:#?}",
+            out.edges
+        );
+        assert_eq!(
+            edge_of(&kept, &gone).ends,
+            vec![End::Tail],
+            "a tail pin runs target -> connector: {:#?}",
+            out.edges
+        );
+        assert!(
+            !out.edges
+                .iter()
+                .any(|edge| edge.from == gone && edge.to == gone),
+            "a self-pin is a flag, not an edge: {:#?}",
+            out.edges
+        );
+
+        // The pair the base already drew is merged into, never duplicated, and its flags are
+        // the base's own.
+        let merged = edge_of(&gone, &check);
+        let original = base_edge(&gone, &check);
+        assert_eq!(merged.from, original.from, "merged edge: {merged:?}");
+        assert_eq!(merged.to, original.to, "merged edge: {merged:?}");
+        assert_eq!(
+            (merged.stale, merged.unpinned, merged.cycle, merged.dangling),
+            (
+                original.stale,
+                original.unpinned,
+                original.cycle,
+                original.dangling
+            ),
+            "merging must never alter an existing edge's flags: {merged:?} vs {original:?}"
+        );
+        assert_eq!(
+            edge_of(&check, &kept),
+            &base_edge(&check, &kept),
+            "an untouched base edge stays exactly as it was"
+        );
+    }
+
+    #[test]
+    fn with_removed_drops_the_ghost_a_removed_card_replaces_and_keeps_the_rest() {
+        let check = id('z');
+        let replaced = id('y');
+        let still_missing = id('x');
+
+        let base_store = Store::new("removed-ghosts-base");
+        let from_store = Store::new("removed-ghosts-from");
+        let check_json = connector_json(
+            &check,
+            None,
+            // Ends are kept in id order: x before y.
+            &pins_json(&[
+                pin_json(&still_missing, &zero_digest()),
+                pin_json(&replaced, &zero_digest()),
+            ]),
+            "[]",
+        );
+        base_store.write_node(&check, &check_json);
+        from_store.write_node(&check, &check_json);
+        from_store.write_node(&replaced, &decision_json(&replaced, "{}", None));
+
+        let base = load(&base_store);
+        let from = from_side(&from_store);
+        assert_eq!(
+            base.ghosts.keys().cloned().collect::<Vec<_>>(),
+            vec![still_missing.clone(), replaced.clone()],
+            "the fixture must start with two ghosts: {:#?}",
+            base.ghosts
+        );
+
+        let out = with_removed(&base, &from);
+        assert!(
+            out.nodes.contains_key(&replaced),
+            "the removed id becomes a card: {:?}",
+            out.nodes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !out.ghosts.contains_key(&replaced),
+            "the ghost a removed card replaces is dropped: {:#?}",
+            out.ghosts
+        );
+        assert!(
+            out.ghosts.contains_key(&still_missing),
+            "every other ghost is kept: {:#?}",
+            out.ghosts
+        );
+        assert_eq!(
+            out.ghosts.len(),
+            1,
+            "exactly one ghost survives: {:#?}",
+            out.ghosts
+        );
+    }
+
+    #[test]
+    fn with_removed_keeps_the_bases_counts_findings_root_and_vcs_and_never_mutates_the_base() {
+        let target = id('z');
+        let check = id('y');
+        let gone = id('x');
+
+        let base_store = Store::new("removed-pure-base");
+        let from_store = Store::new("removed-pure-from");
+        base_store.write_rationale("a.md", "A reason.\n");
+        base_store.write_claim("alpha.md", "alpha\n");
+        let recorded = deccy::canonical::blob_digest(b"alpha\n");
+        let claims = format!("{{\"alpha.md\": \"{recorded}\"}}");
+        let target_json = decision_json(&target, &claims, Some("rationale/a.md"));
+        let check_json = connector_json(
+            &check,
+            None,
+            &pins_json(&[pin_json(&target, &zero_digest())]),
+            "[]",
+        );
+        for store in [&base_store, &from_store] {
+            store.write_rationale("a.md", "A reason.\n");
+            store.write_claim("alpha.md", "alpha\n");
+            store.write_node(&target, &target_json);
+            store.write_node(&check, &check_json);
+        }
+        from_store.write_node(&gone, &decision_json(&gone, "{}", None));
+        // A drifting claim so the base carries a non-empty findings list.
+        base_store.write_claim("alpha.md", "alpha\nedited\n");
+
+        let base = load(&base_store);
+        let before = base.clone();
+        assert!(
+            !base.findings.is_empty(),
+            "the fixture must produce findings: {:#?}",
+            finding_lines(&base)
+        );
+        let from = from_side(&from_store);
+
+        let out = with_removed(&base, &from);
+
+        assert!(
+            out.nodes.contains_key(&gone),
+            "the projection really did add the from-only card: {:?}",
+            out.nodes.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(out.counts, before.counts, "counts are the base's");
+        assert_eq!(out.findings, before.findings, "findings are the base's");
+        assert_eq!(out.root, before.root, "root is the base's");
+        assert_eq!(out.vcs, before.vcs, "vcs is the base's");
+        assert_eq!(
+            base, before,
+            "with_removed is pure: the base it was handed is never mutated"
+        );
+    }
+
+    #[test]
+    fn with_removed_sorts_order_and_recomputes_every_short_over_nodes_and_ghosts() {
+        let decision = id('z');
+        let connector = id('y');
+        let ghost = id('w');
+        // 31 `z` then a `y`: shares every prefix with `decision` up to the last character.
+        let removed_decision = format!("{}{}", "z".repeat(31), "y");
+        let removed_connector = id('x');
+
+        let base_store = Store::new("removed-order-base");
+        let from_store = Store::new("removed-order-from");
+        let check_record = connector_json(
+            &connector,
+            None,
+            "[]",
+            &pins_json(&[pin_json(&ghost, &zero_digest())]),
+        );
+        for store in [&base_store, &from_store] {
+            store.write_node(&decision, &decision_json(&decision, "{}", None));
+            store.write_node(&connector, &check_record);
+        }
+        from_store.write_node(
+            &removed_decision,
+            &decision_json(&removed_decision, "{}", None),
+        );
+        from_store.write_node(
+            &removed_connector,
+            &connector_json(&removed_connector, None, "[]", "[]"),
+        );
+
+        let base = load(&base_store);
+        let from = from_side(&from_store);
+        assert_eq!(
+            base.nodes[&decision].short, "zzzzzzzz",
+            "the fixture's base abbreviation must be the 8-character minimum: {:?}",
+            base.nodes[&decision].short
+        );
+
+        let out = with_removed(&base, &from);
+        assert_eq!(
+            out.order,
+            vec![
+                removed_decision.clone(),
+                decision.clone(),
+                removed_connector.clone(),
+                connector.clone(),
+            ],
+            "order is decisions, then connectors, then id"
+        );
+        assert_eq!(
+            out.nodes[&decision].short,
+            "z".repeat(32),
+            "the removed id lengthened this abbreviation: {:?}",
+            out.nodes[&decision].short
+        );
+
+        let known = known_ids(&out);
+        for (id, node) in &out.nodes {
+            assert_eq!(
+                node.short,
+                deccy::ids::abbreviate(&known, id),
+                "node {id} must be abbreviated over nodes plus ghosts"
+            );
+        }
+        for (id, entry) in &out.ghosts {
+            assert_eq!(
+                entry.short,
+                deccy::ids::abbreviate(&known, id),
+                "ghost {id} must be abbreviated over nodes plus ghosts"
+            );
+        }
+    }
+
+    #[test]
+    fn with_removed_is_idempotent_and_answers_the_base_for_an_empty_from_side() {
+        let kept = id('z');
+        let check = id('y');
+        let gone = id('x');
+
+        let (base_store, from_store, _, _) = removed_fixture(
+            "removed-idempotent",
+            &[(&gone, decision_json(&gone, "{}", None))],
+        );
+        assert_eq!(load(&base_store).nodes.len(), 2, "fixture: two base nodes");
+        let base = load(&base_store);
+        let from = from_side(&from_store);
+        assert!(
+            from.nodes.contains_key(&gone),
+            "the from side must hold the removed id: {:?}",
+            from.nodes.keys().collect::<Vec<_>>()
+        );
+
+        assert_eq!(
+            with_removed(&base, &deccy::diff::Snapshot::new()),
+            base,
+            "an empty from side leaves the base alone"
+        );
+
+        let once = with_removed(&base, &from);
+        assert!(
+            once.nodes.contains_key(&gone),
+            "the first application adds the removed card"
+        );
+        assert_eq!(
+            with_removed(&once, &from),
+            once,
+            "applying it twice equals applying it once"
+        );
+    }
+
+    #[test]
+    fn with_removed_keeps_the_edge_of_a_connector_that_already_pins_a_removed_id() {
+        let check = id('z');
+        let gone = id('y');
+
+        let base_store = Store::new("removed-ghost-edge-base");
+        let from_store = Store::new("removed-ghost-edge-from");
+        let check_json = connector_json(
+            &check,
+            None,
+            &pins_json(&[pin_json(&gone, &zero_digest())]),
+            "[]",
+        );
+        base_store.write_node(&check, &check_json);
+        from_store.write_node(&check, &check_json);
+        from_store.write_node(&gone, &decision_json(&gone, "{}", None));
+
+        let base = load(&base_store);
+        let from = from_side(&from_store);
+        assert!(
+            base.ghosts.contains_key(&gone),
+            "the working tree sees the removed id as a ghost: {:#?}",
+            base.ghosts
+        );
+        let original = base
+            .edges
+            .iter()
+            .find(|edge| edge.from == check && edge.to == gone)
+            .unwrap_or_else(|| panic!("base has no edge {check} -> {gone}: {:#?}", base.edges))
+            .clone();
+
+        let out = with_removed(&base, &from);
+        assert!(
+            !out.ghosts.contains_key(&gone),
+            "the ghost goes: {:#?}",
+            out.ghosts
+        );
+        assert!(
+            out.nodes.contains_key(&gone),
+            "the removed id becomes a card: {:?}",
+            out.nodes.keys().collect::<Vec<_>>()
+        );
+        let kept = out
+            .edges
+            .iter()
+            .find(|edge| edge.from == check && edge.to == gone)
+            .unwrap_or_else(|| panic!("the edge {check} -> {gone} must stay: {:#?}", out.edges));
+        assert_eq!(
+            kept, &original,
+            "the edge the working tree already drew stays exactly as it was"
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Judge additions: adversarial counterexamples for `with_removed`.
+
+    #[test]
+    fn with_removed_mints_no_ghost_and_no_card_for_a_pin_nobody_owns() {
+        let kept = id('z');
+        let check = id('y');
+        let gone = id('x');
+        let nowhere = id('w');
+
+        let base_store = Store::new("judge-nowhere-base");
+        let from_store = Store::new("judge-nowhere-from");
+        for store in [&base_store, &from_store] {
+            store.write_node(&kept, &decision_json(&kept, "{}", None));
+            store.write_node(&check, &connector_json(&check, None, "[]", "[]"));
+        }
+        // A removed connector whose only pin names an id neither side holds.
+        from_store.write_node(
+            &gone,
+            &record_json(
+                &gone,
+                "connector",
+                "non-contradiction",
+                "Removed connector",
+                "{}",
+                None,
+                &pins_json(&[pin_json(&nowhere, &zero_digest())]),
+                "[]",
+            ),
+        );
+
+        let base = load(&base_store);
+        let from = from_side(&from_store);
+        let out = with_removed(&base, &from);
+
+        let edge = out
+            .edges
+            .iter()
+            .find(|edge| edge.from == gone && edge.to == nowhere)
+            .unwrap_or_else(|| panic!("the pin must still be an edge: {:#?}", out.edges));
+        assert_eq!(edge.ends, vec![End::Head], "a head pin runs connector -> target");
+        assert!(
+            !out.nodes.contains_key(&nowhere),
+            "no card is minted for a pin target nobody owns: {:?}",
+            out.nodes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !out.ghosts.contains_key(&nowhere),
+            "no ghost is minted either — ghosts are the base's own: {:#?}",
+            out.ghosts
+        );
+        assert_eq!(
+            out.ghosts, base.ghosts,
+            "the base's ghost set is untouched by a pin to an unknown id"
+        );
+
+        // `layout::build` drops an edge whose endpoint has no card, so the pin is invisible.
+        let layout = crate::layout::layout(&out);
+        assert!(
+            !layout
+                .edges
+                .iter()
+                .any(|edge| edge.from == gone && edge.to == nowhere),
+            "the layout must skip the unresolvable edge rather than panic: {:#?}",
+            layout.edges
+        );
+        assert!(
+            layout.cards.iter().any(|card| card.id == gone),
+            "the removed connector's own card is still laid out: {:#?}",
+            layout.cards
+        );
+    }
+
+    #[test]
+    fn with_removed_mints_no_edge_for_a_removed_connector_whose_pins_are_all_self_pins() {
+        let kept = id('z');
+        let gone = id('x');
+
+        let base_store = Store::new("judge-selfpin-base");
+        let from_store = Store::new("judge-selfpin-from");
+        for store in [&base_store, &from_store] {
+            store.write_node(&kept, &decision_json(&kept, "{}", None));
+        }
+        from_store.write_node(
+            &gone,
+            &record_json(
+                &gone,
+                "connector",
+                "non-contradiction",
+                "Only self pins",
+                "{}",
+                None,
+                &pins_json(&[pin_json(&gone, &zero_digest())]),
+                &pins_json(&[pin_json(&gone, "current")]),
+            ),
+        );
+
+        let base = load(&base_store);
+        let from = from_side(&from_store);
+        let out = with_removed(&base, &from);
+
+        assert_eq!(out.edges, base.edges, "a self pin is a flag, not an edge");
+        let card = &out.nodes[&gone];
+        assert_eq!(card.head.len(), 1, "the head row is still carried: {card:?}");
+        assert_eq!(card.tail.len(), 1, "the tail row is still carried: {card:?}");
+        assert_eq!(card.head[0].target, gone);
+        assert!(!card.head[0].unpinned && !card.head[0].dangling);
+        assert!(card.head[0].stale.is_none());
+        assert!(
+            card.tail[0].unpinned,
+            "an `at == \"current\"` self pin is still reported unpinned: {card:?}"
+        );
+        assert_eq!(with_removed(&out, &from), out, "still idempotent");
+    }
+
+    #[test]
+    fn with_removed_adds_a_card_that_no_edge_touches() {
+        let kept = id('z');
+        let gone = id('x');
+
+        let base_store = Store::new("judge-lonely-base");
+        let from_store = Store::new("judge-lonely-from");
+        for store in [&base_store, &from_store] {
+            store.write_node(&kept, &decision_json(&kept, "{}", None));
+        }
+        from_store.write_node(&gone, &decision_json(&gone, "{}", None));
+
+        let base = load(&base_store);
+        let from = from_side(&from_store);
+        let out = with_removed(&base, &from);
+
+        assert_eq!(out.edges, base.edges, "nothing connects the new card");
+        let layout = crate::layout::layout(&out);
+        let card = layout
+            .cards
+            .iter()
+            .find(|card| card.id == gone)
+            .unwrap_or_else(|| panic!("the lonely card must be laid out: {:#?}", layout.cards));
+        assert!(!card.ghost, "it is a real card, not a ghost");
+        assert_eq!(card.rank, 0, "an unconnected card sits in the first rank");
+        assert_eq!(
+            crate::graph_pane::neighbours(&out, &gone),
+            std::collections::BTreeSet::from([gone.clone()]),
+            "its neighbourhood is itself"
+        );
+    }
+
+    #[test]
+    fn with_removed_projects_hundreds_of_from_only_ids_without_duplicating_order() {
+        let kept = id('z');
+        let base_store = Store::new("judge-many-base");
+        let from_store = Store::new("judge-many-from");
+        for store in [&base_store, &from_store] {
+            store.write_node(&kept, &decision_json(&kept, "{}", None));
+        }
+        // 400 distinct 32-character reverse-hex ids.
+        let alphabet: Vec<char> = "klmnopqrstuvwxyz".chars().collect();
+        let mut ids: Vec<String> = Vec::new();
+        for a in &alphabet {
+            for b in &alphabet {
+                for c in &alphabet {
+                    let mut value = String::new();
+                    for _ in 0..30 {
+                        value.push(*a);
+                    }
+                    value.push(*b);
+                    value.push(*c);
+                    ids.push(value);
+                }
+            }
+        }
+        ids.truncate(400);
+        for value in &ids {
+            from_store.write_node(value, &decision_json(value, "{}", None));
+        }
+
+        let base = load(&base_store);
+        let from = from_side(&from_store);
+        let out = with_removed(&base, &from);
+
+        assert_eq!(out.nodes.len(), base.nodes.len() + ids.len());
+        assert_eq!(out.order.len(), out.nodes.len(), "order names every node once");
+        let mut unique = out.order.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), out.order.len(), "order carries no duplicate: {out:?}");
+        let known = known_ids(&out);
+        for (id, node) in &out.nodes {
+            assert_eq!(
+                node.short,
+                deccy::ids::abbreviate(&known, id),
+                "every abbreviation stays unique over nodes plus ghosts ({id})"
+            );
+        }
+        assert_eq!(with_removed(&out, &from), out, "still idempotent at scale");
+    }
+
+    #[test]
+    fn with_removed_keeps_the_base_edge_when_a_removed_connector_was_a_base_ghost() {
+        let check = id('z');
+        let other = id('x');
+        let gone = id('y');
+
+        let base_store = Store::new("judge-ghostpin-base");
+        let from_store = Store::new("judge-ghostpin-from");
+        // The working tree's connector head-pins `gone`, so the base already draws a ghost
+        // card and a (check -> gone) edge.
+        let check_json = connector_json(
+            &check,
+            None,
+            &pins_json(&[pin_json(&gone, &zero_digest())]),
+            "[]",
+        );
+        for store in [&base_store, &from_store] {
+            store.write_node(&check, &check_json);
+            store.write_node(&other, &decision_json(&other, "{}", None));
+        }
+        // On the from side the removed id is itself a connector that head-pins `check`.
+        from_store.write_node(
+            &gone,
+            &record_json(
+                &gone,
+                "connector",
+                "non-contradiction",
+                "Removed connector that used to be a ghost",
+                "{}",
+                None,
+                &pins_json(&[pin_json(&check, &zero_digest())]),
+                "[]",
+            ),
+        );
+
+        let base = load(&base_store);
+        assert!(
+            base.ghosts.contains_key(&gone),
+            "fixture: the working tree sees a ghost: {:#?}",
+            base.ghosts
+        );
+        let base_edge = base
+            .edges
+            .iter()
+            .find(|edge| edge.from == check && edge.to == gone)
+            .cloned()
+            .unwrap_or_else(|| panic!("base must draw check -> gone: {:#?}", base.edges));
+
+        let from = from_side(&from_store);
+        let out = with_removed(&base, &from);
+
+        assert!(!out.ghosts.contains_key(&gone), "the ghost is replaced");
+        assert!(out.nodes.contains_key(&gone), "by a real card");
+        assert_eq!(
+            out.edges
+                .iter()
+                .find(|edge| edge.from == check && edge.to == gone),
+            Some(&base_edge),
+            "the edge the working tree already drew keeps every flag"
+        );
+        let minted = out
+            .edges
+            .iter()
+            .find(|edge| edge.from == gone && edge.to == check)
+            .unwrap_or_else(|| panic!("the removed connector's own pin is an edge: {:#?}", out.edges));
+        assert_eq!(minted.ends, vec![End::Head]);
+        assert!(
+            !minted.stale && !minted.unpinned && !minted.cycle && !minted.dangling,
+            "a minted edge derives no flags: {minted:?}"
+        );
+        let layout = crate::layout::layout(&out);
+        assert!(
+            layout.cards.iter().any(|card| card.id == gone && !card.ghost),
+            "the card is laid out as a real card: {:#?}",
+            layout.cards
+        );
+    }
+
+    #[test]
+    fn no_layout_edge_is_ever_a_self_pair_so_the_self_pin_mark_rule_never_fires() {
+        // A connector that pins itself on both ends, plus a removed connector that pins itself
+        // and a live decision: the two shapes that could ever produce a (x, x) arrow.
+        let a = id('z');
+        let b = id('y');
+        let looped = id('x');
+        let gone = id('w');
+
+        let base_store = Store::new("judge-selfpair-base");
+        let from_store = Store::new("judge-selfpair-from");
+        let looped_json = connector_json(
+            &looped,
+            None,
+            &pins_json(&[pin_json(&looped, &zero_digest()), pin_json(&b, &zero_digest())]),
+            &pins_json(&[pin_json(&looped, &zero_digest()), pin_json(&a, &zero_digest())]),
+        );
+        for store in [&base_store, &from_store] {
+            store.write_node(&a, &decision_json(&a, "{}", None));
+            store.write_node(&b, &decision_json(&b, "{}", None));
+            store.write_node(&looped, &looped_json);
+        }
+        from_store.write_node(
+            &gone,
+            &record_json(
+                &gone,
+                "connector",
+                "non-contradiction",
+                "Removed self-pinner",
+                "{}",
+                None,
+                &pins_json(&[pin_json(&gone, &zero_digest()), pin_json(&a, &zero_digest())]),
+                &pins_json(&[pin_json(&gone, &zero_digest()), pin_json(&b, &zero_digest())]),
+            ),
+        );
+
+        let base = load(&base_store);
+        let from = from_side(&from_store);
+        let out = with_removed(&base, &from);
+
+        for hide in [false, true] {
+            let layout = crate::layout::layout_visible(&out, &std::collections::BTreeMap::new(), hide);
+            for edge in &layout.edges {
+                assert_ne!(
+                    edge.from, edge.to,
+                    "layout must never emit a self pair (hide_connectors = {hide}): {edge:?}"
+                );
+            }
+            for edge in &out.edges {
+                assert_ne!(
+                    edge.from, edge.to,
+                    "the projection must never emit a self pair (hide_connectors = {hide}): {edge:?}"
+                );
+            }
+        }
+        assert!(
+            !out.edges.iter().any(|edge| edge.from == gone && edge.to == gone),
+            "with_removed skips self pins: {:#?}",
+            out.edges
+        );
     }
 }
