@@ -23,6 +23,7 @@ use crate::model::{LoadError, Model};
 #[cfg(test)]
 use crate::model::Level;
 use crate::panels::{self, DetailTab, DrawerTab, Filters, SearchState};
+use crate::revisions;
 use crate::settings;
 use crate::terminal;
 use crate::theme;
@@ -102,6 +103,13 @@ pub struct AppView {
     pub(crate) diff_task: Option<Task<()>>,
     /// Coalescing state for diff recomputes, mirroring `reload_state`.
     pub(crate) diff_reload: watch::ReloadState,
+    /// Single-line component input backing the revision picker's free-text field.
+    pub(crate) diff_revision_input: Entity<InputState>,
+    /// The in-flight revision listing behind an open picker.
+    pub(crate) diff_revisions_task: Option<Task<()>>,
+    /// The refusal text this diff state last wrote into `notice`, so a later successful
+    /// recompute clears only the notice it wrote itself.
+    diff_refusal: Option<String>,
 }
 
 /// A parsed rationale, rebuilt only when its path or source text changes.
@@ -148,6 +156,7 @@ impl AppView {
         let panes = cx.new(|_| ResizableState::default());
         let shell = cx.new(|_| ResizableState::default());
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("search…"));
+        let diff_revision_input = cx.new(|cx| InputState::new(window, cx).placeholder("revision…"));
         window.focus(&focus, cx);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
@@ -215,6 +224,9 @@ impl AppView {
             diff: None,
             diff_task: None,
             diff_reload: watch::ReloadState::default(),
+            diff_revision_input,
+            diff_revisions_task: None,
+            diff_refusal: None,
         };
         let settings_path = settings::path(&view.root);
         view.apply_settings_to(&settings_path);
@@ -481,6 +493,8 @@ impl AppView {
     pub(crate) fn close_diff(&mut self, cx: &mut Context<Self>) {
         self.diff = None;
         self.diff_task = None;
+        self.diff_revisions_task = None;
+        self.diff_refusal = None;
         // The dropped task can no longer report back, so the coalescing slot is released here.
         self.diff_reload = watch::ReloadState::default();
         if self.detail_tab == DetailTab::Diff {
@@ -490,64 +504,186 @@ impl AppView {
     }
 
     /// Coalesced background recompute of the live diff.
+    ///
+    /// The generation moves on every request, so an answer still in flight is stale the moment a
+    /// newer one is asked for; only the coalescing slot decides whether a compute starts now.
     pub(crate) fn refresh_diff(&mut self, cx: &mut Context<Self>) {
+        match self.diff.as_mut() {
+            Some(diff) => {
+                diff.generation += 1;
+                diff.running = true;
+                diff.error = None;
+            }
+            None => {
+                // Nothing to compare: keep the coalescing slot honest and start nothing.
+                self.diff_reload.request();
+                self.diff_reload.finished();
+                return;
+            }
+        }
         if !self.diff_reload.request() {
             return;
         }
-        let Some(diff) = self.diff.as_mut() else {
-            self.diff_reload.finished();
-            return;
-        };
-        diff.generation += 1;
-        diff.running = true;
-        diff.error = None;
-        let generation = diff.generation;
-        let request = diff.request.clone();
+        self.start_diff_compute(cx);
+    }
+
+    /// Spawn the background compute for the live request; the generation was already bumped.
+    pub(crate) fn start_diff_compute(&mut self, cx: &mut Context<Self>) {
         let root = self.root.clone();
         let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let Some(diff) = self.diff.as_mut() else {
+            return;
+        };
+        let generation = diff.generation;
+        // The default side is resolved once, by the compute that owns this generation; a
+        // follow-up must compare what the state asks for now, not the default again.
+        let resolve_default = std::mem::replace(&mut diff.resolve_default, false);
+        let request = diff.request.clone();
         self.diff_task = Some(cx.spawn(async move |this, cx| {
-            let outcome = cx
+            let (request, outcome) = cx
                 .background_executor()
-                .spawn(async move { diff_engine::compute(&root, &path_var, &request) })
+                .spawn(async move {
+                    let request = if resolve_default {
+                        diff_engine::DiffRequest {
+                            from: revisions::default_from(&root, &path_var),
+                            to: diff_engine::DiffSide::WorkingTree,
+                        }
+                    } else {
+                        request
+                    };
+                    let outcome = diff_engine::compute(&root, &path_var, &request);
+                    (request, outcome)
+                })
                 .await;
             this.update(cx, |view, cx| {
                 view.diff_task = None;
-                view.apply_diff(generation, outcome, cx);
+                view.apply_diff(generation, request, outcome, cx);
                 cx.notify();
             })
             .ok();
         }));
     }
 
+    /// Point one side of the live comparison at `value` and recompute.
+    pub(crate) fn set_diff_side(
+        &mut self,
+        side: crate::diff_view::PickerSide,
+        value: diff_engine::DiffSide,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(diff) = self.diff.as_mut() else {
+            return;
+        };
+        // The `to` side only ever compares against the working tree, and an empty revision
+        // names nothing: both refusals leave the picker open and the comparison untouched.
+        if side == crate::diff_view::PickerSide::To && value != diff_engine::DiffSide::WorkingTree {
+            return;
+        }
+        if let diff_engine::DiffSide::Revision(revision) = &value {
+            if revision.trim().is_empty() {
+                return;
+            }
+        }
+        match side {
+            crate::diff_view::PickerSide::From => diff.request.from = value,
+            crate::diff_view::PickerSide::To => diff.request.to = value,
+        }
+        diff.picker = None;
+        diff.resolve_default = false;
+        self.refresh_diff(cx);
+        cx.notify();
+    }
+
+    /// Open one side's revision picker, listing revisions on the background executor when needed.
+    pub(crate) fn open_diff_picker(
+        &mut self,
+        side: crate::diff_view::PickerSide,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.root.clone();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let Some(diff) = self.diff.as_mut() else {
+            return;
+        };
+        diff.picker = Some(side);
+        let needs_listing = diff.revisions.is_none();
+        if needs_listing {
+            self.diff_revisions_task = Some(cx.spawn(async move |this, cx| {
+                let listed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        revisions::list(deccy::vcs::detect(&root, &path), &root, &path, 50)
+                    })
+                    .await;
+                this.update(cx, |view, cx| {
+                    view.diff_revisions_task = None;
+                    if let Some(diff) = view.diff.as_mut() {
+                        diff.revisions = Some(listed);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+        cx.notify();
+    }
+
+    /// Close whichever revision picker is open.
+    pub(crate) fn close_diff_picker(&mut self, cx: &mut Context<Self>) {
+        if let Some(diff) = self.diff.as_mut() {
+            diff.picker = None;
+        }
+        cx.notify();
+    }
+
     /// Apply one finished compute; a stale generation writes nothing.
     pub(crate) fn apply_diff(
         &mut self,
         generation: u64,
+        request: diff_engine::DiffRequest,
         outcome: Result<diff_engine::DiffResult, diff_engine::DiffError>,
         cx: &mut Context<Self>,
     ) {
         let applied = match self.diff.as_mut() {
-            Some(diff) => diff.accept(generation, outcome),
+            Some(diff) => {
+                if generation == diff.generation {
+                    diff.request = request;
+                    diff.resolve_default = false;
+                }
+                diff.accept(generation, outcome)
+            }
             None => false,
         };
-        if !applied {
-            return;
+        if applied {
+            match self.diff.as_ref().and_then(|diff| diff.error.clone()) {
+                Some(text) => {
+                    self.notice = Some(text.clone());
+                    self.diff_refusal = Some(text.clone());
+                    self.runs.push(Run {
+                        label: "diff".into(),
+                        argv: vec![],
+                        exit: None,
+                        stdout: String::new(),
+                        stderr: text,
+                    });
+                    self.drawer_open = true;
+                }
+                None => {
+                    // A recompute that answers clears the notice its own refusal wrote, and
+                    // leaves any other notice alone.
+                    if self.notice == self.diff_refusal {
+                        self.notice = None;
+                    }
+                    self.diff_refusal = None;
+                }
+            }
+            cx.notify();
         }
-        if let Some(text) = self.diff.as_ref().and_then(|diff| diff.error.clone()) {
-            self.notice = Some(text.clone());
-            self.runs.push(Run {
-                label: "diff".into(),
-                argv: vec![],
-                exit: None,
-                stdout: String::new(),
-                stderr: text,
-            });
-            self.drawer_open = true;
-        }
+        // The coalescing slot belongs to the task, not to its answer: a stale outcome still
+        // releases it, and a queued follow-up starts with the newest generation and request.
         if self.diff_reload.finished() {
             self.refresh_diff(cx);
         }
-        cx.notify();
     }
 
     /// Best-effort save of the current settings document to the store.
@@ -985,7 +1121,9 @@ impl AppView {
         match action {
             Intent::Search => self.focus_search(window, cx),
             Intent::Escape => {
-                if self.settings_open {
+                if self.diff.as_ref().is_some_and(|diff| diff.picker.is_some()) {
+                    self.close_diff_picker(cx);
+                } else if self.settings_open {
                     self.settings_open = false;
                     if window.has_active_dialog(cx) {
                         window.close_dialog(cx);
@@ -1067,8 +1205,7 @@ impl Render for AppView {
         } else if let Some(label) = &self.running {
             (format!("running {label}"), *theme::WARN)
         } else if self.diff.as_ref().is_some_and(|diff| diff.running) {
-            let running_diff = "computing diff";
-            (running_diff.to_string(), *theme::WARN)
+            ("computing diff".to_string(), *theme::WARN)
         } else if self.deccy_bin.is_none() {
             (
                 "deccy binary not found; set DECCY_BIN".to_string(),
