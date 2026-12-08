@@ -200,12 +200,8 @@ fn problem_node(problem: &deccy::graph::Problem, nodes: &BTreeMap<String, VisNod
 }
 
 impl Model {
-    pub fn load(root: impl AsRef<Path>) -> Result<Model, LoadError> {
-        let root = root.as_ref().to_path_buf();
-        let graph = deccy::graph::Graph::load(&root).map_err(LoadError::Refusal)?;
-        let path = std::env::var_os("PATH").unwrap_or_else(OsString::new);
-        let vcs = deccy::vcs::detect(&root, path.as_os_str());
-
+    /// `load` split in two: the disk read, and the projection of one already-loaded `Graph`.
+    fn project(root: PathBuf, graph: deccy::graph::Graph, vcs: deccy::vcs::Backend) -> Model {
         // Abbreviations must be unique against ghosts too, not just loaded nodes.
         let mut all_ids: Vec<String> = graph
             .nodes
@@ -494,7 +490,14 @@ impl Model {
                 continue;
             }
             let node = problem_node(problem, &nodes);
-            push(&problem.code, line, Level::Problem, node);
+            // The view spells finding codes like `status` keys, with a hyphen; `deccy` names
+            // this `validate` problem with an underscore. Normalise it once at the join so
+            // every consumer of `Finding` sees one spelling.
+            let code = match problem.code.as_str() {
+                "missing_claim" => "missing-claim",
+                other => other,
+            };
+            push(code, line, Level::Problem, node);
         }
         for entry in &graph.stale {
             let lines = entry.lines();
@@ -573,7 +576,7 @@ impl Model {
             conflicted: graph.conflicted.len(),
         };
 
-        Ok(Model {
+        Model {
             root,
             vcs,
             nodes,
@@ -582,7 +585,77 @@ impl Model {
             ghosts,
             findings,
             counts,
-        })
+        }
+    }
+
+    /// One revision side as a model: every node from the snapshot, with the reports `derive` can
+    /// compute from parsed records alone (claim owners, stale, unpinned, dangling, cycles, orphans,
+    /// no-rationale). Disk-dependent reports (drift, missing claims, missing rationales, broken,
+    /// conflicted) and structural problems are empty — a revision has no working tree to hash
+    /// or validate.
+    pub fn from_snapshot(
+        root: impl AsRef<Path>,
+        snapshot: &deccy::diff::Snapshot,
+        vcs: deccy::vcs::Backend,
+    ) -> Model {
+        // A snapshot has already parsed every record and hashed its prose. Turn those nodes
+        // into the same parsed-node input `Graph::load` derives from, then let `derive` answer
+        // every report that needs no working tree. Nothing here touches a file.
+        let nodes: BTreeMap<String, deccy::graph::NodeInfo> = snapshot
+            .nodes
+            .iter()
+            .map(|(id, entry)| {
+                (
+                    id.clone(),
+                    deccy::graph::NodeInfo {
+                        id: id.clone(),
+                        record: entry.node.record.clone(),
+                        digest: entry.digest.clone(),
+                        rationale: entry.node.record.rationale.clone(),
+                        claims: entry.node.record.claims.clone(),
+                    },
+                )
+            })
+            .collect();
+        let deccy::graph::Derived {
+            claim_owners,
+            stale,
+            unpinned,
+            dangling,
+            cycles,
+            orphans,
+            no_rationale,
+        } = deccy::graph::derive(&nodes, &BTreeSet::new());
+        // `derive` reports the structural facts, but `validate` problems belong to a real
+        // working tree. A revision has none to validate, so the CLI's problem assembler is not
+        // re-implemented here; collisions, dangling pins, cycles and unpinned ends stay visible
+        // as derived counts, ghosts and flags only.
+        let problems = Vec::new();
+        let graph = deccy::graph::Graph {
+            nodes,
+            claim_owners,
+            stale,
+            unpinned,
+            dangling,
+            cycles,
+            orphans,
+            no_rationale,
+            drift: Vec::new(),
+            missing_claims: Vec::new(),
+            missing_rationales: Vec::new(),
+            broken: Vec::new(),
+            conflicted: Vec::new(),
+            problems,
+        };
+        Self::project(root.as_ref().to_path_buf(), graph, vcs)
+    }
+
+    pub fn load(root: impl AsRef<Path>) -> Result<Model, LoadError> {
+        let root = root.as_ref().to_path_buf();
+        let graph = deccy::graph::Graph::load(&root).map_err(LoadError::Refusal)?;
+        let path = std::env::var_os("PATH").unwrap_or_else(OsString::new);
+        let vcs = deccy::vcs::detect(&root, path.as_os_str());
+        Ok(Self::project(root, graph, vcs))
     }
 }
 
@@ -727,6 +800,8 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use deccy::store::Node;
 
     use super::*;
 
@@ -1728,6 +1803,17 @@ mod tests {
         )
     }
 
+    /// Load one store as the `to` side through `deccy`'s own root loader.
+    fn to_side(store: &Store) -> deccy::diff::Snapshot {
+        deccy::verbs::diff::load_root(deccy::verbs::diff::Side::To, store.path())
+            .unwrap_or_else(|error| {
+                panic!(
+                    "load {} as a to snapshot: {error}",
+                    store.path().display()
+                )
+            })
+    }
+
     /// Every id a model abbreviates against: its nodes plus its ghosts, sorted and deduped.
     fn known_ids(model: &Model) -> Vec<String> {
         let mut ids: Vec<String> = model
@@ -2676,6 +2762,760 @@ mod tests {
             !out.edges.iter().any(|edge| edge.from == gone && edge.to == gone),
             "with_removed skips self pins: {:#?}",
             out.edges
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // One revision side as a model: `from_snapshot` agrees with a disk load wherever the
+    // projection does not need a working tree to hash or validate files.
+
+    fn vcs_of(store: &Store) -> deccy::vcs::Backend {
+        deccy::vcs::detect(store.path(), std::ffi::OsString::new().as_os_str())
+    }
+
+    /// The derived finding codes that are work items, not `validate` problems. A revision
+    /// has no working tree to validate, so its problem findings stay empty even though the
+    /// structural reports (unpinned, dangling, cycles, collisions) are still derived.
+    fn derived_codes() -> &'static [&'static str] {
+        &["stale", "orphan", "no-rationale"]
+    }
+
+    fn derived_findings(model: &Model) -> Vec<(String, Option<String>)> {
+        model
+            .findings
+            .iter()
+            .filter(|finding| derived_codes().contains(&finding.code.as_str()))
+            .map(|finding| (finding.code.clone(), finding.node.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn from_snapshot_agrees_with_load_on_every_non_disk_fact() {
+        let store = Store::new("snapshot-agrees");
+        let decision = id('z');
+        let orphan = id('y');
+        let connector = id('x');
+        let ghost_id = id('w');
+        store.write_rationale("a.md", "A reason.\n");
+        store.write_rationale("c.md", "C reason.\n");
+        store.write_claim("alpha.md", "alpha\n");
+        let recorded = deccy::canonical::blob_digest(b"alpha\n");
+        let claims = format!("{{\"alpha.md\": \"{recorded}\"}}");
+        store.write_node(
+            &decision,
+            &decision_json(&decision, &claims, Some("rationale/a.md")),
+        );
+        store.write_node(&orphan, &decision_json(&orphan, "{}", None));
+        let digest = digest_of(&load(&store), &decision);
+        store.write_node(
+            &connector,
+            &connector_json(
+                &connector,
+                Some("rationale/c.md"),
+                &pins_json(&[
+                    pin_json(&ghost_id, &zero_digest()),
+                    pin_json(&orphan, &zero_digest()),
+                    pin_json(&decision, &digest),
+                ]),
+                &pins_json(&[pin_json(&decision, "current")]),
+            ),
+        );
+
+        let disk = load(&store);
+        let snapshot = to_side(&store);
+        let from_snapshot = Model::from_snapshot(store.path(), &snapshot, disk.vcs.clone());
+
+        assert_eq!(from_snapshot.root, store.path(), "root is the argument");
+        assert_eq!(from_snapshot.vcs, disk.vcs, "vcs is the argument");
+        assert_eq!(
+            from_snapshot.nodes.keys().cloned().collect::<Vec<_>>(),
+            disk.nodes.keys().cloned().collect::<Vec<_>>(),
+            "the same ids are on both sides"
+        );
+        for (id, disk_node) in &disk.nodes {
+            let node = from_snapshot
+                .nodes
+                .get(id)
+                .unwrap_or_else(|| panic!("snapshot model is missing {id}"));
+            assert_eq!(
+                (
+                    &node.id,
+                    &node.short,
+                    node.kind,
+                    &node.kind_type,
+                    &node.title,
+                    &node.digest,
+                    &node.rationale
+                ),
+                (
+                    &disk_node.id,
+                    &disk_node.short,
+                    disk_node.kind,
+                    &disk_node.kind_type,
+                    &disk_node.title,
+                    &disk_node.digest,
+                    &disk_node.rationale
+                ),
+                "node {id} must carry the same loaded facts"
+            );
+            let claims = |rows: &[ClaimRow]| {
+                rows.iter()
+                    .map(|row| (row.path.clone(), row.at.clone()))
+                    .collect::<Vec<_>>()
+            };
+            // `drift` and `missing` are excluded: they hash files and are compared in the
+            // next test, where a revision must leave them empty.
+            assert_eq!(
+                claims(&node.claims),
+                claims(&disk_node.claims),
+                "claims of {id} must agree apart from disk-only flags"
+            );
+            let ends = |rows: &[PinRow]| {
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.target.clone(),
+                            row.at.clone(),
+                            row.stale.clone(),
+                            row.unpinned,
+                            row.dangling,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                (ends(&node.head), ends(&node.tail)),
+                (ends(&disk_node.head), ends(&disk_node.tail)),
+                "pin rows of {id} must agree"
+            );
+            assert_eq!(
+                (
+                    node.bad.stale,
+                    node.bad.unpinned,
+                    node.bad.dangling,
+                    node.bad.orphan,
+                    node.bad.no_rationale,
+                    node.bad.in_cycle
+                ),
+                (
+                    disk_node.bad.stale,
+                    disk_node.bad.unpinned,
+                    disk_node.bad.dangling,
+                    disk_node.bad.orphan,
+                    disk_node.bad.no_rationale,
+                    disk_node.bad.in_cycle
+                ),
+                "derived bad flags of {id} must agree"
+            );
+            let owned = |model: &Model| {
+                model
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.node.as_deref() == Some(id.as_str()))
+                    .filter(|finding| derived_codes().contains(&finding.code.as_str()))
+                    .count()
+            };
+            assert_eq!(
+                owned(&from_snapshot),
+                owned(&disk),
+                "derived finding count on {id} must agree"
+            );
+        }
+        assert_eq!(from_snapshot.order, disk.order, "left-rail order");
+        assert_eq!(from_snapshot.ghosts, disk.ghosts, "dangling pin ghosts");
+        assert_eq!(
+            from_snapshot.edges, disk.edges,
+            "edges and every derived flag must agree"
+        );
+        assert_eq!(
+            derived_findings(&from_snapshot),
+            derived_findings(&disk),
+            "stale/orphan/no-rationale work items"
+        );
+        // A revision side has no working tree to validate. It keeps the derived reports
+        // above, but must never synthesise a `deccy validate` problem from them: that is
+        // the CLI's private problem assembler, and a revision has nothing to validate.
+        for finding in &from_snapshot.findings {
+            assert_eq!(
+                finding.level,
+                Level::WorkItem,
+                "a revision side must report no problem finding: {:#?}",
+                finding_lines(&from_snapshot)
+            );
+            assert!(
+                ![
+                    "collision",
+                    "dangling",
+                    "cycle",
+                    "unpinned",
+                    "broken",
+                    "conflicted",
+                    "missing-claim",
+                    "missing-rationale",
+                ]
+                .contains(&finding.code.as_str()),
+                "no validation problem may be reported for a revision: {:#?}",
+                finding_lines(&from_snapshot)
+            );
+        }
+        assert!(
+            from_snapshot.findings.iter().all(|finding| derived_codes()
+                .contains(&finding.code.as_str())),
+            "a revision side reports only work-item findings: {:#?}",
+            finding_lines(&from_snapshot)
+        );
+        assert_eq!(
+            (
+                from_snapshot.counts.nodes,
+                from_snapshot.counts.decisions,
+                from_snapshot.counts.connectors,
+                from_snapshot.counts.stale,
+                from_snapshot.counts.unpinned,
+                from_snapshot.counts.dangling,
+                from_snapshot.counts.cycles,
+                from_snapshot.counts.orphans,
+                from_snapshot.counts.no_rationale,
+                from_snapshot.counts.collisions
+            ),
+            (
+                disk.counts.nodes,
+                disk.counts.decisions,
+                disk.counts.connectors,
+                disk.counts.stale,
+                disk.counts.unpinned,
+                disk.counts.dangling,
+                disk.counts.cycles,
+                disk.counts.orphans,
+                disk.counts.no_rationale,
+                disk.counts.collisions
+            ),
+            "derived counts must agree, including structural counts that have no problem \
+             finding; drift/missing/broken/conflicted are excluded because a revision has no \
+             working tree to hash or validate"
+        );
+    }
+
+    #[test]
+fn from_snapshot_leaves_disk_dependent_reports_empty_and_keeps_root_and_vcs() {
+        let store = Store::new("snapshot-disk-reports");
+        let claims = BTreeMap::from([
+            ("missing.md".to_string(), "a".repeat(64)),
+            ("drifting.md".to_string(), "b".repeat(64)),
+        ]);
+        let record = deccy::record::Record::new(
+            claims,
+            id('z'),
+            deccy::record::Kind::Decision,
+            "text",
+            Some("rationale/gone.md".to_string()),
+            "A revision record".to_string(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("valid revision record");
+        let mut snapshot = deccy::diff::Snapshot::new();
+        snapshot
+            .insert(Node {
+                record,
+                rationale: Some(b"rationale bytes, no disk file\n".to_vec()),
+            })
+            .expect("insert revision node");
+
+        // Structural facts that a disk load would turn into problems: two owners of one
+        // claim, a pin to an unknown id and a pin left at `current`. They stay as derived
+        // reports (counts, ghosts, pins), but the revision side must not validate them.
+        let second = deccy::record::Record::new(
+            BTreeMap::from([("missing.md".to_string(), "a".repeat(64))]),
+            id('y'),
+            deccy::record::Kind::Decision,
+            "text",
+            None,
+            "Second claim owner".to_string(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("valid second owner");
+        snapshot
+            .insert(Node {
+                record: second,
+                rationale: None,
+            })
+            .expect("insert the second claim owner");
+        // `Record::new` refuses an unpinned pin, but a revision can contain a hand-written
+        // `current` pin: parse the same JSON shape `deccy` accepts from a node file.
+        let connector_json: serde_json::Value = serde_json::from_str(&connector_json(
+            &id('x'),
+            None,
+            &pins_json(&[pin_json(&id('w'), &zero_digest())]),
+            &pins_json(&[pin_json(&id('z'), "current")]),
+        ))
+        .expect("valid connector JSON");
+        let connector = deccy::record::Record::from_value(&connector_json)
+            .expect("valid hand-written connector record");
+        snapshot
+            .insert(Node {
+                record: connector,
+                rationale: None,
+            })
+            .expect("insert revision connector");
+        let vcs = vcs_of(&store);
+
+        let model = Model::from_snapshot(store.path(), &snapshot, vcs.clone());
+
+        assert_eq!(model.root, store.path(), "root is kept verbatim");
+        assert_eq!(model.vcs, vcs, "vcs is kept verbatim");
+        assert_eq!(model.counts.nodes, 3, "every snapshot node gets a card");
+        assert_eq!(model.counts.collisions, 1, "the collision is still derived");
+        assert_eq!(model.counts.dangling, 1, "the dangling pin is still derived");
+        assert_eq!(model.counts.unpinned, 1, "the unpinned pin is still derived");
+        assert!(model.ghosts.contains_key(&id('w')), "the ghost is still derived");
+        assert!(
+            model.findings.iter().all(|finding| finding.level == Level::WorkItem),
+            "a revision side has no working tree to validate: {:#?}",
+            finding_lines(&model)
+        );
+        for code in [
+            "drift",
+            "missing-claim",
+            "missing-rationale",
+            "broken",
+            "conflicted",
+            "collision",
+            "dangling",
+            "cycle",
+            "unpinned",
+        ] {
+            assert!(
+                !model.findings.iter().any(|finding| finding.code == code),
+                "a revision must not report {code}: {:#?}",
+                finding_lines(&model)
+            );
+        }
+        assert!(
+            model
+                .findings
+                .iter()
+                .all(|finding| derived_codes().contains(&finding.code.as_str())),
+            "only work-item findings survive: {:#?}",
+            finding_lines(&model)
+        );
+        assert_eq!(
+            (
+                model.counts.drift,
+                model.counts.missing_claims,
+                model.counts.missing_rationales,
+                model.counts.broken,
+                model.counts.conflicted
+            ),
+            (0, 0, 0, 0, 0),
+            "disk-dependent counts are all zero: {:?}",
+            model.counts
+        );
+        let node = &model.nodes[&id('z')];
+        assert!(node
+            .claims
+            .iter()
+            .all(|row| row.drift.is_none() && row.missing.is_none()));
+        assert!(!node.bad.missing_rationale, "no disk rationale was read");
+        assert!(node.findings.iter().all(|index| {
+            ![
+                "drift",
+                "missing-claim",
+                "missing-rationale",
+                "broken",
+                "conflicted",
+            ]
+            .contains(&model.findings[*index].code.as_str())
+        }));
+    }
+
+    #[test]
+fn from_snapshot_is_empty_for_an_empty_snapshot_and_matches_a_loaded_ghost() {
+        let store = Store::new("snapshot-empty-ghost");
+        let empty =
+            Model::from_snapshot(store.path(), &deccy::diff::Snapshot::new(), vcs_of(&store));
+        assert!(empty.nodes.is_empty() && empty.order.is_empty() && empty.edges.is_empty());
+        assert!(empty.ghosts.is_empty() && empty.findings.is_empty());
+        assert_eq!(
+            empty.counts,
+            Counts::default(),
+            "an empty snapshot is an empty model"
+        );
+        assert_eq!(empty.root, store.path());
+
+        let connector = id('z');
+        let ghost_id = id('w');
+        store.write_node(
+            &connector,
+            &connector_json(
+                &connector,
+                None,
+                &pins_json(&[pin_json(&ghost_id, &zero_digest())]),
+                "[]",
+            ),
+        );
+        let disk = load(&store);
+        let snapshot = to_side(&store);
+        let model = Model::from_snapshot(store.path(), &snapshot, disk.vcs.clone());
+        assert_eq!(
+            model.ghosts.get(&ghost_id),
+            disk.ghosts.get(&ghost_id),
+            "a dangling pin produces the same ghost as Model::load"
+        );
+        assert!(
+            model.ghosts.contains_key(&ghost_id),
+            "the fixture must have a ghost: {:#?}",
+            model.ghosts
+        );
+        assert!(
+            !model
+                .findings
+                .iter()
+                .any(|finding| finding.code == "dangling"),
+            "a dangling pin is a derived ghost, not a validation problem: {:#?}",
+            finding_lines(&model)
+        );
+        assert!(
+            model.findings.iter().all(|finding| finding.level == Level::WorkItem),
+            "an empty revision side has no problem findings: {:#?}",
+            finding_lines(&model)
+        );
+    }
+
+    #[test]
+    fn load_is_load_detect_project_and_project_matches_load_on_every_category() {
+        let production = fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/model.rs"),
+        )
+        .expect("read src/model.rs");
+        let load_body = &production[production.find("pub fn load(").expect("Model::load")..];
+        let load_body = &load_body[..load_body.find("\n    }").expect("end of Model::load")];
+        for needle in ["Graph::load(", "deccy::vcs::detect(", "project("] {
+            assert!(
+                load_body.contains(needle),
+                "Model::load must be Graph::load + detect + project ({needle}): {load_body:?}"
+            );
+        }
+
+        let store = Store::new("project-every-category");
+        let stale_target = id('z');
+        let unpinned_target = id('y');
+        let connector = id('x');
+        let other_connector = id('w');
+        let orphan = id('v');
+        let ghost_id = id('u');
+        store.write_rationale("a.md", "A reason.\n");
+        store.write_rationale("b.md", "B reason.\n");
+        store.write_rationale("c.md", "C reason.\n");
+        store.write_rationale("d.md", "D reason.\n");
+        store.write_claim("alpha.md", "alpha\n");
+        store.write_claim("shared.md", "shared\n");
+        let alpha = deccy::canonical::blob_digest(b"alpha\n");
+        let shared = deccy::canonical::blob_digest(b"shared\n");
+        let claims = format!(
+            "{{\"alpha.md\": \"{alpha}\", \"missing.md\": \"{alpha}\", \"shared.md\": \"{shared}\"}}"
+        );
+        store.write_node(
+            &stale_target,
+            &decision_json(&stale_target, &claims, Some("rationale/a.md")),
+        );
+        store.write_node(
+            &unpinned_target,
+            &decision_json(&unpinned_target, "{}", Some("rationale/b.md")),
+        );
+        // A second owner of `shared.md` is the collision.
+        store.write_node(
+            &orphan,
+            &decision_json(&orphan, &format!("{{\"shared.md\": \"{shared}\"}}"), None),
+        );
+        let digest = digest_of(&load(&store), &stale_target);
+        store.write_node(
+            &connector,
+            &connector_json(
+                &connector,
+                Some("rationale/c.md"),
+                &pins_json(&[
+                    pin_json(&ghost_id, &zero_digest()),
+                    pin_json(&unpinned_target, "current"),
+                    pin_json(&stale_target, &zero_digest()),
+                ]),
+                &pins_json(&[pin_json(&other_connector, &zero_digest())]),
+            ),
+        );
+        store.write_node(
+            &other_connector,
+            &connector_json(
+                &other_connector,
+                Some("rationale/d.md"),
+                &pins_json(&[pin_json(&connector, &zero_digest())]),
+                "[]",
+            ),
+        );
+        store.write_claim("alpha.md", "alpha\nedited\n");
+
+        let disk = load(&store);
+        let graph = deccy::graph::Graph::load(store.path()).expect("graph loads");
+        let projected = Model::project(store.path().to_path_buf(), graph, disk.vcs.clone());
+        assert_eq!(
+            projected, disk,
+            "project must be exactly the old load projection, including its work items"
+        );
+        assert!(
+            disk.findings.iter().any(|finding| finding.code == "stale")
+                && disk
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == "unpinned")
+                && disk
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == "dangling")
+                && disk.findings.iter().any(|finding| finding.code == "cycle")
+                && disk.findings.iter().any(|finding| finding.code == "orphan")
+                && disk
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == "no-rationale")
+                && disk.findings.iter().any(|finding| finding.code == "drift")
+                && disk
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == "collision")
+                && disk
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == "missing-claim"),
+            // Model findings are the view's spelling: hyphens, like the `status` keys.
+            // deccy calls the same `validate` problem `missing_claim`; `project` normalises
+            // that code once at the join, so the fixture pins the hyphenated code here.
+            "the fixture must cover every category: {:#?}",
+            finding_lines(&disk)
+        );
+    }
+
+    #[test]
+    fn with_removed_over_a_snapshot_base_adds_removed_cards_edges_and_is_idempotent() {
+        let kept = id('z');
+        let gone_decision = id('y');
+        let gone_connector = id('x');
+        let to_store = Store::new("snapshot-removed-to");
+        let from_store = Store::new("snapshot-removed-from");
+        to_store.write_node(&kept, &decision_json(&kept, "{}", None));
+        from_store.write_node(&kept, &decision_json(&kept, "{}", None));
+        from_store.write_node(&gone_decision, &decision_json(&gone_decision, "{}", None));
+        from_store.write_node(
+            &gone_connector,
+            &connector_json(
+                &gone_connector,
+                None,
+                &pins_json(&[pin_json(&kept, &zero_digest())]),
+                &pins_json(&[pin_json(&gone_decision, "current")]),
+            ),
+        );
+
+        let to = to_side(&to_store);
+        let from = from_side(&from_store);
+        let base = Model::from_snapshot(to_store.path(), &to, vcs_of(&to_store));
+        let out = with_removed(&base, &from);
+
+        assert!(
+            out.nodes.contains_key(&kept),
+            "ids on the to side stay: {:?}",
+            out.nodes.keys().collect::<Vec<_>>()
+        );
+        for id in [&gone_decision, &gone_connector] {
+            assert!(
+                out.nodes.contains_key(id),
+                "from-only ids become removed cards: {:?}",
+                out.nodes.keys().collect::<Vec<_>>()
+            );
+        }
+        let edge = |from_id: &str, to_id: &str| {
+            out.edges
+                .iter()
+                .find(|edge| edge.from == from_id && edge.to == to_id)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing edge {from_id} -> {to_id}: {:#?}", out.edges))
+        };
+        assert_eq!(edge(&gone_connector, &kept).ends, vec![End::Head]);
+        assert_eq!(edge(&gone_decision, &gone_connector).ends, vec![End::Tail]);
+        assert_eq!(
+            with_removed(&out, &from),
+            out,
+            "applying removed cards twice changes nothing"
+        );
+    }
+
+    /// A revision may have claimed files that the working tree would refuse or report as
+    /// missing (`..`, absolute paths). `from_snapshot` must derive the owners from the record
+    /// alone and never hash, open or validate any file.
+    #[test]
+    fn from_snapshot_derives_hostile_claim_paths_without_any_disk_report() {
+        let store = Store::new("snapshot-hostile-claims");
+        let owner = id('z');
+        let other = id('y');
+        let outside = "../outside.md";
+        let absolute = "/etc/passwd";
+        let hash = "a".repeat(64);
+        let record = deccy::record::Record::new(
+            BTreeMap::from([
+                (outside.to_string(), hash.clone()),
+                (absolute.to_string(), "b".repeat(64)),
+            ]),
+            owner.clone(),
+            deccy::record::Kind::Decision,
+            "text",
+            None,
+            "Claims outside the store".to_string(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("claim keys with .. and an absolute path are legal records");
+        let other_record = deccy::record::Record::new(
+            BTreeMap::from([(outside.to_string(), hash.clone())]),
+            other.clone(),
+            deccy::record::Kind::Decision,
+            "text",
+            None,
+            "Second owner".to_string(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("the second owner is a legal record");
+        let mut snapshot = deccy::diff::Snapshot::new();
+        snapshot
+            .insert(Node {
+                record,
+                rationale: None,
+            })
+            .expect("insert the first owner");
+        snapshot
+            .insert(Node {
+                record: other_record,
+                rationale: None,
+            })
+            .expect("insert the second owner");
+        let vcs = vcs_of(&store);
+
+        let model = Model::from_snapshot(store.path(), &snapshot, vcs.clone());
+
+        assert_eq!(model.root, store.path(), "root is kept verbatim");
+        assert_eq!(model.vcs, vcs, "vcs is kept verbatim");
+        assert_eq!(model.counts.nodes, 2, "both owners are cards");
+        assert_eq!(
+            model.counts.collisions, 1,
+            "the shared claim still collides"
+        );
+        assert_eq!(model.counts.missing_claims, 0, "no file is checked");
+        assert_eq!(model.counts.missing_rationales, 0, "no pointer is checked");
+        assert_eq!(model.counts.drift, 0, "no claim is re-hashed");
+        assert_eq!(
+            model.counts.no_rationale, 2,
+            "null pointers are still derived"
+        );
+        for id in [&owner, &other] {
+            let claim = model.nodes[id]
+                .claims
+                .iter()
+                .find(|claim| claim.path == outside)
+                .unwrap_or_else(|| panic!("the hostile claim survived: {:#?}", model.nodes[id]));
+            assert_eq!(claim.at, hash);
+            assert!(claim.drift.is_none() && claim.missing.is_none());
+        }
+        assert!(
+            model.findings.iter().all(|finding| {
+                finding.level == Level::WorkItem && derived_codes().contains(&finding.code.as_str())
+            }),
+            "no disk validation finding may appear: {:#?}",
+            finding_lines(&model)
+        );
+        for code in [
+            "collision",
+            "missing-claim",
+            "missing-rationale",
+            "drift",
+            "dangling",
+            "cycle",
+            "unpinned",
+        ] {
+            assert!(
+                !model.findings.iter().any(|finding| finding.code == code),
+                "{code} is a validation problem: {:#?}",
+                finding_lines(&model)
+            );
+        }
+    }
+
+    /// Prefix-colliding ids and hundreds of nodes are a projection stress case: abbreviations
+    /// are shortest-unique against nodes and ghosts, and no duplicate card or order entry may
+    /// appear when a revision is big.
+    #[test]
+    fn from_snapshot_keeps_unique_abbreviations_for_prefix_collisions_and_hundreds_of_nodes() {
+        let store = Store::new("snapshot-many-ids");
+        let alphabet = b"zyxwvutsrqponmlk";
+        let mut ids: Vec<String> = (0..300u32)
+            .map(|number| {
+                let mut text = "k".repeat(28);
+                for shift in [12, 8, 4, 0] {
+                    text.push(alphabet[((number >> shift) & 15) as usize] as char);
+                }
+                text
+            })
+            .collect();
+        // Shares 31 characters with the first id but is a different node.
+        let mut collision = ids[0].clone();
+        collision.replace_range(0..1, "z");
+        ids.push(collision);
+        let mut snapshot = deccy::diff::Snapshot::new();
+        for id in &ids {
+            let record = deccy::record::Record::new(
+                BTreeMap::new(),
+                id.clone(),
+                deccy::record::Kind::Decision,
+                "text",
+                None,
+                "Many".to_string(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap_or_else(|error| panic!("valid record for {id}: {error}"));
+            snapshot
+                .insert(Node {
+                    record,
+                    rationale: None,
+                })
+                .unwrap_or_else(|error| panic!("insert {id}: {error}"));
+        }
+
+        let model = Model::from_snapshot(store.path(), &snapshot, vcs_of(&store));
+
+        assert_eq!(model.counts.nodes, ids.len(), "every id gets a card");
+        assert_eq!(model.order.len(), ids.len(), "order has no duplicates");
+        let abbreviations: std::collections::BTreeSet<&str> = model
+            .nodes
+            .values()
+            .map(|node| node.short.as_str())
+            .collect();
+        assert_eq!(
+            abbreviations.len(),
+            ids.len(),
+            "short ids must be unique against nodes and ghosts"
+        );
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(model.order, sorted, "order is the sorted snapshot id list");
+        assert_eq!(
+            model.nodes[&ids[0]].short.len(),
+            32,
+            "a prefix collision forces the full id"
+        );
+        assert!(
+            model
+                .findings
+                .iter()
+                .all(|finding| finding.level == Level::WorkItem),
+            "no work item may become a validation problem: {:#?}",
+            finding_lines(&model)
         );
     }
 }
