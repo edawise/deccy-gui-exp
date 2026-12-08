@@ -6,6 +6,7 @@ mod layout;
 mod model;
 mod panels;
 mod prose;
+mod revisions;
 mod settings;
 mod terminal;
 mod theme;
