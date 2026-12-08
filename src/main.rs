@@ -1,5 +1,6 @@
 mod actions;
 mod diff_engine;
+mod diff_view;
 mod editor;
 mod graph_pane;
 mod layout;

@@ -15,6 +15,8 @@ use gpui::prelude::*;
 use gpui::*;
 
 use crate::actions::{self, Action, Run};
+use crate::diff_engine;
+use crate::diff_view::DiffState;
 use crate::graph_pane::{self, Viewport};
 use crate::layout::{self, Layout};
 use crate::model::{LoadError, Model};
@@ -94,6 +96,12 @@ pub struct AppView {
     pub(crate) terminal_task: Option<Task<()>>,
     pub(crate) drawer_tab: DrawerTab,
     pub(crate) focus: FocusHandle,
+    /// Diff mode: the pending or answered comparison, `None` while diff mode is off.
+    pub(crate) diff: Option<DiffState>,
+    /// The in-flight diff compute; `close_diff` drops it.
+    pub(crate) diff_task: Option<Task<()>>,
+    /// Coalescing state for diff recomputes, mirroring `reload_state`.
+    pub(crate) diff_reload: watch::ReloadState,
 }
 
 /// A parsed rationale, rebuilt only when its path or source text changes.
@@ -204,6 +212,9 @@ impl AppView {
             terminal_task: None,
             drawer_tab: DrawerTab::default(),
             focus,
+            diff: None,
+            diff_task: None,
+            diff_reload: watch::ReloadState::default(),
         };
         let settings_path = settings::path(&view.root);
         view.apply_settings_to(&settings_path);
@@ -427,6 +438,10 @@ impl AppView {
                 if keep {
                     self.refresh_extras(cx);
                 }
+                // A live comparison must follow the store it was answered from.
+                if self.diff.is_some() {
+                    self.refresh_diff(cx);
+                }
             }
             Err(failure) => {
                 let text = failure.to_string();
@@ -445,6 +460,94 @@ impl AppView {
         if self.reload_state.finished() {
             self.reload(cx);
         }
+    }
+
+    /// Enter or leave diff mode: a working-tree self comparison opens on the Diff tab.
+    pub(crate) fn toggle_diff(&mut self, cx: &mut Context<Self>) {
+        if self.diff.is_some() {
+            self.close_diff(cx);
+            return;
+        }
+        self.diff = Some(DiffState::new(diff_engine::DiffRequest {
+            from: diff_engine::DiffSide::WorkingTree,
+            to: diff_engine::DiffSide::WorkingTree,
+        }));
+        self.detail_tab = DetailTab::Diff;
+        self.refresh_diff(cx);
+        cx.notify();
+    }
+
+    /// Leave diff mode, dropping the state and the in-flight compute.
+    pub(crate) fn close_diff(&mut self, cx: &mut Context<Self>) {
+        self.diff = None;
+        self.diff_task = None;
+        // The dropped task can no longer report back, so the coalescing slot is released here.
+        self.diff_reload = watch::ReloadState::default();
+        if self.detail_tab == DetailTab::Diff {
+            self.detail_tab = DetailTab::Details;
+        }
+        cx.notify();
+    }
+
+    /// Coalesced background recompute of the live diff.
+    pub(crate) fn refresh_diff(&mut self, cx: &mut Context<Self>) {
+        if !self.diff_reload.request() {
+            return;
+        }
+        let Some(diff) = self.diff.as_mut() else {
+            self.diff_reload.finished();
+            return;
+        };
+        diff.generation += 1;
+        diff.running = true;
+        diff.error = None;
+        let generation = diff.generation;
+        let request = diff.request.clone();
+        let root = self.root.clone();
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        self.diff_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { diff_engine::compute(&root, &path_var, &request) })
+                .await;
+            this.update(cx, |view, cx| {
+                view.diff_task = None;
+                view.apply_diff(generation, outcome, cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Apply one finished compute; a stale generation writes nothing.
+    pub(crate) fn apply_diff(
+        &mut self,
+        generation: u64,
+        outcome: Result<diff_engine::DiffResult, diff_engine::DiffError>,
+        cx: &mut Context<Self>,
+    ) {
+        let applied = match self.diff.as_mut() {
+            Some(diff) => diff.accept(generation, outcome),
+            None => false,
+        };
+        if !applied {
+            return;
+        }
+        if let Some(text) = self.diff.as_ref().and_then(|diff| diff.error.clone()) {
+            self.notice = Some(text.clone());
+            self.runs.push(Run {
+                label: "diff".into(),
+                argv: vec![],
+                exit: None,
+                stdout: String::new(),
+                stderr: text,
+            });
+            self.drawer_open = true;
+        }
+        if self.diff_reload.finished() {
+            self.refresh_diff(cx);
+        }
+        cx.notify();
     }
 
     /// Best-effort save of the current settings document to the store.
@@ -945,6 +1048,7 @@ impl AppView {
                 }
             }
             Intent::Quit => cx.quit(),
+            Intent::ToggleDiff => self.toggle_diff(cx),
         }
         cx.stop_propagation();
     }
@@ -962,6 +1066,9 @@ impl Render for AppView {
             (toast.clone(), *theme::ACCENT)
         } else if let Some(label) = &self.running {
             (format!("running {label}"), *theme::WARN)
+        } else if self.diff.as_ref().is_some_and(|diff| diff.running) {
+            let running_diff = "computing diff";
+            (running_diff.to_string(), *theme::WARN)
         } else if self.deccy_bin.is_none() {
             (
                 "deccy binary not found; set DECCY_BIN".to_string(),
@@ -1270,6 +1377,7 @@ pub enum Intent {
     Copy,
     Quit,
     Enter,
+    ToggleDiff,
 }
 
 /// The step-6 keymap (PLAN §1 + §9). `platform` is ⌘ on macOS.
@@ -1300,6 +1408,7 @@ pub fn intent(modifiers: &gpui::Modifiers, key: &str, search_active: bool) -> Op
         "f" => Some(Intent::Fit),
         "r" => Some(Intent::Reload),
         "v" => Some(Intent::Validate),
+        "d" => Some(Intent::ToggleDiff),
         _ => None,
     }
 }
@@ -4592,6 +4701,57 @@ mod keymap_tests {
         assert_eq!(next_in_order(&single, Some("solo"), true), Some("solo".into()));
         assert_eq!(next_in_order(&single, Some("solo"), false), Some("solo".into()));
         assert_eq!(next_in_order(&single, Some("other"), true), Some("solo".into()));
+    }
+
+    /// `d` is a graph-mode intent only: search keeps the key, and no modifier spelling
+    /// may reach the diff toggle.
+    #[test]
+    fn d_is_the_diff_intent_in_graph_mode_only() {
+        let plain = mods(false, false, false, false);
+        let control = mods(false, true, false, false);
+        let alt = mods(false, false, true, false);
+        let platform = mods(true, false, false, false);
+
+        assert_eq!(
+            intent(&plain, "d", false),
+            Some(Intent::ToggleDiff),
+            "graph-mode d must toggle diff mode"
+        );
+        assert_eq!(
+            intent(&plain, "d", true),
+            None,
+            "the search field keeps d while it is active"
+        );
+        assert_eq!(
+            intent(&control, "d", false),
+            None,
+            "ctrl-d is not the diff intent"
+        );
+        assert_eq!(
+            intent(&control, "d", true),
+            None,
+            "ctrl-d is not the diff intent"
+        );
+        assert_eq!(
+            intent(&alt, "d", false),
+            None,
+            "alt-d is not the diff intent"
+        );
+        assert_eq!(
+            intent(&alt, "d", true),
+            None,
+            "alt-d is not the diff intent"
+        );
+        assert_eq!(
+            intent(&platform, "d", false),
+            None,
+            "cmd-d is not the diff intent"
+        );
+        assert_eq!(
+            intent(&platform, "d", true),
+            None,
+            "cmd-d is not the diff intent"
+        );
     }
 
 }

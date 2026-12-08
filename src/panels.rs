@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use gpui::base::TestSupportExt as _;
 use gpui::component::button::{Button, ButtonVariants as _};
 use gpui::component::checkbox::Checkbox;
 use gpui::component::dialog::Dialog;
@@ -163,6 +164,7 @@ pub(crate) enum DetailTab {
     #[default]
     Details,
     Prose,
+    Diff,
 }
 
 /// Ids that stay bright when a node is selected. With connectors hidden they are gone from
@@ -341,12 +343,24 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         });
     let reload_view = view_entity.clone();
     let reset_view = view_entity.clone();
+    let diff_view = view_entity.clone();
+    let diff_button = Button::new("diff-toggle")
+        .label("diff")
+        .tooltip("Toggle diff mode (d — graph view)")
+        .ghost()
+        .outline()
+        .small()
+        .selected(view.diff.is_some())
+        .on_click(move |_, _, cx| {
+            diff_view.update(cx, |view, cx| view.toggle_diff(cx));
+        });
 
     let mut actions = div()
         .flex()
         .items_center()
         .gap_3()
         .child(field)
+        .child(diff_button)
         .child(render_filters_menu(view, cx))
         .child(settings_button)
         .child(
@@ -1440,17 +1454,24 @@ pub(crate) fn render_right_rail(
                     .label("Rationale")
                     .child(div().id("tab-prose").w_0().h_0())
                     .small(),
+                Tab::new()
+                    .label("Diff")
+                    // The marker is observed so the painted tree can see the third tab.
+                    .child(div().id("tab-diff").w_0().h_0().test_support())
+                    .small(),
             ])
-            .selected_index(if view.detail_tab == DetailTab::Details {
-                0
-            } else {
-                1
+            .selected_index(match view.detail_tab {
+                DetailTab::Details => 0,
+                DetailTab::Prose => 1,
+                DetailTab::Diff => 2,
             })
             .on_click(cx.listener(|view, index: &usize, _, cx| {
                 view.detail_tab = if *index == 0 {
                     DetailTab::Details
-                } else {
+                } else if *index == 1 {
                     DetailTab::Prose
+                } else {
+                    DetailTab::Diff
                 };
                 cx.notify();
             })),
@@ -1470,6 +1491,7 @@ pub(crate) fn render_right_rail(
     let body = match view.detail_tab {
         DetailTab::Details => render_details(view, cx),
         DetailTab::Prose => render_prose(view, cx),
+        DetailTab::Diff => crate::diff_view::render_diff_tab(view, cx),
     };
     div()
         .w(px(width))
