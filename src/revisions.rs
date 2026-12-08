@@ -155,6 +155,34 @@ pub fn list(
     Ok(parse(backend, &String::from_utf8_lossy(&output.stdout)))
 }
 
+/// The side a fresh diff should compare against: the first parent of HEAD, the merge base when HEAD has two
+/// parents, and the working tree when there is no repository, no parent, or any refusal.
+#[allow(dead_code)] // the revision pickers land later, tests cover it now
+pub fn default_from(root: &Path, path: &OsStr) -> crate::diff_engine::DiffSide {
+    use crate::diff_engine::DiffSide;
+
+    let working_tree = DiffSide::WorkingTree;
+    // No repository, or an environment that cannot be inspected: the working tree compares
+    // against itself rather than a guess.
+    let Ok(Some(oracle)) = deccy::vcs::open(root, path) else {
+        return working_tree;
+    };
+    let Ok(head) = oracle.head() else {
+        return working_tree;
+    };
+    let Ok(parents) = oracle.parents(&head.revision) else {
+        return working_tree;
+    };
+    match parents.as_slice() {
+        [] => working_tree,
+        [only] => DiffSide::Revision(only.clone()),
+        [first, second, ..] => match oracle.merge_base(first, second) {
+            Ok(base) => DiffSide::Revision(base),
+            Err(_) => working_tree,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::env;
@@ -168,7 +196,8 @@ mod tests {
     use deccy::vcs::{Backend, Change};
 
     // Targeted imports: a source gate below must not be satisfied by a test-only helper.
-    use super::{argv, list, parse};
+    use super::{argv, default_from, list, parse};
+    use crate::diff_engine::DiffSide;
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -810,5 +839,491 @@ mod tests {
             Ok(Vec::new()),
             "a limit of zero lists no revision at all"
         );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The default `from` side a fresh comparison opens with.
+
+    /// One commit in a fresh fixture repository, with a file so the tree is not empty.
+    fn commit(root: &Path, name: &str, message: &str) {
+        fs::write(root.join(name), format!("{message}\n").as_bytes())
+            .expect("write a fixture file");
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-m", message]);
+    }
+
+    /// A repository with `commits` linear commits on `main`; answers the revision ids, oldest first.
+    fn linear_repo(name: &str, commits: &[&str]) -> (TempDir, Vec<String>) {
+        let temp = TempDir::new(name);
+        git(temp.path(), &["init", "--initial-branch=main", "."]);
+        let mut revisions = Vec::new();
+        for (index, message) in commits.iter().enumerate() {
+            commit(temp.path(), &format!("file{index}.txt"), message);
+            revisions.push(git(temp.path(), &["rev-parse", "HEAD"]).trim().to_string());
+        }
+        (temp, revisions)
+    }
+
+    /// `git status --porcelain` in a fixture repository: an empty answer means nothing was written.
+    fn dirty(root: &Path) -> String {
+        git(root, &["status", "--porcelain"])
+    }
+
+    #[test]
+    fn default_from_is_the_working_tree_without_a_repository() {
+        let temp = TempDir::new("default-no-repo");
+        fs::write(temp.path().join("plain.txt"), b"no history here\n").expect("write a file");
+
+        assert_eq!(
+            default_from(temp.path(), &path_var()),
+            DiffSide::WorkingTree,
+            "a directory with no .jj and no .git has no parent to compare against"
+        );
+        assert!(
+            !temp.path().join(".git").exists() && !temp.path().join(".jj").exists(),
+            "answering the default side must never create a repository"
+        );
+    }
+
+    #[test]
+    fn default_from_is_the_working_tree_for_a_root_commit_and_for_a_refusal() {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        // A repository with no commit at all: `head()` refuses, and a refusal is the working tree.
+        let empty = TempDir::new("default-no-commit");
+        git(empty.path(), &["init", "--initial-branch=main", "."]);
+        assert_eq!(
+            default_from(empty.path(), &path_var()),
+            DiffSide::WorkingTree,
+            "a repository whose HEAD cannot be read falls back to the working tree"
+        );
+
+        // One commit: HEAD exists but has no parent.
+        let (single, revisions) = linear_repo("default-root-commit", &["only commit"]);
+        assert_eq!(revisions.len(), 1);
+        assert_eq!(
+            default_from(single.path(), &path_var()),
+            DiffSide::WorkingTree,
+            "a root commit has no parent, so the default side stays the working tree"
+        );
+        assert_eq!(
+            dirty(single.path()),
+            "",
+            "asking for the default side must not write to the repository"
+        );
+    }
+
+    #[test]
+    fn default_from_is_the_first_parent_of_head() {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        let (temp, revisions) = linear_repo("default-first-parent", &["first", "second", "third"]);
+        assert_eq!(revisions.len(), 3);
+        let head = git(temp.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        assert_eq!(head, revisions[2], "HEAD is the newest commit");
+
+        assert_eq!(
+            default_from(temp.path(), &path_var()),
+            DiffSide::Revision(revisions[1].clone()),
+            "one parent means the default base is that parent"
+        );
+        assert_eq!(
+            dirty(temp.path()),
+            "",
+            "asking for the default side must not write to the repository"
+        );
+        assert_eq!(
+            git(temp.path(), &["rev-parse", "HEAD"]).trim(),
+            head,
+            "asking for the default side must not move HEAD"
+        );
+    }
+
+    #[test]
+    fn default_from_is_the_merge_base_of_a_merge_commit() {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        let temp = TempDir::new("default-merge-base");
+        git(temp.path(), &["init", "--initial-branch=main", "."]);
+        commit(temp.path(), "base.txt", "base");
+        let base = git(temp.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        git(temp.path(), &["checkout", "-b", "side"]);
+        commit(temp.path(), "side.txt", "side work");
+        let side = git(temp.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        git(temp.path(), &["checkout", "main"]);
+        commit(temp.path(), "main.txt", "main work");
+        let main = git(temp.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        git(
+            temp.path(),
+            &["merge", "--no-ff", "side", "-m", "merge side"],
+        );
+        let parents: Vec<String> = git(temp.path(), &["rev-list", "--parents", "-n", "1", "HEAD"])
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            parents,
+            vec![main.clone(), side.clone()],
+            "the fixture's HEAD is a two-parent merge commit"
+        );
+        let expected = git(temp.path(), &["merge-base", &parents[0], &parents[1]])
+            .trim()
+            .to_string();
+        assert_eq!(expected, base, "the merge base is the shared ancestor");
+
+        assert_eq!(
+            default_from(temp.path(), &path_var()),
+            DiffSide::Revision(base),
+            "two parents mean the default base is their merge base"
+        );
+        assert_eq!(
+            dirty(temp.path()),
+            "",
+            "asking for the default side must not write to the repository"
+        );
+    }
+
+    #[test]
+    fn default_from_is_the_working_tree_for_a_root_that_does_not_exist() {
+        let missing = env::temp_dir().join(format!(
+            "deccy-gui-revisions-default-missing-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&missing);
+        assert!(!missing.exists(), "the fixture root must not exist");
+
+        assert_eq!(
+            default_from(&missing, &path_var()),
+            DiffSide::WorkingTree,
+            "a root that cannot be inspected must answer the working tree, never panic"
+        );
+        assert!(
+            !missing.exists(),
+            "asking for the default side must never create the root"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Judge round: `default_from` against a real jj repository, and the no-write rule.
+
+    /// One read-only jj command in a fixture repository; every read carries
+    /// `--ignore-working-copy` so the probe itself can never snapshot the working copy.
+    fn jj_read(root: &Path, args: &[&str]) -> String {
+        let mut all = args.to_vec();
+        all.push("--ignore-working-copy");
+        jj(root, &all)
+    }
+
+    /// The operation log of a fixture repository, one line per operation, newest first.
+    fn jj_operations(root: &Path) -> Vec<String> {
+        jj_read(root, &["op", "log", "--no-graph", "-T", "id ++ \"\\n\""])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The commit id `jj` answers for the working-copy revision.
+    fn jj_at(root: &Path) -> String {
+        jj_read(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"])
+            .trim()
+            .to_string()
+    }
+
+    /// The parents `jj` answers for `revision`, newest first.
+    fn jj_parents(root: &Path, revision: &str) -> Vec<String> {
+        let revset = format!("parents({revision})");
+        jj_read(
+            root,
+            &[
+                "log",
+                "-r",
+                &revset,
+                "--no-graph",
+                "-T",
+                "commit_id ++ \"\\n\"",
+            ],
+        )
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
+    }
+
+    /// The newest common ancestor of two revisions, as `deccy`'s own oracle asks it.
+    fn jj_merge_base(root: &Path, left: &str, right: &str) -> String {
+        let revset = format!("ancestors({left}) & ancestors({right})");
+        jj_read(
+            root,
+            &[
+                "log",
+                "-r",
+                &revset,
+                "--no-graph",
+                "-T",
+                "commit_id ++ \"\\n\"",
+            ],
+        )
+        .lines()
+        .next()
+        .unwrap_or_else(|| panic!("the fixture must have a common ancestor of {left} and {right}"))
+        .trim()
+        .to_string()
+    }
+
+    /// A jj repository with a base commit, two diverging commits and a merge on top whose
+    /// working copy is conflicted; answers the base commit id.
+    fn jj_conflicted_merge(name: &str) -> (TempDir, String) {
+        let temp = TempDir::new(name);
+        jj(temp.path(), &["git", "init", "."]);
+        fs::write(temp.path().join("f.txt"), b"base\n").expect("base file");
+        jj(temp.path(), &["describe", "-m", "base"]);
+        let base = jj_at(temp.path());
+        jj(temp.path(), &["new", &base, "-m", "A"]);
+        fs::write(temp.path().join("f.txt"), b"A\n").expect("A file");
+        jj(temp.path(), &["bookmark", "create", "A", "-r", "@"]);
+        jj(temp.path(), &["new", &base, "-m", "B"]);
+        fs::write(temp.path().join("f.txt"), b"B\n").expect("B file");
+        jj(temp.path(), &["bookmark", "create", "B", "-r", "@"]);
+        jj(temp.path(), &["new", "A", "B", "-m", "merge"]);
+        (temp, base)
+    }
+
+    #[test]
+    fn default_from_reads_the_first_parent_of_a_jj_working_copy_commit() {
+        if !jj_available() {
+            println!("skip: jj is not on PATH");
+            return;
+        }
+        let temp = TempDir::new("default-jj-linear");
+        jj(temp.path(), &["git", "init", "."]);
+        fs::write(temp.path().join("first.txt"), b"one\n").expect("first file");
+        jj(temp.path(), &["describe", "-m", "first"]);
+        jj(temp.path(), &["new", "-m", "second"]);
+        // An uncommitted file: a read that snapshotted the working copy would move `@`.
+        fs::write(temp.path().join("second.txt"), b"two\n").expect("second file");
+
+        let at = jj_at(temp.path());
+        let parents = jj_parents(temp.path(), &at);
+        assert_eq!(
+            parents.len(),
+            1,
+            "the fixture's @ has one parent: {parents:?}"
+        );
+        let operations = jj_operations(temp.path());
+        let working_copy = fs::read(temp.path().join("second.txt")).expect("read back");
+
+        assert_eq!(
+            default_from(temp.path(), &path_var()),
+            DiffSide::Revision(parents[0].clone()),
+            "a jj repository's default side is the first parent of its working-copy commit"
+        );
+        assert_eq!(
+            jj_operations(temp.path()),
+            operations,
+            "asking for the default side must add no operation to the log"
+        );
+        assert_eq!(jj_at(temp.path()), at, "asking must not move @");
+        assert_eq!(
+            fs::read(temp.path().join("second.txt")).expect("read back"),
+            working_copy,
+            "asking must not touch the working copy"
+        );
+    }
+
+    #[test]
+    fn default_from_reads_the_merge_base_of_a_conflicted_jj_merge() {
+        if !jj_available() {
+            println!("skip: jj is not on PATH");
+            return;
+        }
+        let (temp, base) = jj_conflicted_merge("default-jj-merge");
+        let at = jj_at(temp.path());
+        let parents = jj_parents(temp.path(), &at);
+        assert_eq!(
+            parents.len(),
+            2,
+            "the fixture's @ is a two-parent merge: {parents:?}"
+        );
+        let expected = jj_merge_base(temp.path(), &parents[0], &parents[1]);
+        assert_eq!(expected, base, "the merge base is the shared ancestor");
+
+        let conflicted = jj_read(temp.path(), &["resolve", "--list", "-r", "@"]);
+        assert!(
+            conflicted.contains("f.txt"),
+            "the fixture's working copy must really be conflicted: {conflicted:?}"
+        );
+
+        let operations = jj_operations(temp.path());
+        assert_eq!(
+            default_from(temp.path(), &path_var()),
+            DiffSide::Revision(expected),
+            "a conflicted working copy is not a refusal: two parents still mean their merge base"
+        );
+        assert_eq!(
+            jj_operations(temp.path()),
+            operations,
+            "a conflicted working copy must not be snapshotted by the default side"
+        );
+        assert_eq!(jj_at(temp.path()), at, "asking must not move @");
+    }
+
+    #[test]
+    fn default_from_uses_the_first_two_parents_of_a_jj_octopus_merge() {
+        if !jj_available() {
+            println!("skip: jj is not on PATH");
+            return;
+        }
+        let temp = TempDir::new("default-jj-octopus");
+        jj(temp.path(), &["git", "init", "."]);
+        fs::write(temp.path().join("f.txt"), b"base\n").expect("base file");
+        jj(temp.path(), &["describe", "-m", "base"]);
+        let base = jj_at(temp.path());
+        for name in ["A", "B", "C"] {
+            jj(temp.path(), &["new", &base, "-m", name]);
+            fs::write(temp.path().join(format!("f{name}.txt")), name.as_bytes())
+                .expect("branch file");
+            jj(temp.path(), &["bookmark", "create", name, "-r", "@"]);
+        }
+        jj(temp.path(), &["new", "A", "B", "C", "-m", "octopus"]);
+
+        let at = jj_at(temp.path());
+        let parents = jj_parents(temp.path(), &at);
+        assert_eq!(
+            parents.len(),
+            3,
+            "the fixture's @ has three parents: {parents:?}"
+        );
+        let expected = jj_merge_base(temp.path(), &parents[0], &parents[1]);
+        assert_eq!(expected, base, "the first two parents share the base");
+
+        assert_eq!(
+            default_from(temp.path(), &path_var()),
+            DiffSide::Revision(expected),
+            "more than two parents still means the merge base of the first two"
+        );
+    }
+
+    #[test]
+    fn default_from_answers_the_virtual_root_of_a_jj_repository_with_no_commit() {
+        if !jj_available() {
+            println!("skip: jj is not on PATH");
+            return;
+        }
+        let temp = TempDir::new("default-jj-empty");
+        jj(temp.path(), &["git", "init", "."]);
+        let at = jj_at(temp.path());
+        let parents = jj_parents(temp.path(), &at);
+        // jj always hangs the working-copy commit off its virtual root, so a repository with no
+        // commit still has exactly one parent and never reaches the "no parent" branch.
+        assert_eq!(
+            parents,
+            vec!["0".repeat(40)],
+            "a repository with no commit has the virtual root as its only parent: {parents:?}"
+        );
+        let operations = jj_operations(temp.path());
+
+        assert_eq!(
+            default_from(temp.path(), &path_var()),
+            DiffSide::Revision("0".repeat(40)),
+            "one parent means the default base is that parent, root or not"
+        );
+        assert_eq!(
+            jj_operations(temp.path()),
+            operations,
+            "asking must add no operation to the log"
+        );
+        assert_eq!(jj_at(temp.path()), at, "asking must not move @");
+    }
+
+    #[test]
+    fn default_from_is_the_working_tree_when_jj_refuses_the_head() {
+        // A repository that claims to be jj, and a `jj` on PATH that refuses every question.
+        let temp = TempDir::new("default-jj-refuses");
+        fs::create_dir_all(temp.path().join(".jj")).expect("a .jj directory");
+        let bin = TempDir::new("default-jj-refuses-bin");
+        let script = bin.path().join("jj");
+        fs::write(
+            &script,
+            "#!/bin/sh\necho 'jj: simulated refusal' >&2\nexit 1\n",
+        )
+        .expect("write the fake jj");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut permissions = fs::metadata(&script).expect("stat").permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&script, permissions).expect("chmod");
+        }
+
+        let path = OsString::from(bin.path().as_os_str());
+        assert_eq!(
+            default_from(temp.path(), &path),
+            DiffSide::WorkingTree,
+            "a jj that cannot answer the head leaves the default side on the working tree"
+        );
+        let error = list(Backend::Jj, temp.path(), &path, 5)
+            .expect_err("the same refusing jj cannot list revisions");
+        assert!(
+            error.contains("jj"),
+            "the Err must name the binary: {error}"
+        );
+    }
+
+    #[test]
+    fn default_from_and_list_never_write_to_a_git_repository() {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        let (temp, _revisions) = linear_repo("default-git-no-write", &["first", "second"]);
+        // A staged change and an untracked file: a writer would move the index or HEAD.
+        fs::write(temp.path().join("file0.txt"), b"edited\n").expect("edit a tracked file");
+        git(temp.path(), &["add", "-A"]);
+        fs::write(temp.path().join("untracked.txt"), b"loose\n").expect("untracked file");
+
+        let index_before = fs::read(temp.path().join(".git").join("index")).expect("read index");
+        let head_before = git(temp.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        let status_before = dirty(temp.path());
+
+        let side = default_from(temp.path(), &path_var());
+        let listed = list(Backend::Git, temp.path(), &path_var(), 10);
+
+        assert_eq!(
+            fs::read(temp.path().join(".git").join("index")).expect("read index"),
+            index_before,
+            "the git index must be byte-identical after asking"
+        );
+        assert_eq!(
+            git(temp.path(), &["rev-parse", "HEAD"]).trim(),
+            head_before,
+            "HEAD must not move"
+        );
+        assert_eq!(
+            dirty(temp.path()),
+            status_before,
+            "the working tree must be untouched: {status_before:?}"
+        );
+        assert_eq!(
+            side,
+            DiffSide::Revision(
+                git(temp.path(), &["rev-parse", "HEAD~1"])
+                    .trim()
+                    .to_string()
+            ),
+            "the default side is the first parent of HEAD"
+        );
+        let listed = listed.unwrap_or_else(|error| panic!("git log must succeed: {error}"));
+        assert_eq!(listed.len(), 2, "both commits are listed: {listed:?}");
     }
 }
