@@ -235,6 +235,79 @@ pub fn side_bytes(
     }
 }
 
+/// `side_bytes` with a size ceiling. The working-tree side checks the file's size from the same
+/// `symlink_metadata` walk before reading anything; a revision side can only be checked after the
+/// oracle returned the bytes. An over-cap side is `Err(String)` naming the path, the size and the
+/// cap. Every confinement rule of `side_bytes` still applies, and the error text for an ordinary
+/// missing file, a directory, a symlink, `..`, an absolute path and the empty path is unchanged.
+pub fn side_bytes_capped(
+    root: &Path,
+    oracle: Option<&deccy::vcs::Oracle>,
+    side: &DiffSide,
+    path: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    // A working tree can be measured without opening anything, so an over-cap side is refused
+    // before `side_bytes` reads a byte; a revision side only exists once the oracle answered, so
+    // its ceiling is applied to the bytes the oracle handed back.
+    if matches!(side, DiffSide::WorkingTree) {
+        if let Some(size) = working_tree_size(root, path) {
+            if size > max_bytes {
+                return Err(over_cap(path, size, max_bytes));
+            }
+        }
+    }
+    let bytes = side_bytes(root, oracle, side, path)?;
+    let size = bytes.len() as u64;
+    if size > max_bytes {
+        return Err(over_cap(path, size, max_bytes));
+    }
+    Ok(bytes)
+}
+
+/// The refusal one over-cap side answers with: the path, the size found and the ceiling asked for.
+fn over_cap(path: &str, size: u64, max_bytes: u64) -> String {
+    format!(
+        "could not read {path}: cause: {size} bytes is over the {max_bytes}-byte ceiling of a text diff"
+    )
+}
+
+/// The size of one working-tree `path`, or `None` when `side_bytes` would refuse it anyway.
+///
+/// This measures a side without reading it, so the capped read never opens a file it is going to
+/// refuse. It answers only for a path made of ordinary components that stays inside `root`, walks
+/// through directories alone and ends in a regular file — every other shape is left to
+/// `side_bytes`, so the capped read inherits that refusal's own text rather than inventing one.
+fn working_tree_size(root: &Path, path: &str) -> Option<u64> {
+    let relative = Path::new(path);
+    if relative.as_os_str().is_empty() || !relative.components().all(is_normal) {
+        return None;
+    }
+
+    let last = relative.components().count();
+    let mut resolved: PathBuf = root.to_path_buf();
+    for (index, component) in relative.components().enumerate() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        resolved.push(name);
+        if !resolved.starts_with(root) {
+            return None;
+        }
+        let metadata = fs::symlink_metadata(&resolved).ok()?;
+        if metadata.file_type().is_symlink() {
+            return None;
+        }
+        if index + 1 == last {
+            return metadata.is_file().then_some(metadata.len());
+        }
+        if !metadata.is_dir() {
+            return None;
+        }
+    }
+    None
+}
+
 /// The exact bytes of one repository-relative `path` in the working tree at `root`.
 ///
 /// A path handed here is store-controlled data, so it is refused unless it is a relative path
@@ -560,8 +633,8 @@ mod tests {
 
     // Targeted imports: `use super::*` would also drag in the production doc aliases.
     use super::{
-        compute, from_snapshots, side_bytes, text_diff, DiffError, DiffRequest, DiffSide, LineKind,
-        Mark, TextDiff, MAX_TEXT_BYTES, MAX_TEXT_LINES,
+        compute, from_snapshots, side_bytes, side_bytes_capped, text_diff, DiffError, DiffRequest,
+        DiffSide, LineKind, Mark, TextDiff, MAX_TEXT_BYTES, MAX_TEXT_LINES,
     };
 
     static NEXT_STORE: AtomicUsize = AtomicUsize::new(0);
@@ -2592,5 +2665,361 @@ mod tests {
                 "the walk must not take a second look at a path with {second_look}: {body}"
             );
         }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Text-diff half of diff mode: the size ceiling the Diff tab's claim loads read through.
+
+    /// Production source only: cut at the test module and drop `//` comments so guards assert
+    /// code tokens rather than prose.
+    fn production_source() -> String {
+        let path = format!("{}/src/diff_engine.rs", env!("CARGO_MANIFEST_DIR"));
+        let source =
+            fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .unwrap_or_else(|| panic!("src/diff_engine.rs must have a test-module marker"));
+        source[..cut]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// One top-level function's production source, from `signature` to the next `fn`.
+    fn function_source<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing {signature}"));
+        let rest = &source[start..];
+        let end = ["\nfn ", "\npub fn ", "\npub(crate) fn "]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// A working-tree side over the cap is refused before anything is read, and the refusal
+    /// names the path, the size and the cap; `side_bytes` itself keeps reading the whole file.
+    #[test]
+    fn side_bytes_capped_refuses_a_working_tree_side_over_the_cap_and_names_path_size_and_cap() {
+        let store = Store::new("capped-working");
+        let root = store.path();
+        let over = vec![b'x'; 4 * MAX_TEXT_BYTES];
+        fs::write(root.join("big.txt"), &over).expect("write the big file");
+
+        let error = side_bytes_capped(
+            root,
+            None,
+            &DiffSide::WorkingTree,
+            "big.txt",
+            MAX_TEXT_BYTES as u64,
+        )
+        .expect_err("a working-tree side over the cap must not be read");
+
+        assert!(
+            error.contains("big.txt"),
+            "the refusal must name the path: {error}"
+        );
+        assert!(
+            error.contains(&over.len().to_string()),
+            "the refusal must name the size ({} bytes): {error}",
+            over.len()
+        );
+        assert!(
+            error.contains(&MAX_TEXT_BYTES.to_string()),
+            "the refusal must name the cap ({} bytes): {error}",
+            MAX_TEXT_BYTES
+        );
+
+        // `side_bytes` is untouched: the very same file still reads whole, 4 MiB and all.
+        let whole = side_bytes(root, None, &DiffSide::WorkingTree, "big.txt")
+            .unwrap_or_else(|error| panic!("side_bytes still reads a large file whole: {error}"));
+        assert_eq!(
+            whole.len(),
+            over.len(),
+            "side_bytes keeps no size cap of its own"
+        );
+    }
+
+    /// A side exactly at the cap is still read: the ceiling refuses only what is over it.
+    #[test]
+    fn side_bytes_capped_reads_a_side_exactly_at_the_cap() {
+        let store = Store::new("capped-at");
+        let at = vec![b'y'; MAX_TEXT_BYTES];
+        fs::write(store.path().join("at.txt"), &at).expect("write the file at the cap");
+
+        let read = side_bytes_capped(
+            store.path(),
+            None,
+            &DiffSide::WorkingTree,
+            "at.txt",
+            MAX_TEXT_BYTES as u64,
+        )
+        .unwrap_or_else(|error| panic!("a side exactly at the cap must still read: {error}"));
+        assert_eq!(read, at, "the bytes at the cap come back unchanged");
+    }
+
+    /// A revision side can only be measured once the oracle has answered, so an over-cap one is
+    /// refused after the read — with the same three facts, and without touching `side_bytes`.
+    #[test]
+    fn side_bytes_capped_refuses_a_revision_side_over_the_cap_after_the_oracle_read() {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        let store = Store::new("capped-revision");
+        let over = vec![b'z'; MAX_TEXT_BYTES + 1];
+        fs::write(store.path().join("big.txt"), &over).expect("write the big file");
+        commit_store(store.path(), "the committed big file");
+        let oracle = deccy::vcs::open(store.path(), &path_var())
+            .expect("open the oracle")
+            .expect("the fixture is a git repository");
+
+        let error = side_bytes_capped(
+            store.path(),
+            Some(&oracle),
+            &DiffSide::Revision("HEAD".to_string()),
+            "big.txt",
+            MAX_TEXT_BYTES as u64,
+        )
+        .expect_err("a revision side over the cap must not be handed back");
+
+        assert!(
+            error.contains("big.txt"),
+            "the refusal must name the path: {error}"
+        );
+        assert!(
+            error.contains(&over.len().to_string()),
+            "the refusal must name the size ({} bytes): {error}",
+            over.len()
+        );
+        assert!(
+            error.contains(&MAX_TEXT_BYTES.to_string()),
+            "the refusal must name the cap ({} bytes): {error}",
+            MAX_TEXT_BYTES
+        );
+
+        // The uncapped read of the very same revision side still answers.
+        let whole = side_bytes(
+            store.path(),
+            Some(&oracle),
+            &DiffSide::Revision("HEAD".to_string()),
+            "big.txt",
+        )
+        .unwrap_or_else(|error| panic!("side_bytes still reads the revision side: {error}"));
+        assert_eq!(whole, over, "side_bytes keeps no size cap of its own");
+    }
+
+    /// Every confinement refusal keeps the exact text `side_bytes` already produced: an ordinary
+    /// missing file, a directory, a symlink, `..`, an absolute path and the empty path.
+    #[test]
+    fn side_bytes_capped_keeps_every_refusal_of_side_bytes_unchanged() {
+        let store = Store::new("capped-refusals");
+        let root = store.path();
+        fs::create_dir_all(root.join("a")).expect("make a");
+        fs::write(root.join("a/file.txt"), b"file\n").expect("write file");
+        let outside = Outside::new(root, b"top secret\n");
+
+        let mut shapes = vec![
+            String::new(),             // the empty path
+            ".".to_string(),           // a leading `.`
+            "..".to_string(),          // a `..` component
+            "./".to_string(),          // a leading `.` with a separator
+            "/etc/passwd".to_string(), // an absolute path
+            outside.absolute(),
+            outside.relative_to_root(),
+            "a".to_string(),             // a directory
+            "a/".to_string(),            // a directory named with a trailing separator
+            "a/missing.txt".to_string(), // an ordinary missing file
+            "a/file.txt/leaf".to_string(),
+        ];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside.0, root.join("link.txt"))
+                .expect("link out of the root");
+            shapes.push("link.txt".to_string());
+        }
+
+        for path in &shapes {
+            let uncapped = side_bytes(root, None, &DiffSide::WorkingTree, path)
+                .expect_err("every shape here is refused by side_bytes");
+            let capped = side_bytes_capped(root, None, &DiffSide::WorkingTree, path, 1024)
+                .expect_err("the capped read must refuse the same shape");
+            assert_eq!(
+                capped, uncapped,
+                "the capped read must keep side_bytes' own text for {path:?}"
+            );
+        }
+
+        // The ordinary file beside them still reads under the cap.
+        assert_eq!(
+            side_bytes_capped(root, None, &DiffSide::WorkingTree, "a/file.txt", 1024),
+            Ok(b"file\n".to_vec()),
+            "an ordinary file under the cap still reads"
+        );
+    }
+
+    /// The capped read goes through `side_bytes` for the bytes themselves, so every confinement
+    /// rule above is inherited rather than re-implemented.
+    #[test]
+    fn side_bytes_capped_reads_its_bytes_through_side_bytes() {
+        let production = production_source();
+        let capped = function_source(&production, "fn side_bytes_capped(");
+        assert!(
+            capped.contains("side_bytes("),
+            "side_bytes_capped must read through side_bytes: {capped:?}"
+        );
+    }
+
+    /// Every odd working-tree shape keeps `side_bytes`' own refusal, while a hard link to an
+    /// over-cap file (an ordinary regular file, just with a second name) is refused by the cap.
+    /// A zero ceiling reads only an empty file.
+    #[test]
+    fn side_bytes_capped_keeps_refusals_for_links_fifos_directories_and_a_zero_ceiling() {
+        let store = Store::new("capped-odd-shapes");
+        let root = store.path();
+        let over = vec![b'q'; MAX_TEXT_BYTES + 1];
+        fs::write(root.join("over.txt"), &over).expect("write the over-cap file");
+        fs::create_dir(root.join("a-dir")).expect("make a directory");
+
+        let capped_cap = MAX_TEXT_BYTES as u64;
+        let hard = side_bytes_capped(root, None, &DiffSide::WorkingTree, "over.txt", capped_cap)
+            .expect_err("a hard-linked regular file is still over the cap");
+        assert!(
+            hard.contains("over.txt")
+                && hard.contains(&over.len().to_string())
+                && hard.contains(&MAX_TEXT_BYTES.to_string()),
+            "the cap refusal names path, size and cap: {hard}"
+        );
+
+        #[cfg(unix)]
+        {
+            std::fs::hard_link(root.join("over.txt"), root.join("hard.txt"))
+                .expect("make a hard link to the over-cap file");
+            let linked =
+                side_bytes_capped(root, None, &DiffSide::WorkingTree, "hard.txt", capped_cap)
+                    .expect_err("a second name for the same bytes must not slip past the cap");
+            assert!(
+                linked.contains("hard.txt"),
+                "the refusal names the linked path: {linked}"
+            );
+            std::os::unix::fs::symlink("over.txt", root.join("soft.txt"))
+                .expect("make a symlink to the over-cap file");
+            let linked =
+                side_bytes_capped(root, None, &DiffSide::WorkingTree, "soft.txt", capped_cap)
+                    .expect_err("a symlink must be refused by side_bytes, not measured by the cap");
+            assert_eq!(
+                linked,
+                side_bytes(root, None, &DiffSide::WorkingTree, "soft.txt")
+                    .expect_err("side_bytes refuses a symlink"),
+                "a symlink keeps side_bytes' own refusal text"
+            );
+            let named = "pipe".to_string();
+            assert_eq!(unsafe { libc_mkfifo(root.join(&named)) }, 0, "make a FIFO");
+            assert_eq!(
+                side_bytes_capped(root, None, &DiffSide::WorkingTree, &named, capped_cap)
+                    .expect_err("a FIFO must never be opened for a diff"),
+                side_bytes(root, None, &DiffSide::WorkingTree, &named)
+                    .expect_err("side_bytes refuses a FIFO"),
+                "a FIFO keeps side_bytes' own refusal text"
+            );
+        }
+
+        assert_eq!(
+            side_bytes_capped(root, None, &DiffSide::WorkingTree, "a-dir", capped_cap)
+                .expect_err("a directory is refused"),
+            side_bytes(root, None, &DiffSide::WorkingTree, "a-dir")
+                .expect_err("side_bytes refuses a directory"),
+            "a directory keeps side_bytes' own refusal text"
+        );
+
+        fs::write(root.join("zero.txt"), b"x").expect("write a non-empty file");
+        fs::write(root.join("empty.txt"), b"").expect("write an empty file");
+        assert!(
+            side_bytes_capped(root, None, &DiffSide::WorkingTree, "zero.txt", 0)
+                .expect_err("a zero cap refuses one byte")
+                .contains("1 bytes is over the 0-byte ceiling"),
+            "a zero cap names the size and the ceiling"
+        );
+        assert_eq!(
+            side_bytes_capped(root, None, &DiffSide::WorkingTree, "empty.txt", 0),
+            Ok(Vec::new()),
+            "an empty file is not over a zero cap"
+        );
+    }
+
+    /// Make a FIFO without adding a libc dependency; the fixture only runs on Unix.
+    #[cfg(unix)]
+    unsafe fn libc_mkfifo(path: std::path::PathBuf) -> i32 {
+        use std::ffi::CString;
+        use std::os::raw::c_char;
+        extern "C" {
+            fn mkfifo(path: *const c_char, mode: u32) -> i32;
+        }
+        let path = CString::new(path.as_os_str().as_encoded_bytes()).expect("a NUL-free path");
+        mkfifo(path.as_ptr(), 0o600)
+    }
+
+    /// A revision side exactly at the cap is read, just like a working-tree side at the cap.
+    #[test]
+    fn side_bytes_capped_reads_a_revision_side_exactly_at_the_cap() {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        let store = Store::new("capped-revision-at");
+        let at = vec![b'w'; MAX_TEXT_BYTES];
+        fs::write(store.path().join("at.txt"), &at).expect("write the file at the cap");
+        commit_store(store.path(), "the committed file at the cap");
+        let oracle = deccy::vcs::open(store.path(), &path_var())
+            .expect("open the oracle")
+            .expect("the fixture is a git repository");
+        assert_eq!(
+            side_bytes_capped(
+                store.path(),
+                Some(&oracle),
+                &DiffSide::Revision("HEAD".to_string()),
+                "at.txt",
+                MAX_TEXT_BYTES as u64,
+            ),
+            Ok(at),
+            "a revision side at the cap is still read"
+        );
+        assert!(
+            side_bytes_capped(
+                store.path(),
+                Some(&oracle),
+                &DiffSide::Revision("HEAD".to_string()),
+                "at.txt",
+                0,
+            )
+            .expect_err("a zero cap refuses the same file")
+            .contains(&MAX_TEXT_BYTES.to_string()),
+            "the post-read cap names the revision side's byte count"
+        );
+    }
+
+    /// The working-tree ceiling is measured before the read, not only on the bytes returned by
+    /// `side_bytes`; the revision side can only be measured after its oracle call.
+    #[test]
+    fn side_bytes_capped_probes_the_working_tree_before_reading() {
+        let production = production_source();
+        let capped = function_source(&production, "fn side_bytes_capped(");
+        let probe = capped
+            .find("working_tree_size(")
+            .expect("a capped working-tree read must probe the file size first");
+        let read = capped
+            .find("side_bytes(")
+            .expect("a capped read still goes through side_bytes");
+        assert!(
+            probe < read,
+            "the size probe must come before the byte read: {capped:?}"
+        );
+        assert!(
+            capped.find("MAX_TEXT_BYTES").is_none(),
+            "the ceiling is a caller argument, not a second hard-coded text cap: {capped:?}"
+        );
     }
 }
