@@ -1380,6 +1380,7 @@ dependencies = [
  "notify 9.0.0",
  "portable-pty",
  "serde_json",
+ "similar",
  "vt100",
 ]
 

@@ -1,13 +1,14 @@
 mod actions;
+mod diff_engine;
 mod editor;
-mod layout;
 mod graph_pane;
-mod panels;
+mod layout;
 mod model;
+mod panels;
 mod prose;
 mod settings;
-mod theme;
 mod terminal;
+mod theme;
 mod view;
 mod watch;
 
