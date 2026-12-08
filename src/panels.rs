@@ -5244,6 +5244,8 @@ fn later() {}
             picker: None,
             revisions: None,
             resolve_default: false,
+            text: Default::default(),
+            expanded: Default::default(),
         }
     }
 

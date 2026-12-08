@@ -1,7 +1,7 @@
 //! The window skeleton: chrome, rails, the graph pane and a refusal empty state.
 //! Detail panels and actions arrive in later steps.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use gpui::component::button::{Button, ButtonVariants as _};
@@ -16,7 +16,7 @@ use gpui::*;
 
 use crate::actions::{self, Action, Run};
 use crate::diff_engine;
-use crate::diff_view::DiffState;
+use crate::diff_view::{DiffState, TextDiffState};
 use crate::graph_pane::{self, Viewport};
 use crate::layout::{self, Layout};
 use crate::model::{LoadError, Model};
@@ -105,6 +105,13 @@ pub struct AppView {
     pub(crate) diff: Option<DiffState>,
     /// The in-flight diff compute; `close_diff` drops it.
     pub(crate) diff_task: Option<Task<()>>,
+    /// The one text-diff load currently in flight; `close_diff` drops it.
+    pub(crate) diff_text_task: Option<Task<()>>,
+    /// The cache key that load belongs to, so a late answer from a dropped load writes nothing.
+    pub(crate) diff_text_key: Option<String>,
+    /// Keys waiting behind the in-flight load, oldest first; no load is ever cancelled for a
+    /// newer toggle.
+    pub(crate) diff_text_queue: VecDeque<String>,
     /// Coalescing state for diff recomputes, mirroring `reload_state`.
     pub(crate) diff_reload: watch::ReloadState,
     /// Single-line component input backing the revision picker's free-text field.
@@ -130,6 +137,86 @@ pub(crate) struct ProseView {
 /// Clamp a panel's preferred minimum to the space its group actually has.
 fn available_min(preferred: f32, available: f32) -> f32 {
     preferred.min(available.max(0.))
+}
+
+/// What one text-diff load has to read: two prose byte strings, or one claim path on two sides.
+enum TextLoad {
+    /// The two rationale byte strings the answered comparison already holds.
+    Prose { from: Vec<u8>, to: Vec<u8> },
+    /// One claimed path, read on both sides of the request the comparison answered.
+    Claim {
+        root: PathBuf,
+        path_var: std::ffi::OsString,
+        from: diff_engine::DiffSide,
+        to: diff_engine::DiffSide,
+        path: String,
+    },
+}
+
+/// The load one cache key asks for; `None` names no side the comparison holds.
+///
+/// A prose key reads the two rationale byte strings the answered comparison already holds, so
+/// nothing is opened; a claim key names a path, and both sides of the request are read through
+/// the capped reader the Diff tab's size ceiling lives in.
+fn text_load(
+    key: &str,
+    result: Option<&diff_engine::DiffResult>,
+    request: &diff_engine::DiffRequest,
+    root: PathBuf,
+    path_var: std::ffi::OsString,
+) -> Option<TextLoad> {
+    if let Some(id) = key.strip_prefix("prose:") {
+        let result = result?;
+        let side = |snapshot: &deccy::diff::Snapshot| {
+            snapshot
+                .node(id)
+                .and_then(|entry| entry.node.rationale.clone())
+                .unwrap_or_default()
+        };
+        return Some(TextLoad::Prose {
+            from: side(&result.from_snapshot),
+            to: side(&result.to_snapshot),
+        });
+    }
+    let (_id, path) = key.strip_prefix("claim:")?.split_once(':')?;
+    Some(TextLoad::Claim {
+        root,
+        path_var,
+        from: request.from.clone(),
+        to: request.to.clone(),
+        path: path.to_string(),
+    })
+}
+
+/// Read one text diff's two sides and diff them; a refusal travels verbatim into the state.
+fn load_text_diff(load: TextLoad) -> TextDiffState {
+    match load {
+        TextLoad::Prose { from, to } => TextDiffState::Ready(diff_engine::text_diff(&from, &to)),
+        TextLoad::Claim {
+            root,
+            path_var,
+            from,
+            to,
+            path,
+        } => {
+            let cap = diff_engine::MAX_TEXT_BYTES as u64;
+            let oracle = match deccy::vcs::open(&root, &path_var) {
+                Ok(oracle) => oracle,
+                Err(refusal) => return TextDiffState::Failed(refusal.to_string()),
+            };
+            let from_bytes =
+                diff_engine::side_bytes_capped(&root, oracle.as_ref(), &from, &path, cap);
+            let from_bytes = match from_bytes {
+                Ok(bytes) => bytes,
+                Err(text) => return TextDiffState::Failed(text),
+            };
+            let to_bytes = diff_engine::side_bytes_capped(&root, oracle.as_ref(), &to, &path, cap);
+            match to_bytes {
+                Ok(bytes) => TextDiffState::Ready(diff_engine::text_diff(&from_bytes, &bytes)),
+                Err(text) => TextDiffState::Failed(text),
+            }
+        }
+    }
 }
 
 impl AppView {
@@ -232,6 +319,9 @@ impl AppView {
             focus,
             diff: None,
             diff_task: None,
+            diff_text_task: None,
+            diff_text_key: None,
+            diff_text_queue: VecDeque::new(),
             diff_reload: watch::ReloadState::default(),
             diff_revision_input,
             diff_revisions_task: None,
@@ -583,6 +673,9 @@ impl AppView {
     pub(crate) fn close_diff(&mut self, cx: &mut Context<Self>) {
         self.diff = None;
         self.diff_task = None;
+        self.diff_text_task = None;
+        self.diff_text_key = None;
+        self.diff_text_queue.clear();
         self.diff_revisions_task = None;
         self.diff_refusal = None;
         self.diff_refit = false;
@@ -755,6 +848,16 @@ impl AppView {
             None => false,
         };
         if applied {
+            // The answer owns the cached text diffs too: every one of them was read from the
+            // comparison this one replaces, so the cache, the expanded keys and the load still
+            // in flight for them go with it.
+            if let Some(diff) = self.diff.as_mut() {
+                diff.text.clear();
+                diff.expanded.clear();
+            }
+            self.diff_text_task = None;
+            self.diff_text_key = None;
+            self.diff_text_queue.clear();
             // The answer owns the projection: a result adds the removed cards, a refusal drops
             // them again — and a selection naming a card the new projection dropped goes too.
             // Only a compute the user asked for refits the graph.
@@ -785,6 +888,11 @@ impl AppView {
                         self.notice = None;
                     }
                     self.diff_refusal = None;
+                    // A selection the new projection still holds must describe the record the
+                    // displayed model carries now, not the one the replaced answer left behind.
+                    if self.selected.is_some() {
+                        self.refresh_extras(cx);
+                    }
                 }
             }
             cx.notify();
@@ -793,6 +901,147 @@ impl AppView {
         // releases it, and a queued follow-up starts with the newest generation and request.
         if self.diff_reload.finished() {
             self.refresh_diff(cx);
+        }
+    }
+
+    /// Collapse or expand one text diff by cache key, starting its load when it has none.
+    pub(crate) fn toggle_text_diff(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(diff) = self.diff.as_mut() else {
+            return;
+        };
+        // A collapsed key keeps its cached entry; a queued load for it is no longer wanted.
+        if diff.expanded.remove(&key) {
+            self.diff_text_queue.retain(|queued| queued != &key);
+            cx.notify();
+            return;
+        }
+        diff.expanded.insert(key.clone());
+        match diff.text.get(&key) {
+            // A finished entry is reused, and a key with a live task is already loading.
+            Some(TextDiffState::Ready(_) | TextDiffState::Failed(_)) => {
+                cx.notify();
+                return;
+            }
+            Some(TextDiffState::Loading)
+                if self.diff_text_key.as_deref() == Some(key.as_str())
+                    || self.diff_text_queue.contains(&key) =>
+            {
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        diff.text.insert(key.clone(), TextDiffState::Loading);
+        // One load at a time: a second toggle waits in line instead of cancelling the first,
+        // so neither key can be stranded at `Loading`.
+        if self.diff_text_task.is_some() || self.diff_text_key.is_some() {
+            if !self.diff_text_queue.contains(&key) {
+                self.diff_text_queue.push_back(key);
+            }
+        } else {
+            self.start_text_load(key, cx);
+            // A key with no loadable side is refused inside `start_text_load` without taking
+            // the slot; anything already waiting behind it must still get its turn.
+            self.drain_text_loads(cx);
+        }
+        cx.notify();
+    }
+
+    /// Spawn one text load; only its own key may later write the answer back.
+    fn start_text_load(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(diff) = self.diff.as_ref() else {
+            return;
+        };
+        let generation = diff.generation;
+        let request = diff.request.clone();
+        let result = diff.result.clone();
+        let root = self.root.clone();
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let Some(load) = text_load(&key, result.as_deref(), &request, root, path_var) else {
+            // No side holds this key: an unanswerable load must end as a refusal, never as a
+            // `Loading` entry with no task to resolve it. No slot is claimed here, so the
+            // caller's drain loop moves straight on to the next queued key.
+            if let Some(diff) = self.diff.as_mut() {
+                if generation == diff.generation {
+                    diff.text.insert(
+                        key,
+                        TextDiffState::Failed(
+                            "no comparison yet: cannot load this text diff".into(),
+                        ),
+                    );
+                }
+            }
+            return;
+        };
+        self.diff_text_key = Some(key.clone());
+        self.diff_text_task = Some(cx.spawn(async move |this, cx| {
+            let state = cx
+                .background_executor()
+                .spawn(async move { load_text_diff(load) })
+                .await;
+            this.update(cx, move |view, cx| {
+                view.text_load_finished(generation, key, state, cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Keep starting queued loads while the slot is free, whatever the previous key did.
+    ///
+    /// A refused key writes its `Failed` state without claiming the slot, so it cannot hold up
+    /// the keys behind it. When the loop ends the queue is empty and, unless a load was
+    /// started, no key or task owns the slot either.
+    fn drain_text_loads(&mut self, cx: &mut Context<Self>) {
+        while self.diff.is_some() && self.diff_text_task.is_none() && self.diff_text_key.is_none() {
+            let Some(next) = self.diff_text_queue.pop_front() else {
+                break;
+            };
+            self.start_text_load(next, cx);
+        }
+    }
+
+    /// Retire one finished load and start the oldest queued one, keeping each key's bytes apart.
+    fn text_load_finished(
+        &mut self,
+        generation: u64,
+        key: String,
+        state: TextDiffState,
+        cx: &mut Context<Self>,
+    ) {
+        // A dropped or superseded load owns no cache entry, even when its executor job had
+        // already started before the field was cleared.
+        if self.diff_text_key.as_deref() != Some(key.as_str()) {
+            return;
+        }
+        self.diff_text_task = None;
+        self.diff_text_key = None;
+        self.apply_text_diff(generation, key.clone(), state, cx);
+        if self.diff.is_none() {
+            return;
+        }
+        // A generation bump made this answer stale. Retry the still-expanded key at the newest
+        // generation rather than leaving it `Loading` until somebody collapses and expands it.
+        let current = self.diff.as_ref().map_or(0, |diff| diff.generation);
+        if generation != current && !self.diff_text_queue.contains(&key) {
+            self.diff_text_queue.push_front(key);
+        }
+        self.drain_text_loads(cx);
+    }
+
+    /// Apply one finished text-diff load; a stale generation writes nothing.
+    pub(crate) fn apply_text_diff(
+        &mut self,
+        generation: u64,
+        key: String,
+        state: TextDiffState,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(diff) = self.diff.as_mut() {
+            if generation == diff.generation {
+                diff.text.insert(key, state);
+                cx.notify();
+            }
         }
     }
 
