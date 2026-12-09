@@ -28,6 +28,7 @@ Active whenever the graph view owns focus (i.e., the search input is not focused
 | `f` | `f` | Zoom and pan to fit the entire graph inside the center pane. |
 | `r` | `r` | Reload the store from disk (keeping the current viewport and moved card positions). |
 | `v` | `v` | Run `deccy validate`. |
+| `d` | `d` | Toggle [diff mode](diff-view.md#entering-and-leaving-diff-mode) (a toolbar `diff` button and the tab's `close` button do the same). |
 | `⌘c` | `Ctrl+C` | Copy the selected node's full 32-character ID to the clipboard and show a 2-second toast. |
 | `⌘,` | `Ctrl+,` | Open or close the `settings` dialog. |
 | `Esc` | `Esc` | Dismiss the topmost active layer in priority order (see [Escape Key Priority](#escape-key-priority) below). |
@@ -82,10 +83,11 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 
 1. **Terminal Focused**: Releases keyboard focus from the terminal back to the editor (if open) or graph view.
 2. **Built-in Editor Open**: Closes the editor if clean, or arms/confirms the unsaved-changes discard warning if dirty.
-3. **Search Input Active**: Clears the search query and blurs the search field.
-4. **Settings Dialog Open**: Closes the settings modal dialog.
-5. **Filters Popover Open**: Closes the `filters` dropdown menu.
-6. **Node Selected**: Clears the current node selection in the graph.
+3. **Diff Revision Picker Open**: Closes the picker only, leaving diff mode, the search query, filters, settings and selection alone; a second `Esc` follows the rest of this list.
+4. **Search Input Active**: Clears the search query and blurs the search field.
+5. **Settings Dialog Open**: Closes the settings modal dialog.
+6. **Filters Popover Open**: Closes the `filters` dropdown menu.
+7. **Node Selected**: Clears the current node selection in the graph.
 
 ---
 

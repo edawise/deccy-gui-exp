@@ -100,10 +100,11 @@ The first time the `Terminal` tab is displayed, `deccy-gui` spawns an interactiv
 
 ### `Outputs` Tab
 
-The `Outputs` tab is a scrollable monospace log of every `deccy` CLI action triggered from the UI (`validate`, `validate --merge`, `repin`, `refresh claims`, `repin all`) as well as any store reload failures:
+The `Outputs` tab is a scrollable monospace log of every `deccy` CLI action triggered from the UI (`validate`, `validate --merge`, `repin`, `refresh claims`, `repin all`), any store reload failures, and failed diff computes:
 
-- Before the first action runs, the pane displays `no actions yet`.
+- Before anything is logged, the pane displays `no actions yet`.
 - Each entry displays:
-  - A header line: `$ deccy <arguments> · exit <code>` (or `reload · failed` for reload errors), colored **green** when the exit code is `0` and **red** when non-zero.
+  - A header line: `$ deccy <arguments> · exit <code>` (or `reload · signal` for a reload with no exit code), colored **green** when the exit code is `0` and **red** when it is non-zero or missing.
   - The captured `stdout` and `stderr` output below the header.
 - If a background store reload fails (for example, `.deccy/nodes` becomes unreadable), the drawer opens automatically and records the refusal in `Outputs`.
+- A failed diff compute is logged the same way as a `diff` entry with header `diff · signal`, no argv or exit code, and the refusal as its stderr; see [Diff View](diff-view.md#failures).

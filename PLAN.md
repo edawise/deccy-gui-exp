@@ -27,10 +27,14 @@ In:
 Out (deliberately):
 
 - creating or editing nodes in-app (`new`, `describe`, `rationale`, `claim`, `link` ends). Editing
-  prose happens in `$EDITOR`; everything else is a terminal command. This is the whole reason the
-  app needs no text-input widget and no refusal handling of its own.
+  prose happens in `$EDITOR`; everything else is a terminal command. Diff mode adds read-only
+  free-text revision fields on both sides and a refusal display, but never writes a record;
+  structural authoring still happens in `$EDITOR` or the terminal.
 - rendering markdown. Rationale is shown as monospace text with wrapping, extension ignored.
-- VCS log/diff/merge UI. `validate --merge` output is the merge story.
+- VCS log/diff/merge UI. A read-only diff view now exists (see `docs/diff-view.md`): deccy's own
+  graph diff, pickers for the 50 most recent revisions on either side, and unified prose/claim line
+  diffs. Still out: a merge UI, general VCS log browsing beyond those pickers, and side-by-side text
+  diffs. `validate --merge` output remains the merge story.
 - persistence (window size, viewport), multi-window, themes, settings files, packaging.
 
 ## 1. What the user sees
@@ -174,11 +178,17 @@ src/view.rs       420   AppView: state, reload, watcher, actions, keymap, render
 src/graph_pane.rs 240   canvas edges + absolutely positioned cards, pan/zoom, click, hover
 src/panels.rs     300   toolbar, left rail, detail tabs, status bar, drawer
 src/actions.rs    220   binary discovery, subprocess runner, `$EDITOR`, clipboard, drawer log
+src/diff_engine.rs 3025  read-only comparison, capped text diff, unified hunks; tests
+src/revisions.rs   1329  read-only 50-revision jj/git log, default `from` side; tests
+src/diff_view.rs   13961 Diff tab, revision pickers, text-diff pane, overlay wiring; tests
 src/watch.rs       70   notify watcher → debounced mpsc, held by AppView
 ```
 
+The three diff module counts above are `wc -l` at the landed diff revision, including their test
+modules.
+
 Rule of thumb: `model.rs` and `layout.rs` contain no gpui types at all and are tested headlessly;
-everything gpui-shaped is in `view.rs`, `graph_pane.rs`, `panels.rs`.
+everything gpui-shaped is in `view.rs`, `graph_pane.rs`, `panels.rs`, `diff_view.rs`.
 
 ## 5. Model
 

@@ -1,0 +1,190 @@
+# Diff View
+
+Diff mode is a read-only view of what `deccy diff` found between two sides of a store. Either side
+can be the working tree or a revision; the canvas draws the `to` side's graph with cards for nodes
+that exist only on the `from` side, and the **`Diff`** tab lists impact, added/removed/changed nodes
+and unified text diffs. No record is written and no structural action is added: the `deccy` CLI
+remains the only writer, and `Details` → `Actions` remains the place for `validate`, `repin` and
+`refresh claims` when the canvas shows the working tree.
+
+---
+
+## Entering and Leaving Diff Mode
+
+- Press **`d`** in graph view, or click **`diff`** in the toolbar (tooltip `Toggle diff mode (d — graph view)`). `d` keeps its typing meaning in the search field, built-in editor and terminal.
+- Entering opens the third right-rail tab, **`Diff`**, and starts a comparison. The first request compares the default `from` side described below against the working tree. While it runs, the tab says `computing diff…` and the bottom feedback bar says `computing diff`.
+- Leave diff mode with `d` again, the toolbar `diff` button, or the **`close`** button in the tab header (tooltip `Leave diff mode`). Closing restores the working-tree model, returns the rail to `Details`, drops a selection that named a card only the overlay had, and cancels any compute or text-diff load still in flight.
+- **`Esc`** with an open revision picker closes the picker first; it does not leave diff mode. A second `Esc` follows the normal [Escape priority](shortcuts.md#escape-key-priority).
+- Entering, leaving, choosing a side and clicking the tab's `refresh` button all refit the graph viewport. A store reload recomputes a live comparison but never refits; see [Graph Overlay](#graph-overlay).
+
+## Sides and the Revision Picker
+
+The tab header shows the two sides as `from <side>` / `to <side>` — for example `from working tree`
+and `to working tree` — followed by `swap`, `refresh` and `close`.
+
+| Control | Behavior |
+| --- | --- |
+| **`from <side>`** picker | Chooses the base side. A fresh session resolves its default once: the first parent of `HEAD`, or the merge base of the first two parents for a merge. With no repository, no parent, or a refusal while inspecting them, the base is the working tree. |
+| **`to <side>`** picker | The same enabled controls as `from`: a `working tree` row, a free-text field with placeholder `revision…`, and the listed revisions. Choosing a revision here makes it the graph the canvas shows once the comparison lands. |
+| **`swap`** | Enabled; exchanges the two sides and recomputes. Tooltip: `Swap the two sides of the comparison`. |
+| **`refresh`** | Recomputes the comparison (tooltip `Recompute the comparison`); a user-initiated recompute refits the graph when its answer lands. |
+| **`close`** | Leaves diff mode (tooltip `Leave diff mode`). |
+
+With a repository detected, opening either picker lists the most recent **50** revisions in the background (with no VCS backend there is nothing to list); both pickers offer the same rows and field:
+
+- The row **`working tree`** (tooltip `Compare against the working tree`) sets that side back to the store on disk.
+- A free-text field with placeholder `revision…` accepts any revision string; pressing `Enter` applies it verbatim to the VCS loader. An empty or whitespace-only value is refused and leaves the picker open.
+- Recent revisions come from a read-only `jj log` (`--ignore-working-copy`, so the working copy is never snapshotted) or `git log`, newest first, as `<8-char id> · <description>`. An empty description paints `(no description)`.
+- While the list loads, the picker says `listing revisions…`; a listing failure paints the VCS tool's own refusal in red.
+- Picking a row or applying text closes the picker and starts a new compute with the new side. Superseded answers are ignored, and `refresh` recomputes with the newest request.
+
+With no repository there is no revision side to read: `from` falls back to the working tree, so the
+first comparison is a working-tree self-comparison. Asking for a revision on either side without a
+repository is refused with `no .jj or .git with jj or git on PATH: a revision side cannot be read`.
+
+## The Diff Tab
+
+### Status and Impact
+
+The status line above the body shows, in order of precedence, a refusal in red, `computing diff…`
+while a compute is pending, or deccy's own four counts:
+
+```text
++N added · −N removed · ~N changed · N unchanged
+```
+
+When diff mode is off the line says `diff mode is off` in muted text. A refusal paints its own text
+in red, and `computing diff…` is muted while a compute is pending. The string
+`no comparison yet: cannot load this text diff` belongs to a text-diff toggle whose load could not
+be built, not to this status line.
+
+The body starts with an **`Impact`** section. There is one row per category with a delta, in this
+order: `stale`, `dangling`, `collisions`, `cycles`, `orphans`. Each row reads `<label> +<introduced>
+−<resolved>`, for example `stale +1 −1`; a category with no change has no row. A row is clickable
+when all of its deltas name the same node and that node is in the displayed graph, and selects that
+node.
+
+### Node Sections and Details
+
+Below `Impact`, the tab paints **`added N`**, **`removed N`** and **`changed N`** sections, each
+with one row per node:
+
+- The row's marker is `+`, `−` or `~`, followed by an 8-character ID, `<kind> · <type>`, the title,
+  and — for changed nodes — a one-line summary of the changed facts, in record order (kind, type,
+  title, rationale), then prose, claims and pins, with terms such as `claims +1 ~1` and `pins −1`
+  omitted when that part did not change.
+- A row whose node is in the displayed graph selects that node on click. A row for an ID that is
+  absent from the working tree also carries the muted note `not in the working tree`; removed
+  overlay cards are still in the displayed graph, so they remain clickable. Rows for nodes absent
+  from the displayed graph — for example a connector hidden by `hide connectors` — are inert.
+- Selecting a marked node adds a **`Changes · <id8>`** section. For a changed node it lists one line
+  per changed fact: the abbreviated `digest <from> → <to>`, then field changes such as
+  `title "Before" → "After"` and `rationale "<old>" → "<new>"`, `prose <N> → <M> bytes`, claim rows
+  (`claim + <path> <hash>`, `claim − …`, `claim ~ …`) and pin rows (`pin +/−/~ <end> <id8> …`).
+  Added and removed nodes get a single line instead: `added <kind> · <type>` or `removed <kind> ·
+  <type>`.
+
+### Text Diffs and Caps
+
+A **`show diff`** button appears under a changed node's `prose` row when the rationale pointer is
+the same on both sides, and under a re-hashed (`claim ~`) row. It toggles to **`hide diff`** while
+open. A moved rationale pointer is shown as a fact row and gets no prose diff; added and removed
+claims stay digest-only. Each toggle has a tooltip (`Show or hide the line diff of the two rationale
+texts` / `Show or hide the line diff of the two claimed files`). Prose bytes come from the answered
+comparison's two snapshots; claim bytes are read from both sides of the request through the capped
+reader, so a `to` revision's bytes come from the VCS rather than from a working-tree file.
+
+Loads are lazy and start when a toggle expands; while one is pending the pane says `loading diff…`,
+and further toggles are queued behind the in-flight load. Each expanded diff owns its own scroll
+container, at most `320px` tall, showing:
+
+- a unified line diff with three context lines, hunk headers shaped `@@ -a,b +c,d @@`, and a
+  right-aligned `old | new` gutter with a `+`, `−` or space marker before each line;
+- added rows tinted green (`#61d39a`), removed rows tinted red (`#ff7070`), hunk headers in accent
+  blue (`#6fb6ff`), in Menlo;
+- one muted line instead of a diff for a binary or over-limit side: `binary content differs
+  (<N> → <M> bytes)` for non-UTF-8 bytes, or `too large to diff (<N> → <M> bytes)` when a side
+  exceeds a cap.
+
+The caps are **1 MiB** (`1,048,576` bytes) and **5,000 lines per side**, measured with the same
+line tokenizer the differ uses (LF, CRLF and lone CR each end a line). A working-tree file over the
+byte cap is refused from its metadata before a byte is read, with a refusal naming the path, size
+and ceiling. Revision-side bytes can only be measured after the VCS returns them, so the same
+ceiling is applied then. A failed text load paints its refusal in red.
+
+## Graph Overlay
+
+While an answered comparison is displayed, the canvas shows the `to` side's graph — the working
+tree when `to` is `working tree`, or the revision snapshot when `to` is a revision — plus one card
+for every node that exists only on the `from` side, with the edges its record pins. Marks come from
+deccy's graph diff and are carried by the rail's status strip and the card face as chips.
+
+| Encoding | Meaning | Painted as |
+| --- | --- | --- |
+| `+ added` | ID present only on the `to` side (the displayed side) | Green chip (`#61d39a`). |
+| `~ changed` | ID on both sides with a changed fact | Blue chip (`#6fb6ff`). |
+| `− removed` | ID present only on the `from` side | Red chip (`#ff7070`), red card border and red title. |
+| Edge touching a removed node | Removal takes priority over stale/dangling/cycle flags | Dashed red line with its arrowhead kept. |
+| Removed card outline | Same dashed red path a ghost uses | The ghost of the same ID is dropped while its card is displayed. |
+| Unmarked node | No difference in the comparison | Dimmed to 55% unless it is in the selected node's neighbourhood. |
+| Ghost | A dangling pin target, never a markable ID | Dimmed to 55% whenever the overlay is on. |
+
+A selection or search ring wins over the diff tint. Removed cards can be selected from the canvas
+or their tab row and inspected in `Details`; their claim and rationale paths can be missing on the
+displayed side, which produces a notice rather than an editor. With a working-tree basis their
+`Actions` list contains only the store-wide commands; a revision basis has its own rules below.
+
+### Revision Basis
+
+When the answered `to` side is a revision, the canvas is built from that revision's snapshot
+(`Model::from_snapshot`); no working-tree file is read for it. Derived reports and the status
+categories — `stale`, `unpinned`, `dangling`, `cycles`, `orphans`, `no-rationale` and `collisions` —
+are still shown, but a revision has no working tree to hash or validate, so there are no `validate`
+problem findings.
+
+Working-tree-only affordances are disabled while the revision is shown:
+
+- `Details` has no `Actions` section and no action buttons; instead a muted note reads exactly
+  `this diff shows a revision — actions need the working tree`. Claim rows are inert (a left click
+  opens no editor), and their context menu offers only `copy claim path`.
+- `Rationale` has no `edit` button. Prose comes from the comparison's snapshot — the `to` side, or
+  the `from` side for a removed card — rather than from disk.
+- A card's context menu disables `open claims in editor`, `open rationale in editor` and
+  `validate store`; `copy id` and `centre on card` still work.
+
+The toolbar's `reload`, `settings` and `diff` buttons stay usable. Leaving diff mode with `d`, the
+toolbar `diff` button or the tab's `close` restores the working-tree model and every affordance.
+
+Entering or leaving diff mode, choosing a side, clicking `refresh` and clicking a tab's `close`
+button all refit the viewport to the displayed graph. A store reload recomputes the live comparison
+while keeping the displayed basis, zoom and pan. Search, spotlight filters and neighbourhood dimming
+keep working over the overlaid graph; see [Interface & Graph
+Navigation](interface-and-graph.md#diff-overlay).
+
+## Failures
+
+- A compute refusal replaces the tab's counts line with deccy's or the VCS's own text in red, puts
+  the same text in the bottom feedback notice, opens the drawer and appends a **`diff`** entry to
+  `Outputs` (no argv, no exit code, the refusal as its stderr). A later successful recompute clears
+  that notice without disturbing unrelated notices; stale answers write nothing.
+- While the compute runs, the footer shows `computing diff` below any running action and above the
+  missing-CLI-binary warning.
+- A revision-listing failure is shown in red inside the picker; a failed text load is shown in red
+  under its toggle.
+- A failed store reload leaves a live diff alone; see [Configuration & Live
+  Reloading](configuration.md#error-recovery-on-reload-refusal).
+
+## Limits
+
+- Diff mode only reads. There is no merge UI, no general VCS log browsing beyond the pickers' 50
+  recent revisions, and no side-by-side text diff view.
+- Without a repository neither side can read a revision: `from` falls back to the working tree, so
+  the first comparison compares the store with itself.
+- A revision basis is read-only: working-tree-only actions and editor commands are disabled (see
+  [Revision Basis](#revision-basis)).
+- A revision side with no `.deccy/nodes`, or a working tree with a stray file in `.deccy/nodes`, is
+  refused with the loader's own refusal — the GUI does not invent an explanation.
+- Only text within the byte and line caps is diffed; over-cap prose or claim sides produce `too
+  large to diff (…)` or a refusal, and binary bytes produce `binary content differs (…)`.
+- The picker's revision strings are passed through to the VCS untouched; whether a string is a valid
+  revision or revset is decided by the repository, not by `deccy-gui`.
