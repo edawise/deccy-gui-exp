@@ -14,14 +14,14 @@ use gpui::component::checkbox::Checkbox;
 use gpui::component::dialog::Dialog;
 // gpui-component 0.11 calls its single-line component `Input`; the app's name for
 // the same control stays `TextInput`.
-use gpui::component::input::Input as TextInput;
 use gpui::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui::component::popover::Popover;
 use gpui::component::scroll::ScrollableElement as _;
-use gpui::component::text::{TextView, TextViewStyle};
 use gpui::component::switch::Switch;
 use gpui::component::tab::{Tab, TabBar};
 use gpui::component::tag::{Tag, TagVariant};
+use gpui::component::text::{TextView, TextViewStyle};
+use gpui::component::{input::Input as TextInput, label::Label};
 use gpui::component::{
     Disableable as _, ElementExt as _, Selectable as _, Sizable as _, WindowExt as _,
 };
@@ -775,7 +775,13 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
 
     // Build the action row before the no-selection return: `available_actions(model, None)`
     // supplies the global validate buttons and `repin all (n)` when connectors are stale.
-    let actions = crate::actions::available_actions(model, view.selected.as_deref());
+    // A revision canvas has no working tree to act on, so it gets an explanation instead.
+    let working_tree = view.shows_working_tree();
+    let actions = if working_tree {
+        crate::actions::available_actions(model, view.selected.as_deref())
+    } else {
+        Vec::new()
+    };
     let actions_enabled = view.deccy_bin.is_some() && view.action_task.is_none();
     let mut action_buttons = div().flex().flex_col().gap_2().pb_1();
     for (index, action) in actions.iter().enumerate() {
@@ -793,7 +799,18 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 })),
         );
     }
-    if view.deccy_bin.is_none() {
+    if !working_tree {
+        action_buttons = action_buttons.child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::MUTED)
+                .child(
+                    Label::new("this diff shows a revision — actions need the working tree")
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::MUTED),
+                ),
+        );
+    } else if view.deccy_bin.is_none() {
         action_buttons = action_buttons.child(
             div()
                 .text_size(px(theme::TEXT_SMALL))
@@ -804,8 +821,10 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
     let action_buttons = action_buttons.into_any_element();
 
     let Some(id) = view.selected.as_deref() else {
+        if working_tree {
+            body = body.child(section("Actions"));
+        }
         return body
-            .child(section("Actions"))
             .child(action_buttons)
             .child(
                 div()
@@ -856,7 +875,10 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
         );
 
     // With a selection, reuse the same row so actions are rendered exactly once.
-    body = body.child(section("Actions")).child(action_buttons);
+    if working_tree {
+        body = body.child(section("Actions"));
+    }
+    body = body.child(action_buttons);
 
     body = body.child(section(&format!("Claims {}", node.claims.len())));
     for claim in &node.claims {
@@ -872,7 +894,9 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .cursor(CursorStyle::PointingHand)
                 .hover(|s| s.text_color(*theme::ACCENT).underline())
                 .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
-                    view.open_editor(click_claim_path.clone(), window, cx);
+                    if view.shows_working_tree() {
+                        view.open_editor(click_claim_path.clone(), window, cx);
+                    }
                 }))
                 .child(claim.path.clone()),
         );
@@ -884,15 +908,21 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
         let row_element = row
             .id(format!("claim-menu:{}", claim.path))
             .context_menu(move |menu, _window, _cx| {
-                let owner = menu_owner.clone();
-                let claim_path = open_claim_path.clone();
-                let menu = menu.item(
-                    PopupMenuItem::new("open in editor").on_click(move |_, window, cx| {
-                        owner.update(cx, |view, cx| {
-                            view.open_editor(claim_path.clone(), window, cx)
-                        });
-                    }),
-                );
+                // Under a revision the row is inert: only the clipboard command still applies.
+                let working_tree =
+                    menu_owner.read_with(_cx, |view: &AppView, _| view.shows_working_tree());
+                let mut menu = menu;
+                if working_tree {
+                    let owner = menu_owner.clone();
+                    let claim_path = open_claim_path.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("open in editor").on_click(move |_, window, cx| {
+                            owner.update(cx, |view, cx| {
+                                view.open_editor(claim_path.clone(), window, cx)
+                            });
+                        }),
+                    );
+                }
                 let owner = menu_owner.clone();
                 let claim_path = copy_claim_path.clone();
                 menu.item(
@@ -971,24 +1001,27 @@ fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .map(|pointer| model.root.join(".deccy").join(pointer))
         });
         if let Some(path) = rationale_path {
-            let edit_path = path.clone();
-            body = body.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_end()
-                    .child(
-                        Button::new("edit-rationale")
-                            .label("edit")
-                            .tooltip("Edit the rationale in the editor")
-                            .secondary()
-                            .outline()
-                            .small()
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.open_editor(edit_path.clone(), window, cx);
-                            })),
-                    ),
-            );
+            // A revision's prose comes from a snapshot; no file here may be edited.
+            if view.shows_working_tree() {
+                let edit_path = path.clone();
+                body = body.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            Button::new("edit-rationale")
+                                .label("edit")
+                                .tooltip("Edit the rationale in the editor")
+                                .secondary()
+                                .outline()
+                                .small()
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.open_editor(edit_path.clone(), window, cx);
+                                })),
+                        ),
+                );
+            }
         }
         let text = view.prose.as_ref().or(view.prose_error.as_ref());
         if let Some(text) = text.filter(|_| markdown.is_none()) {
@@ -5877,5 +5910,46 @@ fn later() {}
         let chips = status_chips(&card, Some(crate::diff_engine::Mark::Removed));
         assert_eq!(chips[0], ("\u{2212} removed".to_string(), *theme::DANGER));
         assert_eq!(&chips[1..], &badges[..]);
+    }
+
+    #[test]
+    fn revision_basis_guards_actions_claim_rows_and_the_edit_button() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("test module marker");
+        let production = &source[..cut];
+        let details = production[production
+            .find("fn render_details(")
+            .expect("render_details")..]
+            .split("\nfn render_prose(")
+            .next()
+            .expect("render_details source");
+        let prose = production[production.find("fn render_prose(").expect("render_prose")..]
+            .split("\nfn rgba_bytes(")
+            .next()
+            .expect("render_prose source");
+        for needle in [
+            "shows_working_tree(",
+            "this diff shows a revision — actions need the working tree",
+        ] {
+            assert!(
+                details.contains(needle),
+                "render_details must guard its working-tree affordances ({needle}): {details:?}"
+            );
+        }
+        assert!(
+            details.contains("PopupMenuItem::new(\"copy claim path\")"),
+            "the inert claim row may still copy its path: {details:?}"
+        );
+        assert!(
+            prose.contains("shows_working_tree("),
+            "render_prose must hide the edit button under a revision: {prose:?}"
+        );
+        assert!(
+            production.contains("fn read_rationale("),
+            "the working-tree basis keeps using panels::read_rationale"
+        );
     }
 }

@@ -139,6 +139,13 @@ fn available_min(preferred: f32, available: f32) -> f32 {
     preferred.min(available.max(0.))
 }
 
+/// Which side the canvas is showing: the working tree, or a revision (its label).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Basis {
+    WorkingTree,
+    Revision(String),
+}
+
 /// What one text-diff load has to read: two prose byte strings, or one claim path on two sides.
 enum TextLoad {
     /// The two rationale byte strings the answered comparison already holds.
@@ -380,6 +387,22 @@ impl AppView {
         });
     }
 
+    /// Which side the canvas is showing: the working tree, or a revision (its label).
+    pub(crate) fn basis(&self) -> Basis {
+        let result = self.diff.as_ref().and_then(|diff| diff.result.as_ref());
+        if let Some(result) = result {
+            if let diff_engine::DiffSide::Revision(_) = &result.to {
+                return Basis::Revision(result.to.label());
+            }
+        }
+        Basis::WorkingTree
+    }
+
+    /// `false` exactly when `basis()` is a revision.
+    pub(crate) fn shows_working_tree(&self) -> bool {
+        matches!(self.basis(), Basis::WorkingTree)
+    }
+
     /// The working-tree model: `base_model` while an augmented projection is displayed,
     /// otherwise `model`.
     pub(crate) fn working_model(&self) -> Option<&Model> {
@@ -388,10 +411,11 @@ impl AppView {
 
     /// Rebuild `self.model` from `working_model()` plus the live diff result.
     ///
-    /// While a comparison has been answered the displayed model is the working tree projected
-    /// through `with_removed`, and the working tree itself is stashed in `base_model`; with no
-    /// result (diff mode off, still computing, or refused) the working tree is the displayed
-    /// model again and nothing is stashed.
+    /// While a comparison has been answered the displayed model starts from the side the `to`
+    /// header names: the working tree, or the to revision's own snapshot. The `from` side's
+    /// removed cards are overlaid on it, and the working tree itself is stashed in `base_model`.
+    /// With no result (diff mode off, still computing, or refused) the working tree is the
+    /// displayed model again and nothing is stashed.
     fn display_model(&mut self) {
         let working = match self.base_model.take() {
             Some(stashed) => stashed,
@@ -403,7 +427,16 @@ impl AppView {
         let result = self.diff.as_ref().and_then(|diff| diff.result.clone());
         match result {
             Some(result) => {
-                self.model = Some(crate::model::with_removed(&working, &result.from_snapshot));
+                let base = if matches!(self.basis(), Basis::Revision(_)) {
+                    crate::model::Model::from_snapshot(
+                        &working.root,
+                        &result.to_snapshot,
+                        working.vcs,
+                    )
+                } else {
+                    working.clone()
+                };
+                self.model = Some(crate::model::with_removed(&base, &result.from_snapshot));
                 self.base_model = Some(working);
             }
             None => self.model = Some(working),
@@ -586,10 +619,18 @@ impl AppView {
                 }
 
                 self.apply_settings_to(&settings_path);
+                // A fresh load is always the working tree; whatever basis the canvas shows now
+                // is rebuilt from it by `display_model`, so the reload cannot move the canvas.
+                let basis = self.basis();
                 self.display_model();
-                // Manual centres survive for ids the working tree still knows, its ghosts, and
-                // the ids the live comparison reports as removed — those cards are on screen
-                // again through the overlay projection.
+                debug_assert_eq!(
+                    basis,
+                    self.basis(),
+                    "reloading the working tree must not change the displayed basis"
+                );
+                // Manual centres survive for ids the working tree still knows, its ghosts, the
+                // ids the displayed model carries, and the ids the live comparison reports as
+                // removed — those cards are on screen again through the overlay projection.
                 let removed = self
                     .diff
                     .as_ref()
@@ -604,8 +645,11 @@ impl AppView {
                     })
                     .unwrap_or_default();
                 let working = self.base_model.as_ref().or(self.model.as_ref());
+                let displayed = self.model.as_ref();
                 self.positions.retain(|id, _| {
                     working.is_some_and(|model| {
+                        model.nodes.contains_key(id) || model.ghosts.contains_key(id)
+                    }) || displayed.is_some_and(|model| {
                         model.nodes.contains_key(id) || model.ghosts.contains_key(id)
                     }) || removed.contains(id)
                 });
@@ -755,6 +799,19 @@ impl AppView {
         }));
     }
 
+    /// Exchange the two sides of the live comparison and recompute once.
+    pub(crate) fn swap_diff_sides(&mut self, cx: &mut Context<Self>) {
+        if let Some(diff) = self.diff.as_mut() {
+            std::mem::swap(&mut diff.request.from, &mut diff.request.to);
+            diff.picker = None;
+            diff.resolve_default = false;
+        }
+        // A swap is a user-initiated change of basis, so the new side's graph is refitted.
+        self.diff_refit = true;
+        self.refresh_diff(cx);
+        cx.notify();
+    }
+
     /// Point one side of the live comparison at `value` and recompute.
     pub(crate) fn set_diff_side(
         &mut self,
@@ -765,11 +822,8 @@ impl AppView {
         let Some(diff) = self.diff.as_mut() else {
             return;
         };
-        // The `to` side only ever compares against the working tree, and an empty revision
-        // names nothing: both refusals leave the picker open and the comparison untouched.
-        if side == crate::diff_view::PickerSide::To && value != diff_engine::DiffSide::WorkingTree {
-            return;
-        }
+        // Either side may name a revision now; only an empty revision names nothing and is
+        // refused, leaving the picker open and the comparison untouched.
         if let diff_engine::DiffSide::Revision(revision) = &value {
             if revision.trim().is_empty() {
                 return;
@@ -1288,12 +1342,25 @@ impl AppView {
             self.prose_view = None;
             return;
         };
-        match panels::read_rationale(&model.root, node.rationale.as_deref()) {
+        let pointer = node.rationale.as_deref();
+        let path = pointer.map(|pointer| model.root.join(".deccy").join(pointer));
+        // A revision card has no file to read: its prose lives in the answered comparison's
+        // snapshots. The to side wins for a node it owns; a removed card reads the from side.
+        // `None` bytes mean the pointer had no prose, never an error.
+        let read = match (self.basis(), self.shows_working_tree()) {
+            (Basis::WorkingTree, true) => panels::read_rationale(&model.root, pointer),
+            _ => {
+                let result = self.diff.as_ref().and_then(|diff| diff.result.as_ref());
+                let entry = result
+                    .and_then(|result| result.to_snapshot.node(id))
+                    .or_else(|| result.and_then(|result| result.from_snapshot.node(id)));
+                let snapshot_bytes = entry.and_then(|entry| entry.node.rationale.clone());
+                Ok(snapshot_bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+            }
+        };
+        match read {
             Ok(text) => {
                 self.prose = text;
-                let path = node.rationale.as_deref().map(|pointer| {
-                    model.root.join(".deccy").join(pointer)
-                });
                 let markdown_path = path.filter(|path| crate::prose::prose_is_markdown(path));
                 if let (Some(source), Some(path)) = (&self.prose, markdown_path) {
                     let unchanged = self.prose_view.as_ref().is_some_and(|prose| {
@@ -5079,6 +5146,202 @@ mod tests {
                 "centre_on must preserve Enter's behaviour ({needle:?}): {centre:?}"
             );
         }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Diff mode can end at a revision: the canvas reads that revision's model, and the
+    // working tree stays behind it as `base_model`.
+
+    #[test]
+    fn display_model_projects_a_revision_basis_from_the_to_snapshot() {
+        let production = production_source("view.rs");
+        let display = function_source(&production, "fn display_model(");
+        for needle in [
+            "basis(",
+            "Basis::Revision",
+            "from_snapshot(",
+            "with_removed(",
+        ] {
+            assert!(
+                display.contains(needle),
+                "display_model must project the to snapshot when the basis is a revision \
+                 ({needle}): {display:?}"
+            );
+        }
+        let basis = function_source(&production, "pub(crate) fn basis(");
+        for needle in ["Basis::WorkingTree", "Basis::Revision", "label()"] {
+            assert!(
+                basis.contains(needle),
+                "basis() must name the result's to label ({needle}): {basis:?}"
+            );
+        }
+        let working = function_source(&production, "pub(crate) fn shows_working_tree(");
+        assert!(
+            working.contains("basis()"),
+            "shows_working_tree() must be the inverse of basis(): {working:?}"
+        );
+    }
+
+    #[test]
+    fn apply_load_rebuilds_a_revision_basis_without_refitting() {
+        let production = production_source("view.rs");
+        let load = function_source(&production, "fn apply_load(");
+        for needle in [
+            "basis(",
+            "refresh_diff(cx)",
+            "fit_pending = false",
+            "positions.retain(",
+            "self.selected",
+        ] {
+            assert!(
+                load.contains(needle),
+                "apply_load must keep a revision canvas and its session state ({needle}): {load:?}"
+            );
+        }
+    }
+
+    /// `apply_load`'s debug invariant is a live behaviour in test/debug builds: a reload with a
+    /// pending revision compute, a landed result naming a different to side, a failed reload and
+    /// a store with no VCS backend must all leave the answered basis alone and never fire it.
+    #[gpui::test]
+    fn judge2_apply_load_keeps_the_answer_basis_through_pending_and_landed_to_sides(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::diff_engine::{self, DiffSide};
+        use crate::diff_view::DiffState;
+
+        init_stage2(cx);
+        let store = Store::new();
+        let (view, mut cx) = stage2_window!(cx, store);
+        let empty = deccy::diff::Snapshot::new();
+        let old_request = diff_engine::DiffRequest {
+            from: DiffSide::WorkingTree,
+            to: DiffSide::Revision("old".into()),
+        };
+        let old_result = diff_engine::from_snapshots(
+            old_request.from.clone(),
+            old_request.to.clone(),
+            &empty,
+            &empty,
+        );
+        view.update(cx, |view, cx| {
+            let mut diff = DiffState::new(old_request.clone());
+            diff.result = Some(std::rc::Rc::new(old_result));
+            diff.running = false;
+            diff.resolve_default = false;
+            view.diff = Some(diff);
+            cx.notify();
+        });
+        let basis_and_vcs = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &super::AppView, _| {
+                    (
+                        view.basis(),
+                        view.model.as_ref().map(|model| model.vcs),
+                        view.base_model.as_ref().map(|model| model.vcs),
+                        view.diff
+                            .as_ref()
+                            .and_then(|diff| diff.result.as_ref())
+                            .map(|result| result.to.clone()),
+                    )
+                })
+            })
+        };
+        let before = basis_and_vcs(&mut cx);
+        assert_eq!(before.0, super::Basis::Revision("old".into()));
+        assert_eq!(before.3, Some(DiffSide::Revision("old".into())));
+
+        // A new to side is asked for but has not landed: the displayed basis is still the
+        // answered one, and a reload must not move it while that compute is in flight.
+        view.update(cx, |view, _| {
+            let diff = view.diff.as_mut().expect("diff mode stays on");
+            diff.request.to = DiffSide::Revision("new".into());
+            diff.generation += 1;
+            diff.running = true;
+        });
+        let fresh = Model::load(&store.root).expect("the empty store still loads");
+        view.update(cx, |view, cx| view.apply_load(Ok(fresh), cx));
+        let pending = basis_and_vcs(&mut cx);
+        assert_eq!(
+            pending.0, before.0,
+            "a reload must not adopt a pending to side: {pending:?}"
+        );
+        assert_eq!(pending.3, before.3, "the answered result is unchanged");
+        assert_eq!(
+            pending.1, pending.2,
+            "the projected model keeps the working tree's vcs"
+        );
+        assert_eq!(
+            pending.1,
+            Some(deccy::vcs::detect(
+                &store.root,
+                std::env::var_os("PATH").unwrap_or_default().as_os_str()
+            )),
+            "the snapshot projection must receive the working model's backend"
+        );
+        // This fixture has no repository, so the snapshot projection must work with `None`.
+        assert_eq!(pending.1, Some(deccy::vcs::Backend::None));
+
+        // A failed reload must leave the same answered basis and canvas in place.
+        view.update(cx, |view, cx| {
+            view.apply_load(
+                Err(crate::model::LoadError::Refusal(
+                    deccy::refusal::Refusal::new("the store disappeared"),
+                )),
+                cx,
+            );
+        });
+        let failed = basis_and_vcs(&mut cx);
+        assert_eq!(
+            failed.0, before.0,
+            "a failed reload must not move the basis"
+        );
+        assert_eq!(failed.3, before.3);
+
+        // A landed answer naming a different to side legitimately moves the basis, and a
+        // further reload of that new basis must keep it.
+        let new_request = diff_engine::DiffRequest {
+            from: DiffSide::WorkingTree,
+            to: DiffSide::Revision("new".into()),
+        };
+        let new_result = diff_engine::from_snapshots(
+            new_request.from.clone(),
+            new_request.to.clone(),
+            &empty,
+            &empty,
+        );
+        view.update(cx, |view, cx| {
+            let generation = view.diff.as_ref().expect("diff stays on").generation;
+            view.apply_diff(generation, new_request, Ok(new_result), cx);
+        });
+        let landed = basis_and_vcs(&mut cx);
+        assert_eq!(landed.0, super::Basis::Revision("new".into()));
+        assert_eq!(landed.3, Some(DiffSide::Revision("new".into())));
+        let fresh_again = Model::load(&store.root).expect("the empty store still loads");
+        view.update(cx, |view, cx| view.apply_load(Ok(fresh_again), cx));
+        let after = basis_and_vcs(&mut cx);
+        assert_eq!(
+            after.0, landed.0,
+            "a reload of the new basis must keep it: {after:?}"
+        );
+        assert_eq!(after.1, after.2);
+    }
+
+    #[test]
+    fn refresh_extras_reads_the_display_basis_not_the_disk_for_a_revision() {
+        let production = production_source("view.rs");
+        let extras = function_source(&production, "pub(crate) fn refresh_extras(");
+        for needle in ["basis(", "shows_working_tree(", "snapshot"] {
+            assert!(
+                extras.contains(needle),
+                "refresh_extras must read snapshot prose under a revision basis \
+                 ({needle}): {extras:?}"
+            );
+        }
+        assert!(
+            extras.contains("read_rationale("),
+            "the working-tree basis must still use panels::read_rationale: {extras:?}"
+        );
     }
 }
 

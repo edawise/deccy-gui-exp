@@ -17,7 +17,7 @@ use gpui::component::input::{Input as TextInput, InputState};
 use gpui::component::label::Label;
 use gpui::component::popover::Popover;
 use gpui::component::scroll::ScrollableElement as _;
-use gpui::component::{Disableable as _, Sizable as _};
+use gpui::component::Sizable as _;
 use gpui::prelude::*;
 use gpui::{div, font, px, Anchor, Entity, Hsla, KeyDownEvent, Rgba, StyledText, TextRun};
 
@@ -662,14 +662,14 @@ fn diff_body(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> Vec<gpui::A
 }
 
 /// One picker's content: the working-tree row, the free-text revision field and the listed
-/// revisions. The `to` side takes no revision yet, so its field and rows stay disabled.
+/// revisions. Both sides build the same enabled controls; only the labels and the side the
+/// chosen value is written to differ.
 fn picker_content(
     view_entity: Entity<AppView>,
     side: PickerSide,
     input: Entity<InputState>,
     revisions: Option<Result<Vec<deccy::vcs::Change>, String>>,
 ) -> gpui::Div {
-    let to_side = side == PickerSide::To;
     let suffix = match side {
         PickerSide::From => "from",
         PickerSide::To => "to",
@@ -694,9 +694,6 @@ fn picker_content(
     let escape_view = view_entity.clone();
     let field = div()
         .id(format!("diff-revision-field:{suffix}"))
-        .when(to_side, |this| {
-            this.aria_description("comparing against a revision is not available yet")
-        })
         .on_action(move |_: &CloseEditor, _, cx| {
             // The field's `Input` key context binds Escape to `CloseEditor`, so with the field
             // focused Escape resolves to that action at the input's dispatch node instead of
@@ -720,8 +717,7 @@ fn picker_content(
                 .appearance(false)
                 .with_size(px(28.))
                 .w_full()
-                .text_size(px(theme::TEXT_SMALL))
-                .disabled(to_side),
+                .text_size(px(theme::TEXT_SMALL)),
         );
     menu = menu.child(field);
 
@@ -753,29 +749,27 @@ fn picker_content(
                 let text = format!("{} \u{b7} {description}", short(&revision, 8));
                 let row_id = format!("diff-revision:{revision}");
                 let row_view = view_entity.clone();
-                let row = if to_side {
-                    Button::new(row_id)
-                        .label(text)
-                        .tooltip("comparing against a revision is not available yet")
-                        .disabled(true)
-                        .ghost()
-                        .small()
-                } else {
-                    Button::new(row_id)
+                let mut row = match side {
+                    PickerSide::From => Button::new(row_id)
                         .label(text)
                         .tooltip("Compare from this revision")
                         .ghost()
-                        .small()
-                        .on_click(move |_, _, cx| {
-                            row_view.update(cx, |view, cx| {
-                                view.set_diff_side(
-                                    side,
-                                    diff_engine::DiffSide::Revision(revision.clone()),
-                                    cx,
-                                );
-                            });
-                        })
+                        .small(),
+                    PickerSide::To => Button::new(row_id)
+                        .label(text)
+                        .tooltip("Compare to this revision")
+                        .ghost()
+                        .small(),
                 };
+                row = row.on_click(move |_, _, cx| {
+                    row_view.update(cx, |view, cx| {
+                        view.set_diff_side(
+                            side,
+                            diff_engine::DiffSide::Revision(revision.clone()),
+                            cx,
+                        );
+                    });
+                });
                 menu = menu.child(row);
             }
         }
@@ -866,11 +860,11 @@ pub(crate) fn render_diff_tab(
         .child(
             Button::new("diff-swap")
                 .label("swap")
-                .tooltip("Swap needs a revision on the to side")
-                .disabled(true)
+                .tooltip("Swap the two sides of the comparison")
                 .ghost()
                 .outline()
-                .small(),
+                .small()
+                .on_click(cx.listener(|view, _, _, cx| view.swap_diff_sides(cx))),
         )
         .child(
             Button::new("diff-refresh")
@@ -1135,9 +1129,13 @@ mod tests {
     };
     use crate::diff_engine::{self, from_snapshots, DiffError, DiffRequest, DiffResult, DiffSide};
     use crate::panels::DetailTab;
-    use crate::view::AppView;
+    use crate::view::{AppView, Basis};
 
     static NEXT_STORE: AtomicUsize = AtomicUsize::new(0);
+
+    /// The exact explanation a revision basis must paint in the Details pane. It is a
+    /// user-visible string, so it is pinned here rather than assembled in the probe.
+    const REVISION_NOTE: &str = "this diff shows a revision — actions need the working tree";
 
     /// deccy ids are 32 reverse-hex characters (`k..z`), never 0-9a-f.
     fn id(letter: char) -> String {
@@ -3549,7 +3547,7 @@ mod tests {
     // Revision pickers and the Diff tab's content: headless behaviour.
 
     #[gpui::test]
-    fn the_diff_tab_header_paints_both_pickers_a_disabled_swap_and_one_tooltip_each(
+    fn the_diff_tab_header_paints_both_pickers_an_enabled_swap_and_one_tooltip_each(
         cx: &mut gpui::TestAppContext,
     ) {
         diff_init(cx);
@@ -3600,14 +3598,17 @@ mod tests {
                 "{id} must carry a non-empty tooltip: {tooltip:?}"
             );
             if id == "diff-swap" {
-                assert_eq!(
-                    tooltip, "Swap needs a revision on the to side",
-                    "the disabled swap explains itself"
+                assert!(
+                    !tooltip.contains("needs a revision")
+                        && !tooltip.contains("not available")
+                        && tooltip.to_lowercase().contains("swap"),
+                    "an enabled swap's tooltip must describe the two-sided action, not a \
+                     removed precondition: {tooltip:?}"
                 );
-                assert_eq!(
+                assert_ne!(
                     element.disabled(),
                     Some(true),
-                    "swap stays disabled until the to side names a revision"
+                    "swap must be enabled now that the to side can name a revision"
                 );
             }
         }
@@ -3629,6 +3630,118 @@ mod tests {
                 "{id} must carry exactly one tooltip builder: {button:?}"
             );
         }
+    }
+
+    /// The swap tooltip is one static, truthful sentence: it must not inherit a precondition
+    /// from the old to-side restriction on any of the four side pairs.
+    #[gpui::test]
+    fn judge2_swap_tooltip_names_the_two_sided_action_for_every_side_pair(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("swap-tooltip-side-pairs");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        let pairs = [
+            (DiffSide::WorkingTree, DiffSide::WorkingTree),
+            (DiffSide::Revision("old".into()), DiffSide::WorkingTree),
+            (DiffSide::WorkingTree, DiffSide::Revision("new".into())),
+            (
+                DiffSide::Revision("old".into()),
+                DiffSide::Revision("new".into()),
+            ),
+        ];
+        for (from, to) in pairs {
+            view.update(cx, |view, cx| {
+                let mut diff = DiffState::new(DiffRequest {
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+                diff.resolve_default = false;
+                view.diff = Some(diff);
+                view.detail_tab = DetailTab::Diff;
+                cx.notify();
+            });
+            diff_paint(&mut cx);
+            let swap = diff_element(&mut cx, "diff-swap")
+                .unwrap_or_else(|| panic!("the swap button must paint for {from:?} / {to:?}"));
+            assert_eq!(swap.label(), Some("swap"), "{from:?} / {to:?}");
+            assert_ne!(
+                swap.disabled(),
+                Some(true),
+                "swap must stay enabled for {from:?} / {to:?}"
+            );
+            assert_eq!(
+                swap.description(),
+                Some("Swap the two sides of the comparison"),
+                "the swap tooltip must describe the action for {from:?} / {to:?}"
+            );
+            for stale in ["needs a revision", "not available", "pinned"] {
+                assert!(
+                    !swap.description().unwrap_or_default().contains(stale),
+                    "no stale precondition {stale:?} for {from:?} / {to:?}"
+                );
+            }
+        }
+        let production = production_source("diff_view.rs");
+        let swap = diff_button_source(&production, "diff-swap");
+        assert_eq!(
+            tooltip_calls(swap).len(),
+            1,
+            "one tooltip builder: {swap:?}"
+        );
+        assert!(
+            swap.contains("swap_diff_sides("),
+            "the swapped tooltip must sit on the live handler: {swap:?}"
+        );
+    }
+
+    /// A swap taken while a revision picker is open still swaps the two sides, closes the
+    /// picker and leaves the same enabled, two-sided tooltip on the button.
+    #[gpui::test]
+    fn judge2_swap_with_a_picker_open_closes_it_and_keeps_the_tooltip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("swap-with-open-picker");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        view.update(cx, |view, cx| {
+            let mut diff = DiffState::new(DiffRequest {
+                from: DiffSide::WorkingTree,
+                to: DiffSide::Revision("r".into()),
+            });
+            diff.resolve_default = false;
+            diff.picker = Some(PickerSide::To);
+            view.diff = Some(diff);
+            view.detail_tab = DetailTab::Diff;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        let swap = diff_element(&mut cx, "diff-swap")
+            .unwrap_or_else(|| panic!("the swap button must paint with an open picker"));
+        assert_ne!(swap.disabled(), Some(true));
+        assert_eq!(
+            swap.description(),
+            Some("Swap the two sides of the comparison")
+        );
+
+        view.update(cx, |view, cx| view.swap_diff_sides(cx));
+        let state = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.picker, diff.request.clone(), diff.generation)
+            })
+        });
+        assert_eq!(state.0, None, "a swap closes the open picker");
+        assert_eq!(
+            state.1,
+            DiffRequest {
+                from: DiffSide::Revision("r".into()),
+                to: DiffSide::WorkingTree,
+            },
+            "a swap exchanges the sides even with a picker open: {:?}",
+            state.1
+        );
+        assert_eq!(state.2, 1, "one swap asks for one recompute");
     }
 
     #[gpui::test]
@@ -3793,7 +3906,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_to_picker_disables_every_revision_and_refuses_a_revision_side(
+    fn the_to_picker_enables_every_revision_and_applies_a_revision_side(
         cx: &mut gpui::TestAppContext,
     ) {
         use gpui::test::TestWindowExt as _;
@@ -3816,15 +3929,15 @@ mod tests {
         let element = element.unwrap_or_else(|| {
             panic!("the To picker must still paint its revision rows: {paths:?}")
         });
-        assert_eq!(
+        assert_ne!(
             element.disabled(),
             Some(true),
-            "a To-side revision row must be disabled"
+            "a To-side revision row must be enabled"
         );
-        assert_eq!(
+        assert_ne!(
             element.description(),
             Some("comparing against a revision is not available yet"),
-            "a disabled To-side row explains why it cannot be chosen"
+            "an enabled To-side row must not claim revisions are unavailable"
         );
 
         let before = cx.update(|_, app| {
@@ -3834,18 +3947,8 @@ mod tests {
             })
         });
 
-        // A disabled row, the disabled free-text field and the method itself all refuse.
+        // An enabled row applies the revision and closes the picker.
         cx.update(|window, cx| window.click(format!("diff-revision:{head}"), cx));
-        fill_revision_input(&view, "deadbeef", &mut cx);
-        press_enter_in_revision_input(&view, &mut cx);
-        view.update(cx, |view, cx| {
-            view.set_diff_side(
-                PickerSide::To,
-                DiffSide::Revision("deadbeef".to_string()),
-                cx,
-            );
-        });
-
         let after = cx.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
                 let diff = view.diff.as_ref().expect("diff mode stays on");
@@ -3853,18 +3956,53 @@ mod tests {
             })
         });
         assert_eq!(
-            after.0, before.0,
-            "the to side accepts only the working tree; nothing may change"
+            after.0.to,
+            DiffSide::Revision(head.clone()),
+            "the clicked To-side row must become the to side"
+        );
+        assert_eq!(after.1, None, "choosing a revision closes the picker");
+        assert!(after.2 > before.2, "choosing a To revision recomputes");
+
+        // The free-text field is enabled too, but an empty value is still no revision.
+        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
+        diff_paint(&mut cx);
+        fill_revision_input(&view, "   ", &mut cx);
+        press_enter_in_revision_input(&view, &mut cx);
+        let refused = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.request.clone(), diff.picker, diff.generation)
+            })
+        });
+        assert_eq!(
+            refused.0, after.0,
+            "whitespace is still no revision; nothing may change"
         );
         assert_eq!(
-            after.1,
+            refused.1,
             Some(PickerSide::To),
             "a refused to-side revision leaves the picker open"
         );
         assert_eq!(
-            after.2, before.2,
+            refused.2, after.2,
             "a refused to-side revision must not recompute"
         );
+
+        fill_revision_input(&view, "deadbeef", &mut cx);
+        press_enter_in_revision_input(&view, &mut cx);
+        let typed = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.request.clone(), diff.picker, diff.generation)
+            })
+        });
+        assert_eq!(
+            typed.0.to,
+            DiffSide::Revision("deadbeef".to_string()),
+            "the enabled free-text field must apply a To revision"
+        );
+        assert_eq!(typed.1, None, "an applied revision closes the picker");
+        assert!(typed.2 > refused.2, "a typed To revision recomputes");
     }
 
     #[gpui::test]
@@ -6034,7 +6172,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn escape_in_the_disabled_to_field_closes_only_the_picker_and_enter_still_refuses(
+    fn escape_in_the_to_field_closes_only_the_picker_and_enter_applies_it(
         cx: &mut gpui::TestAppContext,
     ) {
         diff_init(cx);
@@ -6056,22 +6194,32 @@ mod tests {
             "the to picker must be open before the probe: {before}"
         );
 
-        // Enter in the disabled `to` field still applies nothing and keeps the picker open.
-        press_in_revision_input(&view, "enter", cx);
-        let entered = escape_probe_state(&view, cx, true);
-        assert_eq!(
-            entered, before,
-            "Enter in the to field must change nothing at all: {entered}"
-        );
-
-        // Escape still reaches the wrapper around the disabled field.
+        // Escape still reaches the wrapper around the now-enabled field.
         press_in_revision_input(&view, "escape", cx);
         let after = escape_probe_state(&view, cx, true);
         assert_eq!(
             after,
             before.replace("picker=Some(Some(To))", "picker=Some(None)"),
-            "Escape in the disabled to field must close the picker and move nothing else"
+            "Escape in the to field must close the picker and move nothing else"
         );
+
+        // Enter in the enabled field applies its revision and leaves the rest alone.
+        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
+        diff_paint(cx);
+        press_in_revision_input(&view, "enter", cx);
+        let applied = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.request.to.clone(), diff.picker, view.selected.clone())
+            })
+        });
+        assert_eq!(
+            applied.0,
+            DiffSide::Revision("deadbeef".to_string()),
+            "Enter in the to field must apply the typed revision: {applied:?}"
+        );
+        assert_eq!(applied.1, None, "applying a revision closes the picker");
+        assert_eq!(applied.2, Some(id('k')), "the selection is untouched");
     }
 
     #[gpui::test]
@@ -11826,6 +11974,2100 @@ mod tests {
             toggle.matches("self.drain_text_loads(cx)").count(),
             1,
             "the direct-start branch must drain after a possible refusal"
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Diff mode can end at a revision. The fixtures below have three nodes in the first
+    // commit — one edited, one deleted and one added in the second — and leave the working
+    // tree at the first commit so the canvas can genuinely follow the second one.
+
+    struct RevisionFixture {
+        store: Store,
+        first: String,
+        second: String,
+        edited: String,
+        added: String,
+        gone: String,
+        claim_digest: String,
+    }
+
+    fn revision_node(
+        id: &str,
+        title: &str,
+        pointer: &str,
+        prose: &[u8],
+        claim: Option<(&str, &str)>,
+    ) -> Node {
+        let claims = claim
+            .map(|(path, hash)| BTreeMap::from([(path.to_string(), hash.to_string())]))
+            .unwrap_or_default();
+        let record = Record::new(
+            claims,
+            id,
+            Kind::Decision,
+            "text",
+            Some(pointer.to_string()),
+            title.to_string(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("valid revision node");
+        Node {
+            record,
+            rationale: Some(prose.to_vec()),
+        }
+    }
+
+    fn revision_fixture(name: &str) -> RevisionFixture {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+        }
+        let store = Store::new(name);
+        let edited = id('k');
+        let gone = id('m');
+        let added = id('p');
+        fs::write(store.path().join("claim.md"), b"claim\n").expect("claim fixture");
+        let claim_digest = deccy::canonical::blob_digest(b"claim\n");
+        let first_edited = revision_node(
+            &edited,
+            "Before",
+            "rationale/edited.md",
+            b"before prose\n",
+            Some(("claim.md", &claim_digest)),
+        );
+        let gone_node = revision_node(&gone, "Gone", "rationale/gone.md", b"gone prose\n", None);
+        store.write(&first_edited);
+        store.write(&gone_node);
+        git(store.path(), &["init", "--initial-branch=main", "."]);
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "first subject"]);
+        let first = git(store.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        let second_edited = revision_node(
+            &edited,
+            "After",
+            "rationale/edited.md",
+            b"after prose\n",
+            Some(("claim.md", &claim_digest)),
+        );
+        store.write(&second_edited);
+        fs::remove_file(
+            store
+                .path()
+                .join(".deccy/nodes")
+                .join(format!("{gone}.json")),
+        )
+        .expect("delete the node in the second commit");
+        store.write(&revision_node(
+            &added,
+            "Brand new",
+            "rationale/added.md",
+            b"added prose\n",
+            None,
+        ));
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "second subject"]);
+        let second = git(store.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        // The working tree goes back to the first commit; the second one lives only in git.
+        git(store.path(), &["checkout", &first, "--", "."]);
+        fs::remove_file(
+            store
+                .path()
+                .join(".deccy/nodes")
+                .join(format!("{added}.json")),
+        )
+        .expect("remove the added node from the working tree");
+
+        RevisionFixture {
+            store,
+            first,
+            second,
+            edited,
+            added,
+            gone,
+            claim_digest,
+        }
+    }
+
+    fn revision_request(fixture: &RevisionFixture) -> DiffRequest {
+        DiffRequest {
+            from: DiffSide::Revision(fixture.first.clone()),
+            to: DiffSide::Revision(fixture.second.clone()),
+        }
+    }
+
+    /// Paint a revision-basis state without going through `display_model`; the guard tests
+    /// need a landed result but do not depend on the model projection under test.
+    fn inject_revision_state(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::TestAppContext,
+        fixture: &RevisionFixture,
+        selected: Option<&str>,
+    ) {
+        let request = revision_request(fixture);
+        let result = diff_engine::compute(fixture.store.path(), &path_var(), &request)
+            .expect("compute the two revision sides");
+        let selected = selected.map(str::to_string);
+        view.update(cx, move |view, cx| {
+            let working = view.working_model().cloned();
+            view.diff = Some(DiffState {
+                request,
+                result: Some(std::rc::Rc::new(result)),
+                error: None,
+                running: false,
+                generation: 0,
+                overlay: true,
+                picker: None,
+                revisions: None,
+                resolve_default: false,
+                text: Default::default(),
+                expanded: Default::default(),
+            });
+            view.model = working.clone();
+            view.base_model = working;
+            view.detail_tab = DetailTab::Details;
+            view.rebuild_layout();
+            view.fit_pending = true;
+            if let Some(id) = selected {
+                view.select(id, cx);
+            }
+            cx.notify();
+        });
+    }
+
+    fn diff_element_center(
+        cx: &mut gpui::VisualTestContext,
+        id: &str,
+    ) -> gpui::Point<gpui::Pixels> {
+        let paths = diff_paths(cx);
+        let element =
+            diff_element(cx, id).unwrap_or_else(|| panic!("no painted element {id:?}: {paths:?}"));
+        element.bounds().center()
+    }
+
+    fn click_element(cx: &mut gpui::VisualTestContext, id: &str, button: gpui::MouseButton) {
+        let at = diff_element_center(cx, id);
+        cx.simulate_mouse_down(at, button, Default::default());
+        cx.simulate_mouse_up(at, button, Default::default());
+        diff_paint(cx);
+    }
+
+    fn revision_card_centre(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+        id: &str,
+    ) -> gpui::Point<gpui::Pixels> {
+        cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let card = view
+                    .layout
+                    .as_ref()
+                    .and_then(|layout| layout.cards.iter().find(|card| card.id == id))
+                    .unwrap_or_else(|| panic!("card {id:?} is not laid out"));
+                let (x, y) = view.viewport.screen((card.rect.x, card.rect.y));
+                gpui::point(
+                    gpui::px(x + card.rect.w * view.viewport.zoom / 2.),
+                    gpui::px(y + card.rect.h * view.viewport.zoom / 2.),
+                )
+            })
+        })
+    }
+
+    fn open_card_menu(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+        card_id: &str,
+        keys: &str,
+    ) {
+        let at = revision_card_centre(view, cx, card_id);
+        cx.simulate_mouse_down(at, gpui::MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(at, gpui::MouseButton::Right, Default::default());
+        cx.run_until_parked();
+        diff_paint(cx);
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        diff_paint(cx);
+    }
+
+    /// The claim row is not registered with `.test_support()`, so its id cannot be looked up
+    /// in the painted tree. Locate it instead by right-clicking a bounded strip of the Details
+    /// pane and watching for its context menu; `copy-id` is an observed element in that pane
+    /// and anchors the strip across both bases.
+    fn claim_row_click_point(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+        selected: &str,
+    ) -> gpui::Point<gpui::Pixels> {
+        let anchor = diff_element(cx, "copy-id")
+            .unwrap_or_else(|| panic!("no copy-id element: {:?}", diff_paths(cx)))
+            .bounds();
+        let x = anchor.center().x;
+        let y = anchor.origin.y.as_f32();
+        for dy in (40..260).step_by(8) {
+            let at = gpui::point(x, gpui::px(y + dy as f32));
+            cx.simulate_mouse_down(at, gpui::MouseButton::Right, Default::default());
+            cx.simulate_mouse_up(at, gpui::MouseButton::Right, Default::default());
+            diff_paint(cx);
+            let hit = diff_painted_texts(cx)
+                .iter()
+                .any(|text| text == "copy claim path");
+            // Escape closes the probe's menu but also deselects the card, so restore the
+            // selection before the next probe (or before the caller clicks the row).
+            cx.simulate_keystrokes("escape");
+            diff_paint(cx);
+            view.update(cx, |view, cx| view.select(selected.to_string(), cx));
+            diff_paint(cx);
+            if hit {
+                return at;
+            }
+        }
+        panic!(
+            "no claim row in the Details pane: {:?}",
+            diff_painted_texts(cx)
+        );
+    }
+
+    /// Menu items expose which one is keyboard-selected even though gpui-component does not
+    /// expose their disabled flag. Close any open menu first so every probe starts fresh.
+    fn card_menu_selection(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+        card_id: &str,
+        downs: usize,
+    ) -> Option<(Option<String>, String)> {
+        use gpui::test::TestQueryExt as _;
+        cx.simulate_keystrokes("escape");
+        diff_paint(cx);
+        open_card_menu(view, cx, card_id, &"down ".repeat(downs));
+        let selected = cx.update(|window, _| {
+            window
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    format!("{:?}", element.path()).contains("MenuItemElement")
+                        && element.selected() == Some(true)
+                })
+                .map(|element| {
+                    (
+                        element.label().map(str::to_string),
+                        format!("{:?}", element.path().last()),
+                    )
+                })
+        });
+        cx.simulate_keystrokes("escape");
+        diff_paint(cx);
+        selected
+    }
+
+    #[gpui::test]
+    fn a_revision_to_side_makes_the_canvas_show_the_revision(cx: &mut gpui::TestAppContext) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-canvas");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        view.update(cx, |view, cx| {
+            view.set_diff_side(
+                PickerSide::From,
+                DiffSide::Revision(fixture.first.clone()),
+                cx,
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_diff_side(
+                PickerSide::To,
+                DiffSide::Revision(fixture.second.clone()),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+
+        let state = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.basis(),
+                    view.shows_working_tree(),
+                    view.model.clone(),
+                    view.working_model().cloned(),
+                    view.base_model.is_some(),
+                )
+            })
+        });
+        assert_eq!(
+            state.0,
+            Basis::Revision(fixture.second.clone()),
+            "the canvas must follow the to revision: {:?}",
+            state.0
+        );
+        assert!(!state.1, "a revision basis is not the working tree");
+        assert!(state.4, "base_model must still hold the working tree");
+        let displayed = state.2.expect("a displayed model");
+        let working = state.3.expect("a working model");
+        assert!(
+            displayed.nodes.contains_key(&fixture.added),
+            "the node added in the to revision is a card: {:?}",
+            displayed.nodes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            displayed.nodes.contains_key(&fixture.gone),
+            "the node deleted in the to revision is a removed card"
+        );
+        assert_eq!(
+            displayed.nodes[&fixture.edited].title, "After",
+            "the edited node shows the to revision's title"
+        );
+        assert!(
+            !working.nodes.contains_key(&fixture.added)
+                && working.nodes.contains_key(&fixture.gone)
+                && working.nodes[&fixture.edited].title == "Before",
+            "working_model() must still answer with the working tree"
+        );
+    }
+
+    #[gpui::test]
+    fn revision_basis_freezes_details_actions_claims_and_their_menu(cx: &mut gpui::TestAppContext) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-details");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        inject_revision_state(&view, cx, &fixture, Some(&fixture.edited));
+        diff_paint(&mut cx);
+
+        let texts = diff_painted_texts(&mut cx);
+        assert!(
+            texts.iter().any(|text| text == REVISION_NOTE),
+            "the details pane must explain why actions are gone: {texts:?}"
+        );
+        for label in ["validate", "validate --merge"] {
+            assert!(
+                !texts.iter().any(|text| text == label),
+                "no {label:?} action button may be painted under a revision: {texts:?}"
+            );
+        }
+
+        // A left click on a claim row is inert: no editor and no editing toast.
+        let at = claim_row_click_point(&view, &mut cx, &fixture.edited);
+        cx.simulate_mouse_down(at, gpui::MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(at, gpui::MouseButton::Left, Default::default());
+        diff_paint(&mut cx);
+        let opened = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (view.editor.is_some(), view.toast.clone())
+            })
+        });
+        assert!(
+            !opened.0,
+            "a claim row under a revision must not open the working-tree editor"
+        );
+        assert!(
+            !opened
+                .1
+                .as_deref()
+                .is_some_and(|toast| toast.contains("editing ")),
+            "an inert claim click must not toast an editor: {opened:?}"
+        );
+
+        // The row's menu may still copy the claim path, but not open it in an editor.
+        cx.simulate_mouse_down(at, gpui::MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(at, gpui::MouseButton::Right, Default::default());
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let menu_texts = diff_painted_texts(&mut cx);
+        assert!(
+            menu_texts.iter().any(|text| text == "copy claim path"),
+            "the inert claim row keeps its copy command: {menu_texts:?}"
+        );
+        assert!(
+            !menu_texts.iter().any(|text| text == "open in editor"),
+            "the revision claim menu must not offer open in editor: {menu_texts:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn revision_basis_reads_prose_from_the_result_snapshots(cx: &mut gpui::TestAppContext) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-prose");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        inject_revision_state(&view, cx, &fixture, Some(&fixture.edited));
+        view.update(cx, |view, cx| {
+            view.detail_tab = DetailTab::Prose;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+
+        let texts = diff_painted_texts(&mut cx);
+        assert!(
+            texts.iter().any(|text| text.contains("after prose")),
+            "the Rationale tab must show the to snapshot's prose: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("before prose")),
+            "no working-tree prose may leak into a revision: {texts:?}"
+        );
+        assert!(
+            diff_element(&mut cx, "edit-rationale").is_none(),
+            "a revision has no rationale file to edit"
+        );
+
+        // A card only on the from side takes its prose from that side; remove the disk
+        // copy so a disk read could not answer this by accident.
+        fs::remove_file(fixture.store.path().join(".deccy/rationale/gone.md"))
+            .expect("remove the removed node's working-tree prose");
+        view.update(cx, |view, cx| view.select(fixture.gone.clone(), cx));
+        diff_paint(&mut cx);
+        let removed = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (view.prose.clone(), view.prose_error.clone())
+            })
+        });
+        assert_eq!(
+            removed.0.as_deref(),
+            Some("gone prose\n"),
+            "a removed card reads the from snapshot's prose: {removed:?}"
+        );
+        assert!(
+            removed.1.is_none(),
+            "no prose error under a revision: {removed:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn revision_basis_keeps_copy_and_centre_but_disables_the_card_commands(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-card-menu");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        inject_revision_state(&view, cx, &fixture, None);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+
+        open_card_menu(&view, &mut cx, &fixture.edited, "down enter");
+        let clipboard = cx.update(|_, app| {
+            app.read_from_clipboard()
+                .and_then(|item| item.text().map(|text| text.to_string()))
+        });
+        assert_eq!(
+            clipboard.as_deref(),
+            Some(fixture.edited.as_str()),
+            "copy id must still copy the right-clicked card: {clipboard:?}"
+        );
+        cx.simulate_keystrokes("escape");
+        diff_paint(&mut cx);
+
+        // gpui-component does not expose a menu item's disabled flag to the probes, but a
+        // genuinely disabled item cannot be keyboard-selected. Only copy id and centre on
+        // card may ever be selected under a revision; the three working-tree commands are
+        // skipped, whatever number of `down` presses it takes to walk past them.
+        let mut selectable = Vec::new();
+        for downs in 1..=8 {
+            if let Some((Some(label), _)) =
+                card_menu_selection(&view, &mut cx, &fixture.edited, downs)
+            {
+                selectable.push(label);
+            }
+        }
+        selectable.sort();
+        selectable.dedup();
+        assert_eq!(
+            selectable,
+            vec!["centre on card", "copy id"],
+            "only copy id and centre on card may be selectable under a revision: {selectable:?}"
+        );
+
+        // Which `down` count reaches centre is an implementation detail of the menu: search
+        // a bounded range, require exactly one reachable item to move the viewport, and reset
+        // the viewport between probes so a previous centre cannot mask a later one.
+        let base = cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.viewport));
+        let mut movers = Vec::new();
+        for downs in 1..=8 {
+            let label = card_menu_selection(&view, &mut cx, &fixture.edited, downs)
+                .and_then(|(label, _)| label)
+                .unwrap_or_else(|| "<separator>".to_string());
+            view.update(cx, |view, cx| {
+                view.viewport = base;
+                cx.notify();
+            });
+            open_card_menu(
+                &view,
+                &mut cx,
+                &fixture.edited,
+                &format!("{} enter", "down ".repeat(downs)),
+            );
+            let after = cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.viewport));
+            if after != base {
+                movers.push(label);
+            }
+            cx.simulate_keystrokes("escape");
+            diff_paint(&mut cx);
+        }
+        movers.sort();
+        movers.dedup();
+        assert_eq!(
+            movers,
+            vec!["centre on card"],
+            "exactly one reachable item may move the viewport under a revision: {movers:?}"
+        );
+
+        // No `down`-then-Enter sequence may open an editor, append a run or start one.
+        for downs in 1..=8 {
+            view.update(cx, |view, cx| {
+                view.editor = None;
+                view.editor_sub = None;
+                view.runs.clear();
+                view.running = None;
+                view.viewport = base;
+                cx.notify();
+            });
+            open_card_menu(
+                &view,
+                &mut cx,
+                &fixture.edited,
+                &format!("{} enter", "down ".repeat(downs)),
+            );
+            let state = cx.update(|_, app| {
+                view.read_with(app, |v: &AppView, _| {
+                    (v.editor.is_some(), v.runs.len(), v.running.clone())
+                })
+            });
+            assert!(
+                !state.0 && state.1 == 0 && state.2.is_none(),
+                "no card menu item may act on the working tree under a revision ({downs} down): {state:?}"
+            );
+            cx.simulate_keystrokes("escape");
+            diff_paint(&mut cx);
+        }
+
+        // Companion: after leaving diff mode the same menu is fully navigable and its
+        // working-tree commands act again.
+        view.update(cx, |view, cx| view.close_diff(cx));
+        diff_paint(&mut cx);
+        assert!(cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.shows_working_tree())));
+        cx.simulate_keystrokes("escape");
+        diff_paint(&mut cx);
+        open_card_menu(&view, &mut cx, &fixture.edited, "");
+        use gpui::test::TestQueryExt as _;
+        let items = cx.update(|window, _| {
+            window
+                .elements()
+                .into_iter()
+                .filter(|element| format!("{:?}", element.path()).contains("MenuItemElement"))
+                .count()
+        });
+        assert_eq!(
+            items, 6,
+            "all six menu items must be painted again: {items}"
+        );
+        cx.simulate_keystrokes("escape");
+        diff_paint(&mut cx);
+
+        let mut command_downs = std::collections::BTreeMap::new();
+        let mut reachable = Vec::new();
+        for downs in 1..=6 {
+            if let Some((Some(label), _)) =
+                card_menu_selection(&view, &mut cx, &fixture.edited, downs)
+            {
+                reachable.push(label.clone());
+                command_downs.entry(label).or_insert(downs);
+            }
+        }
+        reachable.sort();
+        reachable.dedup();
+        assert_eq!(
+            reachable,
+            vec![
+                "centre on card",
+                "copy id",
+                "open claims in editor",
+                "open rationale in editor",
+                "validate store",
+            ],
+            "every working-tree command must be reachable again: {reachable:?}"
+        );
+        for (label, path) in [
+            (
+                "open claims in editor",
+                fixture.store.path().join("claim.md"),
+            ),
+            (
+                "open rationale in editor",
+                fixture.store.path().join(".deccy/rationale/edited.md"),
+            ),
+        ] {
+            let downs = command_downs[label];
+            view.update(cx, |view, cx| {
+                view.editor = None;
+                view.editor_sub = None;
+                cx.notify();
+            });
+            open_card_menu(
+                &view,
+                &mut cx,
+                &fixture.edited,
+                &format!("{} enter", "down ".repeat(downs)),
+            );
+            let opened = cx.update(|_, app| {
+                view.read_with(app, |v: &AppView, _| {
+                    v.editor
+                        .as_ref()
+                        .map(|session| session.path().to_path_buf())
+                })
+            });
+            assert_eq!(
+                opened.as_deref(),
+                Some(path.as_path()),
+                "{label} must act again on the working tree: {opened:?}"
+            );
+            cx.simulate_keystrokes("escape");
+            diff_paint(&mut cx);
+        }
+        let downs = command_downs["validate store"];
+        view.update(cx, |view, cx| {
+            view.runs.clear();
+            view.running = None;
+            cx.notify();
+        });
+        open_card_menu(
+            &view,
+            &mut cx,
+            &fixture.edited,
+            &format!("{} enter", "down ".repeat(downs)),
+        );
+        let ran = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| (v.runs.len(), v.running.clone()))
+        });
+        assert!(
+            ran.0 > 0 || ran.1.is_some(),
+            "validate store must act again on the working tree: {ran:?}"
+        );
+        cx.simulate_keystrokes("escape");
+        diff_paint(&mut cx);
+    }
+
+    #[gpui::test]
+    fn swapping_the_diff_sides_recomputes_once_and_moves_the_canvas(cx: &mut gpui::TestAppContext) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-swap");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        inject_revision_state(&view, cx, &fixture, None);
+        view.update(cx, |view, cx| {
+            view.detail_tab = DetailTab::Diff;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+
+        let swap = diff_element(&mut cx, "diff-swap").expect("the swap button is painted");
+        assert_ne!(
+            swap.disabled(),
+            Some(true),
+            "swap between two revision sides must be enabled"
+        );
+        click_element(&mut cx, "diff-swap", gpui::MouseButton::Left);
+
+        let swapped = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (
+                    diff.request.clone(),
+                    diff.generation,
+                    diff.picker,
+                    diff.resolve_default,
+                )
+            })
+        });
+        assert_eq!(
+            swapped.0,
+            DiffRequest {
+                from: DiffSide::Revision(fixture.second.clone()),
+                to: DiffSide::Revision(fixture.first.clone()),
+            },
+            "swap must exchange the two sides: {:?}",
+            swapped.0
+        );
+        assert_eq!(swapped.1, 1, "one swap asks for one recompute: {swapped:?}");
+        assert_eq!(swapped.2, None, "a swap closes an open picker");
+        assert!(!swapped.3, "a swap resolves no default side");
+
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let state = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.basis(),
+                    view.diff.as_ref().and_then(|diff| {
+                        diff.result
+                            .as_ref()
+                            .map(|result| (result.from.clone(), result.to.clone()))
+                    }),
+                    view.model
+                        .as_ref()
+                        .map(|model| model.nodes[&fixture.edited].title.clone()),
+                )
+            })
+        });
+        assert_eq!(
+            state.0,
+            Basis::Revision(fixture.first.clone()),
+            "the canvas must follow the new to side: {:?}",
+            state.0
+        );
+        assert_eq!(
+            state.1,
+            Some((
+                DiffSide::Revision(fixture.second.clone()),
+                DiffSide::Revision(fixture.first.clone())
+            )),
+            "the recompute must answer the swapped request"
+        );
+        assert_eq!(
+            state.2.as_deref(),
+            Some("Before"),
+            "the canvas follows the new to"
+        );
+
+        click_element(&mut cx, "diff-swap", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let back = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (
+                    diff.request.clone(),
+                    diff.generation,
+                    view.basis(),
+                    view.model
+                        .as_ref()
+                        .map(|model| model.nodes[&fixture.edited].title.clone()),
+                )
+            })
+        });
+        assert_eq!(
+            back.0,
+            revision_request(&fixture),
+            "a second swap returns the request"
+        );
+        assert_eq!(back.1, 2, "a second swap is a second single recompute");
+        assert_eq!(back.2, Basis::Revision(fixture.second.clone()));
+        assert_eq!(back.3.as_deref(), Some("After"));
+    }
+
+    #[gpui::test]
+    fn the_to_picker_accepts_revisions_and_still_refuses_empty_ones(cx: &mut gpui::TestAppContext) {
+        use gpui::test::TestWindowExt as _;
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-to-picker");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+
+        let row = diff_element(&mut cx, &format!("diff-revision:{}", fixture.second))
+            .unwrap_or_else(|| panic!("the To picker must list the second commit"));
+        assert_ne!(
+            row.disabled(),
+            Some(true),
+            "a To-side revision row must be enabled"
+        );
+        assert_ne!(
+            row.description(),
+            Some("comparing against a revision is not available yet"),
+            "the To-side row must explain its real action"
+        );
+        let painted = diff_painted_texts(&mut cx);
+        assert!(
+            !painted
+                .iter()
+                .any(|text| text.contains("comparing against a revision is not available yet")),
+            "the unavailable description must be gone: {painted:?}"
+        );
+
+        cx.update(|window, cx| {
+            window.click(format!("diff-revision:{}", fixture.second), cx);
+        });
+        let clicked = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (
+                    diff.request.clone(),
+                    diff.picker,
+                    diff.resolve_default,
+                    diff.generation,
+                )
+            })
+        });
+        assert_eq!(
+            clicked.0.to,
+            DiffSide::Revision(fixture.second.clone()),
+            "a To-side row must apply a revision"
+        );
+        assert_eq!(clicked.1, None, "choosing a revision closes the picker");
+        assert!(!clicked.2, "an explicit side resolves no default");
+        assert!(clicked.3 > 0, "choosing a To revision recomputes");
+
+        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
+        diff_paint(&mut cx);
+        fill_revision_input(&view, "  \u{9}  ", &mut cx);
+        press_enter_in_revision_input(&view, &mut cx);
+        let refused = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.request.to.clone(), diff.picker, diff.generation)
+            })
+        });
+        assert_eq!(
+            refused.0,
+            DiffSide::Revision(fixture.second.clone()),
+            "whitespace is still no revision: {refused:?}"
+        );
+        assert_eq!(
+            refused.1,
+            Some(PickerSide::To),
+            "a refusal keeps the picker open"
+        );
+        assert_eq!(refused.2, clicked.3, "a refusal must not recompute");
+
+        fill_revision_input(&view, &fixture.first, &mut cx);
+        press_enter_in_revision_input(&view, &mut cx);
+        let typed = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.request.to.clone(), diff.picker, diff.generation)
+            })
+        });
+        assert_eq!(
+            typed.0,
+            DiffSide::Revision(fixture.first.clone()),
+            "the free-text field must apply a To revision"
+        );
+        assert_eq!(typed.1, None, "an applied revision closes the picker");
+        assert!(typed.2 > refused.2, "an applied revision recomputes");
+
+        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
+        fill_revision_input(&view, "", &mut cx);
+        press_enter_in_revision_input(&view, &mut cx);
+        let empty = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.request.to.clone(), diff.picker, diff.generation)
+            })
+        });
+        assert_eq!(empty.0, typed.0, "an empty field changes nothing");
+        assert_eq!(
+            empty.1,
+            Some(PickerSide::To),
+            "an empty field keeps the picker open"
+        );
+        assert_eq!(empty.2, typed.2, "an empty field must not recompute");
+    }
+
+    #[gpui::test]
+    fn leaving_a_revision_diff_restores_every_working_tree_affordance(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-leave");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        inject_revision_state(&view, cx, &fixture, Some(&fixture.edited));
+        diff_paint(&mut cx);
+        assert!(
+            diff_painted_texts(&mut cx)
+                .iter()
+                .any(|text| text == REVISION_NOTE),
+            "the revision basis must paint the note before it is left"
+        );
+        let working = cx
+            .update(|_, app| view.read_with(app, |view: &AppView, _| view.working_model().cloned()))
+            .expect("the working tree");
+
+        view.update(cx, |view, cx| view.close_diff(cx));
+        diff_paint(&mut cx);
+        let state = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.model.clone(),
+                    view.basis(),
+                    view.shows_working_tree(),
+                    view.base_model.is_some(),
+                )
+            })
+        });
+        assert_eq!(
+            state.0.as_ref(),
+            Some(&working),
+            "the working tree is displayed again"
+        );
+        assert_eq!(state.1, Basis::WorkingTree, "diff mode is off");
+        assert!(state.2, "no revision basis survives close_diff");
+        assert!(!state.3, "no overlay is stashed after close_diff");
+        let texts = diff_painted_texts(&mut cx);
+        assert!(
+            !texts.iter().any(|text| text == REVISION_NOTE),
+            "the revision note must be gone: {texts:?}"
+        );
+        for label in ["validate", "validate --merge"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "{label:?} must be painted again: {texts:?}"
+            );
+        }
+
+        // close_diff drops a selection that named an overlay-only card; reselect the card
+        // that survives in the working tree before probing its claim row.
+        view.update(cx, |view, cx| view.select(fixture.edited.clone(), cx));
+        diff_paint(&mut cx);
+        let at = claim_row_click_point(&view, &mut cx, &fixture.edited);
+        cx.simulate_mouse_down(at, gpui::MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(at, gpui::MouseButton::Left, Default::default());
+        diff_paint(&mut cx);
+        let claim = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (view.editor.is_some(), view.toast.clone())
+            })
+        });
+        assert!(claim.0, "a claim row must open its editor again: {claim:?}");
+        assert!(
+            claim
+                .1
+                .as_deref()
+                .is_some_and(|toast| toast.contains("editing ")),
+            "opening the claim must toast again: {claim:?}"
+        );
+
+        view.update(cx, |view, cx| {
+            view.detail_tab = DetailTab::Prose;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "edit-rationale").is_some(),
+            "the rationale edit button must be back"
+        );
+        view.update(cx, |view, cx| {
+            view.editor = None;
+            view.editor_sub = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        open_card_menu(&view, &mut cx, &fixture.edited, "down down enter");
+        let menu =
+            cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.editor.is_some()));
+        assert!(menu, "the card menu's open claims item must be back");
+    }
+
+    #[gpui::test]
+    fn a_reload_under_a_revision_basis_keeps_the_canvas_and_prunes_positions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-reload");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        view.update(cx, |view, cx| {
+            view.set_diff_side(
+                PickerSide::From,
+                DiffSide::Revision(fixture.first.clone()),
+                cx,
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_diff_side(
+                PickerSide::To,
+                DiffSide::Revision(fixture.second.clone()),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let stale_position = id('q');
+        view.update(cx, |view, cx| {
+            view.selected = Some(fixture.edited.clone());
+            for id in [&fixture.edited, &fixture.gone, &stale_position] {
+                view.positions.insert(id.clone(), (12., 34.));
+            }
+            view.fit_pending = false;
+            cx.notify();
+        });
+
+        // The working tree changes; the revision canvas must not follow it.
+        fixture.store.write(&revision_node(
+            &fixture.edited,
+            "Working changed",
+            "rationale/edited.md",
+            b"before prose\n",
+            Some(("claim.md", &fixture.claim_digest)),
+        ));
+        view.update(cx, |view, cx| view.reload(cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+
+        let after = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.basis(),
+                    view.model
+                        .as_ref()
+                        .map(|model| model.nodes[&fixture.edited].title.clone()),
+                    view.working_model()
+                        .map(|model| model.nodes[&fixture.edited].title.clone()),
+                    view.selected.clone(),
+                    view.positions.keys().cloned().collect::<Vec<_>>(),
+                    view.fit_pending,
+                )
+            })
+        });
+        assert_eq!(
+            after.0,
+            Basis::Revision(fixture.second.clone()),
+            "a store reload must not move the canvas off the to revision: {:?}",
+            after.0
+        );
+        assert_eq!(
+            after.1.as_deref(),
+            Some("After"),
+            "the revision title survives"
+        );
+        assert_eq!(
+            after.2.as_deref(),
+            Some("Working changed"),
+            "the fresh working tree was still loaded"
+        );
+        assert_eq!(after.3.as_deref(), Some(fixture.edited.as_str()));
+        assert!(
+            after.4.contains(&fixture.edited) && after.4.contains(&fixture.gone),
+            "positions in the working and displayed models and the removed set survive: {:?}",
+            after.4
+        );
+        assert!(
+            !after.4.contains(&stale_position),
+            "an id in no model is pruned: {:?}",
+            after.4
+        );
+        assert!(!after.5, "a reload never refits: {:?}", after.5);
+    }
+
+    #[test]
+    fn revision_pickers_and_swap_are_enabled_in_production_source() {
+        let production = production_source("diff_view.rs");
+        assert!(
+            !production.contains("comparing against a revision is not available yet"),
+            "the unavailable-to-side string must be gone"
+        );
+        let picker = function_source(&production, "fn picker_content(");
+        assert!(
+            !picker.contains("let to_side =") && !picker.contains(".disabled(to_side)"),
+            "both picker sides must build the same enabled rows and field: {picker:?}"
+        );
+        assert!(
+            !picker.contains(".disabled(true)"),
+            "no revision row may be disabled because of its side: {picker:?}"
+        );
+        let swap = diff_button_source(&production, "diff-swap");
+        assert!(
+            !swap.contains(".disabled(true)"),
+            "diff-swap must be enabled: {swap:?}"
+        );
+        assert!(
+            swap.contains("swap_diff_sides("),
+            "diff-swap must call the swap handler: {swap:?}"
+        );
+    }
+
+    /// The basis follows the *answered* comparison, not the pending request: a side change
+    /// before the answer, a stale answer and a refusal must all leave it on the last result.
+    #[gpui::test]
+    fn basis_tracks_the_landed_to_side_through_pending_stale_and_refused_answers(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-basis-transitions");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        let request = revision_request(&fixture);
+        let result = diff_engine::compute(fixture.store.path(), &path_var(), &request)
+            .expect("compute the two revision sides");
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(DiffState::new(request.clone()));
+            cx.notify();
+        });
+        assert_eq!(
+            cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.basis())),
+            Basis::WorkingTree,
+            "a request naming a to revision has no basis until it is answered"
+        );
+
+        view.update(cx, |view, cx| {
+            view.apply_diff(0, request.clone(), Ok(result.clone()), cx);
+        });
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert_eq!(
+            cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.basis())),
+            Basis::Revision(fixture.second.clone()),
+            "the answered to side names the basis"
+        );
+
+        view.update(cx, |view, cx| {
+            view.set_diff_side(PickerSide::To, DiffSide::WorkingTree, cx);
+        });
+        assert_eq!(
+            cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.basis())),
+            Basis::Revision(fixture.second.clone()),
+            "changing the request alone must not move the canvas before an answer"
+        );
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert_eq!(
+            cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.basis())),
+            Basis::WorkingTree,
+            "a landed working-tree side restores the working tree"
+        );
+
+        view.update(cx, |view, cx| view.close_diff(cx));
+        assert_eq!(
+            cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.basis())),
+            Basis::WorkingTree
+        );
+
+        // A newer generation is in flight: an older outcome must not replace the result.
+        view.update(cx, |view, cx| {
+            view.diff = Some(DiffState::new(request.clone()));
+            view.apply_diff(0, request.clone(), Ok(result.clone()), cx);
+            // A newer compute is now in flight; generation 3 will be stale.
+            view.diff.as_mut().expect("diff mode stays on").generation = 4;
+            cx.notify();
+        });
+        view.update(cx, |view, cx| {
+            view.apply_diff(
+                3,
+                DiffRequest {
+                    from: DiffSide::WorkingTree,
+                    to: DiffSide::Revision(fixture.first.clone()),
+                },
+                Ok(result.clone()),
+                cx,
+            );
+        });
+        let stale = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.basis(),
+                    v.model
+                        .as_ref()
+                        .map(|model| model.nodes[&fixture.edited].title.clone()),
+                )
+            })
+        });
+        assert_eq!(stale.0, Basis::Revision(fixture.second.clone()));
+        assert_eq!(stale.1.as_deref(), Some("After"));
+
+        view.update(cx, |view, cx| {
+            view.apply_diff(
+                4,
+                request.clone(),
+                Err(diff_engine::DiffError::NoRepository),
+                cx,
+            );
+        });
+        diff_paint(&mut cx);
+        let refused = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.basis(),
+                    v.notice.clone(),
+                    v.model
+                        .as_ref()
+                        .map(|model| model.nodes[&fixture.edited].title.clone()),
+                )
+            })
+        });
+        assert_eq!(refused.0, Basis::WorkingTree, "a refusal drops the result");
+        assert!(
+            refused
+                .1
+                .as_deref()
+                .is_some_and(|text| text.contains("cannot be read")),
+            "the tab must say why the comparison failed: {refused:?}"
+        );
+        assert_eq!(
+            refused.2.as_deref(),
+            Some("Before"),
+            "a refusal falls back to the working tree"
+        );
+    }
+
+    /// A failed reload must not replace an answered revision canvas with an error state.
+    #[gpui::test]
+    fn a_failed_reload_leaves_the_revision_canvas_in_place(cx: &mut gpui::TestAppContext) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-reload-failure");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        view.update(cx, |view, cx| {
+            view.set_diff_side(
+                PickerSide::From,
+                DiffSide::Revision(fixture.first.clone()),
+                cx,
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_diff_side(
+                PickerSide::To,
+                DiffSide::Revision(fixture.second.clone()),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        fs::remove_dir_all(fixture.store.path().join(".deccy/nodes"))
+            .expect("make the next working-tree load fail");
+        view.update(cx, |view, cx| view.reload(cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let state = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.basis(),
+                    v.model
+                        .as_ref()
+                        .map(|model| model.nodes[&fixture.edited].title.clone()),
+                    v.notice.clone(),
+                    v.drawer_open,
+                )
+            })
+        });
+        assert_eq!(state.0, Basis::Revision(fixture.second.clone()));
+        assert_eq!(state.1.as_deref(), Some("After"));
+        assert!(
+            state
+                .2
+                .as_deref()
+                .is_some_and(|text| text.contains(".deccy/nodes")),
+            "the refusal text must reach the notice: {state:?}"
+        );
+        assert!(state.3, "the refusal is reported in the drawer: {state:?}");
+    }
+
+    /// With a working-tree from side and a revision to side the base is still the to snapshot:
+    /// from-only disk cards are the overlay, not the canvas's own graph.
+    #[gpui::test]
+    fn a_working_tree_from_side_still_projects_the_revision_to_snapshot(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-to-working-from");
+        let request = DiffRequest {
+            from: DiffSide::WorkingTree,
+            to: DiffSide::Revision(fixture.second.clone()),
+        };
+        let result = diff_engine::compute(fixture.store.path(), &path_var(), &request)
+            .expect("compare the working tree to the revision");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            view.diff = Some(DiffState::new(request.clone()));
+            view.apply_diff(0, request, Ok(result), cx);
+        });
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let state = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.basis(),
+                    v.model.as_ref().map(|model| {
+                        (
+                            model.nodes[&fixture.edited].title.clone(),
+                            model.nodes.contains_key(&fixture.added),
+                            model.nodes.contains_key(&fixture.gone),
+                        )
+                    }),
+                    v.working_model()
+                        .map(|model| model.nodes[&fixture.edited].title.clone()),
+                )
+            })
+        });
+        assert_eq!(state.0, Basis::Revision(fixture.second.clone()));
+        assert_eq!(state.1, Some(("After".to_string(), true, true)));
+        assert_eq!(state.2.as_deref(), Some("Before"));
+    }
+
+    /// A to revision with no nodes is still a revision: the canvas empties out except for the
+    /// from side's removed cards, and the working tree stays in `base_model`.
+    #[gpui::test]
+    fn an_empty_revision_to_side_shows_only_the_from_sides_removed_cards(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = Store::new("revision-empty-to");
+        let working = id('z');
+        let removed = id('y');
+        store.write(&revision_node(
+            &working,
+            "Only on disk",
+            "rationale/w.md",
+            b"disk prose\n",
+            None,
+        ));
+        let mut from_snapshot = deccy::diff::Snapshot::new();
+        from_snapshot
+            .insert(revision_node(
+                &removed,
+                "Removed",
+                "rationale/r.md",
+                b"removed prose\n",
+                None,
+            ))
+            .expect("insert the removed node");
+        let to_snapshot = deccy::diff::Snapshot::new();
+        let request = DiffRequest {
+            from: DiffSide::Revision("from-rev".to_string()),
+            to: DiffSide::Revision("empty-rev".to_string()),
+        };
+        let result = diff_engine::from_snapshots(
+            request.from.clone(),
+            request.to.clone(),
+            &from_snapshot,
+            &to_snapshot,
+        );
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            view.diff = Some(DiffState::new(request.clone()));
+            view.apply_diff(0, request, Ok(result), cx);
+        });
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+
+        let state = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.basis(),
+                    v.model
+                        .as_ref()
+                        .map(|model| model.nodes.keys().cloned().collect::<Vec<_>>()),
+                    v.working_model()
+                        .map(|model| model.nodes.keys().cloned().collect::<Vec<_>>()),
+                    v.base_model.is_some(),
+                )
+            })
+        });
+        assert_eq!(state.0, Basis::Revision("empty-rev".to_string()));
+        assert_eq!(state.1.as_deref(), Some(&[removed.clone()][..]));
+        assert_eq!(state.2.as_deref(), Some(&[working.clone()][..]));
+        assert!(state.3, "the working tree is still stashed");
+        let texts = diff_painted_texts(&mut cx);
+        assert!(
+            texts.iter().any(|text| text == REVISION_NOTE),
+            "an empty revision still guards the details pane: {texts:?}"
+        );
+    }
+
+    /// Once an answer holds both snapshots, painting its to side must never consult the node
+    /// files again: remove them before the answer is applied and the canvas still renders.
+    #[gpui::test]
+    fn a_revision_canvas_needs_no_node_files_after_the_answer(cx: &mut gpui::TestAppContext) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-no-disk");
+        let request = revision_request(&fixture);
+        let result = diff_engine::compute(fixture.store.path(), &path_var(), &request)
+            .expect("compute the two revision sides before removing files");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        fs::remove_dir_all(fixture.store.path().join(".deccy/nodes"))
+            .expect("remove every working-tree node");
+        fs::remove_dir_all(fixture.store.path().join(".deccy/rationale"))
+            .expect("remove every working-tree rationale");
+        view.update(cx, |view, cx| {
+            view.diff = Some(DiffState::new(request.clone()));
+            view.apply_diff(0, request, Ok(result), cx);
+        });
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+
+        let state = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.basis(),
+                    v.model.as_ref().map(|model| {
+                        (
+                            model.nodes[&fixture.edited].title.clone(),
+                            model.nodes.contains_key(&fixture.added),
+                            model.nodes.contains_key(&fixture.gone),
+                        )
+                    }),
+                    v.prose_error.clone(),
+                )
+            })
+        });
+        assert_eq!(state.0, Basis::Revision(fixture.second.clone()));
+        assert_eq!(
+            state.1,
+            Some(("After".to_string(), true, true)),
+            "the to graph and the from removed card come from snapshots alone: {state:?}"
+        );
+        assert!(state.2.is_none(), "no missing-file error: {state:?}");
+    }
+
+    /// Snapshot prose is lossy text, never a disk read: a to node wins, a removed node reads
+    /// the from side, and a null pointer has no prose and no error at all.
+    #[gpui::test]
+    fn revision_prose_uses_snapshot_bytes_lossily_and_switches_between_sides(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = Store::new("revision-prose-edges");
+        let to_a = id('z');
+        let to_null = id('y');
+        let from_only = id('x');
+        let mut to_snapshot = deccy::diff::Snapshot::new();
+        let mut from_snapshot = deccy::diff::Snapshot::new();
+        let record = |node: &str, pointer: Option<&str>| {
+            Record::new(
+                std::collections::BTreeMap::new(),
+                node.to_string(),
+                Kind::Decision,
+                "text",
+                pointer.map(str::to_string),
+                "Prose edge".to_string(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap_or_else(|error| panic!("valid record {node}: {error}"))
+        };
+        to_snapshot
+            .insert(Node {
+                record: record(&to_a, Some("rationale/a.md")),
+                rationale: Some(vec![0xff, 0xfe, b'x']),
+            })
+            .expect("insert to node with invalid UTF-8 prose");
+        to_snapshot
+            .insert(Node {
+                record: record(&to_null, None),
+                rationale: None,
+            })
+            .expect("insert to node with a null pointer");
+        from_snapshot
+            .insert(Node {
+                record: record(&from_only, Some("rationale/c.txt")),
+                rationale: Some(b"from snapshot prose\n".to_vec()),
+            })
+            .expect("insert from-only node");
+        fs::remove_dir_all(store.path().join(".deccy/rationale"))
+            .expect("remove the rationale directory");
+        let request = DiffRequest {
+            from: DiffSide::Revision("from-rev".to_string()),
+            to: DiffSide::Revision("to-rev".to_string()),
+        };
+        let result = diff_engine::from_snapshots(
+            request.from.clone(),
+            request.to.clone(),
+            &from_snapshot,
+            &to_snapshot,
+        );
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            view.diff = Some(DiffState::new(request.clone()));
+            view.apply_diff(0, request, Ok(result), cx);
+        });
+        cx.run_until_parked();
+
+        view.update(cx, |view, cx| view.select(to_a.clone(), cx));
+        let to = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.prose.clone(),
+                    v.prose_error.clone(),
+                    v.prose_view.is_some(),
+                )
+            })
+        });
+        assert_eq!(to.0.as_deref(), Some("\u{fffd}\u{fffd}x"));
+        assert!(
+            to.1.is_none() && to.2,
+            "markdown is still keyed by pointer: {to:?}"
+        );
+
+        view.update(cx, |view, cx| view.select(from_only.clone(), cx));
+        let removed = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.prose.clone(),
+                    v.prose_error.clone(),
+                    v.prose_view.is_some(),
+                )
+            })
+        });
+        assert_eq!(removed.0.as_deref(), Some("from snapshot prose\n"));
+        assert!(
+            removed.1.is_none() && !removed.2,
+            "a .txt pointer is not markdown and needs no file: {removed:?}"
+        );
+
+        view.update(cx, |view, cx| view.select(to_null.clone(), cx));
+        let null = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.prose.clone(),
+                    v.prose_error.clone(),
+                    v.prose_view.is_some(),
+                )
+            })
+        });
+        assert_eq!(null, (None, None, false), "a null pointer has no prose");
+    }
+
+    /// A swap asked while the previous compute is still in flight must result in exactly one
+    /// follow-up answering the swapped request; the stale outcome must never paint.
+    #[gpui::test]
+    fn swapping_while_a_compute_is_in_flight_applies_only_the_swapped_answer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-swap-in-flight");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        view.update(cx, |view, cx| {
+            view.set_diff_side(
+                PickerSide::From,
+                DiffSide::Revision(fixture.first.clone()),
+                cx,
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_diff_side(
+                PickerSide::To,
+                DiffSide::Revision(fixture.second.clone()),
+                cx,
+            );
+        });
+        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
+        let before = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| v.diff.as_ref().unwrap().generation)
+        });
+        view.update(cx, |view, cx| view.swap_diff_sides(cx));
+        let asked = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                let diff = v.diff.as_ref().unwrap();
+                (
+                    diff.generation,
+                    diff.request.clone(),
+                    diff.picker,
+                    v.diff_reload.again,
+                )
+            })
+        });
+        assert_eq!(asked.0, before + 1, "one swap bumps one generation");
+        assert_eq!(
+            asked.1.to,
+            DiffSide::Revision(fixture.first.clone()),
+            "the swap reverses the to side even while computing"
+        );
+        assert_eq!(asked.2, None, "a swap closes an open picker");
+        assert!(asked.3, "the in-flight compute leaves one follow-up queued");
+
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let landed = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                let diff = v.diff.as_ref().unwrap();
+                (
+                    diff.generation,
+                    diff.result.as_ref().map(|result| result.to.clone()),
+                    v.basis(),
+                    v.model
+                        .as_ref()
+                        .map(|model| model.nodes[&fixture.edited].title.clone()),
+                    v.notice.clone(),
+                )
+            })
+        });
+        assert_eq!(
+            landed.0,
+            before + 2,
+            "exactly one follow-up compute answers the swap: {landed:?}"
+        );
+        assert_eq!(
+            landed.1,
+            Some(DiffSide::Revision(fixture.first.clone())),
+            "the stale outcome was not applied"
+        );
+        assert_eq!(landed.2, Basis::Revision(fixture.first.clone()));
+        assert_eq!(landed.3.as_deref(), Some("Before"));
+        assert!(landed.4.is_none(), "no refusal from the swap: {landed:?}");
+    }
+
+    /// A re-hashed claim under a revision basis reads both byte strings from the answered
+    /// revisions, not from the working tree's copy of the same path.
+    #[gpui::test]
+    fn a_rehashed_claim_under_a_revision_basis_diffs_the_revision_bytes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt as _;
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let store = Store::new("revision-claim-bytes");
+        let node = id('k');
+        let path = "claim.md";
+        let first_bytes = b"first claim\n";
+        let second_bytes = b"second claim\n";
+        let disk_bytes = b"working tree claim\n";
+        store.write(&revision_node(
+            &node,
+            "Claimer",
+            "rationale/claim.md",
+            b"prose\n",
+            Some((path, &deccy::canonical::blob_digest(first_bytes))),
+        ));
+        fs::write(store.path().join(path), first_bytes).expect("first claimed file");
+        git(store.path(), &["init", "--initial-branch=main", "."]);
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "first"]);
+        let first = git(store.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        store.write(&revision_node(
+            &node,
+            "Claimer",
+            "rationale/claim.md",
+            b"prose\n",
+            Some((path, &deccy::canonical::blob_digest(second_bytes))),
+        ));
+        fs::write(store.path().join(path), second_bytes).expect("second claimed file");
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "second"]);
+        let second = git(store.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        // The working tree holds a third version; only the two revisions may be read.
+        fs::write(store.path().join(path), disk_bytes).expect("working tree claim");
+        let request = DiffRequest {
+            from: DiffSide::Revision(first.clone()),
+            to: DiffSide::Revision(second.clone()),
+        };
+        let result = diff_engine::compute(store.path(), &path_var(), &request)
+            .expect("compare the two revision sides");
+        assert!(
+            result.graph.changed.iter().any(|change| change.id == node
+                && change
+                    .claims
+                    .iter()
+                    .any(|claim| matches!(claim, deccy::diff::ClaimChange::Rehashed { .. }))),
+            "the fixture must re-hash the claim"
+        );
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            view.diff = Some(answered_state_for(request, result.clone()));
+            view.detail_tab = DetailTab::Diff;
+            view.selected = Some(node.clone());
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+
+        let toggle = format!("diff-text:{}", claim_key(&node, path));
+        cx.update(|window, cx| window.click(toggle, cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let state = text_state_of(&view, &mut cx, &claim_key(&node, path));
+        match state {
+            Some(TextDiffState::Ready(diff_engine::TextDiff::Lines(lines))) => {
+                let texts = lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    texts.contains("first claim"),
+                    "from revision bytes: {texts:?}"
+                );
+                assert!(
+                    texts.contains("second claim"),
+                    "to revision bytes: {texts:?}"
+                );
+                assert!(
+                    !texts.contains("working tree claim"),
+                    "disk bytes must not leak: {texts:?}"
+                );
+            }
+            other => panic!("a re-hashed claim must diff to lines, got {other:?}"),
+        }
+    }
+
+    /// A card that only exists on the from side is guarded like any other revision card, and
+    /// so is the empty selection: the explanation survives, no action ever does.
+    #[gpui::test]
+    fn revision_guards_hold_for_a_removed_card_and_for_no_selection(cx: &mut gpui::TestAppContext) {
+        use gpui::test::TestWindowExt as _;
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-removed-guard");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        inject_revision_state(&view, cx, &fixture, Some(&fixture.gone));
+        diff_paint(&mut cx);
+
+        let texts = diff_painted_texts(&mut cx);
+        assert!(texts.iter().any(|text| text == REVISION_NOTE));
+        for label in ["validate", "validate --merge", "Actions"] {
+            assert!(
+                !texts.iter().any(|text| text == label),
+                "no working-tree action may be painted for a removed card: {label:?} {texts:?}"
+            );
+        }
+        view.update(cx, |view, cx| {
+            view.detail_tab = DetailTab::Prose;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "edit-rationale").is_none(),
+            "a removed card has no rationale file to edit"
+        );
+        assert_eq!(
+            cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.prose.clone()))
+                .as_deref(),
+            Some("gone prose\n"),
+            "the removed card's prose still comes from the from snapshot"
+        );
+
+        view.update(cx, |view, cx| {
+            view.selected = None;
+            view.clear_extras();
+            view.detail_tab = DetailTab::Details;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        let texts = diff_painted_texts(&mut cx);
+        assert!(
+            texts.iter().any(|text| text == REVISION_NOTE),
+            "the explanation is not tied to a selection: {texts:?}"
+        );
+        for label in ["validate", "validate --merge", "Actions"] {
+            assert!(
+                !texts.iter().any(|text| text == label),
+                "no action may be painted with no selection: {label:?} {texts:?}"
+            );
+        }
+
+        // The guards are local to the canvas: the toolbar is still live.
+        for id in ["reload", "settings-button", "diff-toggle"] {
+            let button = diff_element(&mut cx, id)
+                .unwrap_or_else(|| panic!("no toolbar button {id}: {:?}", diff_paths(&mut cx)));
+            assert_ne!(button.disabled(), Some(true), "{id} must stay enabled");
+        }
+        cx.update(|window, cx| window.click("settings-button", cx));
+        diff_paint(&mut cx);
+        assert!(
+            cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.settings_open)),
+            "settings must still open under a revision"
+        );
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.toggle_settings(window, cx));
+        });
+    }
+
+    /// Under a revision basis the overlay still describes from -> to, not disk -> disk: a
+    /// to-only card is clickable and keeps the accurate muted suffix.
+    #[gpui::test]
+    fn revision_overlay_rows_and_chips_follow_the_answered_sides(cx: &mut gpui::TestAppContext) {
+        use gpui::test::TestWindowExt as _;
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-overlay");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        view.update(cx, |view, cx| {
+            view.set_diff_side(
+                PickerSide::From,
+                DiffSide::Revision(fixture.first.clone()),
+                cx,
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_diff_side(
+                PickerSide::To,
+                DiffSide::Revision(fixture.second.clone()),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.detail_tab = DetailTab::Diff;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+
+        let texts = diff_painted_texts(&mut cx);
+        assert!(
+            texts.iter().any(|text| text.contains("+1 added")
+                && text.contains("\u{2212}1 removed")
+                && text.contains("~1 changed")),
+            "the status line must count from -> to: {texts:?}"
+        );
+        for (id, title) in [
+            (&fixture.added, "Brand new"),
+            (&fixture.gone, "Gone"),
+            (&fixture.edited, "After"),
+        ] {
+            let row = diff_element(&mut cx, &format!("diff-node:{id}"))
+                .unwrap_or_else(|| panic!("no overlay row for {id}: {:?}", diff_paths(&mut cx)));
+            assert!(
+                format!("{:?}", row.path()).contains("diff-node"),
+                "the row must remain in the painted overlay"
+            );
+            assert!(
+                texts.iter().any(|text| text == title),
+                "the to side names the card {id}: {texts:?}"
+            );
+        }
+
+        cx.update(|window, cx| window.click(format!("diff-node:{}", fixture.added), cx));
+        diff_paint(&mut cx);
+        assert_eq!(
+            cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.selected.clone())),
+            Some(fixture.added.clone()),
+            "a to-only card is still selectable"
+        );
+        let texts = diff_painted_texts(&mut cx);
+        assert!(
+            texts.iter().any(|text| text == "not in the working tree"),
+            "a to-only card is genuinely absent from the working tree: {texts:?}"
+        );
+        assert!(
+            diff_element(&mut cx, &format!("diff-node-gone:{}", fixture.added)).is_some(),
+            "the suffix is attached to the to-only card"
+        );
+        assert!(
+            diff_element(&mut cx, &format!("diff-node-gone:{}", fixture.gone)).is_none(),
+            "the from-side card still exists in the working tree"
+        );
+    }
+
+    /// A store reload refreshes `base_model` but never the displayed revision: nodes added on
+    /// disk stay off the canvas, and a card named only by the to snapshot survives a deletion.
+    #[gpui::test]
+    fn a_reload_under_a_revision_basis_ignores_disk_additions_and_deletions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-reload-disk");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        view.update(cx, |view, cx| {
+            view.set_diff_side(
+                PickerSide::From,
+                DiffSide::Revision(fixture.first.clone()),
+                cx,
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.set_diff_side(
+                PickerSide::To,
+                DiffSide::Revision(fixture.second.clone()),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let disk_added = id('q');
+        fixture.store.write(&revision_node(
+            &disk_added,
+            "Added on disk",
+            "rationale/q.md",
+            b"disk prose\n",
+            None,
+        ));
+        view.update(cx, |view, cx| view.reload(cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let after_add = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.model
+                        .as_ref()
+                        .map(|model| model.nodes.contains_key(&disk_added)),
+                    v.working_model()
+                        .map(|model| model.nodes.contains_key(&disk_added)),
+                )
+            })
+        });
+        assert_eq!(after_add, (Some(false), Some(true)));
+
+        // Delete the to-only card from the working tree as well: the answered snapshot still
+        // owns that card, so the canvas must not follow the disk deletion.
+        fixture.store.write(&revision_node(
+            &fixture.added,
+            "Working copy of the to-only card",
+            "rationale/added.md",
+            b"working prose\n",
+            None,
+        ));
+        view.update(cx, |view, cx| view.reload(cx));
+        cx.run_until_parked();
+        fs::remove_file(
+            fixture
+                .store
+                .path()
+                .join(".deccy/nodes")
+                .join(format!("{}.json", fixture.added)),
+        )
+        .expect("delete the working-tree copy");
+        view.update(cx, |view, cx| view.reload(cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let after_delete = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (
+                    v.basis(),
+                    v.model
+                        .as_ref()
+                        .map(|model| model.nodes[&fixture.added].title.clone()),
+                    v.working_model()
+                        .map(|model| model.nodes.contains_key(&fixture.added)),
+                )
+            })
+        });
+        assert_eq!(after_delete.0, Basis::Revision(fixture.second.clone()));
+        assert_eq!(after_delete.1.as_deref(), Some("Brand new"));
+        assert_eq!(after_delete.2, Some(false));
+    }
+
+    /// `d` leaves a revision diff even with an editor open, and that editor still closes
+    /// cleanly afterwards.
+    #[gpui::test]
+    fn d_leaves_a_revision_diff_with_an_editor_open(cx: &mut gpui::TestAppContext) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("revision-editor-d");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        inject_revision_state(&view, cx, &fixture, Some(&fixture.edited));
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.open_editor(fixture.store.path().join("claim.md"), window, cx);
+            });
+        });
+        diff_paint(&mut cx);
+        assert!(cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.editor.is_some())));
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| window.focus(&view.focus, cx));
+        });
+        cx.simulate_keystrokes("d");
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let with_editor = cx.update(|_, app| {
+            view.read_with(app, |v: &AppView, _| {
+                (v.diff.is_some(), v.basis(), v.editor.is_some())
+            })
+        });
+        assert_eq!(
+            with_editor,
+            (true, Basis::Revision(fixture.second.clone()), true),
+            "the editor owns typing while it is open: {with_editor:?}"
+        );
+        view.update(cx, |view, cx| view.request_close_editor(cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(
+            !cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.editor.is_some())),
+            "the editor must close while the revision canvas is still up"
+        );
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| window.focus(&view.focus, cx));
+        });
+        cx.simulate_keystrokes("d");
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let left =
+            cx.update(|_, app| view.read_with(app, |v: &AppView, _| (v.diff.is_none(), v.basis())));
+        assert_eq!(
+            left,
+            (true, Basis::WorkingTree),
+            "d must close diff mode once the editor is closed: {left:?}"
         );
     }
 }

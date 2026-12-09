@@ -757,6 +757,8 @@ pub(crate) fn render_pane(
         let no_claims = claims_path.is_none();
         let no_rationale = rationale_path.is_none();
         let card_element = card_element.context_menu(move |menu, _window, _cx| {
+            let working_tree =
+                menu_owner.read_with(_cx, |view: &AppView, _| view.shows_working_tree());
             let owner = menu_owner.clone();
             let copy_target = copy_target.clone();
             let menu = menu.item(
@@ -768,7 +770,7 @@ pub(crate) fn render_pane(
             let claims_path = claims_path.clone();
             let menu = menu.item(
                 PopupMenuItem::new("open claims in editor")
-                    .disabled(no_claims)
+                    .disabled(no_claims || !working_tree)
                     .on_click(move |_, window, cx| {
                         if let Some(claim_path) = claims_path.clone() {
                             owner.update(cx, |view, cx| view.open_editor(claim_path, window, cx));
@@ -779,7 +781,7 @@ pub(crate) fn render_pane(
             let rationale_path = rationale_path.clone();
             let menu = menu.item(
                 PopupMenuItem::new("open rationale in editor")
-                    .disabled(no_rationale)
+                    .disabled(no_rationale || !working_tree)
                     .on_click(move |_, window, cx| {
                         if let Some(rationale_path) = rationale_path.clone() {
                             owner.update(cx, |view, cx| {
@@ -791,11 +793,13 @@ pub(crate) fn render_pane(
             let menu = menu.item(PopupMenuItem::separator());
             let owner = menu_owner.clone();
             let menu = menu.item(
-                PopupMenuItem::new("validate store").on_click(move |_, _, cx| {
-                    owner.update(cx, |view, cx| {
-                        view.start_actions(vec![crate::actions::Action::Validate], cx)
-                    });
-                }),
+                PopupMenuItem::new("validate store")
+                    .disabled(!working_tree)
+                    .on_click(move |_, _, cx| {
+                        owner.update(cx, |view, cx| {
+                            view.start_actions(vec![crate::actions::Action::Validate], cx)
+                        });
+                    }),
             );
             let owner = menu_owner.clone();
             let card_id = card_id.clone();
@@ -3156,8 +3160,8 @@ mod tests {
             "open claims must open this node's first claim path with AppView::open_editor: {claims:?}"
         );
         assert!(
-            items[1].contains(".disabled(no_claims)"),
-            "open claims must be disabled when the node has no claims: {:?}",
+            items[1].contains(".disabled(") && items[1].contains("no_claims"),
+            "open claims must be disabled when the node has no claims or the basis is a revision: {:?}",
             items[1]
         );
 
@@ -3168,8 +3172,8 @@ mod tests {
             "open rationale must open this node's resolved path with AppView::open_editor: {rationale:?}"
         );
         assert!(
-            items[2].contains(".disabled(no_rationale)"),
-            "open rationale must be disabled when no rationale resolves: {:?}",
+            items[2].contains(".disabled(") && items[2].contains("no_rationale"),
+            "open rationale must be disabled when no rationale resolves or the basis is a revision: {:?}",
             items[2]
         );
 
@@ -3544,5 +3548,50 @@ mod tests {
         });
         assert!(!opened, "a card without a rationale must not open an editor");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Under a revision basis the three working-tree commands on a card must be
+    /// disabled while `copy id` and `centre on card` keep working.
+    #[test]
+    fn revision_basis_disables_the_working_tree_card_menu_items() {
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/graph_pane.rs"))
+                .expect("read graph_pane source");
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("test module marker");
+        let production = &source[..cut];
+        let at = production
+            .find("fn render_pane(")
+            .expect("render_pane function");
+        let pane = &production[at..];
+        let menu_at = pane
+            .find(".context_menu(")
+            .expect("the card context menu in render_pane");
+        let menu = &pane[menu_at..];
+        assert!(
+            menu.contains("shows_working_tree("),
+            "the card menu must read the display basis: {menu:?}"
+        );
+        for label in [
+            "open claims in editor",
+            "open rationale in editor",
+            "validate store",
+        ] {
+            let item_at = menu
+                .find(label)
+                .unwrap_or_else(|| panic!("the card menu must still name {label:?}"));
+            let item = &menu[item_at.saturating_sub(160)..item_at + label.len() + 120];
+            assert!(
+                item.contains(".disabled("),
+                "{label:?} must be disabled under a revision basis: {item:?}"
+            );
+        }
+        for label in ["copy id", "centre on card"] {
+            assert!(
+                menu.contains(label),
+                "{label:?} must stay available under a revision basis"
+            );
+        }
     }
 }
