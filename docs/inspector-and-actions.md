@@ -1,6 +1,6 @@
 # Inspector & CLI Actions
 
-The right-hand inspector rail (`380px` wide by default) lets you examine the selected node's metadata, claims, pins, warnings, and rationale prose, compare two sides of the store in a read-only `Diff` tab, and trigger `deccy` CLI maintenance actions.
+The right-hand inspector rail (`380px` wide by default) lets you examine the selected node's metadata, claims, pins, warnings, and rationale prose, compare two sides of the store in the read-only diff left pane, and trigger `deccy` CLI maintenance actions.
 
 ## Tab Bar & Warning Status Strip
 
@@ -75,9 +75,9 @@ With a working-tree basis, the `Rationale` tab displays the prose file reference
 
 ---
 
-## `Diff` Tab
+## Diff Mode's Left Pane
 
-The third tab is read-only: it never writes a record and adds no action buttons. Both side pickers accept the working tree or a revision; its impact rows, node sections and text diffs are described in [Diff View](diff-view.md).
+Diff mode is read-only: it never writes a record and adds no action buttons. The left pane's history graph picks either side (working tree or a revision); its changelist impact rows and node sections, and the centre-pane text diffs, are described in [Diff View](diff-view.md).
 
 ---
 

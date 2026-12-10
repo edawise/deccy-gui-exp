@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | **Toolbar** | `44px` tall | Fixed | Displays the store label, search input, `filters` dropdown, `settings`, `reload`, and (when cards have been moved) `reset layout`. |
 | **Center Pane** | Flexible | Minimum `320px` wide, `120px` tall | Renders the interactive graph canvas, or the built-in code editor when a file is open. |
-| **Right Rail** | `380px` wide | Minimum `240px` wide | Holds the `Details`, `Rationale` and `Diff` inspector tabs and the node warning strip. |
+| **Right Rail** | `380px` wide | Minimum `240px` wide | Holds the `Details` and `Rationale` inspector tabs and the node warning strip. (In diff mode a separate left pane, 300px, carries the revision history and changelist.) |
 | **Bottom Drawer** | `240px` tall (hidden on launch) | `120px` to `60%` of window height | Holds the `Terminal` and `Outputs` tabs. Remembers its height across open/close toggles during a session. |
 | **Feedback Bar** | `26px` tall | Fixed | Left side has the `▴ open drawer` / `▾ close drawer` toggle; right side shows one line of status feedback. |
 
@@ -79,11 +79,11 @@ In diff mode the canvas paints the `to` side's graph — the working tree when `
 | Card / edge mark | Chip | Border, title and edges |
 | --- | --- | --- |
 | `+ added` (only on the `to` side) | `+ added` in green (`#61d39a`) | No extra border tint. |
-| `~ changed` | `~ changed` in blue (`#6fb6ff`) | No extra border tint. |
+| `~ changed` | `~ changed` in blue (`#6fb6ff`) | Accent-blue card border. |
 | `− removed` (only on the `from` side) | `− removed` in red (`#ff7070`) | Red card border and red title; a dashed red outline surrounds the card, and the ghost of the same ID is dropped while the card is displayed. |
 | Edge touching a removed node | — | Dashed red, with its arrowhead kept, whatever its normal problem flags say. |
 
-Unmarked cards dim to `55%` unless they are in the selected node's neighbourhood; ghosts dim to `55%` whenever the overlay is on. Removed cards can be selected and inspected just like working-tree cards. A revision basis disables the working-tree card commands `open claims in editor`, `open rationale in editor` and `validate store` (`copy id` and `centre on card` still work); see [Revision Basis](diff-view.md#revision-basis). Entering or leaving diff mode, choosing a side, or clicking `refresh`/`close` refits the viewport; a store reload recomputes while keeping the displayed basis without refitting. See [Diff View](diff-view.md#graph-overlay) for the full comparison UI.
+Unmarked cards dim to `25%` under the overlay unless they are in the selected node's neighbourhood, and edges dim with them (15% alpha when neither endpoint is marked, 45% when exactly one is, full strength when both endpoints are marked or either is removed). A marked card hit by a generic cause (search/filter/neighbourhood) dims only to `55%`; ghosts follow the same two levels, their dashed stroke included. Removed cards can be selected and inspected just like working-tree cards. A revision basis disables the working-tree card commands `open claims in editor`, `open rationale in editor` and `validate store` (`copy id` and `centre on card` still work); see [Revision Basis](diff-view.md#revision-basis). Entering or leaving diff mode, choosing a side, or clicking `refresh`/`close` refits the viewport; a store reload recomputes while keeping the displayed basis without refitting. See [Diff View](diff-view.md#graph-overlay) for the full comparison UI.
 
 ### Hover Popovers
 
@@ -113,7 +113,7 @@ Ghost cards do not have hover popovers.
 - **Mouse Selection**: Left-click any node card to select it. Clicking a card selects it without copying its ID.
 - **Keyboard Selection (`j` / `k` or `↓` / `↑`)**: Steps forward (`j` / `↓`) or backward (`k` / `↑`) through nodes in store order (all decisions sorted by ID, followed by all connectors sorted by ID), wrapping around at the ends. When `hide connectors` is enabled, keyboard navigation skips connectors.
 - **Deselecting**: Click empty space on the graph canvas, or press `Esc` when no modal, menu, or search is active.
-- **Neighbourhood Dimming**: Outside diff mode, while a node is selected, only that node and its directly connected neighbours (plus the edges between them) remain at full opacity; all other cards and edges dim (`55%` card opacity, `50%` edge alpha). In diff mode marked cards stay bright and unmarked ones dim instead (see [Diff Overlay](#diff-overlay)). When `hide connectors` is enabled, nodes linked through a hidden connector are treated as visible neighbours and remain bright.
+- **Neighbourhood Dimming**: Outside diff mode, while a node is selected, only that node and its directly connected neighbours (plus the edges between them) remain at full opacity; all other cards and edges dim (`55%` card opacity, `50%` edge alpha). In diff mode marked cards stay bright (generic causes dim them only to `55%`) and unmarked ones drop to `25%` instead (see [Diff Overlay](#diff-overlay)). When `hide connectors` is enabled, nodes linked through a hidden connector are treated as visible neighbours and remain bright.
 
 ### Moving Cards & Resetting Layout
 
