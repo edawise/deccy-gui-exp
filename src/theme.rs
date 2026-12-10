@@ -20,6 +20,7 @@ pub static ACCENT: LazyLock<Rgba> = LazyLock::new(|| rgb(0x6fb6ff));
 pub static WARN: LazyLock<Rgba> = LazyLock::new(|| rgb(0xf0b95c));
 pub static DANGER: LazyLock<Rgba> = LazyLock::new(|| rgb(0xff7070));
 pub static OK: LazyLock<Rgba> = LazyLock::new(|| rgb(0x61d39a));
+pub static PURPLE: LazyLock<Rgba> = LazyLock::new(|| rgb(0xb48cff));
 
 /// Hover/pressed chrome: one step above [`PANEL`].
 pub static RAISED: LazyLock<Rgba> = LazyLock::new(|| rgb(0x1e2631));
@@ -42,7 +43,11 @@ pub const TOOLBAR_H: f32 = 44.;
 pub const EDITOR_HEADER_H: f32 = 30.;
 pub const STATUS_H: f32 = 26.;
 pub const DRAWER_H: f32 = 240.;
+pub const LEFT_W: f32 = 300.;
 pub const RIGHT_W: f32 = 380.;
+pub const DIFF_DIM_OPACITY: f32 = 0.25;
+pub const DIFF_EDGE_DIM_ALPHA: f32 = 0.15;
+pub const DIFF_EDGE_ONE_MARKED_ALPHA: f32 = 0.45;
 pub const MIN_RAIL_W: f32 = 240.;
 pub const MIN_GRAPH_W: f32 = 320.;
 /// Smallest usable height for the shell's centre group beside the drawer.
@@ -208,6 +213,19 @@ mod tests {
     use gpui::TestAppContext;
 
     /// These constants survive the resizable-group migration as initial sizes and clamps.
+    /// Frozen diff-layout constants: the left pane's initial width and the three
+    /// diff-overlay dim alphas/opacities the plan pins exactly.
+    #[test]
+    fn diff_layout_constants_stay_at_their_frozen_values() {
+        assert_eq!(LEFT_W, 300.);
+        assert_eq!(DIFF_DIM_OPACITY, 0.25);
+        assert_eq!(DIFF_EDGE_DIM_ALPHA, 0.15);
+        assert_eq!(DIFF_EDGE_ONE_MARKED_ALPHA, 0.45);
+        assert!(LEFT_W < RIGHT_W);
+        assert!(DIFF_EDGE_DIM_ALPHA < DIFF_EDGE_ONE_MARKED_ALPHA);
+        assert!(DIFF_EDGE_ONE_MARKED_ALPHA < 1.0);
+    }
+
     #[test]
     fn initial_sizes_and_minima_stay_stable() {
         assert_eq!(RIGHT_W, 380.);
