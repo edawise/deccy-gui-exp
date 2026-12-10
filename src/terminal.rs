@@ -132,6 +132,9 @@ pub(crate) fn encode_key(
     }
     #[cfg(not(target_os = "macos"))]
     {
+        if cmd {
+            return None;
+        }
         // Windows/Linux shells read Ctrl-left/right/backspace as word motions.
         if ctrl {
             if let Some(bytes) = word_key(key) {
