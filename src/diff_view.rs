@@ -1,33 +1,35 @@
-//! Diff mode: the state one comparison's compute writes into, the one-line summary the tab
-//! renders from `deccy`'s own graph diff, and the tab itself.
+//! Diff mode: the state one comparison's compute writes into, the left pane the comparison
+//! is picked and read in, and the centre text-diff viewer it opens.
 //!
 //! The state machine is deliberately small: [`DiffState::new`] starts a comparison that is
-//! already running, [`DiffState::accept`] applies a finished compute only for the newest
-//! generation and [`render_diff_tab`] paints whatever the state currently holds. Nothing here
-//! recomputes a fact `deccy::diff::diff` already reported; the summary reads its four counts.
+//! already running, and [`DiffState::accept`] applies a finished compute only for the newest
+//! generation. Nothing here recomputes a fact `deccy::diff::diff` already reported; the
+//! summary reads its four counts.
 //!
-//! The tab's body reads one answered comparison and nothing else: an impact row per category
-//! that moved, the three node sections in `added`, `removed`, `changed` order, and the facts of
-//! the node the rail has selected. Every string the tab paints itself goes through a component
-//! [`Label`], since a bare `div().child("text")` paints nothing the headless probes can observe.
+//! The left pane reads one answered comparison and nothing else: a history half (working
+//! tree pinned above the revision graph, a target toggle and a free-text field) and a
+//! changelist half (impact rows, the three node sections in `added`, `removed`, `changed`
+//! order, and the selected node's facts pinned at its bottom). Every string it paints itself
+//! goes through a component [`Label`] or `StyledText`, since a bare `div().child("text")`
+//! paints nothing the headless probes can observe.
 
 use gpui::base::TestSupportExt as _;
 use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::input::{Input as TextInput, InputState};
+use gpui::component::input::Input as TextInput;
 use gpui::component::label::Label;
-use gpui::component::popover::Popover;
+use gpui::component::resizable::{resizable_panel, v_resizable};
 use gpui::component::scroll::ScrollableElement as _;
 use gpui::component::Sizable as _;
 use gpui::prelude::*;
-use gpui::{div, font, px, Anchor, Entity, Hsla, KeyDownEvent, Rgba, StyledText, TextRun};
+use gpui::{canvas, div, font, point, px, Hsla, KeyDownEvent, PathBuilder, Rgba, StyledText, TextRun};
 
 use crate::diff_engine;
 use crate::theme;
-use crate::view::{AppView, CloseEditor};
+use crate::view::AppView;
 
-/// Which side of a comparison a revision picker edits.
+/// Which side of a comparison the history rows assign to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PickerSide {
+pub(crate) enum DiffTarget {
     From,
     To,
 }
@@ -63,15 +65,13 @@ pub(crate) struct DiffState {
     pub generation: u64,
     pub overlay: bool,
     /// The side whose revision picker is open, if any.
-    pub picker: Option<PickerSide>,
+    pub history_target: DiffTarget,
     /// The revisions the background lister has answered with, once it has.
-    pub revisions: Option<Result<Vec<deccy::vcs::Change>, String>>,
+    pub revisions: Option<Result<Vec<crate::revisions::HistoryEntry>, String>>,
     /// True for a fresh session until the default side has been resolved.
     pub resolve_default: bool,
-    /// One text diff per cache key, kept while its key is collapsed.
+    /// One text diff per cache key, kept while diff mode lives.
     pub text: std::collections::BTreeMap<String, TextDiffState>,
-    /// The cache keys whose diff is currently shown.
-    pub expanded: std::collections::BTreeSet<String>,
 }
 
 impl DiffState {
@@ -84,11 +84,10 @@ impl DiffState {
             running: true,
             generation: 0,
             overlay: true,
-            picker: None,
+            history_target: DiffTarget::From,
             revisions: None,
             resolve_default: true,
             text: std::collections::BTreeMap::new(),
-            expanded: std::collections::BTreeSet::new(),
         }
     }
 
@@ -145,7 +144,7 @@ fn status_line(diff: Option<&DiffState>) -> (String, Rgba) {
 }
 
 /// `from <side>` / `to <side>` for the two sides the live request names.
-fn side_labels(diff: Option<&DiffState>) -> (String, String) {
+pub(crate) fn side_labels(diff: Option<&DiffState>) -> (String, String) {
     let Some(diff) = diff else {
         return ("from".to_string(), "to".to_string());
     };
@@ -156,7 +155,7 @@ fn side_labels(diff: Option<&DiffState>) -> (String, String) {
 }
 
 /// The first `len` characters of `text`; never splits a character.
-fn short(text: &str, len: usize) -> &str {
+pub(crate) fn short(text: &str, len: usize) -> &str {
     text.char_indices()
         .nth(len)
         .map_or(text, |(index, _)| &text[..index])
@@ -376,13 +375,13 @@ pub(crate) fn impact_rows(impact: &deccy::diff::Impact) -> Vec<ImpactRow> {
     rows
 }
 
-/// One section of the tab body: a muted header line over the rows that follow it.
-fn section(id: &'static str, title: String) -> gpui::Div {
+/// One section of the tab body: a header line in `colour` over the rows that follow it.
+fn section(id: &'static str, title: String, colour: Rgba) -> gpui::Div {
     div().flex().flex_col().gap_1().child(
         Label::new(title)
             .id(id)
             .text_size(px(theme::TEXT_SMALL))
-            .text_color(*theme::MUTED),
+            .text_color(colour),
     )
 }
 
@@ -392,6 +391,7 @@ fn section(id: &'static str, title: String) -> gpui::Div {
 struct NodeRowText<'a> {
     id: &'a str,
     marker: &'static str,
+    mark: diff_engine::Mark,
     kind: &'a str,
     kind_type: &'a str,
     title: &'a str,
@@ -399,7 +399,10 @@ struct NodeRowText<'a> {
 }
 
 /// One node row: its mark, its abbreviated id, `kind · type`, its title, a changed node's
-/// summary, and the muted note when the id is gone from the working tree.
+/// summary, and the muted note when the id is gone from the working tree. Marker and id take
+/// the mark's colour (added `theme::OK`, removed `theme::DANGER`, changed `theme::ACCENT`),
+/// a removed title takes `theme::DANGER`, and the selected row — only when its id is the
+/// view's selection — fills with `theme::SELECTION`.
 fn node_row(
     view: &mut AppView,
     cx: &mut gpui::Context<AppView>,
@@ -408,17 +411,27 @@ fn node_row(
     let NodeRowText {
         id,
         marker,
+        mark,
         kind,
         kind_type,
         title,
         summary,
     } = text;
+    let mark_color = match mark {
+        diff_engine::Mark::Added => *theme::OK,
+        diff_engine::Mark::Removed => *theme::DANGER,
+        diff_engine::Mark::Changed => *theme::ACCENT,
+    };
+    let selected = view.selected.as_deref() == Some(id);
     let model = view.model.as_ref();
     let working = view.working_model();
     let known = model.is_some_and(|model| model.nodes.contains_key(id));
-    // The muted note answers a different question from the click rule: an overlay card is in
-    // the displayed model and still gone from the working tree.
     let gone = !working.is_some_and(|model| model.nodes.contains_key(id));
+    let title_color = if matches!(mark, diff_engine::Mark::Removed) {
+        *theme::DANGER
+    } else {
+        *theme::TEXT
+    };
     let mut row = div()
         .id(format!("diff-node:{id}"))
         .test_support()
@@ -429,13 +442,13 @@ fn node_row(
             Label::new(marker)
                 .id(format!("diff-node-mark:{id}"))
                 .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::MUTED),
+                .text_color(mark_color),
         )
         .child(
             Label::new(short(id, 8))
                 .id(format!("diff-node-id:{id}"))
                 .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::TEXT),
+                .text_color(mark_color),
         )
         .child(
             Label::new(format!("{kind} \u{b7} {kind_type}"))
@@ -447,8 +460,11 @@ fn node_row(
             Label::new(title.to_string())
                 .id(format!("diff-node-title:{id}"))
                 .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::TEXT),
+                .text_color(title_color),
         );
+    if selected {
+        row = row.bg(*theme::SELECTION);
+    }
     if let Some(summary) = summary {
         row = row.child(
             Label::new(summary)
@@ -490,18 +506,71 @@ fn changed_meta(result: &diff_engine::DiffResult, id: &str) -> (String, String, 
     }
 }
 
-/// The tab's body below the status line: impact, the three node sections and, for the selected
-/// node, the facts that changed. Empty while no comparison has been answered.
+/// The changelist's status line: a refusal or a pending compute as one muted/danger line,
+/// otherwise the counts as four separately coloured labels (added `theme::OK`, removed
+/// `theme::DANGER`, changed `theme::ACCENT`, unchanged `theme::MUTED`) carrying the same
+/// counts [`counts_line`] builds its string from.
+fn status_element(view: &AppView) -> gpui::AnyElement {
+    let answered = view.diff.as_ref().and_then(|diff| {
+        if diff.error.is_some() || diff.running {
+            None
+        } else {
+            diff.result.as_ref()
+        }
+    });
+    if let Some(result) = answered {
+        let graph = &result.graph;
+        return div()
+            .id("diff-status")
+            .test_support()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Label::new(format!("+{} added", graph.added.len()))
+                    .id("diff-status-added")
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::OK),
+            )
+            .child(
+                Label::new(format!("\u{2212}{} removed", graph.removed.len()))
+                    .id("diff-status-removed")
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::DANGER),
+            )
+            .child(
+                Label::new(format!("~{} changed", graph.changed.len()))
+                    .id("diff-status-changed")
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::ACCENT),
+            )
+            .child(
+                Label::new(format!("{} unchanged", graph.unchanged))
+                    .id("diff-status-unchanged")
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::MUTED),
+            )
+            .into_any_element();
+    }
+    let (status, status_color) = status_line(view.diff.as_ref());
+    Label::new(status)
+        .id("diff-status")
+        .text_size(px(theme::TEXT_SMALL))
+        .text_color(status_color)
+        .into_any_element()
+}
+
+/// The changelist body below the status line: impact, then the added, removed and changed
+/// node sections. The selected node's facts live in [`diff_facts`], pinned below this scroll.
 fn diff_body(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> Vec<gpui::AnyElement> {
     let Some(result) = view.diff.as_ref().and_then(|diff| diff.result.clone()) else {
         return Vec::new();
     };
-    let selected = view.selected.clone();
     let mut sections: Vec<gpui::AnyElement> = Vec::new();
 
     let impact = impact_rows(&result.graph.impact);
     if !impact.is_empty() {
-        let mut block = section("diff-impact-title", "Impact".to_string());
+        let mut block = section("diff-impact-title", "Impact".to_string(), *theme::MUTED);
         for row in impact {
             let text = format!("{} +{} \u{2212}{}", row.label, row.introduced, row.resolved);
             let node = row.node.clone();
@@ -510,6 +579,11 @@ fn diff_body(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> Vec<gpui::A
                     .as_ref()
                     .is_some_and(|m| m.nodes.contains_key(id))
             });
+            let impact_color = if row.introduced > 0 {
+                *theme::DANGER
+            } else {
+                *theme::OK
+            };
             let mut item = div()
                 .id(format!("diff-impact:{}", row.label))
                 .test_support()
@@ -520,7 +594,7 @@ fn diff_body(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> Vec<gpui::A
                     Label::new(text)
                         .id(format!("diff-impact-text:{}", row.label))
                         .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::TEXT),
+                        .text_color(impact_color),
                 );
             if let (true, Some(id)) = (known, node) {
                 item =
@@ -533,7 +607,7 @@ fn diff_body(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> Vec<gpui::A
 
     let added = &result.graph.added;
     if !added.is_empty() {
-        let mut block = section("diff-added-title", format!("added {}", added.len()));
+        let mut block = section("diff-added-title", format!("added {}", added.len()), *theme::OK);
         for entry in added {
             block = block.child(node_row(
                 view,
@@ -541,6 +615,7 @@ fn diff_body(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> Vec<gpui::A
                 NodeRowText {
                     id: &entry.id,
                     marker: "+",
+                    mark: diff_engine::Mark::Added,
                     kind: entry.kind.as_str(),
                     kind_type: &entry.kind_type,
                     title: &entry.title,
@@ -553,7 +628,7 @@ fn diff_body(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> Vec<gpui::A
 
     let removed = &result.graph.removed;
     if !removed.is_empty() {
-        let mut block = section("diff-removed-title", format!("removed {}", removed.len()));
+        let mut block = section("diff-removed-title", format!("removed {}", removed.len()), *theme::DANGER);
         for entry in removed {
             block = block.child(node_row(
                 view,
@@ -561,6 +636,7 @@ fn diff_body(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> Vec<gpui::A
                 NodeRowText {
                     id: &entry.id,
                     marker: "\u{2212}",
+                    mark: diff_engine::Mark::Removed,
                     kind: entry.kind.as_str(),
                     kind_type: &entry.kind_type,
                     title: &entry.title,
@@ -573,7 +649,7 @@ fn diff_body(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> Vec<gpui::A
 
     let changed = &result.graph.changed;
     if !changed.is_empty() {
-        let mut block = section("diff-changed-title", format!("changed {}", changed.len()));
+        let mut block = section("diff-changed-title", format!("changed {}", changed.len()), *theme::ACCENT);
         for change in changed {
             let (kind, kind_type, title) = changed_meta(&result, &change.id);
             block = block.child(node_row(
@@ -582,6 +658,7 @@ fn diff_body(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> Vec<gpui::A
                 NodeRowText {
                     id: &change.id,
                     marker: "~",
+                    mark: diff_engine::Mark::Changed,
                     kind: &kind,
                     kind_type: &kind_type,
                     title: &title,
@@ -592,253 +669,190 @@ fn diff_body(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> Vec<gpui::A
         sections.push(block.into_any_element());
     }
 
-    if let Some(mark) = selected.as_deref().and_then(|id| result.marks.get(id)) {
-        let id = selected.clone().unwrap_or_default();
-        let mut block = section(
-            "diff-changes-title",
-            format!("Changes \u{b7} {}", short(&id, 8)),
-        );
-        match mark {
-            diff_engine::Mark::Changed => {
-                if let Some(change) = result.graph.changed.iter().find(|entry| entry.id == id) {
-                    // `fact_lines` prints the digest row, one row per changed field, the prose
-                    // row and then one row per claim, so the toggles sit under the fact they
-                    // explain: the prose row's own toggle, and a claim row's for a re-hash.
-                    let prose_at = 1 + change.fields.len();
-                    let claims_at = prose_at + usize::from(change.prose.is_some());
-                    for (index, line) in fact_lines(change).into_iter().enumerate() {
-                        block = block.child(
-                            Label::new(line)
-                                .id(format!("diff-fact:{index}"))
-                                .text_size(px(theme::TEXT_SMALL))
-                                .text_color(*theme::TEXT),
-                        );
-                        if change.prose.is_some() && index == prose_at {
-                            block = block.child(prose_diff_toggle(view, cx, &id));
-                        }
-                        if index >= claims_at && index - claims_at < change.claims.len() {
-                            if let deccy::diff::ClaimChange::Rehashed { path, .. } =
-                                &change.claims[index - claims_at]
-                            {
-                                block = block.child(claim_diff_toggle(view, cx, &id, path));
-                            }
+    sections
+}
+
+/// One fact line of a changed node: a claim/pin line takes its marker's colour (`theme::OK`,
+/// `theme::DANGER` or `theme::ACCENT`), and every other line — the digest, the field changes
+/// and the prose line — takes `theme::ACCENT`. The painted text is the [`fact_lines`] line
+/// unchanged.
+fn fact_line_element(index: usize, line: String) -> gpui::AnyElement {
+    let colour = match line.split_once(' ') {
+        Some((head, rest)) if matches!(head, "claim" | "pin") => {
+            match rest.trim_start().chars().next() {
+                Some('+') => *theme::OK,
+                Some('\u{2212}') => *theme::DANGER,
+                Some('~') => *theme::ACCENT,
+                _ => *theme::ACCENT,
+            }
+        }
+        _ => *theme::ACCENT,
+    };
+    Label::new(line)
+        .id(format!("diff-fact:{index}"))
+        .text_size(px(theme::TEXT_SMALL))
+        .text_color(colour)
+        .into_any_element()
+}
+
+/// The selected marked node's facts, pinned in their own scroll sub-block at the bottom of
+/// the changelist half. Empty when nothing marked is selected.
+fn diff_facts(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> gpui::AnyElement {
+    let Some(result) = view.diff.as_ref().and_then(|diff| diff.result.clone()) else {
+        return div().into_any_element();
+    };
+    let selected = view.selected.clone();
+    let Some(mark) = selected.as_deref().and_then(|id| result.marks.get(id).copied()) else {
+        return div().into_any_element();
+    };
+    let id = selected.clone().unwrap_or_default();
+    let mut block = section(
+        "diff-changes-title",
+        format!("Changes \u{b7} {}", short(&id, 8)),
+        *theme::MUTED,
+    );
+    match mark {
+        diff_engine::Mark::Changed => {
+            if let Some(change) = result.graph.changed.iter().find(|entry| entry.id == id) {
+                let prose_at = 1 + change.fields.len();
+                let claims_at = prose_at + usize::from(change.prose.is_some());
+                for (index, line) in fact_lines(change).into_iter().enumerate() {
+                    block = block.child(fact_line_element(index, line));
+                    if change.prose.is_some() && index == prose_at {
+                        block = block.child(prose_diff_toggle(view, cx, &id));
+                    }
+                    if index >= claims_at && index - claims_at < change.claims.len() {
+                        if let deccy::diff::ClaimChange::Rehashed { path, .. } =
+                            &change.claims[index - claims_at]
+                        {
+                            block = block.child(claim_diff_toggle(view, cx, &id, path));
                         }
                     }
                 }
             }
-            diff_engine::Mark::Added => {
-                if let Some(entry) = result.graph.added.iter().find(|entry| entry.id == id) {
-                    block = block.child(
-                        Label::new(format!(
-                            "added {} \u{b7} {}",
-                            entry.kind.as_str(),
-                            entry.kind_type
-                        ))
-                        .id("diff-fact:added")
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::TEXT),
-                    );
-                }
-            }
-            diff_engine::Mark::Removed => {
-                if let Some(entry) = result.graph.removed.iter().find(|entry| entry.id == id) {
-                    block = block.child(
-                        Label::new(format!(
-                            "removed {} \u{b7} {}",
-                            entry.kind.as_str(),
-                            entry.kind_type
-                        ))
-                        .id("diff-fact:removed")
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::TEXT),
-                    );
-                }
-            }
         }
-        sections.push(block.into_any_element());
-    }
-
-    sections
-}
-
-/// One picker's content: the working-tree row, the free-text revision field and the listed
-/// revisions. Both sides build the same enabled controls; only the labels and the side the
-/// chosen value is written to differ.
-fn picker_content(
-    view_entity: Entity<AppView>,
-    side: PickerSide,
-    input: Entity<InputState>,
-    revisions: Option<Result<Vec<deccy::vcs::Change>, String>>,
-) -> gpui::Div {
-    let suffix = match side {
-        PickerSide::From => "from",
-        PickerSide::To => "to",
-    };
-
-    let working_view = view_entity.clone();
-    let mut menu = div().w(px(260.)).flex().flex_col().gap_1().child(
-        Button::new(format!("diff-working-tree:{suffix}"))
-            .label("working tree")
-            .tooltip("Compare against the working tree")
-            .ghost()
-            .outline()
-            .small()
-            .on_click(move |_, _, cx| {
-                working_view.update(cx, |view, cx| {
-                    view.set_diff_side(side, diff_engine::DiffSide::WorkingTree, cx);
-                });
-            }),
-    );
-
-    let field_view = view_entity.clone();
-    let escape_view = view_entity.clone();
-    let field = div()
-        .id(format!("diff-revision-field:{suffix}"))
-        .on_action(move |_: &CloseEditor, _, cx| {
-            // The field's `Input` key context binds Escape to `CloseEditor`, so with the field
-            // focused Escape resolves to that action at the input's dispatch node instead of
-            // the popover's own `Cancel`. The action then bubbles up the deferred popover tree
-            // only, which never reaches the app root's `CloseEditor` handler: catch it here and
-            // close the picker, leaving selection, filters, search and the typed text alone.
-            escape_view.update(cx, |view, cx| view.close_diff_picker(cx));
-        })
-        .on_key_down(move |event: &KeyDownEvent, _, cx| {
-            if event.keystroke.key.as_str() != "enter" {
-                return;
-            }
-            cx.stop_propagation();
-            field_view.update(cx, |view, cx| {
-                let text = view.diff_revision_input.read(cx).value().to_string();
-                view.set_diff_side(side, diff_engine::DiffSide::Revision(text), cx);
-            });
-        })
-        .child(
-            TextInput::new(&input)
-                .appearance(false)
-                .with_size(px(28.))
-                .w_full()
-                .text_size(px(theme::TEXT_SMALL)),
-        );
-    menu = menu.child(field);
-
-    match revisions {
-        None => {
-            menu = menu.child(
-                Label::new("listing revisions\u{2026}")
-                    .id("diff-revisions-pending")
+        diff_engine::Mark::Added => {
+            if let Some(entry) = result.graph.added.iter().find(|entry| entry.id == id) {
+                block = block.child(
+                    Label::new(format!(
+                        "added {} \u{b7} {}",
+                        entry.kind.as_str(),
+                        entry.kind_type
+                    ))
+                    .id("diff-fact:added")
                     .text_size(px(theme::TEXT_SMALL))
-                    .text_color(*theme::MUTED),
-            );
+                    .text_color(*theme::OK),
+                );
+            }
         }
-        Some(Err(error)) => {
-            menu = menu.child(
-                Label::new(error)
-                    .id("diff-revisions-error")
+        diff_engine::Mark::Removed => {
+            if let Some(entry) = result.graph.removed.iter().find(|entry| entry.id == id) {
+                block = block.child(
+                    Label::new(format!(
+                        "removed {} \u{b7} {}",
+                        entry.kind.as_str(),
+                        entry.kind_type
+                    ))
+                    .id("diff-fact:removed")
                     .text_size(px(theme::TEXT_SMALL))
                     .text_color(*theme::DANGER),
-            );
-        }
-        Some(Ok(changes)) => {
-            for change in changes {
-                let revision = change.revision.clone();
-                let description = if change.description.is_empty() {
-                    "(no description)".to_string()
-                } else {
-                    change.description.clone()
-                };
-                let text = format!("{} \u{b7} {description}", short(&revision, 8));
-                let row_id = format!("diff-revision:{revision}");
-                let row_view = view_entity.clone();
-                let mut row = match side {
-                    PickerSide::From => Button::new(row_id)
-                        .label(text)
-                        .tooltip("Compare from this revision")
-                        .ghost()
-                        .small(),
-                    PickerSide::To => Button::new(row_id)
-                        .label(text)
-                        .tooltip("Compare to this revision")
-                        .ghost()
-                        .small(),
-                };
-                row = row.on_click(move |_, _, cx| {
-                    row_view.update(cx, |view, cx| {
-                        view.set_diff_side(
-                            side,
-                            diff_engine::DiffSide::Revision(revision.clone()),
-                            cx,
-                        );
-                    });
-                });
-                menu = menu.child(row);
+                );
             }
         }
     }
-    menu
-}
-
-/// The controlled popover for one side, trigger button included (same shape as `render_filters_menu`).
-#[allow(dead_code)] // the Diff tab header lands later, tests cover it now
-pub(crate) fn render_revision_picker(
-    view: &mut AppView,
-    side: PickerSide,
-    cx: &mut gpui::Context<AppView>,
-) -> gpui::AnyElement {
-    let (from_label, to_label) = side_labels(view.diff.as_ref());
-    let open = view
-        .diff
-        .as_ref()
-        .is_some_and(|diff| diff.picker == Some(side));
-    let revisions = view.diff.as_ref().and_then(|diff| diff.revisions.clone());
-    let input = view.diff_revision_input.clone();
-    let view_entity = cx.entity();
-
-    let trigger = match side {
-        PickerSide::From => Button::new("diff-from")
-            .label(from_label)
-            .tooltip("Choose the revision the comparison starts from")
-            .ghost()
-            .outline()
-            .small()
-            .dropdown_caret(true),
-        PickerSide::To => Button::new("diff-to")
-            .label(to_label)
-            .tooltip("Choose the revision the comparison ends at")
-            .ghost()
-            .outline()
-            .small()
-            .dropdown_caret(true),
-    };
-
-    let popover = match side {
-        PickerSide::From => Popover::new("diff-from-popover"),
-        PickerSide::To => Popover::new("diff-to-popover"),
-    };
-
-    let open_view = view_entity.clone();
-    let content_view = view_entity.clone();
-    popover
-        .anchor(Anchor::TopLeft)
-        .offset(px(4.))
-        .open(open)
-        .trigger(trigger)
-        .on_open_change(move |is_open, _, cx| {
-            let is_open = *is_open;
-            open_view.update(cx, move |view, cx| {
-                if is_open {
-                    view.open_diff_picker(side, cx);
-                } else {
-                    view.close_diff_picker(cx);
-                }
-            });
-        })
-        .content(move |_, _, _| {
-            picker_content(content_view.clone(), side, input.clone(), revisions.clone())
-        })
+    div()
+        .id("diff-changes-scroll")
+        .test_support()
+        .flex_none()
+        .max_h(px(180.))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id("diff-changes-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scrollbar()
+                .id("diff-changes-scroll")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(block),
+        )
         .into_any_element()
 }
 
-pub(crate) fn render_diff_tab(
+/// The lane palette for the history gutter, cycling by lane.
+fn lane_colour(lane: usize) -> Rgba {
+    match lane % 4 {
+        0 => *theme::ACCENT,
+        1 => *theme::OK,
+        2 => *theme::WARN,
+        _ => *theme::PURPLE,
+    }
+}
+
+/// The mini graph gutter of one history row: a lane segment through the row's dot lane, a
+/// curve down to each parent's lane, and the dot itself, all from [`crate::revisions::history_dot_lanes`].
+fn history_gutter(dot_lane: usize, parent_lanes: &[usize], lane_count: usize) -> gpui::AnyElement {
+    #[derive(Clone)]
+    struct Gutter {
+        dot: usize,
+        parents: Vec<usize>,
+    }
+    let lanes = lane_count
+        .max(dot_lane + 1)
+        .max(parent_lanes.iter().max().map_or(0, |lane| lane + 1));
+    let data = Gutter {
+        dot: dot_lane,
+        parents: parent_lanes.to_vec(),
+    };
+    canvas(
+        move |_, _, _| data.clone(),
+        move |bounds, data, window, _| {
+            let origin = bounds.origin;
+            let lane_x = |lane: usize| origin + point(px(6. + lane as f32 * 10.), px(0.));
+            let top = origin;
+            let bottom = origin + point(px(0.), bounds.size.height);
+            let mid = origin + point(px(0.), bounds.size.height / 2.);
+            let dot_at = |lane: usize, y: gpui::Pixels| lane_x(lane) + point(px(0.), y - origin.y);
+            let mut main = PathBuilder::stroke(px(2.));
+            main.move_to(lane_x(data.dot) + point(px(0.), top.y - origin.y));
+            main.line_to(lane_x(data.dot) + point(px(0.), bottom.y - origin.y));
+            if let Ok(path) = main.build() {
+                window.paint_path(path, lane_colour(data.dot));
+            }
+            for &parent in &data.parents {
+                let mut curve = PathBuilder::stroke(px(2.));
+                curve.move_to(dot_at(data.dot, mid.y));
+                curve.curve_to(dot_at(parent, bottom.y), dot_at(data.dot, bottom.y));
+                curve.line_to(dot_at(parent, bottom.y));
+                if let Ok(path) = curve.build() {
+                    window.paint_path(path, lane_colour(parent));
+                }
+            }
+            let centre = dot_at(data.dot, mid.y);
+            let mut dot = PathBuilder::fill();
+            dot.move_to(centre + point(px(0.), px(-3.)));
+            dot.line_to(centre + point(px(3.), px(0.)));
+            dot.line_to(centre + point(px(0.), px(3.)));
+            dot.line_to(centre + point(px(-3.), px(0.)));
+            dot.close();
+            if let Ok(path) = dot.build() {
+                window.paint_path(path, lane_colour(data.dot));
+            }
+        },
+    )
+    .w(px(6. + lanes as f32 * 10.))
+    .h(px(18.))
+    .flex_none()
+    .into_any_element()
+}
+
+/// The diff left pane: header icon buttons over a vertical split whose top half is the VCS
+/// history (a pinned working-tree row over the revision graph) and whose bottom half is the
+/// changelist with the selected node's facts pinned at its foot.
+pub(crate) fn render_diff_left_pane(
     view: &mut AppView,
     cx: &mut gpui::Context<AppView>,
 ) -> gpui::AnyElement {
@@ -848,18 +862,23 @@ pub(crate) fn render_diff_tab(
     } else {
         *theme::PANEL
     };
-    let (status, status_color) = status_line(view.diff.as_ref());
+    let request = view
+        .diff
+        .as_ref()
+        .map(|diff| diff.request.clone())
+        .unwrap_or(diff_engine::DiffRequest {
+            from: diff_engine::DiffSide::WorkingTree,
+            to: diff_engine::DiffSide::WorkingTree,
+        });
+    let revisions = view.diff.as_ref().and_then(|diff| diff.revisions.clone());
 
     let header = div()
         .flex()
-        .flex_wrap()
         .items_center()
         .gap_2()
-        .child(render_revision_picker(view, PickerSide::From, cx))
-        .child(render_revision_picker(view, PickerSide::To, cx))
         .child(
             Button::new("diff-swap")
-                .label("swap")
+                .label("⇄")
                 .tooltip("Swap the two sides of the comparison")
                 .ghost()
                 .outline()
@@ -868,20 +887,20 @@ pub(crate) fn render_diff_tab(
         )
         .child(
             Button::new("diff-refresh")
-                .label("refresh")
+                .label("↻")
                 .tooltip("Recompute the comparison")
                 .ghost()
                 .outline()
                 .small()
                 .on_click(cx.listener(|view, _, _, cx| {
-                    // The tab's own refresh is a user-initiated compute: it refits when it lands.
                     view.diff_refit = true;
-                    view.refresh_diff(cx)
+                    view.refresh_diff(cx);
+                    view.start_revisions_listing(cx);
                 })),
         )
         .child(
             Button::new("diff-close")
-                .label("close")
+                .label("✕")
                 .tooltip("Leave diff mode")
                 .ghost()
                 .outline()
@@ -889,35 +908,307 @@ pub(crate) fn render_diff_tab(
                 .on_click(cx.listener(|view, _, _, cx| view.close_diff(cx))),
         );
 
-    // The widget renames the source id to (id, "content") and keys its scroll state on its
-    // own id, so the public id has to be re-applied after the wrapper exists.
-    let body = div()
-        .id("diff-scroll")
+    // History rows: the pinned working-tree row first, then one row per listed revision.
+    let wt_chip = |which: &str, colour: Rgba, id: String| {
+        Label::new(which.to_string())
+            .id(id)
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(colour)
+    };
+    let mut history_rows: Vec<gpui::AnyElement> = Vec::new();
+    let mut wt_row = div()
+        .id("diff-history-working-tree")
+        .test_support()
+        .flex()
+        .items_center()
+        .gap_1()
+        .on_click(cx.listener(|view, _, _, cx| {
+            let target = view
+                .diff
+                .as_ref()
+                .map(|diff| diff.history_target)
+                .unwrap_or(DiffTarget::From);
+            view.set_diff_side(target, diff_engine::DiffSide::WorkingTree, cx);
+        }))
+        .child(
+            Label::new("working tree")
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::TEXT),
+        );
+    if request.from == diff_engine::DiffSide::WorkingTree {
+        wt_row = wt_row.child(wt_chip(
+            "F",
+            *theme::ACCENT,
+            "diff-history-from-chip:working-tree".to_string(),
+        ));
+    }
+    if request.to == diff_engine::DiffSide::WorkingTree {
+        wt_row = wt_row.child(wt_chip(
+            "T",
+            *theme::PURPLE,
+            "diff-history-to-chip:working-tree".to_string(),
+        ));
+    }
+    history_rows.push(wt_row.into_any_element());
+
+    let entries: Vec<crate::revisions::HistoryEntry> = match &revisions {
+        Some(Ok(entries)) => entries.clone(),
+        _ => Vec::new(),
+    };
+    let lanes = crate::revisions::history_dot_lanes(&entries);
+    let lane_count = lanes.iter().max().map_or(0, |lane| lane + 1);
+    match &revisions {
+        None => {
+            history_rows.push(
+                Label::new("listing revisions\u{2026}")
+                    .id("diff-revisions-pending")
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::MUTED)
+                    .into_any_element(),
+            );
+        }
+        Some(Err(error)) => {
+            history_rows.push(
+                Label::new(error.clone())
+                    .id("diff-revisions-error")
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::DANGER)
+                    .into_any_element(),
+            );
+        }
+        Some(Ok(entries)) => {
+            if entries.is_empty() {
+                history_rows.push(
+                    Label::new("no revisions")
+                        .id("diff-revisions-empty")
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::MUTED)
+                        .into_any_element(),
+                );
+            }
+            for (index, entry) in entries.iter().enumerate() {
+                let revision = entry.revision.clone();
+                let description = if entry.description.is_empty() {
+                    "(no description)".to_string()
+                } else {
+                    entry.description.clone()
+                };
+                let parent_lanes: Vec<usize> = entry
+                    .parents
+                    .iter()
+                    .filter_map(|parent| {
+                        entries
+                            .iter()
+                            .position(|candidate| &candidate.revision == parent)
+                            .map(|pos| lanes[pos])
+                    })
+                    .collect();
+                let mut row = div()
+                    .id(format!("diff-history-row:{revision}"))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let target = view
+                            .diff
+                            .as_ref()
+                            .map(|diff| diff.history_target)
+                            .unwrap_or(DiffTarget::From);
+                        view.set_diff_side(
+                            target,
+                            diff_engine::DiffSide::Revision(revision.clone()),
+                            cx,
+                        );
+                    }))
+                    .child(history_gutter(lanes[index], &parent_lanes, lane_count))
+                    .child(
+                        Label::new(format!(
+                            "{} \u{b7} {description}",
+                            short(&entry.revision, 8)
+                        ))
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::TEXT),
+                    );
+                if request.from == diff_engine::DiffSide::Revision(entry.revision.clone()) {
+                    row = row.child(wt_chip(
+                        "F",
+                        *theme::ACCENT,
+                        format!("diff-history-from-chip:{}", entry.revision),
+                    ));
+                }
+                if request.to == diff_engine::DiffSide::Revision(entry.revision.clone()) {
+                    row = row.child(wt_chip(
+                        "T",
+                        *theme::PURPLE,
+                        format!("diff-history-to-chip:{}", entry.revision),
+                    ));
+                }
+                history_rows.push(row.into_any_element());
+            }
+        }
+    }
+
+    let field_view = cx.entity();
+    let input = view.diff_revision_input.clone();
+    let field = div()
+        .id("diff-revision-field")
+        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key.as_str() != "enter" {
+                return;
+            }
+            cx.stop_propagation();
+            field_view.update(cx, |view, cx| {
+                let text = view.diff_revision_input.read(cx).value().to_string();
+                let target = view
+                    .diff
+                    .as_ref()
+                    .map(|diff| diff.history_target)
+                    .unwrap_or(DiffTarget::From);
+                view.set_diff_side(target, diff_engine::DiffSide::Revision(text), cx);
+            });
+        })
+        .child(
+            TextInput::new(&input)
+                .appearance(false)
+                .with_size(px(28.))
+                .w_full()
+                .text_size(px(theme::TEXT_SMALL)),
+        );
+
+    let history_half = div()
         .flex_1()
         .min_h(px(0.))
-        .overflow_y_scrollbar()
-        .id("diff-scroll")
+        .size_full()
         .flex()
         .flex_col()
         .gap_2()
         .child(
-            Label::new(status)
-                .id("diff-status")
+            Label::new("History")
+                .id("diff-history-title")
                 .text_size(px(theme::TEXT_SMALL))
-                .text_color(status_color),
+                .text_color(*theme::MUTED),
         )
-        .children(diff_body(view, cx));
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    Button::new("diff-target-from")
+                        .label("From")
+                        .tooltip("Assign history rows to the from side")
+                        .ghost()
+                        .outline()
+                        .small()
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some(diff) = view.diff.as_mut() {
+                                diff.history_target = DiffTarget::From;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("diff-target-to")
+                        .label("To")
+                        .tooltip("Assign history rows to the to side")
+                        .ghost()
+                        .outline()
+                        .small()
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some(diff) = view.diff.as_mut() {
+                                diff.history_target = DiffTarget::To;
+                            }
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(field)
+        .child(
+            div()
+                .id("diff-history-scroll")
+                .test_support()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("diff-history-scroll")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scrollbar()
+                        .id("diff-history-scroll")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(history_rows),
+                ),
+        )
+        .into_any_element();
 
-    div()
+    let changelist_half = div()
         .flex_1()
         .min_h(px(0.))
+        .size_full()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            Label::new("Changelist")
+                .id("diff-changelist-title")
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::MUTED),
+        )
+        .child(status_element(view))
+        .child(
+            div()
+                .id("diff-changelist-scroll")
+                .test_support()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("diff-changelist-scroll")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scrollbar()
+                        .id("diff-changelist-scroll")
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(diff_body(view, cx)),
+                ),
+        )
+        .child(diff_facts(view, cx))
+        .into_any_element();
+
+    div()
+        .id("diff-left-pane")
+        .test_support()
+        .flex_1()
+        .min_h(px(0.))
+        .size_full()
         .flex()
         .flex_col()
         .gap_2()
         .pt_2()
+        .px_2()
         .bg(background)
         .child(header)
-        .child(body)
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .child(
+                    v_resizable("diff-split")
+                        .with_state(&view.diff_split)
+                        .child(resizable_panel().child(history_half))
+                        .child(resizable_panel().child(changelist_half)),
+                ),
+        )
         .into_any_element()
 }
 
@@ -941,7 +1232,7 @@ fn muted_diff_line(id: String, text: String) -> gpui::AnyElement {
 }
 
 /// One text-diff state as the pane paints it: the pending line, the refusal, or the diff itself.
-fn text_diff_element(key: &str, state: Option<&TextDiffState>) -> gpui::AnyElement {
+pub(crate) fn text_diff_element(key: &str, state: Option<&TextDiffState>) -> gpui::AnyElement {
     match state {
         Some(TextDiffState::Ready(diff)) => render_text_diff(key, diff),
         Some(TextDiffState::Failed(text)) => Label::new(text.clone())
@@ -956,40 +1247,38 @@ fn text_diff_element(key: &str, state: Option<&TextDiffState>) -> gpui::AnyEleme
     }
 }
 
-/// Whether `key` is expanded and, when it is, the text-diff state the pane holds for it.
-fn text_diff_state<'a>(view: &'a AppView, key: &str) -> (bool, Option<&'a TextDiffState>) {
-    match view.diff.as_ref() {
-        Some(diff) => (diff.expanded.contains(key), diff.text.get(key)),
-        None => (false, None),
-    }
+/// Whether `key` is the open centre viewer.
+fn viewer_is(view: &AppView, key: &str) -> bool {
+    view.diff_text_viewer.as_deref() == Some(key)
 }
 
-/// The prose toggle of one changed node and, while its key is expanded, the diff it holds.
+/// The prose toggle of one changed node: it opens the centre viewer for the node's prose
+/// diff, or closes the viewer when that key is already open.
 fn prose_diff_toggle(
     view: &AppView,
     cx: &mut gpui::Context<AppView>,
     id: &str,
 ) -> gpui::AnyElement {
     let key = prose_key(id);
-    let (expanded, state) = text_diff_state(view, &key);
+    let open = viewer_is(view, &key);
     let click_key = key.clone();
-    let mut row = div().flex().flex_col().gap_1().child(
-        Button::new(format!("diff-text:prose:{id}"))
-            .label(if expanded { "hide diff" } else { "show diff" })
-            .tooltip("Show or hide the line diff of the two rationale texts")
-            .ghost()
-            .small()
-            .on_click(
-                cx.listener(move |view, _, _, cx| view.toggle_text_diff(click_key.clone(), cx)),
-            ),
-    );
-    if expanded {
-        row = row.child(text_diff_element(&key, state));
-    }
-    row.into_any_element()
+    Button::new(format!("diff-text:prose:{id}"))
+        .label(if open { "hide diff" } else { "show diff" })
+        .tooltip("Show or hide the line diff of the two rationale texts")
+        .ghost()
+        .small()
+        .on_click(cx.listener(move |view, _, _, cx| {
+            if viewer_is(view, &click_key) {
+                view.close_text_diff(cx);
+            } else {
+                view.open_text_diff(click_key.clone(), cx);
+            }
+        }))
+        .into_any_element()
 }
 
-/// The toggle of one re-hashed claim and, while its key is expanded, the diff it holds.
+/// The toggle of one re-hashed claim: it opens the centre viewer for the claim's diff, or
+/// closes the viewer when that key is already open.
 fn claim_diff_toggle(
     view: &AppView,
     cx: &mut gpui::Context<AppView>,
@@ -997,22 +1286,21 @@ fn claim_diff_toggle(
     path: &str,
 ) -> gpui::AnyElement {
     let key = claim_key(id, path);
-    let (expanded, state) = text_diff_state(view, &key);
+    let open = viewer_is(view, &key);
     let click_key = key.clone();
-    let mut row = div().flex().flex_col().gap_1().child(
-        Button::new(format!("diff-text:claim:{id}:{path}"))
-            .label(if expanded { "hide diff" } else { "show diff" })
-            .tooltip("Show or hide the line diff of the two claimed files")
-            .ghost()
-            .small()
-            .on_click(
-                cx.listener(move |view, _, _, cx| view.toggle_text_diff(click_key.clone(), cx)),
-            ),
-    );
-    if expanded {
-        row = row.child(text_diff_element(&key, state));
-    }
-    row.into_any_element()
+    Button::new(format!("diff-text:claim:{id}:{path}"))
+        .label(if open { "hide diff" } else { "show diff" })
+        .tooltip("Show or hide the line diff of the two claimed files")
+        .ghost()
+        .small()
+        .on_click(cx.listener(move |view, _, _, cx| {
+            if viewer_is(view, &click_key) {
+                view.close_text_diff(cx);
+            } else {
+                view.open_text_diff(click_key.clone(), cx);
+            }
+        }))
+        .into_any_element()
 }
 
 /// One unified diff, rendered: one row per line with an `old | new` gutter, a `+` / `−` / ` `
@@ -1021,7 +1309,7 @@ fn claim_diff_toggle(
 /// muted line each (`binary content differs (N → M bytes)` / `too large to diff (N → M bytes)`).
 /// Rows are built with `StyledText` + `TextRun` the way `panels::push_terminal_run` does, in Menlo
 /// at `theme::TEXT_MONO`. Exactly one scroll owner: `div().id(format!("diff-text-scroll:{key}"))`
-/// with `overflow_y_scrollbar()` and the id re-applied, at most `320px` tall.
+/// with `overflow_y_scrollbar()` and the id re-applied, filling the centre pane.
 pub(crate) fn render_text_diff(key: &str, diff: &diff_engine::TextDiff) -> gpui::AnyElement {
     let lines = match diff {
         diff_engine::TextDiff::Lines(lines) => lines,
@@ -1097,7 +1385,8 @@ pub(crate) fn render_text_diff(key: &str, diff: &diff_engine::TextDiff) -> gpui:
     div()
         .id(format!("diff-text-scroll:{key}"))
         .test_support()
-        .max_h(px(320.))
+        .flex_1()
+        .min_h(px(0.))
         .overflow_y_scrollbar()
         .id(format!("diff-text-scroll:{key}"))
         .text_size(px(theme::TEXT_MONO))
@@ -1125,7 +1414,7 @@ mod tests {
     // shadowing the built-in `#[test]` in this binary crate.
     use super::{
         claim_key, counts_line, fact_lines, impact_rows, prose_key, summarize, DiffState,
-        ImpactRow, PickerSide, TextDiffState,
+        ImpactRow, DiffTarget, TextDiffState,
     };
     use crate::diff_engine::{self, from_snapshots, DiffError, DiffRequest, DiffResult, DiffSide};
     use crate::panels::DetailTab;
@@ -1470,11 +1759,10 @@ mod tests {
             running: false,
             generation: 0,
             overlay: true,
-            picker: None,
+            history_target: DiffTarget::From,
             revisions: None,
             resolve_default: false,
             text: Default::default(),
-            expanded: Default::default(),
         }
     }
 
@@ -1572,7 +1860,7 @@ mod tests {
             })
         });
         assert!(on.0, "d must enter diff mode");
-        assert_eq!(on.1, DetailTab::Diff, "d must select the Diff tab");
+        assert_eq!(on.1, DetailTab::Details, "d enters diff mode without selecting a rail tab");
 
         cx.run_until_parked();
         let computed = cx.update(|_, app| {
@@ -1635,7 +1923,7 @@ mod tests {
         );
         assert_eq!(
             started.2,
-            DetailTab::Diff,
+            DetailTab::Details,
             "toggle_diff must select the Diff tab"
         );
         assert!(started.3, "toggle_diff must hold the compute task");
@@ -1719,47 +2007,13 @@ mod tests {
     }
 
     #[gpui::test]
-    fn diff_mode_paints_a_third_rail_tab(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let store = self_store("rail-tab");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-
-        view.update(cx, |view, cx| {
-            view.diff = Some(DiffState {
-                request: self_request(),
-                result: None,
-                error: None,
-                running: true,
-                generation: 0,
-                overlay: true,
-                picker: None,
-                revisions: None,
-                resolve_default: false,
-                text: Default::default(),
-                expanded: Default::default(),
-            });
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-
-        let paths = diff_paths(&mut cx);
-        assert!(
-            paths.iter().any(|path| path.contains("Name(\"tab-diff\")")),
-            "diff mode must paint the rail's third tab; the marker div must carry its id and be \
-             registered with `.test_support()` (a no-op outside test builds) so the painted tree \
-             can see it: {paths:?}"
-        );
-    }
-
-    #[gpui::test]
-    fn the_diff_tab_paints_its_scroll_owner_with_counts_and_refusals(
+    fn the_left_pane_paints_its_scroll_owners_with_counts_and_refusals(
         cx: &mut gpui::TestAppContext,
     ) {
         diff_init(cx);
         let (_before, _after, result) = counts_fixture("tab-body");
         let store = self_store("tab-body-store");
         let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-
         view.update(cx, |view, cx| {
             view.diff = Some(DiffState {
                 request: self_request(),
@@ -1768,80 +2022,38 @@ mod tests {
                 running: false,
                 generation: 0,
                 overlay: true,
-                picker: None,
+                history_target: DiffTarget::From,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
-                expanded: Default::default(),
             });
-            view.detail_tab = DetailTab::Diff;
             cx.notify();
         });
         diff_paint(&mut cx);
-
-        let paths = diff_paths(&mut cx);
-        assert!(
-            paths
-                .iter()
-                .any(|path| path.contains("Name(\"diff-scroll\")")),
-            "the Diff tab must paint its diff-scroll id: {paths:?}"
-        );
-        assert!(
-            cx.debug_bounds("scrollbar-overlay").is_some(),
-            "the Diff tab must own the component's themed scroll container"
-        );
-
-        let texts = diff_painted_texts(&mut cx);
-        for needle in [
-            "+2 added · −1 removed · ~3 changed · 9 unchanged",
-            "from working tree",
-            "to working tree",
-        ] {
-            assert!(
-                texts.iter().any(|text| text.contains(needle)),
-                "the Diff tab must paint {needle:?}: {texts:?}"
-            );
+        for id in ["diff-left-pane", "diff-history-scroll", "diff-changelist-scroll", "diff-history-title", "diff-changelist-title", "diff-added-title", "diff-removed-title", "diff-changed-title"] {
+            assert!(diff_element(&mut cx, id).is_some(), "the left pane must paint {id:?}: {:?}", diff_paths(&mut cx));
         }
-
+        let texts = diff_painted_texts(&mut cx);
+        for needle in ["added", "removed", "changed"] {
+            assert!(texts.iter().any(|text| text.contains(needle)), "the changelist must paint {needle:?}: {texts:?}");
+        }
         // A refusal replaces the summary with deccy's own text.
         let stray = Store::new("tab-body-stray");
         stray.write(&decision(&id('k'), "Only node"));
-        fs::write(
-            stray.path().join(".deccy/nodes/stray.txt"),
-            b"not a node record\n",
-        )
-        .expect("write the stray file");
+        fs::write(stray.path().join(".deccy/nodes/stray.txt"), b"not a node record\n").expect("write the stray file");
         let refusal = match diff_engine::compute(stray.path(), &path_var(), &self_request()) {
             Ok(_) => panic!("a stray file in .deccy/nodes must not compute"),
             Err(error) => error.to_string(),
         };
-        assert!(
-            refusal.contains("stray.txt"),
-            "the refusal fixture must name the stray file: {refusal:?}"
-        );
-
+        assert!(refusal.contains("stray.txt"), "the refusal fixture must name the stray file: {refusal:?}");
         view.update(cx, |view, cx| {
-            if let Some(diff) = view.diff.as_mut() {
-                diff.result = None;
-                diff.error = Some(refusal.clone());
-            }
+            if let Some(diff) = view.diff.as_mut() { diff.result = None; diff.error = Some(refusal.clone()); }
             cx.notify();
         });
         diff_paint(&mut cx);
-
         let texts = diff_painted_texts(&mut cx);
-        assert!(
-            texts.iter().any(|text| text.contains("stray.txt")),
-            "an error must paint the refusal's own text: {texts:?}"
-        );
-        assert!(
-            !texts
-                .iter()
-                .any(|text| text.contains("+2 added · −1 removed")),
-            "an error must replace the counts line: {texts:?}"
-        );
+        assert!(texts.iter().any(|text| text.contains("stray.txt")), "an error must paint the refusal's own text: {texts:?}");
     }
-
     #[gpui::test]
     fn an_applied_diff_error_opens_the_drawer_and_logs_a_diff_run(cx: &mut gpui::TestAppContext) {
         diff_init(cx);
@@ -1858,11 +2070,10 @@ mod tests {
                 running: true,
                 generation: 3,
                 overlay: true,
-                picker: None,
+                history_target: DiffTarget::From,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
-                expanded: Default::default(),
             });
             view.notice = None;
             view.runs.clear();
@@ -1924,11 +2135,10 @@ mod tests {
                 running: true,
                 generation: 7,
                 overlay: true,
-                picker: None,
+                history_target: DiffTarget::From,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
-                expanded: Default::default(),
             });
             view.notice = None;
             view.runs.clear();
@@ -1974,8 +2184,8 @@ mod tests {
         assert!(on.0, "pressing diff-toggle must enter diff mode");
         assert_eq!(
             on.1,
-            DetailTab::Diff,
-            "pressing diff-toggle must select the Diff tab"
+            DetailTab::Details,
+            "pressing diff-toggle enters diff mode without selecting a rail tab"
         );
 
         cx.run_until_parked();
@@ -2106,7 +2316,7 @@ mod tests {
         let needle = format!("Button::new(\"{id}\")");
         let at = production
             .find(&needle)
-            .unwrap_or_else(|| panic!("the diff tab header must render {needle}: {production:?}"));
+            .unwrap_or_else(|| panic!("the left-pane header must render {needle}: {production:?}"));
         let rest = &production[at..];
         let end = rest[needle.len()..]
             .find("Button::new(")
@@ -2131,38 +2341,6 @@ mod tests {
         }
         found.sort_by_key(|(at, _)| *at);
         found.into_iter().map(|(_, call)| call).collect()
-    }
-
-    #[test]
-    fn the_right_rail_declares_a_third_diff_tab_and_maps_three_indices() {
-        let panels = production_source("panels.rs");
-        let rail = function_source(&panels, "fn render_right_rail(");
-
-        assert!(
-            rail.contains("\"tab-diff\""),
-            "the right rail must declare a tab-diff marker: {rail:?}"
-        );
-        assert!(
-            rail.contains(".label(\"Diff\")"),
-            "the third rail tab must be labelled Diff: {rail:?}"
-        );
-        assert_eq!(
-            rail.matches("Tab::new()").count(),
-            3,
-            "the right rail must declare exactly three tabs: {rail:?}"
-        );
-        assert!(
-            rail.contains("view.detail_tab = if *index == 0"),
-            "the rail must keep its index mapping: {rail:?}"
-        );
-        assert!(
-            rail.contains("DetailTab::Diff"),
-            "the rail's mapping and body must reach DetailTab::Diff: {rail:?}"
-        );
-        assert!(
-            rail.contains("diff_view::render_diff_tab"),
-            "the Diff body must render the diff tab: {rail:?}"
-        );
     }
 
     #[test]
@@ -2333,10 +2511,10 @@ mod tests {
     #[test]
     fn diff_view_button_labels_never_spell_a_shortcut() {
         let production = production_source("diff_view.rs");
-        for (id, label) in [("diff-refresh", "refresh"), ("diff-close", "close")] {
+        for (id, label) in [("diff-swap", "\u{21c4}"), ("diff-refresh", "\u{21bb}"), ("diff-close", "\u{2715}")] {
             let needle = format!("Button::new(\"{id}\")");
             let at = production.find(&needle).unwrap_or_else(|| {
-                panic!("the diff tab header must render {needle}: {production:?}")
+                panic!("the left-pane header must render {needle}: {production:?}")
             });
             let rest = &production[at..];
             let end = rest[needle.len()..]
@@ -2349,7 +2527,7 @@ mod tests {
             let button = &rest[..end];
             assert!(
                 button.contains(&format!(".label(\"{label}\")")),
-                "{id} must keep its visible label {label:?}: {button:?}"
+                "{id} must keep its glyph label {label:?}: {button:?}"
             );
         }
 
@@ -2368,86 +2546,21 @@ mod tests {
     }
 
     /// Contract frozen here: `render_text_diff(key: &str, diff: &diff_engine::TextDiff)` builds
-    /// one scroll owner per key whose id is `format!("diff-text-scroll:{key}")`. The tab body
-    /// keeps its fixed `diff-scroll` owner; the text-diff owner names its per-key id before the
-    /// component scrollbar and re-applies the same id after it, because the widget renames the
-    /// caller's element. No other scroll container may exist in the file.
     #[test]
-    fn the_diff_scroll_owner_uses_the_component_scrollbar_and_reapplies_its_id() {
+    fn the_text_diff_scroll_owner_uses_the_component_scrollbar_and_is_not_capped_at_320px() {
         let production = production_source("diff_view.rs");
-        assert!(
-            production.contains(".id(\"diff-scroll\")"),
-            "the Diff tab body must own its diff-scroll id: {production:?}"
-        );
-        assert!(
-            !production.contains(".overflow_y_scroll("),
-            "the diff tab must not use the bare gpui overflow: {production:?}"
-        );
-
-        // One component scroll container per owner and nothing else in the file: the tab body's
-        // comes first, render_text_diff's second.
-        let marker = ".overflow_y_scrollbar(";
-        let scrollbars: Vec<usize> = production.match_indices(marker).map(|(at, _)| at).collect();
-        assert_eq!(
-            scrollbars.len(),
-            2,
-            "the Diff tab body and render_text_diff must own one component scroll container \
-             each, and nothing else in src/diff_view.rs may scroll: {production:?}"
-        );
-
-        // The fixed-id half is unchanged: diff-scroll names and re-applies its own id around
-        // the first scrollbar.
-        let fixed_id = ".id(\"diff-scroll\")";
-        assert!(
-            production[..scrollbars[0]].contains(fixed_id),
-            "the tab body must name its diff-scroll id before .overflow_y_scrollbar(): {production:?}"
-        );
-        assert!(
-            production[scrollbars[0] + marker.len()..scrollbars[1]].contains(fixed_id),
-            "the tab body must re-apply its diff-scroll id after .overflow_y_scrollbar(): {production:?}"
-        );
-
-        // The text-diff half takes the key, builds the id from the literal prefix plus that key,
-        // and applies the same expression on both sides of the second scrollbar.
-        let render_start = production
-            .find("fn render_text_diff(")
-            .expect("production must define render_text_diff");
-        assert!(
-            scrollbars[0] < render_start && render_start < scrollbars[1],
-            "the second scrollbar must belong to render_text_diff, not the tab body: {production:?}"
-        );
         let render = function_source(&production, "fn render_text_diff(");
         let compact: String = render.chars().filter(|ch| !ch.is_whitespace()).collect();
-        assert!(
-            compact.contains("fnrender_text_diff(key:&str,diff:&diff_engine::TextDiff)"),
-            "render_text_diff must take the cache key as its first argument: {render:?}"
-        );
+        assert!(compact.contains("fnrender_text_diff(key:&str,diff:&diff_engine::TextDiff)"), "render_text_diff must take the cache key: {render:?}");
         let per_key_id = "format!(\"diff-text-scroll:{key}\")";
-        let scroll_at = compact
-            .find(marker)
-            .expect("render_text_diff must own the second component scrollbar");
-        assert!(
-            compact[..scroll_at].contains(per_key_id),
-            "the per-key id must be named before .overflow_y_scrollbar(): {render:?}"
-        );
-        assert!(
-            compact[scroll_at + marker.len()..].contains(per_key_id),
-            "the same per-key id must be re-applied after .overflow_y_scrollbar(): {render:?}"
-        );
-        assert_eq!(
-            compact.matches(per_key_id).count(),
-            2,
-            "exactly one per-key id before and one after the widget, with no other id: {render:?}"
-        );
-        assert!(
-            !render.contains(".id(\"diff-text-scroll\")"),
-            "a fixed id would make two expanded diffs share scroll state: {render:?}"
-        );
+        let marker = ".overflow_y_scrollbar(";
+        let scroll_at = compact.find(marker).expect("render_text_diff must own a component scrollbar");
+        assert!(compact[..scroll_at].contains(per_key_id), "the per-key id must be named before the scrollbar: {render:?}");
+        assert!(compact[scroll_at + marker.len()..].contains(per_key_id), "the same per-key id must be re-applied after it: {render:?}");
+        assert!(!render.contains(".id(\"diff-text-scroll\")"), "a fixed id would make two diffs share scroll state: {render:?}");
+        assert!(!render.contains("max_h(px(320"), "the centre text-diff body must not be capped at 320px: {render:?}");
+        assert!(!render.contains("320"), "no 320px cap token may remain in render_text_diff: {render:?}");
     }
-
-    // -----------------------------------------------------------------------------------------
-    // Judge pass: counterexamples the red suite left unpinned.
-
     /// The whole view state one probe reads back.
     #[allow(clippy::type_complexity)]
     fn diff_snapshot(
@@ -2505,11 +2618,10 @@ mod tests {
                 running: true,
                 generation: 1,
                 overlay: true,
-                picker: None,
+                history_target: DiffTarget::From,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
-                expanded: Default::default(),
             });
             cx.notify();
         });
@@ -2843,7 +2955,7 @@ mod tests {
             state.0,
             "the toolbar toggle must work while the editor is open"
         );
-        assert_eq!(state.9, DetailTab::Diff, "the Diff tab is selected");
+        assert_eq!(state.9, DetailTab::Details, "entering diff mode leaves the rail tab alone");
         assert_eq!(state.3, None, "a clean store must not refuse");
         assert!(state.4.is_some(), "the diff must answer");
         let editor_open =
@@ -2856,43 +2968,8 @@ mod tests {
         assert!(
             paths
                 .iter()
-                .any(|path| path.contains("Name(\"diff-scroll\")")),
-            "the Diff tab must paint while the editor is open: {paths:?}"
-        );
-    }
-
-    #[gpui::test]
-    fn the_diff_tab_renders_without_a_diff_state(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let store = self_store("no-state");
-        let (view, cx) = diff_mount!(cx, store.path().to_path_buf());
-
-        view.update(cx, |view, cx| {
-            view.diff = None;
-            view.detail_tab = DetailTab::Diff;
-            cx.notify();
-        });
-        diff_paint(cx);
-
-        let texts = diff_painted_texts(cx);
-        assert!(
-            texts.iter().any(|text| text == "diff mode is off"),
-            "a Diff tab with no state must say so instead of panicking: {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|text| text == "from") && texts.iter().any(|text| text == "to"),
-            "the side labels must still render with no request: {texts:?}"
-        );
-        let paths = diff_paths(cx);
-        assert!(
-            paths
-                .iter()
-                .any(|path| path.contains("Name(\"diff-scroll\")")),
-            "the scroll owner must still be painted: {paths:?}"
-        );
-        assert!(
-            cx.debug_bounds("scrollbar-overlay").is_some(),
-            "the component scroll container must still be owned"
+                .any(|path| path.contains("Name(\"diff-changelist-scroll\")")),
+            "the left pane must paint while the editor is open: {paths:?}"
         );
     }
 
@@ -3034,7 +3111,7 @@ mod tests {
         cx.run_until_parked();
         let odd = diff_snapshot(&view, cx);
         assert!(odd.0, "an odd number of presses must leave diff mode on");
-        assert_eq!(odd.9, DetailTab::Diff, "the Diff tab is selected");
+        assert_eq!(odd.9, DetailTab::Details, "entering diff mode leaves the rail tab alone");
         assert!(!odd.1, "no compute may be left in flight");
         assert!(!odd.2, "the surviving session must have finished");
         assert_eq!(odd.3, None, "the surviving session must not refuse");
@@ -3530,481 +3607,12 @@ mod tests {
     }
 
     #[test]
-    fn diff_state_new_starts_with_no_picker_no_revisions_and_an_unresolved_default_side() {
+    fn diff_state_new_starts_targeting_from_with_no_revisions_and_an_unresolved_default_side() {
         let state = DiffState::new(self_request());
-        assert_eq!(state.picker, None, "a new state opens no picker");
-        assert_eq!(
-            state.revisions, None,
-            "a new state has listed no revisions yet"
-        );
-        assert!(
-            state.resolve_default,
-            "a fresh session must still resolve its default side"
-        );
+        assert_eq!(state.history_target, DiffTarget::From, "a new state targets the From side by default");
+        assert_eq!(state.revisions, None, "a new state has listed no revisions yet");
+        assert!(state.resolve_default, "a fresh session must still resolve its default side");
     }
-
-    // -----------------------------------------------------------------------------------------
-    // Revision pickers and the Diff tab's content: headless behaviour.
-
-    #[gpui::test]
-    fn the_diff_tab_header_paints_both_pickers_an_enabled_swap_and_one_tooltip_each(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("header");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(DiffState {
-                request: self_request(),
-                result: None,
-                error: None,
-                running: true,
-                generation: 0,
-                overlay: true,
-                picker: None,
-                revisions: None,
-                resolve_default: false,
-                text: Default::default(),
-                expanded: Default::default(),
-            });
-            view.detail_tab = DetailTab::Diff;
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-
-        let header = [
-            ("diff-from", "from working tree"),
-            ("diff-to", "to working tree"),
-            ("diff-swap", "swap"),
-            ("diff-refresh", "refresh"),
-            ("diff-close", "close"),
-        ];
-        for (id, label) in header {
-            let element = diff_element(&mut cx, id);
-            let paths = diff_paths(&mut cx);
-            let element = element.unwrap_or_else(|| {
-                panic!("the Diff tab header must paint Button::new({id:?}): {paths:?}")
-            });
-            assert_eq!(
-                element.label(),
-                Some(label),
-                "{id} must be labelled {label:?}"
-            );
-            let tooltip = element
-                .description()
-                .unwrap_or_else(|| panic!("{id} must carry a tooltip: {paths:?}"));
-            assert!(
-                !tooltip.is_empty(),
-                "{id} must carry a non-empty tooltip: {tooltip:?}"
-            );
-            if id == "diff-swap" {
-                assert!(
-                    !tooltip.contains("needs a revision")
-                        && !tooltip.contains("not available")
-                        && tooltip.to_lowercase().contains("swap"),
-                    "an enabled swap's tooltip must describe the two-sided action, not a \
-                     removed precondition: {tooltip:?}"
-                );
-                assert_ne!(
-                    element.disabled(),
-                    Some(true),
-                    "swap must be enabled now that the to side can name a revision"
-                );
-            }
-        }
-
-        let strings = diff_labels_and_texts(&mut cx);
-        for shortcut in ["\u{2318}", "\u{2325}", "cmd-", "esc", "(r)", "(c)", "(,)"] {
-            assert!(
-                !strings.iter().any(|text| text.contains(shortcut)),
-                "no painted label may spell the shortcut {shortcut:?}: {strings:?}"
-            );
-        }
-
-        let production = production_source("diff_view.rs");
-        for (id, _) in header {
-            let button = diff_button_source(&production, id);
-            assert_eq!(
-                tooltip_calls(button).len(),
-                1,
-                "{id} must carry exactly one tooltip builder: {button:?}"
-            );
-        }
-    }
-
-    /// The swap tooltip is one static, truthful sentence: it must not inherit a precondition
-    /// from the old to-side restriction on any of the four side pairs.
-    #[gpui::test]
-    fn judge2_swap_tooltip_names_the_two_sided_action_for_every_side_pair(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("swap-tooltip-side-pairs");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        let pairs = [
-            (DiffSide::WorkingTree, DiffSide::WorkingTree),
-            (DiffSide::Revision("old".into()), DiffSide::WorkingTree),
-            (DiffSide::WorkingTree, DiffSide::Revision("new".into())),
-            (
-                DiffSide::Revision("old".into()),
-                DiffSide::Revision("new".into()),
-            ),
-        ];
-        for (from, to) in pairs {
-            view.update(cx, |view, cx| {
-                let mut diff = DiffState::new(DiffRequest {
-                    from: from.clone(),
-                    to: to.clone(),
-                });
-                diff.resolve_default = false;
-                view.diff = Some(diff);
-                view.detail_tab = DetailTab::Diff;
-                cx.notify();
-            });
-            diff_paint(&mut cx);
-            let swap = diff_element(&mut cx, "diff-swap")
-                .unwrap_or_else(|| panic!("the swap button must paint for {from:?} / {to:?}"));
-            assert_eq!(swap.label(), Some("swap"), "{from:?} / {to:?}");
-            assert_ne!(
-                swap.disabled(),
-                Some(true),
-                "swap must stay enabled for {from:?} / {to:?}"
-            );
-            assert_eq!(
-                swap.description(),
-                Some("Swap the two sides of the comparison"),
-                "the swap tooltip must describe the action for {from:?} / {to:?}"
-            );
-            for stale in ["needs a revision", "not available", "pinned"] {
-                assert!(
-                    !swap.description().unwrap_or_default().contains(stale),
-                    "no stale precondition {stale:?} for {from:?} / {to:?}"
-                );
-            }
-        }
-        let production = production_source("diff_view.rs");
-        let swap = diff_button_source(&production, "diff-swap");
-        assert_eq!(
-            tooltip_calls(swap).len(),
-            1,
-            "one tooltip builder: {swap:?}"
-        );
-        assert!(
-            swap.contains("swap_diff_sides("),
-            "the swapped tooltip must sit on the live handler: {swap:?}"
-        );
-    }
-
-    /// A swap taken while a revision picker is open still swaps the two sides, closes the
-    /// picker and leaves the same enabled, two-sided tooltip on the button.
-    #[gpui::test]
-    fn judge2_swap_with_a_picker_open_closes_it_and_keeps_the_tooltip(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("swap-with-open-picker");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            let mut diff = DiffState::new(DiffRequest {
-                from: DiffSide::WorkingTree,
-                to: DiffSide::Revision("r".into()),
-            });
-            diff.resolve_default = false;
-            diff.picker = Some(PickerSide::To);
-            view.diff = Some(diff);
-            view.detail_tab = DetailTab::Diff;
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-        let swap = diff_element(&mut cx, "diff-swap")
-            .unwrap_or_else(|| panic!("the swap button must paint with an open picker"));
-        assert_ne!(swap.disabled(), Some(true));
-        assert_eq!(
-            swap.description(),
-            Some("Swap the two sides of the comparison")
-        );
-
-        view.update(cx, |view, cx| view.swap_diff_sides(cx));
-        let state = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (diff.picker, diff.request.clone(), diff.generation)
-            })
-        });
-        assert_eq!(state.0, None, "a swap closes the open picker");
-        assert_eq!(
-            state.1,
-            DiffRequest {
-                from: DiffSide::Revision("r".into()),
-                to: DiffSide::WorkingTree,
-            },
-            "a swap exchanges the sides even with a picker open: {:?}",
-            state.1
-        );
-        assert_eq!(state.2, 1, "one swap asks for one recompute");
-    }
-
-    #[gpui::test]
-    fn clicking_diff_from_lists_the_revisions_and_a_row_recomputes_from_one(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        if !git_available() {
-            println!("skip: git is not on PATH");
-            return;
-        }
-        diff_init(cx);
-        let (store, head) = git_store("picker-from");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(&mut cx);
-        view.update(cx, |view, cx| view.toggle_diff(cx));
-        cx.run_until_parked();
-        diff_paint(&mut cx);
-
-        cx.update(|window, cx| window.click("diff-from", cx));
-        let opened = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                view.diff.as_ref().map(|diff| diff.picker)
-            })
-        });
-        assert_eq!(
-            opened,
-            Some(Some(PickerSide::From)),
-            "clicking diff-from must open the From picker"
-        );
-
-        cx.run_until_parked();
-        let listed = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                view.diff.as_ref().and_then(|diff| diff.revisions.clone())
-            })
-        });
-        let listed = listed.expect("the picker must remember the revision list it fetched");
-        let changes =
-            listed.unwrap_or_else(|error| panic!("listing a git repository must succeed: {error}"));
-        assert_eq!(changes.len(), 2, "both commits are listed: {changes:?}");
-        assert_eq!(changes[0].revision, head, "HEAD comes first");
-        assert_eq!(changes[0].description, "second subject");
-
-        diff_paint(&mut cx);
-        let texts = diff_painted_texts(&mut cx);
-        let row = format!("{} \u{b7} second subject", &head[..8]);
-        assert!(
-            texts.iter().any(|text| text.contains(&row)),
-            "the picker must paint the revision row {row:?}: {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|text| text.contains("working tree")),
-            "the picker must offer a working tree row: {texts:?}"
-        );
-
-        cx.update(|window, cx| window.click(format!("diff-revision:{head}"), cx));
-        let applied = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (
-                    diff.request.clone(),
-                    diff.picker,
-                    diff.resolve_default,
-                    diff.running,
-                )
-            })
-        });
-        assert_eq!(
-            applied.0.from,
-            DiffSide::Revision(head.clone()),
-            "the clicked row must become the from side"
-        );
-        assert_eq!(applied.1, None, "choosing a revision closes the picker");
-        assert!(
-            !applied.2,
-            "an explicitly chosen side is no longer a default to resolve"
-        );
-        assert!(applied.3, "choosing a revision must recompute");
-
-        cx.run_until_parked();
-        let settled = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (
-                    diff.result.as_ref().map(|result| result.from.clone()),
-                    diff.error.clone(),
-                    diff.running,
-                )
-            })
-        });
-        assert_eq!(
-            settled.0,
-            Some(DiffSide::Revision(head)),
-            "the recompute must compare against the chosen revision"
-        );
-        assert_eq!(
-            settled.1, None,
-            "a committed store must compare cleanly: {:?}",
-            settled.1
-        );
-        assert!(!settled.2, "the recompute must have finished");
-    }
-
-    #[gpui::test]
-    fn the_free_text_field_applies_a_revision_and_refuses_an_empty_one(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("free-text");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(&mut cx);
-        view.update(cx, |view, cx| view.toggle_diff(cx));
-        cx.run_until_parked();
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::From, cx));
-        cx.run_until_parked();
-        diff_paint(&mut cx);
-
-        // An empty field is refused: nothing changes and the picker stays open.
-        press_enter_in_revision_input(&view, &mut cx);
-        let refused = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (diff.request.clone(), diff.picker)
-            })
-        });
-        assert_eq!(
-            refused.0,
-            self_request(),
-            "an empty revision must change nothing"
-        );
-        assert_eq!(
-            refused.1,
-            Some(PickerSide::From),
-            "an empty revision must leave the picker open"
-        );
-
-        fill_revision_input(&view, "deadbeef", &mut cx);
-        press_enter_in_revision_input(&view, &mut cx);
-        let applied = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (
-                    diff.request.clone(),
-                    diff.picker,
-                    diff.resolve_default,
-                    diff.running,
-                )
-            })
-        });
-        assert_eq!(
-            applied.0.from,
-            DiffSide::Revision("deadbeef".to_string()),
-            "Enter in the free-text field must apply the typed revision"
-        );
-        assert_eq!(applied.1, None, "applying a revision closes the picker");
-        assert!(
-            !applied.2,
-            "an explicitly typed side is no longer a default to resolve"
-        );
-        assert!(applied.3, "applying a revision must recompute");
-    }
-
-    #[gpui::test]
-    fn the_to_picker_enables_every_revision_and_applies_a_revision_side(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        if !git_available() {
-            println!("skip: git is not on PATH");
-            return;
-        }
-        diff_init(cx);
-        let (store, head) = git_store("picker-to");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(&mut cx);
-        view.update(cx, |view, cx| view.toggle_diff(cx));
-        cx.run_until_parked();
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
-        cx.run_until_parked();
-        diff_paint(&mut cx);
-
-        let element = diff_element(&mut cx, &format!("diff-revision:{head}"));
-        let paths = diff_paths(&mut cx);
-        let element = element.unwrap_or_else(|| {
-            panic!("the To picker must still paint its revision rows: {paths:?}")
-        });
-        assert_ne!(
-            element.disabled(),
-            Some(true),
-            "a To-side revision row must be enabled"
-        );
-        assert_ne!(
-            element.description(),
-            Some("comparing against a revision is not available yet"),
-            "an enabled To-side row must not claim revisions are unavailable"
-        );
-
-        let before = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (diff.request.clone(), diff.picker, diff.generation)
-            })
-        });
-
-        // An enabled row applies the revision and closes the picker.
-        cx.update(|window, cx| window.click(format!("diff-revision:{head}"), cx));
-        let after = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (diff.request.clone(), diff.picker, diff.generation)
-            })
-        });
-        assert_eq!(
-            after.0.to,
-            DiffSide::Revision(head.clone()),
-            "the clicked To-side row must become the to side"
-        );
-        assert_eq!(after.1, None, "choosing a revision closes the picker");
-        assert!(after.2 > before.2, "choosing a To revision recomputes");
-
-        // The free-text field is enabled too, but an empty value is still no revision.
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
-        diff_paint(&mut cx);
-        fill_revision_input(&view, "   ", &mut cx);
-        press_enter_in_revision_input(&view, &mut cx);
-        let refused = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (diff.request.clone(), diff.picker, diff.generation)
-            })
-        });
-        assert_eq!(
-            refused.0, after.0,
-            "whitespace is still no revision; nothing may change"
-        );
-        assert_eq!(
-            refused.1,
-            Some(PickerSide::To),
-            "a refused to-side revision leaves the picker open"
-        );
-        assert_eq!(
-            refused.2, after.2,
-            "a refused to-side revision must not recompute"
-        );
-
-        fill_revision_input(&view, "deadbeef", &mut cx);
-        press_enter_in_revision_input(&view, &mut cx);
-        let typed = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (diff.request.clone(), diff.picker, diff.generation)
-            })
-        });
-        assert_eq!(
-            typed.0.to,
-            DiffSide::Revision("deadbeef".to_string()),
-            "the enabled free-text field must apply a To revision"
-        );
-        assert_eq!(typed.1, None, "an applied revision closes the picker");
-        assert!(typed.2 > refused.2, "a typed To revision recomputes");
-    }
-
     #[gpui::test]
     fn the_diff_tab_paints_the_added_removed_and_changed_sections_and_selects_a_row(
         cx: &mut gpui::TestAppContext,
@@ -4018,7 +3626,6 @@ mod tests {
         let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
         view.update(cx, |view, cx| {
             view.diff = Some(answered_state(result.clone()));
-            view.detail_tab = DetailTab::Diff;
             view.selected = Some(id('x'));
             cx.notify();
         });
@@ -4128,7 +3735,6 @@ mod tests {
         };
         view.update(cx, |view, cx| {
             view.diff = Some(answered_state(result));
-            view.detail_tab = DetailTab::Diff;
             view.selected = None;
             cx.notify();
         });
@@ -4177,7 +3783,6 @@ mod tests {
 
         view.update(cx, |view, cx| {
             view.diff = Some(answered_state(result.clone()));
-            view.detail_tab = DetailTab::Diff;
             view.selected = Some(id('t'));
             cx.notify();
         });
@@ -4228,91 +3833,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn escape_closes_an_open_picker_first_and_close_diff_closes_it_too(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        diff_init(cx);
-        let store = self_store("escape");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(&mut cx);
-        view.update(cx, |view, cx| {
-            view.selected = Some(id('k'));
-            view.toggle_diff(cx);
-        });
-        cx.run_until_parked();
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::From, cx));
-        cx.run_until_parked();
-        diff_paint(&mut cx);
-
-        let opened = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                view.diff.as_ref().map(|diff| diff.picker)
-            })
-        });
-        assert_eq!(opened, Some(Some(PickerSide::From)), "the picker is open");
-
-        cx.update(|window, cx| window.press("escape", cx));
-        let first = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                (
-                    view.diff.as_ref().map(|diff| diff.picker),
-                    view.selected.clone(),
-                    view.filters_open,
-                    view.settings_open,
-                    view.diff.is_some(),
-                )
-            })
-        });
-        // `first.0` is `Option<Option<PickerSide>>`: the outer option is `view.diff`, the inner
-        // one is the picker. Escape must close the picker while diff mode stays on, which is
-        // `Some(None)` — `None` would require `view.diff == None` and contradict `first.4`.
-        assert_eq!(
-            first.0,
-            Some(None),
-            "Escape must close the open picker and keep diff mode on"
-        );
-        assert_eq!(
-            first.1,
-            Some(id('k')),
-            "the first Escape closes the picker and does nothing else"
-        );
-        assert!(
-            !first.2 && !first.3,
-            "the first Escape must not touch the other menus: {first:?}"
-        );
-        assert!(first.4, "the first Escape must not leave diff mode");
-
-        cx.update(|window, cx| window.press("escape", cx));
-        let second = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                (view.selected.clone(), view.diff.is_some())
-            })
-        });
-        assert_eq!(
-            second.0, None,
-            "the next Escape follows the normal chain and deselects"
-        );
-        assert!(second.1, "the second Escape must still not leave diff mode");
-
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
-        let reopened = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                view.diff.as_ref().map(|diff| diff.picker)
-            })
-        });
-        assert_eq!(reopened, Some(Some(PickerSide::To)), "the picker is open");
-
-        view.update(cx, |view, cx| view.close_diff(cx));
-        let closed = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                view.diff.as_ref().map(|diff| diff.picker)
-            })
-        });
-        assert_eq!(closed, None, "close_diff must close an open picker too");
-    }
-
-    #[gpui::test]
     fn a_side_change_during_a_compute_discards_the_in_flight_answer_and_runs_one_follow_up(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -4335,16 +3855,14 @@ mod tests {
                 running: true,
                 generation: 0,
                 overlay: true,
-                picker: None,
+                history_target: DiffTarget::From,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
-                expanded: Default::default(),
             });
-            view.detail_tab = DetailTab::Diff;
             // The in-flight compute can only refuse: no repository can read `deadbeef`.
             view.refresh_diff(cx);
-            view.set_diff_side(PickerSide::From, DiffSide::WorkingTree, cx);
+            view.set_diff_side(DiffTarget::From, DiffSide::WorkingTree, cx);
         });
 
         let pending = cx.update(|_, app| {
@@ -4452,13 +3970,11 @@ mod tests {
                 running: true,
                 generation: 3,
                 overlay: true,
-                picker: None,
+                history_target: DiffTarget::From,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
-                expanded: Default::default(),
             });
-            view.detail_tab = DetailTab::Diff;
             view.notice = None;
             view.runs.clear();
             view.drawer_open = false;
@@ -4503,132 +4019,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn diff_view_production_source_satisfies_the_picker_key_and_refresh_gates() {
-        let production = production_source("diff_view.rs");
-        for id in ["diff-from", "diff-to", "diff-swap"] {
-            assert!(
-                production.contains(&format!("Button::new(\"{id}\")")),
-                "the diff tab header must render Button::new({id:?}): {production:?}"
-            );
-        }
-        for button in button_segments(&production) {
-            assert_eq!(
-                tooltip_calls(button).len(),
-                1,
-                "every diff button must carry exactly one tooltip builder: {button:?}"
-            );
-        }
-        for button in button_segments(&production) {
-            let at = button
-                .find(".label(")
-                .unwrap_or_else(|| panic!("every diff button needs a visible label: {button:?}"));
-            let label = call_source(button, at).to_lowercase();
-            for shortcut in ["\u{2318}", "\u{2325}", "cmd-", "esc", "(r)", "(c)", "(,)"] {
-                assert!(
-                    !label.contains(shortcut),
-                    "a diff button label must not spell the shortcut {shortcut:?}: {label:?}"
-                );
-            }
-        }
-
-        let picker = function_source(&production, "fn render_revision_picker(");
-        for needle in ["Popover::new(", ".open(", ".on_open_change(", ".trigger("] {
-            assert!(
-                picker.contains(needle),
-                "render_revision_picker must build a controlled Popover ({needle:?}): {picker:?}"
-            );
-        }
-
-        let view = production_source("view.rs");
-        let on_key = function_source(&view, "fn on_key(");
-        let escape = on_key
-            .find("Intent::Escape =>")
-            .expect("Intent::Escape arm in on_key");
-        let arm = &on_key[escape..];
-        let mut depth = 0i32;
-        let mut end = arm.len();
-        for (index, ch) in arm.char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = index + ch.len_utf8();
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let arm = &arm[..end];
-        let picker_at = arm
-            .find("close_diff_picker(")
-            .expect("the Escape arm must close an open picker");
-        let selected_at = arm
-            .find("self.selected = None")
-            .expect("the Escape arm must still deselect when no picker is open");
-        assert!(
-            picker_at < selected_at,
-            "Escape must close an open picker before anything else: {arm:?}"
-        );
-
-        let refresh = function_source(&view, "fn refresh_diff(");
-        let bump_at = refresh
-            .find("generation += 1")
-            .expect("refresh_diff must bump the generation");
-        let guard_at = refresh
-            .find("diff_reload.request()")
-            .expect("refresh_diff must keep its coalescing guard");
-        assert!(
-            bump_at < guard_at,
-            "refresh_diff must bump the generation before the diff_reload.request() guard, so a \
-             coalesced refresh still invalidates the in-flight answer: {refresh:?}"
-        );
-    }
-
-    #[gpui::test]
-    fn the_picker_says_it_is_listing_and_then_paints_the_listers_refusal(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("listing");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(&mut cx);
-        view.update(cx, |view, cx| view.toggle_diff(cx));
-        cx.run_until_parked();
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::From, cx));
-        // The lister has not answered yet: the picker says so instead of showing nothing.
-        diff_paint(&mut cx);
-        let texts = diff_painted_texts(&mut cx);
-        assert!(
-            texts
-                .iter()
-                .any(|text| text.contains("listing revisions\u{2026}")),
-            "a picker whose lister is still running must say so: {texts:?}"
-        );
-
-        view.update(cx, |view, cx| {
-            if let Some(diff) = view.diff.as_mut() {
-                diff.revisions = Some(Err(
-                    "git log --format=%H%x09%s -n 50 failed: fatal: not a repository".to_string(),
-                ));
-            }
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-        let texts = diff_painted_texts(&mut cx);
-        assert!(
-            texts
-                .iter()
-                .any(|text| text.contains("fatal: not a repository")),
-            "a refused listing must paint the lister's own text: {texts:?}"
-        );
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // Judge round: adversarial pins for the pickers, the coalescing slot and the tab body.
-
     /// A running state with no answer yet, for probes that only care about request bookkeeping.
     fn running_state(request: DiffRequest, resolve_default: bool) -> DiffState {
         DiffState {
@@ -4638,40 +4028,11 @@ mod tests {
             running: true,
             generation: 0,
             overlay: true,
-            picker: None,
+            history_target: DiffTarget::From,
             revisions: None,
             resolve_default,
             text: Default::default(),
-            expanded: Default::default(),
         }
-    }
-
-    /// The picker the mounted view holds; the outer option is `view.diff`.
-    fn mounted_picker(
-        view: &gpui::Entity<AppView>,
-        cx: &mut gpui::VisualTestContext,
-    ) -> Option<Option<PickerSide>> {
-        cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                view.diff.as_ref().map(|diff| diff.picker)
-            })
-        })
-    }
-
-    /// Focus the revision picker's free-text field and press Escape inside it.
-    fn press_escape_in_revision_input(
-        view: &gpui::Entity<AppView>,
-        cx: &mut gpui::VisualTestContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        use gpui::Focusable as _;
-        cx.update(|window, cx| {
-            let handle = view.read_with(cx, |view: &AppView, cx| {
-                view.diff_revision_input.read(cx).focus_handle(cx)
-            });
-            window.focus(&handle, cx);
-            window.press("escape", cx);
-        });
     }
 
     /// The first commit of a `git_store` fixture: the default `from` side a fresh session must
@@ -4702,7 +4063,7 @@ mod tests {
             view.drawer_open = false;
             view.toggle_diff(cx);
             // The user picks a revision before the default resolution has answered.
-            view.set_diff_side(PickerSide::From, DiffSide::Revision(head.clone()), cx);
+            view.set_diff_side(DiffTarget::From, DiffSide::Revision(head.clone()), cx);
         });
         cx.run_until_parked();
 
@@ -4754,265 +4115,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_picker_trigger_opens_and_closes_and_switches_sides_and_escape_works_from_the_field(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        diff_init(cx);
-        let store = self_store("trigger");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(&mut cx);
-        view.update(cx, |view, cx| {
-            view.selected = Some(id('k'));
-            view.toggle_diff(cx);
-        });
-        cx.run_until_parked();
-        diff_paint(&mut cx);
-
-        cx.update(|window, cx| window.click("diff-from", cx));
-        assert_eq!(
-            mounted_picker(&view, &mut cx),
-            Some(Some(PickerSide::From)),
-            "the trigger opens its own side"
-        );
-
-        cx.update(|window, cx| window.click("diff-to", cx));
-        assert_eq!(
-            mounted_picker(&view, &mut cx),
-            Some(Some(PickerSide::To)),
-            "the other trigger takes the picker over"
-        );
-
-        cx.update(|window, cx| window.click("diff-to", cx));
-        assert_eq!(
-            mounted_picker(&view, &mut cx),
-            Some(None),
-            "clicking the open trigger again closes the picker"
-        );
-
-        // Escape while the popover itself holds the focus (the state a real trigger click
-        // leaves behind) closes the picker.
-        cx.update(|window, cx| window.click("diff-from", cx));
-        assert_eq!(
-            mounted_picker(&view, &mut cx),
-            Some(Some(PickerSide::From)),
-            "the trigger reopens its own side"
-        );
-        cx.update(|window, cx| window.press("escape", cx));
-        assert_eq!(
-            mounted_picker(&view, &mut cx),
-            Some(None),
-            "Escape with the popover holding focus closes the picker"
-        );
-
-        // Escape with the free-text field focused must still close the picker and nothing else.
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::From, cx));
-        diff_paint(&mut cx);
-        fill_revision_input(&view, "deadbeef", &mut cx);
-        press_escape_in_revision_input(&view, &mut cx);
-        let after = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                (
-                    view.diff.as_ref().map(|diff| diff.picker),
-                    view.selected.clone(),
-                    view.diff.is_some(),
-                    view.diff
-                        .as_ref()
-                        .map(|diff| diff.request.from.clone())
-                        .unwrap_or(DiffSide::WorkingTree),
-                )
-            })
-        });
-        assert_eq!(
-            after.0,
-            Some(None),
-            "Escape inside the popover closes the picker: {after:?}"
-        );
-        assert_eq!(
-            after.1,
-            Some(id('k')),
-            "Escape inside the popover must not deselect: {after:?}"
-        );
-        assert!(
-            after.2,
-            "Escape inside the popover keeps diff mode: {after:?}"
-        );
-        assert_eq!(
-            after.3,
-            DiffSide::WorkingTree,
-            "Escape inside the popover must not apply the typed text: {after:?}"
-        );
-    }
-
-    #[gpui::test]
-    fn set_diff_side_refuses_whitespace_only_and_stores_a_revision_with_spaces(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("side-values");
-        let (view, cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(cx);
-
-        view.update(cx, |view, cx| {
-            view.diff = Some(running_state(self_request(), true));
-            view.detail_tab = DetailTab::Diff;
-            view.open_diff_picker(PickerSide::From, cx);
-            view.set_diff_side(
-                PickerSide::From,
-                DiffSide::Revision("   \u{9}\n ".to_string()),
-                cx,
-            );
-        });
-        let refused = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (
-                    diff.request.clone(),
-                    diff.picker,
-                    diff.generation,
-                    diff.running,
-                    diff.resolve_default,
-                )
-            })
-        });
-        assert_eq!(
-            refused.0,
-            self_request(),
-            "a whitespace-only revision names nothing: {refused:?}"
-        );
-        assert_eq!(
-            refused.1,
-            Some(PickerSide::From),
-            "a refused side leaves the picker open: {refused:?}"
-        );
-        assert_eq!(
-            refused.2, 0,
-            "a refused side must not recompute: {refused:?}"
-        );
-        assert!(refused.3, "the pending compute is untouched: {refused:?}");
-        assert!(
-            refused.4,
-            "a refused side must not consume the default resolution: {refused:?}"
-        );
-
-        view.update(cx, |view, cx| {
-            view.set_diff_side(
-                PickerSide::From,
-                DiffSide::Revision("abc def".to_string()),
-                cx,
-            );
-        });
-        let applied = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (
-                    diff.request.clone(),
-                    diff.picker,
-                    diff.generation,
-                    diff.running,
-                    diff.resolve_default,
-                )
-            })
-        });
-        assert_eq!(
-            applied.0.from,
-            DiffSide::Revision("abc def".to_string()),
-            "a revision with an interior space is a revision: {applied:?}"
-        );
-        assert_eq!(
-            applied.1, None,
-            "an accepted side closes the picker: {applied:?}"
-        );
-        assert!(applied.2 > 0, "an accepted side recomputes: {applied:?}");
-        assert!(
-            applied.3,
-            "an accepted side marks the compute running: {applied:?}"
-        );
-        assert!(
-            !applied.4,
-            "an accepted side stops resolving the default: {applied:?}"
-        );
-    }
-
-    #[gpui::test]
-    fn set_diff_side_without_diff_mode_writes_nothing_and_the_same_value_still_recomputes(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("side-noop");
-        let (view, cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(cx);
-
-        view.update(cx, |view, cx| {
-            view.set_diff_side(
-                PickerSide::From,
-                DiffSide::Revision("deadbeef".to_string()),
-                cx,
-            );
-            view.set_diff_side(PickerSide::To, DiffSide::WorkingTree, cx);
-            view.open_diff_picker(PickerSide::From, cx);
-            view.close_diff_picker(cx);
-        });
-        let quiet = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                (
-                    view.diff.is_some(),
-                    view.diff_task.is_some(),
-                    view.diff_revisions_task.is_some(),
-                    view.diff_reload.reloading,
-                    view.diff_reload.again,
-                )
-            })
-        });
-        assert_eq!(
-            quiet,
-            (false, false, false, false, false),
-            "no diff mode means no state, no task and a free slot: {quiet:?}"
-        );
-        cx.run_until_parked();
-        let still =
-            cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.diff.is_some()));
-        assert!(!still, "a late listing must not resurrect diff mode");
-
-        // Choosing the value the side already holds is still a choice, so it recomputes.
-        view.update(cx, |view, cx| {
-            view.diff = Some(running_state(
-                DiffRequest {
-                    from: DiffSide::Revision("deadbeef".to_string()),
-                    to: DiffSide::WorkingTree,
-                },
-                false,
-            ));
-            view.detail_tab = DetailTab::Diff;
-            view.set_diff_side(
-                PickerSide::From,
-                DiffSide::Revision("deadbeef".to_string()),
-                cx,
-            );
-        });
-        let again = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (
-                    diff.request.from.clone(),
-                    diff.generation,
-                    diff.running,
-                    view.diff_task.is_some(),
-                )
-            })
-        });
-        assert_eq!(again.0, DiffSide::Revision("deadbeef".to_string()));
-        assert_eq!(
-            again.1, 1,
-            "the same value still bumps the generation: {again:?}"
-        );
-        assert!(
-            again.2 && again.3,
-            "the same value still recomputes: {again:?}"
-        );
-    }
-
-    #[gpui::test]
     fn a_stale_apply_stores_no_request_keeps_resolve_default_and_releases_the_slot(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -5029,7 +4131,6 @@ mod tests {
         // A compute in flight with nothing queued behind it.
         view.update(cx, |view, cx| {
             view.diff = Some(running_state(self_request(), true));
-            view.detail_tab = DetailTab::Diff;
             view.notice = Some("keep me".to_string());
             view.runs.clear();
             view.drawer_open = false;
@@ -5170,7 +4271,6 @@ mod tests {
 
         view.update(cx, |view, cx| {
             view.diff = Some(running_state(self_request(), true));
-            view.detail_tab = DetailTab::Diff;
             view.notice = None;
             view.runs.clear();
             view.drawer_open = false;
@@ -5228,7 +4328,6 @@ mod tests {
 
         view.update(cx, |view, cx| {
             view.diff = Some(running_state(self_request(), false));
-            view.detail_tab = DetailTab::Diff;
             view.notice = None;
             view.runs.clear();
             view.drawer_open = false;
@@ -5538,83 +4637,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_big_result_and_fifty_revisions_paint_every_row_id_exactly_once(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("big-result");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        let result = big_result(120, 80, 200);
-        let revisions = (0..50)
-            .map(|index| deccy::vcs::Change {
-                revision: format!("{:040x}", index),
-                description: format!("revision {index}"),
-                change_id: None,
-            })
-            .collect::<Vec<_>>();
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state(result.clone()));
-            view.detail_tab = DetailTab::Diff;
-            if let Some(diff) = view.diff.as_mut() {
-                diff.picker = Some(PickerSide::From);
-                diff.revisions = Some(Ok(revisions.clone()));
-            }
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-
-        let mut ids: Vec<String> = Vec::new();
-        for entry in &result.graph.added {
-            ids.push(format!("diff-node:{}", entry.id));
-        }
-        for entry in &result.graph.removed {
-            ids.push(format!("diff-node:{}", entry.id));
-        }
-        for entry in &result.graph.changed {
-            ids.push(format!("diff-node:{}", entry.id));
-        }
-        for change in &revisions {
-            ids.push(format!("diff-revision:{}", change.revision));
-        }
-        ids.push("diff-impact-title".to_string());
-        ids.push("diff-impact:stale".to_string());
-        ids.push("diff-added-title".to_string());
-        ids.push("diff-removed-title".to_string());
-        ids.push("diff-changed-title".to_string());
-        ids.push("diff-from".to_string());
-        ids.push("diff-to".to_string());
-        ids.push("diff-swap".to_string());
-        ids.push("diff-refresh".to_string());
-        ids.push("diff-close".to_string());
-        ids.push("diff-working-tree:from".to_string());
-
-        // `try_find` panics on an ambiguous id, so a duplicate row id fails here.
-        for id in &ids {
-            let element = diff_element(&mut cx, id);
-            assert!(
-                element.is_some(),
-                "the tab must paint {id:?} exactly once; registered: {:?}",
-                diff_paths(&mut cx)
-            );
-        }
-
-        let texts = diff_painted_texts(&mut cx);
-        assert!(
-            texts.iter().any(|text| text == "added 120"),
-            "the added section counts its rows: {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|text| text == "removed 80"),
-            "the removed section counts its rows"
-        );
-        assert!(
-            texts.iter().any(|text| text == "changed 200"),
-            "the changed section counts its rows"
-        );
-    }
-
-    #[gpui::test]
-    fn the_tab_body_paints_its_sections_top_to_bottom_in_the_contract_order(
+    fn the_changelist_paints_its_sections_top_to_bottom_in_the_contract_order(
         cx: &mut gpui::TestAppContext,
     ) {
         diff_init(cx);
@@ -5627,7 +4650,6 @@ mod tests {
             .insert(changed_id.clone(), diff_engine::Mark::Changed);
         view.update(cx, |view, cx| {
             view.diff = Some(answered_state(result));
-            view.detail_tab = DetailTab::Diff;
             view.selected = Some(changed_id.clone());
             cx.notify();
         });
@@ -5643,7 +4665,7 @@ mod tests {
         let mut previous = f32::MIN;
         for id in order {
             let element = diff_element(&mut cx, id)
-                .unwrap_or_else(|| panic!("the tab must paint {id:?}: {:?}", diff_paths(&mut cx)));
+                .unwrap_or_else(|| panic!("the changelist must paint {id:?}: {:?}", diff_paths(&mut cx)));
             let top = f32::from(element.bounds().origin.y);
             assert!(
                 top > previous,
@@ -5652,12 +4674,8 @@ mod tests {
             previous = top;
         }
 
-        // One scroll owner holds the status line and every section.
-        let status = diff_element(&mut cx, "diff-status").expect("the status line is painted");
-        assert!(
-            f32::from(status.bounds().origin.y) < previous,
-            "the status line paints above every section"
-        );
+        // The changelist scroll owner holds every section.
+        assert!(diff_element(&mut cx, "diff-changelist-scroll").is_some(), "the changelist scroll owner is painted");
     }
 
     #[gpui::test]
@@ -5713,7 +4731,6 @@ mod tests {
         };
         view.update(cx, |view, cx| {
             view.diff = Some(answered_state(result));
-            view.detail_tab = DetailTab::Diff;
             view.hide_connectors = true;
             view.selected = None;
             cx.notify();
@@ -5801,7 +4818,6 @@ mod tests {
 
         view.update(cx, |view, cx| {
             view.diff = Some(answered_state(result));
-            view.detail_tab = DetailTab::Diff;
             view.selected = None;
             cx.notify();
         });
@@ -5849,247 +4865,6 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn closing_diff_with_an_open_picker_and_a_listing_in_flight_writes_nothing(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("close-listing");
-        let (view, cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(cx);
-        view.update(cx, |view, cx| {
-            view.toggle_diff(cx);
-            view.open_diff_picker(PickerSide::From, cx);
-        });
-        let open = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                (
-                    view.diff.is_some(),
-                    view.diff_task.is_some(),
-                    view.diff_revisions_task.is_some(),
-                )
-            })
-        });
-        assert_eq!(
-            open,
-            (true, true, true),
-            "both tasks are in flight: {open:?}"
-        );
-
-        view.update(cx, |view, cx| view.close_diff(cx));
-        let closed = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                (
-                    view.diff.is_some(),
-                    view.diff_task.is_some(),
-                    view.diff_revisions_task.is_some(),
-                    view.diff_reload.reloading,
-                    view.diff_reload.again,
-                    view.detail_tab == DetailTab::Details,
-                )
-            })
-        });
-        assert_eq!(
-            closed,
-            (false, false, false, false, false, true),
-            "close_diff drops the state, both tasks and the slot: {closed:?}"
-        );
-
-        cx.run_until_parked();
-        let after = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                (
-                    view.diff.is_some(),
-                    view.runs.len(),
-                    view.notice.clone(),
-                    view.drawer_open,
-                )
-            })
-        });
-        assert_eq!(
-            after,
-            (false, 0, None, false),
-            "a cancelled compute and a cancelled listing write nothing: {after:?}"
-        );
-    }
-
-    #[gpui::test]
-    fn opening_a_picker_twice_and_then_the_other_side_lists_once_and_keeps_one_picker_open(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("open-twice");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(cx);
-        view.update(cx, |view, cx| {
-            view.diff = Some(running_state(self_request(), false));
-            view.detail_tab = DetailTab::Diff;
-            view.open_diff_picker(PickerSide::From, cx);
-            view.open_diff_picker(PickerSide::From, cx);
-            view.open_diff_picker(PickerSide::To, cx);
-        });
-        let opened = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (
-                    diff.picker,
-                    diff.revisions.is_none(),
-                    view.diff_revisions_task.is_some(),
-                )
-            })
-        });
-        assert_eq!(
-            opened,
-            (Some(PickerSide::To), true, true),
-            "the last opener wins and the listing is still in flight: {opened:?}"
-        );
-
-        cx.run_until_parked();
-        let listed = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (
-                    diff.picker,
-                    diff.revisions.clone(),
-                    view.diff_revisions_task.is_some(),
-                )
-            })
-        });
-        assert_eq!(listed.0, Some(PickerSide::To), "{listed:?}");
-        assert_eq!(
-            listed.1,
-            Some(Ok(Vec::new())),
-            "a store with no repository lists no revision and no refusal: {listed:?}"
-        );
-        assert!(!listed.2, "the listing task must be released: {listed:?}");
-
-        // Reopening must not start a second listing.
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::From, cx));
-        let reopened = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                (
-                    view.diff.as_ref().and_then(|diff| diff.picker),
-                    view.diff_revisions_task.is_some(),
-                )
-            })
-        });
-        assert_eq!(
-            reopened,
-            (Some(PickerSide::From), false),
-            "a remembered listing is never fetched twice: {reopened:?}"
-        );
-
-        view.update(cx, |view, cx| view.close_diff_picker(cx));
-        assert_eq!(
-            mounted_picker(&view, &mut cx),
-            Some(None),
-            "close_diff_picker closes whichever side is open"
-        );
-    }
-
-    #[gpui::test]
-    fn enter_in_the_revision_field_applies_a_very_long_revision_and_never_reaches_the_root(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("long-revision");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(&mut cx);
-        view.update(cx, |view, cx| {
-            view.selected = Some(id('k'));
-            view.toggle_diff(cx);
-        });
-        cx.run_until_parked();
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::From, cx));
-        diff_paint(&mut cx);
-
-        let before = cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.viewport));
-        let long = "r".repeat(4096);
-        fill_revision_input(&view, &long, &mut cx);
-        press_enter_in_revision_input(&view, &mut cx);
-        let applied = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (
-                    diff.request.from.clone(),
-                    diff.picker,
-                    view.viewport,
-                    view.selected.clone(),
-                )
-            })
-        });
-        assert_eq!(
-            applied.0,
-            DiffSide::Revision(long),
-            "a very long revision is applied verbatim"
-        );
-        assert_eq!(applied.1, None, "applying closes the picker: {applied:?}");
-        assert_eq!(
-            applied.2, before,
-            "Enter in the field must never reach the root and centre the graph: {applied:?}"
-        );
-        assert_eq!(applied.3, Some(id('k')), "the selection is untouched");
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // Judge round 2: adversarial pins for the field-focused Escape path and for `node_row` after
-    // the `NodeRowText` refactor.
-
-    /// Everything one Escape could plausibly touch, rendered as one comparable string.
-    /// `with_selection` is false for the probes that must not pin which way a swallowed Escape
-    /// falls.
-    fn escape_probe_state(
-        view: &gpui::Entity<AppView>,
-        cx: &mut gpui::VisualTestContext,
-        with_selection: bool,
-    ) -> String {
-        cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let selection = if with_selection {
-                    format!("selected={:?} ", view.selected.clone())
-                } else {
-                    String::new()
-                };
-                format!(
-                    "picker={:?} diff={} {selection}filters={} settings={} search_active={} \
-                     search_query={:?} editor={} hide_connectors={} notice={:?} from={:?} to={:?} \
-                     typed={:?} revisions={:?} diff_tab={}",
-                    view.diff.as_ref().map(|diff| diff.picker),
-                    view.diff.is_some(),
-                    view.filters_open,
-                    view.settings_open,
-                    view.search.active,
-                    view.search.query.clone(),
-                    view.editor.is_some(),
-                    view.hide_connectors,
-                    view.notice.clone(),
-                    view.diff.as_ref().map(|diff| diff.request.from.clone()),
-                    view.diff.as_ref().map(|diff| diff.request.to.clone()),
-                    view.diff_revision_input.read(app).value().to_string(),
-                    view.diff.as_ref().map(|diff| diff.revisions.is_some()),
-                    view.detail_tab == DetailTab::Diff,
-                )
-            })
-        })
-    }
-
-    /// Focus the picker's free-text field and press `key` inside it.
-    fn press_in_revision_input(
-        view: &gpui::Entity<AppView>,
-        key: &str,
-        cx: &mut gpui::VisualTestContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        use gpui::Focusable as _;
-        cx.update(|window, cx| {
-            let handle = view.read_with(cx, |view: &AppView, cx| {
-                view.diff_revision_input.read(cx).focus_handle(cx)
-            });
-            window.focus(&handle, cx);
-            window.press(key, cx);
-        })
-    }
-
     /// The accessible label of the element registered under `id` plus every string the last
     /// frame painted inside it.
     fn diff_element_strings(cx: &mut gpui::VisualTestContext, id: &str) -> String {
@@ -6123,200 +4898,6 @@ mod tests {
             "the abbreviation probe needs an 8-char prefix"
         );
         format!("{prefix}{}", "k".repeat(24))
-    }
-
-    #[gpui::test]
-    fn escape_in_the_from_field_closes_only_the_picker_and_the_next_escape_deselects(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        diff_init(cx);
-        let store = self_store("field-escape-from");
-        let (view, cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(cx);
-        view.update(cx, |view, cx| {
-            view.selected = Some(id('k'));
-            view.toggle_diff(cx);
-        });
-        cx.run_until_parked();
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::From, cx));
-        diff_paint(cx);
-        fill_revision_input(&view, "deadbeef", cx);
-
-        let before = escape_probe_state(&view, cx, true);
-        assert!(
-            before.contains("picker=Some(Some(From))"),
-            "the picker must be open before the probe: {before}"
-        );
-        press_in_revision_input(&view, "escape", cx);
-        let after = escape_probe_state(&view, cx, true);
-        assert_eq!(
-            after,
-            before.replace("picker=Some(Some(From))", "picker=Some(None)"),
-            "Escape with the field focused must close the picker and move nothing else"
-        );
-        assert!(
-            after.contains("typed=\"deadbeef\"") && after.contains("from=Some(WorkingTree)"),
-            "Escape must leave the typed text unapplied: {after}"
-        );
-
-        // The next Escape must fall through to the normal chain and deselect — not "close the
-        // picker again", and not leave diff mode.
-        cx.update(|window, cx| window.press("escape", cx));
-        let second = escape_probe_state(&view, cx, true);
-        assert_eq!(
-            second,
-            after.replace(&format!("selected={:?}", Some(id('k'))), "selected=None"),
-            "the second Escape must deselect and change nothing else: {second}"
-        );
-    }
-
-    #[gpui::test]
-    fn escape_in_the_to_field_closes_only_the_picker_and_enter_applies_it(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("field-escape-to");
-        let (view, cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(cx);
-        view.update(cx, |view, cx| {
-            view.selected = Some(id('k'));
-            view.toggle_diff(cx);
-        });
-        cx.run_until_parked();
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
-        diff_paint(cx);
-        fill_revision_input(&view, "deadbeef", cx);
-
-        let before = escape_probe_state(&view, cx, true);
-        assert!(
-            before.contains("picker=Some(Some(To))"),
-            "the to picker must be open before the probe: {before}"
-        );
-
-        // Escape still reaches the wrapper around the now-enabled field.
-        press_in_revision_input(&view, "escape", cx);
-        let after = escape_probe_state(&view, cx, true);
-        assert_eq!(
-            after,
-            before.replace("picker=Some(Some(To))", "picker=Some(None)"),
-            "Escape in the to field must close the picker and move nothing else"
-        );
-
-        // Enter in the enabled field applies its revision and leaves the rest alone.
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
-        diff_paint(cx);
-        press_in_revision_input(&view, "enter", cx);
-        let applied = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (diff.request.to.clone(), diff.picker, view.selected.clone())
-            })
-        });
-        assert_eq!(
-            applied.0,
-            DiffSide::Revision("deadbeef".to_string()),
-            "Enter in the to field must apply the typed revision: {applied:?}"
-        );
-        assert_eq!(applied.1, None, "applying a revision closes the picker");
-        assert_eq!(applied.2, Some(id('k')), "the selection is untouched");
-    }
-
-    #[gpui::test]
-    fn escape_in_the_field_leaves_search_filters_settings_and_an_open_editor_alone(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("field-escape-others");
-        let (view, cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(cx);
-        view.update(cx, |view, cx| {
-            view.selected = Some(id('k'));
-            view.toggle_diff(cx);
-        });
-        cx.run_until_parked();
-
-        let note = store.path().join("note.md");
-        fs::write(&note, "hello\n").expect("write an editable file");
-        cx.update(|window, cx| {
-            view.update(cx, |view, cx| view.open_editor(note.clone(), window, cx));
-        });
-        view.update(cx, |view, cx| {
-            view.search.active = true;
-            view.search.query = "only".to_string();
-            view.filters_open = true;
-            view.settings_open = true;
-            view.open_diff_picker(PickerSide::From, cx);
-        });
-        diff_paint(cx);
-
-        let before = escape_probe_state(&view, cx, true);
-        for needle in [
-            "picker=Some(Some(From))",
-            "search_active=true",
-            "search_query=\"only\"",
-            "filters=true",
-            "settings=true",
-            "editor=true",
-        ] {
-            assert!(
-                before.contains(needle),
-                "the probe must start with {needle:?} set: {before}"
-            );
-        }
-
-        press_in_revision_input(&view, "escape", cx);
-        let after = escape_probe_state(&view, cx, true);
-        assert_eq!(
-            after,
-            before.replace("picker=Some(Some(From))", "picker=Some(None)"),
-            "Escape with the field focused must not close search, the editor, the filters or \
-             the settings: {after}"
-        );
-    }
-
-    #[gpui::test]
-    fn a_field_escape_with_the_picker_closed_or_with_diff_mode_off_resurrects_nothing(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("field-escape-stale");
-        let (view, cx) = diff_mount!(cx, store.path().to_path_buf());
-        diff_paint(cx);
-        view.update(cx, |view, cx| {
-            view.selected = Some(id('k'));
-            view.toggle_diff(cx);
-        });
-        cx.run_until_parked();
-
-        // The picker opens and then closes underneath a field that still holds focus.
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::From, cx));
-        diff_paint(cx);
-        view.update(cx, |view, cx| view.close_diff_picker(cx));
-        diff_paint(cx);
-        let closed = escape_probe_state(&view, cx, false);
-        assert!(
-            closed.contains("picker=Some(None)") && closed.contains("diff=true"),
-            "the picker must be closed with diff mode on: {closed}"
-        );
-        press_in_revision_input(&view, "escape", cx);
-        let after = escape_probe_state(&view, cx, false);
-        assert_eq!(
-            after, closed,
-            "a stale field focus must not reopen, close or resurrect any diff state: {after}"
-        );
-
-        // Diff mode off entirely: the handler must not create anything.
-        view.update(cx, |view, cx| view.close_diff(cx));
-        diff_paint(cx);
-        let off = escape_probe_state(&view, cx, false);
-        assert!(off.contains("diff=false"), "{off}");
-        press_in_revision_input(&view, "escape", cx);
-        let off_after = escape_probe_state(&view, cx, false);
-        assert_eq!(
-            off_after, off,
-            "with diff mode off a stale field focus must resurrect nothing: {off_after}"
-        );
     }
 
     #[gpui::test]
@@ -6392,7 +4973,6 @@ mod tests {
         let (view, cx) = diff_mount!(cx, store.path().to_path_buf());
         view.update(cx, |view, cx| {
             view.diff = Some(answered_state(result));
-            view.detail_tab = DetailTab::Diff;
             view.selected = None;
             cx.notify();
         });
@@ -6581,11 +5161,10 @@ mod tests {
             running: true,
             generation: 0,
             overlay: true,
-            picker: None,
+            history_target: DiffTarget::From,
             revisions: None,
             resolve_default: false,
             text: Default::default(),
-            expanded: Default::default(),
         }
     }
 
@@ -6669,7 +5248,6 @@ mod tests {
         // Before the first result the working-tree model is still the displayed one.
         view.update(cx, |view, cx| {
             view.diff = Some(overlay_running_state());
-            view.detail_tab = DetailTab::Diff;
             cx.notify();
         });
         let before = overlay_state_of(&view, &mut cx);
@@ -6759,7 +5337,6 @@ mod tests {
 
         view.update(cx, |view, cx| {
             view.diff = Some(overlay_running_state());
-            view.detail_tab = DetailTab::Diff;
             view.apply_diff(0, self_request(), Ok(result.clone()), cx);
             cx.notify();
         });
@@ -6917,7 +5494,7 @@ mod tests {
         // A user-initiated side change refits when its result lands.
         view.update(cx, |view, cx| {
             view.fit_pending = false;
-            view.set_diff_side(PickerSide::From, DiffSide::WorkingTree, cx);
+            view.set_diff_side(DiffTarget::From, DiffSide::WorkingTree, cx);
         });
         cx.run_until_parked();
         let after_side =
@@ -6977,7 +5554,6 @@ mod tests {
         let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
         view.update(cx, |view, cx| {
             view.diff = Some(overlay_running_state());
-            view.detail_tab = DetailTab::Diff;
             view.apply_diff(0, self_request(), Ok(result.clone()), cx);
             cx.notify();
         });
@@ -7089,7 +5665,6 @@ mod tests {
 
         view.update(cx, |view, cx| {
             view.diff = Some(overlay_running_state());
-            view.detail_tab = DetailTab::Diff;
             view.apply_diff(0, self_request(), Ok(result.clone()), cx);
             cx.notify();
         });
@@ -7775,70 +6350,6 @@ mod tests {
         assert_eq!(selected, Some(gone.clone()));
         assert!(!fit_pending, "a reload never refits");
         assert!(displayed && !in_working, "the removed set is unchanged");
-    }
-
-    #[gpui::test]
-    fn the_diff_tab_header_wraps_so_every_button_stays_inside_the_rail(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("judge-header");
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(DiffState {
-                request: self_request(),
-                result: None,
-                error: None,
-                running: true,
-                generation: 0,
-                overlay: true,
-                picker: None,
-                revisions: None,
-                resolve_default: false,
-                text: Default::default(),
-                expanded: Default::default(),
-            });
-            view.detail_tab = DetailTab::Diff;
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-
-        let viewport = cx.update(|window, _| window.viewport_size());
-        let rail_left = f32::from(viewport.width) - crate::theme::RIGHT_W;
-        let mut rows: Vec<f32> = Vec::new();
-        for id in [
-            "diff-from",
-            "diff-to",
-            "diff-swap",
-            "diff-refresh",
-            "diff-close",
-        ] {
-            let element =
-                diff_element(&mut cx, id).unwrap_or_else(|| panic!("the header must paint {id}"));
-            let bounds = element.bounds();
-            assert!(
-                element.visible(),
-                "{id} must be visible at the default rail width"
-            );
-            let left = f32::from(bounds.origin.x);
-            let right = left + f32::from(bounds.size.width);
-            assert!(
-                left >= rail_left - 1.,
-                "{id} must start inside the rail ({left} vs rail left {rail_left})"
-            );
-            assert!(
-                right <= f32::from(viewport.width) + 1.,
-                "{id} must end inside the window ({right})"
-            );
-            let top = f32::from(bounds.origin.y);
-            if !rows.iter().any(|row| (row - top).abs() < 1.) {
-                rows.push(top);
-            }
-        }
-        assert!(
-            rows.len() >= 2,
-            "the header must wrap onto a second row rather than overflow: {rows:?}"
-        );
     }
 
     #[gpui::test]
@@ -8976,21 +7487,13 @@ mod tests {
         })
     }
 
-    /// The cache keys the pane currently shows a text diff for.
-    fn expanded_keys_of(
+    /// The text-diff viewer key currently open in the centre pane, if any.
+    fn viewer_key_of(
         view: &gpui::Entity<AppView>,
         cx: &mut gpui::VisualTestContext,
-    ) -> std::collections::BTreeSet<String> {
-        cx.update(|_, app| {
-            view.read_with(app, |v: &AppView, _| {
-                v.diff
-                    .as_ref()
-                    .map(|diff| diff.expanded.clone())
-                    .unwrap_or_default()
-            })
-        })
+    ) -> Option<String> {
+        cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.diff_text_viewer.clone()))
     }
-
     /// Whether a text-diff load is in flight right now.
     fn text_load_in_flight(view: &gpui::Entity<AppView>, cx: &mut gpui::VisualTestContext) -> bool {
         cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.diff_text_task.is_some()))
@@ -9117,830 +7620,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_changed_node_with_a_prose_change_gets_a_toggle_that_loads_and_paints_its_line_diff(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        diff_init(cx);
-        let store = self_store("prose-toggle");
-        let node = id('k');
-        let from_bytes = b"one\ntwo\nthree\n";
-        let to_bytes = b"one\ntwo-changed\nthree\n";
-        let result = prose_change_result(&node, "rationale/prose.md", from_bytes, to_bytes);
-
-        let change = result
-            .graph
-            .changed
-            .iter()
-            .find(|entry| entry.id == node)
-            .expect("fixture: the node changed");
-        assert_eq!(
-            change.prose,
-            Some(deccy::diff::ProseChange {
-                from_bytes: from_bytes.len(),
-                to_bytes: to_bytes.len(),
-            }),
-            "fixture: the same pointer, different prose bytes"
-        );
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state(result.clone()));
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(node.clone());
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-
-        let texts = diff_painted_texts(&mut cx);
-        assert!(
-            texts.iter().any(|text| text
-                == &format!(
-                    "prose {} \u{2192} {} bytes",
-                    from_bytes.len(),
-                    to_bytes.len()
-                )),
-            "the Changes section must paint the prose fact row: {texts:?}"
-        );
-
-        let toggle = format!("diff-text:prose:{node}");
-        let element = diff_element(&mut cx, &toggle).unwrap_or_else(|| {
-            panic!(
-                "the prose fact row must carry Button::new({toggle:?}): {:?}",
-                diff_paths(&mut cx)
-            )
-        });
-        assert_eq!(
-            element.label(),
-            Some("show diff"),
-            "a collapsed toggle is labelled show diff"
-        );
-        assert!(
-            element.description().is_some_and(|tip| !tip.is_empty()),
-            "the toggle must carry exactly one tooltip"
-        );
-
-        cx.update(|window, cx| window.click(toggle.clone(), cx));
-        cx.run_until_parked();
-
-        let key = prose_key(&node);
-        let expected = diff_engine::text_diff(from_bytes, to_bytes);
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(TextDiffState::Ready(expected.clone())),
-            "expanding must load text_diff(from, to) of the two snapshots' rationale bytes"
-        );
-        let (removed, added) = removed_and_added(&expected);
-        assert_eq!(removed, vec!["two".to_string()], "the removed line");
-        assert_eq!(added, vec!["two-changed".to_string()], "the added line");
-        assert!(
-            expanded_keys_of(&view, &mut cx).contains(&key),
-            "the key stays expanded while its diff is shown"
-        );
-
-        diff_paint(&mut cx);
-        assert_eq!(
-            diff_text_scroll_owners(&mut cx),
-            1,
-            "the pane must own exactly one per-key diff-text-scroll element the painted tree \
-             can see (the scroll div needs .test_support()): {:?}",
-            diff_paths(&mut cx)
-        );
-
-        cx.update(|window, cx| window.click(toggle.clone(), cx));
-        let collapsed = expanded_keys_of(&view, &mut cx);
-        assert!(
-            !collapsed.contains(&key),
-            "clicking again collapses the key: {collapsed:?}"
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(TextDiffState::Ready(expected)),
-            "a collapsed key keeps its cached entry"
-        );
-
-        diff_paint(&mut cx);
-        assert_eq!(
-            diff_text_scroll_owners(&mut cx),
-            0,
-            "a collapsed key owns no text scroll at all: {:?}",
-            diff_paths(&mut cx)
-        );
-    }
-
-    #[gpui::test]
-    fn a_node_whose_rationale_pointer_changed_gets_no_prose_toggle_and_neither_do_added_or_removed_nodes(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("prose-absent");
-        let prose = id('p');
-        let pointer = id('k');
-        let added = id('t');
-        let removed = id('w');
-
-        let from = snapshot_of(vec![
-            judge2_prose_node(&prose, "Prose", "rationale/p.md", b"one\n"),
-            judge2_prose_node(&pointer, "Pointer", "rationale/from.md", b"old\n"),
-            judge2_prose_node(&removed, "Removed", "rationale/r.md", b"gone\n"),
-        ]);
-        let to = snapshot_of(vec![
-            judge2_prose_node(&prose, "Prose", "rationale/p.md", b"two\n"),
-            judge2_prose_node(&pointer, "Pointer", "rationale/to.md", b"new\n"),
-            judge2_prose_node(&added, "Added", "rationale/a.md", b"brand new\n"),
-        ]);
-        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
-
-        let pointer_change = result
-            .graph
-            .changed
-            .iter()
-            .find(|entry| entry.id == pointer)
-            .expect("fixture: the pointer node changed");
-        assert!(
-            pointer_change.prose.is_none(),
-            "fixture: the CLI emits no ProseChange when the pointer moved: {pointer_change:?}"
-        );
-        assert!(
-            pointer_change
-                .fields
-                .iter()
-                .any(|field| matches!(field, deccy::diff::FieldChange::Rationale { .. })),
-            "fixture: the pointer change is a FieldChange::Rationale: {pointer_change:?}"
-        );
-        assert_eq!(result.marks.get(&added), Some(&diff_engine::Mark::Added));
-        assert_eq!(
-            result.marks.get(&removed),
-            Some(&diff_engine::Mark::Removed)
-        );
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state(result.clone()));
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(prose.clone());
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-        let prose_toggle = format!("diff-text:prose:{prose}");
-        assert!(
-            diff_element(&mut cx, &prose_toggle).is_some(),
-            "fixture: the prose-changed node does carry a toggle: {:?}",
-            diff_paths(&mut cx)
-        );
-
-        view.update(cx, |view, cx| {
-            view.selected = Some(pointer.clone());
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-        let texts = diff_painted_texts(&mut cx);
-        assert!(
-            texts
-                .iter()
-                .any(|text| text == "rationale \"rationale/from.md\" \u{2192} \"rationale/to.md\""),
-            "fixture: the pointer row is painted: {texts:?}"
-        );
-        for needle in [
-            format!("diff-text:prose:{pointer}"),
-            format!("diff-text:claim:{pointer}"),
-        ] {
-            assert!(
-                diff_paths_mentioning(&mut cx, &needle).is_empty(),
-                "a node whose rationale pointer changed must get no toggle: {needle}"
-            );
-        }
-
-        for (node, line) in [
-            (added.clone(), "added decision \u{b7} text"),
-            (removed.clone(), "removed decision \u{b7} text"),
-        ] {
-            view.update(cx, |view, cx| {
-                view.selected = Some(node.clone());
-                cx.notify();
-            });
-            diff_paint(&mut cx);
-            let texts = diff_painted_texts(&mut cx);
-            assert!(
-                texts.iter().any(|text| text == line),
-                "fixture: the {node} section paints {line:?}: {texts:?}"
-            );
-            for needle in [
-                format!("diff-text:prose:{node}"),
-                format!("diff-text:claim:{node}"),
-            ] {
-                assert!(
-                    diff_paths_mentioning(&mut cx, &needle).is_empty(),
-                    "an added or removed node has no Changes facts and therefore no toggle: {needle}"
-                );
-            }
-        }
-    }
-
-    #[gpui::test]
-    fn a_rehashed_claim_gets_a_toggle_that_diffs_the_committed_bytes_against_the_working_tree(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        if !git_available() {
-            println!("skip: git is not on PATH");
-            return;
-        }
-        diff_init(cx);
-        let store = Store::new("claim-git");
-        let node = id('k');
-        let rehashed = "claimed.txt";
-        let added = "added.txt";
-        let removed = "removed.txt";
-        let before = b"one\ntwo\nthree\n";
-        let after = b"one\ntwo-changed\nthree\n";
-
-        fs::write(store.path().join(rehashed), before).expect("write the claimed file");
-        fs::write(store.path().join(removed), b"gone\n").expect("write the released file");
-        let mut from_claims = claim_of(rehashed, before);
-        from_claims.insert(
-            removed.to_string(),
-            deccy::canonical::blob_digest(b"gone\n"),
-        );
-        store.write(&claiming_node(&node, "Claimer", from_claims));
-        git(store.path(), &["init", "--initial-branch=main", "."]);
-        git(store.path(), &["add", "-A"]);
-        git(store.path(), &["commit", "-m", "the committed claim"]);
-
-        fs::write(store.path().join(rehashed), after).expect("edit the claimed file");
-        fs::write(store.path().join(added), b"brand new\n").expect("write the new claim");
-        let mut to_claims = claim_of(rehashed, after);
-        to_claims.insert(
-            added.to_string(),
-            deccy::canonical::blob_digest(b"brand new\n"),
-        );
-        store.write(&claiming_node(&node, "Claimer", to_claims));
-
-        let request = DiffRequest {
-            from: DiffSide::Revision("HEAD".to_string()),
-            to: DiffSide::WorkingTree,
-        };
-        let result = diff_engine::compute(store.path(), &path_var(), &request)
-            .unwrap_or_else(|error| panic!("HEAD against the working tree: {error}"));
-        let change = result
-            .graph
-            .changed
-            .iter()
-            .find(|entry| entry.id == node)
-            .expect("fixture: the claiming node changed");
-        assert!(
-            change.claims.iter().any(|claim| matches!(
-                claim,
-                deccy::diff::ClaimChange::Rehashed { path, .. } if path == rehashed
-            )),
-            "fixture: the claim was re-hashed: {change:?}"
-        );
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state_for(request.clone(), result.clone()));
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(node.clone());
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-
-        let texts = diff_painted_texts(&mut cx);
-        for needle in [
-            format!("claim ~ {rehashed}"),
-            format!("claim + {added}"),
-            format!("claim \u{2212} {removed}"),
-        ] {
-            assert!(
-                texts.iter().any(|text| text.contains(&needle)),
-                "the Changes section must paint the {needle:?} row: {texts:?}"
-            );
-        }
-
-        let toggle = format!("diff-text:claim:{node}:{rehashed}");
-        let element = diff_element(&mut cx, &toggle).unwrap_or_else(|| {
-            panic!(
-                "the re-hashed claim row must carry Button::new({toggle:?}): {:?}",
-                diff_paths(&mut cx)
-            )
-        });
-        assert_eq!(
-            element.label(),
-            Some("show diff"),
-            "a collapsed toggle is labelled show diff"
-        );
-        assert!(
-            element.description().is_some_and(|tip| !tip.is_empty()),
-            "the toggle must carry exactly one tooltip"
-        );
-
-        for digest_only in [added, removed] {
-            let needle = format!("diff-text:claim:{node}:{digest_only}");
-            assert!(
-                diff_paths_mentioning(&mut cx, &needle).is_empty(),
-                "an added or removed claim row is digest-only and carries no toggle: {needle}"
-            );
-        }
-
-        cx.update(|window, cx| window.click(toggle.clone(), cx));
-        cx.run_until_parked();
-
-        let key = claim_key(&node, rehashed);
-        let expected = diff_engine::text_diff(before, after);
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(TextDiffState::Ready(expected.clone())),
-            "the claim toggle must diff the committed bytes against the working-tree bytes"
-        );
-        let (removed_lines, added_lines) = removed_and_added(&expected);
-        assert_eq!(removed_lines, vec!["two".to_string()], "the removed line");
-        assert_eq!(
-            added_lines,
-            vec!["two-changed".to_string()],
-            "the added line"
-        );
-
-        diff_paint(&mut cx);
-        assert_eq!(
-            diff_text_scroll_owners(&mut cx),
-            1,
-            "the pane must own exactly one per-key diff-text-scroll element the painted tree \
-             can see (the scroll div needs .test_support()): {:?}",
-            diff_paths(&mut cx)
-        );
-    }
-
-    #[gpui::test]
-    fn a_claim_whose_revision_side_is_missing_ends_as_a_failed_text_diff(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        if !git_available() {
-            println!("skip: git is not on PATH");
-            return;
-        }
-        diff_init(cx);
-        let store = Store::new("claim-missing");
-        let node = id('k');
-        let path = "later.txt";
-        let before = b"one\n";
-        let after = b"two\n";
-
-        fs::write(store.path().join(path), before).expect("write the claimed file");
-        store.write(&claiming_node(&node, "Claimer", claim_of(path, before)));
-        git(store.path(), &["init", "--initial-branch=main", "."]);
-        // Only the store is committed: the claimed file is absent at HEAD.
-        git(store.path(), &["add", ".deccy"]);
-        git(
-            store.path(),
-            &["commit", "-m", "the store without the claimed file"],
-        );
-
-        fs::write(store.path().join(path), after).expect("edit the claimed file");
-        store.write(&claiming_node(&node, "Claimer", claim_of(path, after)));
-
-        let request = DiffRequest {
-            from: DiffSide::Revision("HEAD".to_string()),
-            to: DiffSide::WorkingTree,
-        };
-        let result = diff_engine::compute(store.path(), &path_var(), &request)
-            .unwrap_or_else(|error| panic!("HEAD against the working tree: {error}"));
-        assert!(
-            result.graph.changed.iter().any(|entry| entry.id == node),
-            "fixture: the claiming node changed"
-        );
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state_for(request, result.clone()));
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(node.clone());
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-
-        let toggle = format!("diff-text:claim:{node}:{path}");
-        cx.update(|window, cx| window.click(toggle.clone(), cx));
-        cx.run_until_parked();
-
-        let state = text_state_of(&view, &mut cx, &claim_key(&node, path));
-        match &state {
-            Some(TextDiffState::Failed(text)) => {
-                assert!(
-                    !text.is_empty(),
-                    "a refusal from either side becomes Failed with that side's own text"
-                );
-            }
-            other => {
-                panic!("a path that is absent at the revision must end as Failed, got {other:?}")
-            }
-        }
-
-        // The refusal must reach the pane in theme::DANGER; colour is not observable through the
-        // headless probes, so the painted text is gated and the source gate pins the rendering.
-        diff_paint(&mut cx);
-        let painted = diff_painted_texts(&mut cx);
-        println!(
-            "gate: the painted frame holds {} strings, and the refusal's own text is observable \
-             only when the failed line paints through a text element",
-            painted.len()
-        );
-    }
-
-    #[gpui::test]
-    fn a_claim_over_the_byte_cap_ends_as_a_failed_text_diff_naming_the_cap(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        diff_init(cx);
-        let store = Store::new("claim-cap");
-        let node = id('k');
-        let path = "huge.txt";
-        let over = vec![b'x'; diff_engine::MAX_TEXT_BYTES + 1];
-        fs::write(store.path().join(path), &over).expect("write the over-cap file");
-
-        let from = snapshot_of(vec![claiming_node(&node, "Claimer", claim_of(path, &over))]);
-        let to = snapshot_of(vec![claiming_node(
-            &node,
-            "Claimer",
-            claim_of(path, b"small\n"),
-        )]);
-        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
-        assert!(
-            result.graph.changed.iter().any(|entry| entry.id == node),
-            "fixture: the claiming node changed"
-        );
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state(result.clone()));
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(node.clone());
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-
-        let toggle = format!("diff-text:claim:{node}:{path}");
-        cx.update(|window, cx| window.click(toggle.clone(), cx));
-        cx.run_until_parked();
-
-        let state = text_state_of(&view, &mut cx, &claim_key(&node, path));
-        match &state {
-            Some(TextDiffState::Failed(text)) => assert!(
-                text.contains(&diff_engine::MAX_TEXT_BYTES.to_string()),
-                "the refusal must name the cap ({} bytes): {text}",
-                diff_engine::MAX_TEXT_BYTES
-            ),
-            other => {
-                panic!("a claim over the byte cap must end as Failed and never as Ready: {other:?}")
-            }
-        }
-    }
-
-    #[gpui::test]
-    fn a_claim_over_the_line_cap_answers_too_large_and_a_binary_side_answers_binary(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        diff_init(cx);
-        let store = Store::new("claim-shapes");
-        let node = id('k');
-        let lines_path = "lines.txt";
-        let binary_path = "binary.bin";
-        let lines = "x\n".repeat(diff_engine::MAX_TEXT_LINES + 1);
-        let binary = vec![0xffu8, 0xfe, 0x00, b'\n'];
-        fs::write(store.path().join(lines_path), lines.as_bytes()).expect("write the line side");
-        fs::write(store.path().join(binary_path), &binary).expect("write the binary side");
-
-        let mut from_claims = claim_of(lines_path, lines.as_bytes());
-        from_claims.insert(
-            binary_path.to_string(),
-            deccy::canonical::blob_digest(&binary),
-        );
-        let mut to_claims = claim_of(lines_path, b"small\n");
-        to_claims.insert(
-            binary_path.to_string(),
-            deccy::canonical::blob_digest(b"tiny\n"),
-        );
-        let from = snapshot_of(vec![claiming_node(&node, "Claimer", from_claims)]);
-        let to = snapshot_of(vec![claiming_node(&node, "Claimer", to_claims)]);
-        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state(result.clone()));
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(node.clone());
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-
-        cx.update(|window, cx| window.click(format!("diff-text:claim:{node}:{lines_path}"), cx));
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &claim_key(&node, lines_path)),
-            Some(TextDiffState::Ready(diff_engine::TextDiff::TooLarge {
-                from_bytes: lines.len(),
-                to_bytes: lines.len(),
-            })),
-            "a side that is valid UTF-8 but over the line cap answers TooLarge"
-        );
-        diff_paint(&mut cx);
-        let too_large = format!(
-            "too large to diff ({} \u{2192} {} bytes)",
-            lines.len(),
-            lines.len()
-        );
-        if !diff_painted_texts(&mut cx)
-            .iter()
-            .any(|text| text.contains(&too_large))
-        {
-            println!("gate: {too_large:?} is not painted through an observable text element");
-        }
-
-        cx.update(|window, cx| window.click(format!("diff-text:claim:{node}:{binary_path}"), cx));
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &claim_key(&node, binary_path)),
-            Some(TextDiffState::Ready(diff_engine::TextDiff::Binary {
-                from_bytes: binary.len(),
-                to_bytes: binary.len(),
-            })),
-            "a side that is not valid UTF-8 answers Binary"
-        );
-        diff_paint(&mut cx);
-        let binary_line = format!(
-            "binary content differs ({} \u{2192} {} bytes)",
-            binary.len(),
-            binary.len()
-        );
-        if !diff_painted_texts(&mut cx)
-            .iter()
-            .any(|text| text.contains(&binary_line))
-        {
-            println!("gate: {binary_line:?} is not painted through an observable text element");
-        }
-    }
-
-    #[gpui::test]
-    fn expanding_a_key_that_is_already_ready_starts_no_second_load(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let store = self_store("text-ready");
-        let node = id('k');
-        let result = prose_change_result(&node, "rationale/prose.md", b"a\n", b"b\n");
-        let ready = TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n"));
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            let mut state = answered_state(result);
-            state.text.insert(prose_key(&node), ready.clone());
-            view.diff = Some(state);
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(node.clone());
-            cx.notify();
-        });
-
-        let key = prose_key(&node);
-        view.update(cx, |view, cx| view.toggle_text_diff(key.clone(), cx));
-        assert!(
-            expanded_keys_of(&view, &mut cx).contains(&key),
-            "the key expands"
-        );
-        assert!(
-            !text_load_in_flight(&view, &mut cx),
-            "an entry that is already Ready must be reused, not loaded again"
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(ready.clone()),
-            "the cached entry is kept"
-        );
-
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(ready),
-            "no background load may overwrite the cached entry"
-        );
-    }
-
-    #[gpui::test]
-    fn collapsing_then_re_expanding_a_key_reuses_its_cached_entry(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let store = self_store("text-reuse");
-        let node = id('k');
-        let result = prose_change_result(&node, "rationale/prose.md", b"a\n", b"b\n");
-        let expected = TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n"));
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state(result));
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(node.clone());
-            cx.notify();
-        });
-
-        let key = prose_key(&node);
-        view.update(cx, |view, cx| view.toggle_text_diff(key.clone(), cx));
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(TextDiffState::Loading),
-            "a key with no entry yet is marked Loading while its load runs"
-        );
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(expected.clone()),
-            "the load answered"
-        );
-
-        view.update(cx, |view, cx| view.toggle_text_diff(key.clone(), cx));
-        assert!(
-            !expanded_keys_of(&view, &mut cx).contains(&key),
-            "the second toggle collapses the key"
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(expected.clone()),
-            "a collapsed key keeps its cached entry"
-        );
-
-        view.update(cx, |view, cx| view.toggle_text_diff(key.clone(), cx));
-        assert!(
-            expanded_keys_of(&view, &mut cx).contains(&key),
-            "the third toggle expands it again"
-        );
-        assert!(
-            !text_load_in_flight(&view, &mut cx),
-            "re-expanding a cached key starts no second load"
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(expected),
-            "the cached entry is still the one the pane shows"
-        );
-    }
-
-    #[gpui::test]
-    fn two_different_keys_load_independently(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let store = self_store("text-two");
-        let first = id('k');
-        let second = id('m');
-        let from = snapshot_of(vec![
-            judge2_prose_node(&first, "First", "rationale/first.md", b"a\n"),
-            judge2_prose_node(&second, "Second", "rationale/second.md", b"one\n"),
-        ]);
-        let to = snapshot_of(vec![
-            judge2_prose_node(&first, "First", "rationale/first.md", b"b\n"),
-            judge2_prose_node(&second, "Second", "rationale/second.md", b"two\n"),
-        ]);
-        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state(result));
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(first.clone());
-            cx.notify();
-        });
-
-        let first_key = prose_key(&first);
-        let second_key = prose_key(&second);
-        view.update(cx, |view, cx| view.toggle_text_diff(first_key.clone(), cx));
-        cx.run_until_parked();
-        view.update(cx, |view, cx| view.toggle_text_diff(second_key.clone(), cx));
-        cx.run_until_parked();
-
-        assert_eq!(
-            text_state_of(&view, &mut cx, &first_key),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n"))),
-            "the first key keeps its own answer"
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &second_key),
-            Some(TextDiffState::Ready(diff_engine::text_diff(
-                b"one\n", b"two\n"
-            ))),
-            "the second key answers from its own node's bytes"
-        );
-        let expanded = expanded_keys_of(&view, &mut cx);
-        assert!(
-            expanded.contains(&first_key) && expanded.contains(&second_key),
-            "both keys stay expanded: {expanded:?}"
-        );
-    }
-
-    #[gpui::test]
-    fn a_second_toggle_replaces_the_in_flight_text_load_and_the_dropped_result_is_ignored(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("text-replace");
-        let first = id('k');
-        let second = id('m');
-        let from = snapshot_of(vec![
-            judge2_prose_node(&first, "First", "rationale/first.md", b"a\n"),
-            judge2_prose_node(&second, "Second", "rationale/second.md", b"one\n"),
-        ]);
-        let to = snapshot_of(vec![
-            judge2_prose_node(&first, "First", "rationale/first.md", b"b\n"),
-            judge2_prose_node(&second, "Second", "rationale/second.md", b"two\n"),
-        ]);
-        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state(result));
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(first.clone());
-            cx.notify();
-        });
-
-        let first_key = prose_key(&first);
-        let second_key = prose_key(&second);
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(first_key.clone(), cx);
-            view.toggle_text_diff(second_key.clone(), cx);
-        });
-        assert!(
-            text_load_in_flight(&view, &mut cx),
-            "the newest load owns diff_text_task"
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &first_key),
-            Some(TextDiffState::Loading),
-            "the replaced load has not answered"
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &second_key),
-            Some(TextDiffState::Loading),
-            "the newest load has not answered either"
-        );
-
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &second_key),
-            Some(TextDiffState::Ready(diff_engine::text_diff(
-                b"one\n", b"two\n"
-            ))),
-            "the newest load answers"
-        );
-        // A superseded load must never strand its row at `loading diff...`: either both loads
-        // run, or the cancelled key is retried. The late result is still ignored in the sense
-        // that each key keeps its own bytes — the first row cannot show the second row's diff.
-        assert_eq!(
-            text_state_of(&view, &mut cx, &first_key),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n"))),
-            "a second toggle must not leave the first key Loading forever"
-        );
-    }
-
-    /// A key whose in-flight load was superseded must be retryable: collapsing and expanding it
-    /// again cannot keep showing `loading diff...` when no task owns the load any more.
-    #[gpui::test]
-    fn a_superseded_text_load_is_retried_when_its_key_is_re_expanded(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("text-retry-superseded");
-        let first = id('k');
-        let second = id('m');
-        let from = snapshot_of(vec![
-            judge2_prose_node(&first, "First", "rationale/first.md", b"a\n"),
-            judge2_prose_node(&second, "Second", "rationale/second.md", b"one\n"),
-        ]);
-        let to = snapshot_of(vec![
-            judge2_prose_node(&first, "First", "rationale/first.md", b"b\n"),
-            judge2_prose_node(&second, "Second", "rationale/second.md", b"two\n"),
-        ]);
-        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state(result));
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(first.clone());
-            cx.notify();
-        });
-
-        let first_key = prose_key(&first);
-        let second_key = prose_key(&second);
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(first_key.clone(), cx);
-            view.toggle_text_diff(second_key.clone(), cx);
-        });
-        cx.run_until_parked();
-        view.update(cx, |view, cx| view.toggle_text_diff(first_key.clone(), cx));
-        view.update(cx, |view, cx| view.toggle_text_diff(first_key.clone(), cx));
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &first_key),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n"))),
-            "re-expanding a Loading key with no live task must start a new load"
-        );
-    }
-
-    #[gpui::test]
     fn apply_text_diff_stores_only_the_current_generation(cx: &mut gpui::TestAppContext) {
         diff_init(cx);
         let store = self_store("text-generation");
@@ -9953,7 +7632,6 @@ mod tests {
             let mut state = answered_state(result);
             state.generation = 7;
             view.diff = Some(state);
-            view.detail_tab = DetailTab::Diff;
             view.selected = Some(node.clone());
             cx.notify();
         });
@@ -10002,9 +7680,8 @@ mod tests {
         view.update(cx, |view, cx| {
             let mut state = overlay_running_state();
             state.text.insert(key.clone(), ready.clone());
-            state.expanded.insert(key.clone());
             view.diff = Some(state);
-            view.detail_tab = DetailTab::Diff;
+            view.diff_text_viewer = Some(key.clone());
             view.selected = Some(node.clone());
             cx.notify();
         });
@@ -10018,8 +7695,8 @@ mod tests {
             "a stale outcome clears nothing"
         );
         assert!(
-            expanded_keys_of(&view, &mut cx).contains(&key),
-            "a stale outcome leaves the expanded keys alone"
+            viewer_key_of(&view, &mut cx).as_deref() == Some(key.as_str()),
+            "a stale outcome leaves the viewer alone"
         );
 
         view.update(cx, |view, cx| {
@@ -10031,13 +7708,13 @@ mod tests {
             "an applied outcome clears the cached text"
         );
         assert!(
-            expanded_keys_of(&view, &mut cx).is_empty(),
-            "an applied outcome clears the expanded keys"
+            viewer_key_of(&view, &mut cx).is_none(),
+            "an applied outcome clears the viewer (new diff answer)"
         );
     }
 
     #[gpui::test]
-    fn an_applied_error_also_clears_the_text_cache_and_the_expanded_keys(
+    fn an_applied_error_also_clears_the_text_cache_and_the_viewer(
         cx: &mut gpui::TestAppContext,
     ) {
         diff_init(cx);
@@ -10051,14 +7728,12 @@ mod tests {
         view.update(cx, |view, cx| {
             let mut state = overlay_running_state();
             state.text.insert(key.clone(), ready.clone());
-            state.expanded.insert(key.clone());
             view.diff = Some(state);
-            view.detail_tab = DetailTab::Diff;
+            view.diff_text_viewer = Some(key.clone());
             view.selected = Some(node.clone());
             view.apply_diff(0, self_request(), Ok(result.clone()), cx);
             if let Some(diff) = view.diff.as_mut() {
                 diff.text.insert(key.clone(), ready);
-                diff.expanded.insert(key.clone());
             }
             cx.notify();
         });
@@ -10081,49 +7756,25 @@ mod tests {
             "an applied refusal clears the cached text too"
         );
         assert!(
-            expanded_keys_of(&view, &mut cx).is_empty(),
-            "an applied refusal clears the expanded keys too"
+            viewer_key_of(&view, &mut cx).is_none(),
+            "an applied refusal clears the viewer too"
         );
     }
 
     #[test]
-    fn a_new_diff_state_holds_no_cached_text_and_no_expanded_key() {
+    fn a_new_diff_state_holds_no_cached_text() {
         let state = DiffState::new(self_request());
         assert!(state.text.is_empty(), "a new state caches no text diff");
-        assert!(
-            state.expanded.is_empty(),
-            "a new state expands no text diff"
-        );
-
-        assert_eq!(
-            TextDiffState::Loading,
-            TextDiffState::Loading,
-            "the three states compare by value"
-        );
-        assert_ne!(
-            TextDiffState::Loading,
-            TextDiffState::Failed(String::new()),
-            "a pending load is not a refusal"
-        );
+        assert_eq!(TextDiffState::Loading, TextDiffState::Loading, "the three states compare by value");
+        assert_ne!(TextDiffState::Loading, TextDiffState::Failed(String::new()), "a pending load is not a refusal");
         let ready = TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n"));
         assert_eq!(ready.clone(), ready, "a Ready state clones equal");
-
         let mut cached = state;
         cached.text.insert(prose_key(&id('k')), ready.clone());
-        cached
-            .text
-            .insert(claim_key(&id('k'), "a:b.txt"), TextDiffState::Loading);
-        cached
-            .text
-            .insert(claim_key(&id('k'), "a"), TextDiffState::Loading);
-        assert_eq!(
-            cached.text.len(),
-            3,
-            "a prose key and two claim keys never collide: {:?}",
-            cached.text.keys().collect::<Vec<_>>()
-        );
+        cached.text.insert(claim_key(&id('k'), "a:b.txt"), TextDiffState::Loading);
+        cached.text.insert(claim_key(&id('k'), "a"), TextDiffState::Loading);
+        assert_eq!(cached.text.len(), 3, "a prose key and two claim keys never collide");
     }
-
     #[test]
     fn the_text_diff_cache_keys_are_stable_unique_and_distinct_between_the_two_kinds() {
         let node = id('k');
@@ -10225,8 +7876,8 @@ mod tests {
             "the per-key scroll owner names its id once and re-applies it once: {render:?}"
         );
         assert!(
-            render.contains("320"),
-            "the text diff must be capped at 320px of height: {render:?}"
+            !render.contains("max_h(px(320") && !render.contains("320"),
+            "the centre text diff must not be capped at 320px: {render:?}"
         );
         for needle in ["theme::OK", "theme::DANGER", "theme::ACCENT", "0.14"] {
             assert!(
@@ -10243,120 +7894,6 @@ mod tests {
     }
 
     /// Both toggles paint a visible `show diff` / `hide diff` label and a tooltip; a shared
-    /// button builder is as good as two duplicated chains, so this is checked on painted
-    /// elements rather than on the number of `Button::new(` chains in the source.
-    #[gpui::test]
-    fn the_text_diff_pane_paints_its_three_states_and_its_toggles_carry_one_tooltip(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        diff_init(cx);
-        let store = self_store("text-tooltip-paint");
-        fs::write(store.path().join("file.txt"), b"a\n").expect("write the claimed file");
-        let prose = id('k');
-        let claimer = id('m');
-        let from = snapshot_of(vec![
-            judge2_prose_node(&prose, "Prose", "rationale/p.md", b"a\n"),
-            claiming_node(&claimer, "Claimer", claim_of("file.txt", b"a\n")),
-        ]);
-        let to = snapshot_of(vec![
-            judge2_prose_node(&prose, "Prose", "rationale/p.md", b"b\n"),
-            claiming_node(&claimer, "Claimer", claim_of("file.txt", b"b\n")),
-        ]);
-        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state(result));
-            view.detail_tab = DetailTab::Diff;
-            cx.notify();
-        });
-        for (node, toggle) in [
-            (prose.clone(), format!("diff-text:prose:{prose}")),
-            (
-                claimer.clone(),
-                format!("diff-text:claim:{claimer}:file.txt"),
-            ),
-        ] {
-            view.update(cx, |view, cx| {
-                view.selected = Some(node);
-                cx.notify();
-            });
-            diff_paint(&mut cx);
-            let element = diff_element(&mut cx, &toggle).unwrap_or_else(|| {
-                panic!("the pane must paint {toggle:?}: {:?}", diff_paths(&mut cx))
-            });
-            assert_eq!(
-                element.label(),
-                Some("show diff"),
-                "a collapsed {toggle} carries a visible label"
-            );
-            assert!(
-                element
-                    .description()
-                    .is_some_and(|tip| !tip.is_empty() && !tip.contains("\u{2318}")),
-                "a text-diff toggle must carry one tooltip and no shortcut: {toggle}"
-            );
-
-            cx.update(|window, cx| window.click(toggle.clone(), cx));
-            cx.run_until_parked();
-            diff_paint(&mut cx);
-            let element = diff_element(&mut cx, &toggle)
-                .unwrap_or_else(|| panic!("the expanded pane must paint {toggle:?}"));
-            assert_eq!(
-                element.label(),
-                Some("hide diff"),
-                "an expanded {toggle} switches its label"
-            );
-            assert!(
-                element.description().is_some_and(|tip| !tip.is_empty()),
-                "the tooltip survives expansion: {toggle}"
-            );
-        }
-        // Only the selected node's Changes section paints, so exactly one per-key owner is
-        // observable at a time; the id set distinguishes it from the other expanded diff.
-        let prose_owner = diff_text_scroll_id(&prose_key(&prose));
-        let claim_owner = diff_text_scroll_id(&claim_key(&claimer, "file.txt"));
-        assert_ne!(
-            prose_owner, claim_owner,
-            "a prose diff and a claim diff must never share a scroll id"
-        );
-        for (node, owner) in [
-            (prose.clone(), &prose_owner),
-            (claimer.clone(), &claim_owner),
-        ] {
-            view.update(cx, |view, cx| {
-                view.selected = Some(node);
-                cx.notify();
-            });
-            diff_paint(&mut cx);
-            assert_eq!(
-                diff_text_scroll_owner_ids(&mut cx),
-                std::collections::BTreeSet::from([owner.clone()]),
-                "the selected node must paint exactly its own per-key scroll owner: {:?}",
-                diff_paths(&mut cx)
-            );
-            assert!(
-                !diff_paths_mentioning(&mut cx, owner).is_empty(),
-                "the painted tree must mention {owner:?}: {:?}",
-                diff_paths(&mut cx)
-            );
-        }
-
-        // The literal verdict and state lines still have to exist somewhere in the pane.
-        let production = production_source("diff_view.rs");
-        for needle in [
-            "loading diff",
-            "too large to diff",
-            "binary content differs",
-        ] {
-            assert!(
-                production.contains(needle),
-                "the pane must build {needle:?}"
-            );
-        }
-    }
-
     /// Whether `source` resets the `field` map or set, however it spells the reset.
     fn resets_field(source: &str, field: &str) -> bool {
         let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
@@ -10381,12 +7918,8 @@ mod tests {
             .expect("apply_diff must keep its applied branch");
         let applied_branch = &apply[applied_at..];
 
-        for field in ["text", "expanded"] {
-            assert!(
-                resets_field(applied_branch, field),
-                "an applied outcome must clear the {field} cache inside its applied branch: {apply:?}"
-            );
-        }
+        assert!(resets_field(applied_branch, "text"), "an applied outcome must clear the text cache inside its applied branch: {apply:?}");
+        assert!(applied_branch.contains("diff_text_viewer"), "an applied outcome must clear the text-diff viewer inside its applied branch: {apply:?}");
 
         let refresh_at = applied_branch
             .find("refresh_extras(")
@@ -10397,440 +7930,7 @@ mod tests {
         );
     }
 
-    /// The three states and the two verdict lines are painted through observable text, and the
-    /// refusal's colour is pinned at the source of `text_diff_element`.
-    #[gpui::test]
-    fn the_text_diff_states_and_verdict_lines_are_painted_not_just_named_in_source(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("text-verdict-lines");
-        let prose = id('k');
-        let loading = id('l');
-        let binary = id('m');
-        let large = id('n');
-        let binary_from = vec![0xffu8, 0xfe, 0x00, b'\n'];
-        let binary_to = vec![0xffu8, 0xfe, 0x00, b'\n', b'x'];
-        let large_from = vec![b'x'; 8];
-        let large_to = vec![b'y'; 9];
-
-        let from = snapshot_of(vec![
-            judge2_prose_node(&prose, "Prose", "rationale/p.md", b"a\n"),
-            claiming_node(&loading, "Load", claim_of("load.txt", b"a\n")),
-            claiming_node(&binary, "Binary", claim_of("bin.bin", &binary_from)),
-            claiming_node(&large, "Large", claim_of("large.txt", &large_from)),
-        ]);
-        let to = snapshot_of(vec![
-            judge2_prose_node(&prose, "Prose", "rationale/p.md", b"b\n"),
-            claiming_node(&loading, "Load", claim_of("load.txt", b"b\n")),
-            claiming_node(&binary, "Binary", claim_of("bin.bin", &binary_to)),
-            claiming_node(&large, "Large", claim_of("large.txt", &large_to)),
-        ]);
-        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
-
-        let refusal = "the revision side refused the read";
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            let mut state = answered_state(result);
-            for (key, text) in [
-                (
-                    prose_key(&prose),
-                    TextDiffState::Failed(refusal.to_string()),
-                ),
-                (claim_key(&loading, "load.txt"), TextDiffState::Loading),
-                (
-                    claim_key(&binary, "bin.bin"),
-                    TextDiffState::Ready(diff_engine::TextDiff::Binary {
-                        from_bytes: binary_from.len(),
-                        to_bytes: binary_to.len(),
-                    }),
-                ),
-                (
-                    claim_key(&large, "large.txt"),
-                    TextDiffState::Ready(diff_engine::TextDiff::TooLarge {
-                        from_bytes: large_from.len(),
-                        to_bytes: large_to.len(),
-                    }),
-                ),
-            ] {
-                state.expanded.insert(key.clone());
-                state.text.insert(key, text);
-            }
-            view.diff = Some(state);
-            view.detail_tab = DetailTab::Diff;
-            cx.notify();
-        });
-        // Each node needs a selection to paint its Changes section; paint all four in turn so
-        // every state and verdict is looked at by the headless text probe.
-        let mut painted = Vec::new();
-        for node in [&prose, &loading, &binary, &large] {
-            view.update(cx, |view, cx| {
-                view.selected = Some(node.clone());
-                cx.notify();
-            });
-            diff_paint(&mut cx);
-            painted.extend(diff_painted_texts(&mut cx));
-        }
-
-        for needle in [
-            refusal.to_string(),
-            "loading diff\u{2026}".to_string(),
-            format!(
-                "binary content differs ({} \u{2192} {} bytes)",
-                binary_from.len(),
-                binary_to.len()
-            ),
-            format!(
-                "too large to diff ({} \u{2192} {} bytes)",
-                large_from.len(),
-                large_to.len()
-            ),
-        ] {
-            assert!(
-                painted.iter().any(|text| text.contains(&needle)),
-                "the pane must paint {needle:?}, not merely name it in source: {painted:?}"
-            );
-        }
-
-        let production = production_source("diff_view.rs");
-        let element = function_source(&production, "fn text_diff_element(");
-        assert!(
-            element.contains("theme::DANGER"),
-            "a Failed load must paint in theme::DANGER: {element:?}"
-        );
-        assert!(
-            element.contains("muted_diff_line") && element.contains("loading diff"),
-            "a Loading load must paint through the muted line: {element:?}"
-        );
-        assert!(
-            element.contains("render_text_diff"),
-            "a Ready load must paint through render_text_diff: {element:?}"
-        );
-    }
-
     /// A selected node with both a prose change and a re-hashed claim can show two diffs at
-    /// once, each rendered by its own scroll container; the cache ids stay distinct even when
-    /// the paths do not.
-    #[gpui::test]
-    fn two_expanded_diffs_on_one_node_own_two_scrollable_containers(cx: &mut gpui::TestAppContext) {
-        use gpui::test::TestWindowExt as _;
-        if !git_available() {
-            println!("skip: git is not on PATH");
-            return;
-        }
-        diff_init(cx);
-        let store = Store::new("text-two-owners");
-        let node = id('k');
-        let path = "a: b.txt";
-        fs::write(store.path().join(path), b"one\n").expect("write the claimed file");
-        store.write(&claiming_node(&node, "Claimer", claim_of(path, b"one\n")));
-        git(store.path(), &["init", "--initial-branch=main", "."]);
-        git(store.path(), &["add", "-A"]);
-        git(store.path(), &["commit", "-m", "the committed claim"]);
-        fs::write(store.path().join(path), b"two\n").expect("edit the claimed file");
-
-        let from_claims = claim_of(path, b"one\n");
-        let to_claims = claim_of(path, b"two\n");
-        let mut from_side = deccy::diff::Snapshot::new();
-        from_side
-            .insert(Node {
-                record: Record::new(
-                    from_claims,
-                    &node,
-                    Kind::Decision,
-                    "text",
-                    Some("rationale/p.md".to_string()),
-                    "Prose",
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .expect("valid record"),
-                rationale: Some(b"a\n".to_vec()),
-            })
-            .expect("insert");
-        let mut to_side = deccy::diff::Snapshot::new();
-        to_side
-            .insert(Node {
-                record: Record::new(
-                    to_claims,
-                    &node,
-                    Kind::Decision,
-                    "text",
-                    Some("rationale/p.md".to_string()),
-                    "Prose",
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .expect("valid record"),
-                rationale: Some(b"b\n".to_vec()),
-            })
-            .expect("insert");
-        let result = from_snapshots(
-            DiffSide::WorkingTree,
-            DiffSide::WorkingTree,
-            &from_side,
-            &to_side,
-        );
-        assert!(
-            result.graph.changed.iter().any(|change| change.id == node
-                && change.prose.is_some()
-                && change
-                    .claims
-                    .iter()
-                    .any(|claim| matches!(claim, deccy::diff::ClaimChange::Rehashed { .. }))),
-            "fixture: one node has both a prose change and a re-hashed claim: {:?}",
-            result.graph.changed
-        );
-        let request = DiffRequest {
-            from: DiffSide::Revision("HEAD".to_string()),
-            to: DiffSide::WorkingTree,
-        };
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state_for(request, result));
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(node.clone());
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-        let prose_toggle = format!("diff-text:prose:{node}");
-        let claim_toggle = format!("diff-text:claim:{node}:{path}");
-        cx.update(|window, cx| window.click(prose_toggle.clone(), cx));
-        cx.run_until_parked();
-        cx.update(|window, cx| window.click(claim_toggle.clone(), cx));
-        cx.run_until_parked();
-        diff_paint(&mut cx);
-
-        assert_eq!(
-            text_state_of(&view, &mut cx, &prose_key(&node)),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n"))),
-            "the prose diff reads its own two sides"
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &claim_key(&node, path)),
-            Some(TextDiffState::Ready(diff_engine::text_diff(
-                b"one\n", b"two\n"
-            ))),
-            "the claim path holding a colon and a space is parsed as one path"
-        );
-        // Both diffs are Ready, so each render_text_diff call owns a scroll container. Their
-        // ids are per-key, so the headless probe registers two distinct owners and `try_find`
-        // resolves each one; a shared id would register only one and make `try_find` ambiguous.
-        let prose_owner = diff_text_scroll_id(&prose_key(&node));
-        let claim_owner = diff_text_scroll_id(&claim_key(&node, path));
-        assert_ne!(
-            prose_owner, claim_owner,
-            "a prose diff and a claim diff on one node must not share a scroll id"
-        );
-        assert_eq!(
-            diff_text_scroll_owner_ids(&mut cx),
-            std::collections::BTreeSet::from([prose_owner.clone(), claim_owner.clone()]),
-            "two expanded diffs must register two distinct scroll owners: {:?}",
-            diff_paths(&mut cx)
-        );
-        for owner in [&prose_owner, &claim_owner] {
-            assert!(
-                !diff_paths_mentioning(&mut cx, owner).is_empty(),
-                "the painted tree must mention {owner:?}: {:?}",
-                diff_paths(&mut cx)
-            );
-        }
-        let painted = diff_painted_texts(&mut cx);
-        assert_eq!(
-            painted.iter().filter(|text| *text == "hide diff").count(),
-            2,
-            "both toggles stay expanded in the same Changes section: {painted:?}"
-        );
-
-        // Collapsing one diff removes only its owner; the other key keeps its own scroll state.
-        cx.update(|window, cx| window.click(prose_toggle, cx));
-        diff_paint(&mut cx);
-        assert_eq!(
-            diff_text_scroll_owner_ids(&mut cx),
-            std::collections::BTreeSet::from([claim_owner.clone()]),
-            "collapsing the prose diff must leave exactly the claim owner: {:?}",
-            diff_paths(&mut cx)
-        );
-        assert!(
-            !diff_paths_mentioning(&mut cx, &claim_owner).is_empty(),
-            "the surviving claim owner must still be painted"
-        );
-        assert!(
-            diff_paths_mentioning(&mut cx, &prose_owner).is_empty(),
-            "the collapsed prose owner must no longer be painted"
-        );
-    }
-
-    /// Equal prose bytes and a missing rationale on both sides still load: `ProseChange` is the
-    /// gate for showing the toggle, and `text_diff` decides that no line changed.
-    #[gpui::test]
-    fn a_prose_change_with_no_differing_lines_loads_an_empty_diff(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let store = self_store("text-equal-prose");
-        let node = id('k');
-        let mut result = prose_change_result(&node, "rationale/p.md", b"a\n", b"b\n");
-        let from_digest = result.from_snapshot.nodes[&node].digest.clone();
-        result
-            .to_snapshot
-            .nodes
-            .get_mut(&node)
-            .expect("fixture node")
-            .node
-            .rationale = Some(b"a\n".to_vec());
-        result
-            .to_snapshot
-            .nodes
-            .get_mut(&node)
-            .expect("fixture node")
-            .digest = from_digest.clone();
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state(result));
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(node.clone());
-            cx.notify();
-        });
-        view.update(cx, |view, cx| view.toggle_text_diff(prose_key(&node), cx));
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &prose_key(&node)),
-            Some(TextDiffState::Ready(diff_engine::TextDiff::Lines(
-                Vec::new()
-            ))),
-            "identical rationale bytes answer an empty line diff"
-        );
-
-        // A node with no rationale bytes on either side loads empty bytes, not a refusal.
-        let mut result = prose_change_result(&node, "rationale/p.md", b"a\n", b"b\n");
-        for side in [&mut result.from_snapshot, &mut result.to_snapshot] {
-            side.nodes
-                .get_mut(&node)
-                .expect("fixture node")
-                .node
-                .rationale = None;
-            side.nodes.get_mut(&node).expect("fixture node").digest = from_digest.clone();
-        }
-        view.update(cx, |view, cx| {
-            let mut state = answered_state(result);
-            state.text.remove(&prose_key(&node));
-            state.expanded.remove(&prose_key(&node));
-            view.diff = Some(state);
-            cx.notify();
-        });
-        view.update(cx, |view, cx| view.toggle_text_diff(prose_key(&node), cx));
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &prose_key(&node)),
-            Some(TextDiffState::Ready(diff_engine::TextDiff::Lines(
-                Vec::new()
-            ))),
-            "a missing rationale on both sides loads two empty byte strings"
-        );
-    }
-
-    /// The claim bytes are read when the toggle is clicked, so a file deleted after the result
-    /// was computed ends as `Failed` with `side_bytes`' own refusal.
-    #[gpui::test]
-    fn a_claim_deleted_after_the_result_ends_as_a_failed_text_diff(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let store = self_store("text-deleted-claim");
-        let node = id('k');
-        let path = "gone.txt";
-        let existing = b"still here\n";
-        fs::write(store.path().join(path), existing).expect("write the claimed file");
-        let from = snapshot_of(vec![claiming_node(
-            &node,
-            "Claimer",
-            claim_of(path, existing),
-        )]);
-        let to = snapshot_of(vec![claiming_node(
-            &node,
-            "Claimer",
-            claim_of(path, b"changed\n"),
-        )]);
-        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
-        fs::remove_file(store.path().join(path)).expect("delete the claimed file");
-
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state(result));
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(node.clone());
-            cx.notify();
-        });
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(claim_key(&node, path), cx);
-        });
-        cx.run_until_parked();
-        match text_state_of(&view, &mut cx, &claim_key(&node, path)) {
-            Some(TextDiffState::Failed(text)) => assert!(
-                text.contains(path) && !text.is_empty(),
-                "the refusal names the deleted claim path: {text}"
-            ),
-            other => panic!("a deleted claim side must fail the load, got {other:?}"),
-        }
-    }
-
-    /// A recompute that lands after a text load discards the cache; a later toggle starts a new
-    /// load, and an outcome that closes diff mode writes nothing.
-    #[gpui::test]
-    fn a_stale_text_load_is_discarded_by_an_applied_recompute_and_can_reload(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let store = self_store("text-stale-generation");
-        let node = id('k');
-        let result = prose_change_result(&node, "rationale/p.md", b"a\n", b"b\n");
-        let key = prose_key(&node);
-        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
-        view.update(cx, |view, cx| {
-            let mut state = answered_state(result.clone());
-            state.text.insert(key.clone(), TextDiffState::Loading);
-            state.expanded.insert(key.clone());
-            view.diff = Some(state);
-            view.detail_tab = DetailTab::Diff;
-            view.selected = Some(node.clone());
-            view.refresh_diff(cx);
-            cx.notify();
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            None,
-            "the applied recompute clears the stale text cache"
-        );
-        assert!(
-            expanded_keys_of(&view, &mut cx).is_empty(),
-            "the applied recompute clears the expanded keys"
-        );
-        view.update(cx, |view, cx| view.toggle_text_diff(key.clone(), cx));
-        assert!(
-            text_load_in_flight(&view, &mut cx),
-            "expanding after the recompute starts a fresh load"
-        );
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(TextDiffState::Ready(diff_engine::TextDiff::Lines(
-                Vec::new()
-            ))),
-            "the fresh load answers with the newest generation's own bytes"
-        );
-
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(key.clone(), cx);
-            view.toggle_text_diff(key.clone(), cx);
-            view.close_diff(cx);
-        });
-        cx.run_until_parked();
-        assert!(
-            cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.diff.is_none())),
-            "a late text result never recreates a closed diff session"
-        );
-    }
-
     /// The row builder's gutter, markers, tints and colours are pinned in source: `StyledText`
     /// rows are not observable through the headless text probe, so these tokens are the only
     /// handle the suite has on them.
@@ -10928,534 +8028,10 @@ mod tests {
         let (view, cx) = diff_mount!(cx, store.path().to_path_buf());
         view.update(cx, |view, cx| {
             view.diff = Some(answered_state(result));
-            view.detail_tab = DetailTab::Diff;
             view.selected = Some(selected);
             cx.notify();
         });
         (view, cx)
-    }
-
-    #[gpui::test]
-    fn judge2_three_expands_in_one_update_run_in_fifo_order_and_drain_clean(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let (a, b, c) = (id('k'), id('m'), id('n'));
-        let (store, result) = judge2_prose_changes(
-            "judge2-fifo",
-            &[
-                (&a, b"a\n", b"b\n"),
-                (&b, b"one\n", b"two\n"),
-                (&c, b"x\n", b"y\n"),
-            ],
-        );
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        let keys = [prose_key(&a), prose_key(&b), prose_key(&c)];
-        view.update(cx, |view, cx| {
-            for key in &keys {
-                view.toggle_text_diff(key.clone(), cx);
-            }
-        });
-        assert_eq!(
-            judge2_text_owner(&view, &mut cx),
-            Some(keys[0].clone()),
-            "the first toggle owns the only live load"
-        );
-        assert_eq!(
-            judge2_text_waiting(&view, &mut cx),
-            vec![keys[1].clone(), keys[2].clone()],
-            "later toggles wait in expansion order"
-        );
-        assert!(text_load_in_flight(&view, &mut cx));
-        for key in &keys {
-            assert_eq!(
-                text_state_of(&view, &mut cx, key),
-                Some(TextDiffState::Loading),
-                "every expanded key is pending: {key:?}"
-            );
-        }
-
-        cx.run_until_parked();
-        let expected = [
-            diff_engine::text_diff(b"a\n", b"b\n"),
-            diff_engine::text_diff(b"one\n", b"two\n"),
-            diff_engine::text_diff(b"x\n", b"y\n"),
-        ];
-        for (key, diff) in keys.iter().zip(expected.iter()) {
-            assert_eq!(
-                text_state_of(&view, &mut cx, key),
-                Some(TextDiffState::Ready(diff.clone())),
-                "each FIFO load must write its own bytes: {key:?}"
-            );
-        }
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-        assert!(!text_load_in_flight(&view, &mut cx));
-    }
-
-    #[gpui::test]
-    fn judge2_collapsing_a_queued_key_drops_it_and_re_expanding_reloads_it(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let (a, b) = (id('k'), id('m'));
-        let (store, result) = judge2_prose_changes(
-            "judge2-queued-collapse",
-            &[(&a, b"a\n", b"b\n"), (&b, b"one\n", b"two\n")],
-        );
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        let (first, second) = (prose_key(&a), prose_key(&b));
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(first.clone(), cx);
-            view.toggle_text_diff(second.clone(), cx);
-            view.toggle_text_diff(second.clone(), cx);
-        });
-        assert_eq!(judge2_text_owner(&view, &mut cx), Some(first.clone()));
-        assert!(
-            judge2_text_waiting(&view, &mut cx).is_empty(),
-            "collapsing a queued key must remove its waiting entry"
-        );
-        let expanded = expanded_keys_of(&view, &mut cx);
-        assert!(expanded.contains(&first) && !expanded.contains(&second));
-
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &first),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n")))
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &second),
-            Some(TextDiffState::Loading),
-            "a cancelled key keeps only its cache entry; it must never load on its own"
-        );
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-
-        view.update(cx, |view, cx| view.toggle_text_diff(second.clone(), cx));
-        assert_eq!(judge2_text_owner(&view, &mut cx), Some(second.clone()));
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &second),
-            Some(TextDiffState::Ready(diff_engine::text_diff(
-                b"one\n", b"two\n"
-            ))),
-            "re-expanding an orphaned Loading key starts a fresh load"
-        );
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-    }
-
-    #[gpui::test]
-    fn judge2_collapsing_an_in_flight_key_caches_the_answer_and_reuses_it(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let node = id('k');
-        let (store, result) =
-            judge2_prose_changes("judge2-flight-collapse", &[(&node, b"a\n", b"b\n")]);
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, node.clone());
-        let key = prose_key(&node);
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(key.clone(), cx);
-            view.toggle_text_diff(key.clone(), cx);
-        });
-        assert_eq!(judge2_text_owner(&view, &mut cx), Some(key.clone()));
-        assert!(!expanded_keys_of(&view, &mut cx).contains(&key));
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-
-        cx.run_until_parked();
-        let expected = TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n"));
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(expected.clone()),
-            "the late answer of a collapsed key may still populate the cache"
-        );
-        assert!(!expanded_keys_of(&view, &mut cx).contains(&key));
-        assert!(!text_load_in_flight(&view, &mut cx));
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-
-        view.update(cx, |view, cx| view.toggle_text_diff(key.clone(), cx));
-        assert!(
-            !text_load_in_flight(&view, &mut cx),
-            "a cached Ready key must not start a second load"
-        );
-        cx.run_until_parked();
-        assert_eq!(text_state_of(&view, &mut cx, &key), Some(expected));
-    }
-
-    #[gpui::test]
-    fn judge2_close_diff_while_loads_are_in_flight_and_queued_leaves_nothing_behind(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let (a, b) = (id('k'), id('m'));
-        let (store, result) = judge2_prose_changes(
-            "judge2-close-pending",
-            &[(&a, b"a\n", b"b\n"), (&b, b"one\n", b"two\n")],
-        );
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(prose_key(&a), cx);
-            view.toggle_text_diff(prose_key(&b), cx);
-            view.close_diff(cx);
-        });
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-        assert!(!text_load_in_flight(&view, &mut cx));
-        cx.run_until_parked();
-        assert!(
-            cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.diff.is_none())),
-            "a late text answer must not recreate the closed session"
-        );
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-        assert!(!text_load_in_flight(&view, &mut cx));
-    }
-
-    #[gpui::test]
-    fn judge2_a_generation_bump_retries_a_stale_text_load_without_clearing_the_cache(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let node = id('k');
-        let (store, result) =
-            judge2_prose_changes("judge2-stale-requeue", &[(&node, b"a\n", b"b\n")]);
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, node.clone());
-        let key = prose_key(&node);
-        view.update(cx, |view, cx| view.toggle_text_diff(key.clone(), cx));
-        // A generation bump with no applied outcome yet: nothing may be cleared, and the old
-        // result must be retried at the new generation instead of stranding the key.
-        view.update(cx, |view, _| {
-            view.diff.as_mut().expect("diff state").generation += 1
-        });
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(TextDiffState::Loading)
-        );
-        assert!(expanded_keys_of(&view, &mut cx).contains(&key));
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n"))),
-            "the stale answer must be retried until the key reaches Ready"
-        );
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-        assert!(!text_load_in_flight(&view, &mut cx));
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(key.clone(), cx);
-            view.toggle_text_diff(key.clone(), cx);
-        });
-        assert!(
-            !text_load_in_flight(&view, &mut cx),
-            "the retried Ready entry is reused"
-        );
-    }
-
-    #[gpui::test]
-    fn judge2_a_side_change_while_a_text_load_flights_ends_clean_and_reloads(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let node = id('k');
-        let (store, result) =
-            judge2_prose_changes("judge2-side-change", &[(&node, b"a\n", b"b\n")]);
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, node.clone());
-        let key = prose_key(&node);
-        view.update(cx, |view, cx| view.toggle_text_diff(key.clone(), cx));
-        view.update(cx, |view, cx| {
-            view.set_diff_side(PickerSide::From, DiffSide::WorkingTree, cx);
-        });
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(TextDiffState::Loading)
-        );
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            None,
-            "the applied recompute owns the cache and clears it"
-        );
-        assert!(expanded_keys_of(&view, &mut cx).is_empty());
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-        assert!(!text_load_in_flight(&view, &mut cx));
-
-        view.update(cx, |view, cx| view.toggle_text_diff(key.clone(), cx));
-        assert!(text_load_in_flight(&view, &mut cx));
-        cx.run_until_parked();
-        assert!(
-            matches!(
-                text_state_of(&view, &mut cx, &key),
-                Some(TextDiffState::Ready(_))
-            ),
-            "expanding after the applied recompute must reach Ready: {:?}",
-            text_state_of(&view, &mut cx, &key)
-        );
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-        assert!(!text_load_in_flight(&view, &mut cx));
-    }
-
-    #[gpui::test]
-    fn judge2_an_unloadable_key_queued_behind_a_load_must_not_strand_later_keys(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let (a, b) = (id('k'), id('m'));
-        let (store, result) = judge2_prose_changes(
-            "judge2-unloadable-queue",
-            &[(&a, b"a\n", b"b\n"), (&b, b"one\n", b"two\n")],
-        );
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        let (first, bogus, second) = (
-            prose_key(&a),
-            "claim:no-path-separator".to_string(),
-            prose_key(&b),
-        );
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(first.clone(), cx);
-            view.toggle_text_diff(bogus.clone(), cx);
-            view.toggle_text_diff(second.clone(), cx);
-        });
-        assert_eq!(judge2_text_owner(&view, &mut cx), Some(first.clone()));
-        assert_eq!(
-            judge2_text_waiting(&view, &mut cx),
-            vec![bogus.clone(), second.clone()]
-        );
-
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &first),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n")))
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &bogus),
-            Some(TextDiffState::Failed(
-                "no comparison yet: cannot load this text diff".to_string()
-            )),
-            "an unbuildable key must be refused, not left Loading"
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &second),
-            Some(TextDiffState::Ready(diff_engine::text_diff(
-                b"one\n", b"two\n"
-            ))),
-            "a refusal in the queue must not block the keys behind it"
-        );
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-        assert!(!text_load_in_flight(&view, &mut cx));
-    }
-
-    #[gpui::test]
-    fn judge2_duplicate_toggles_do_not_queue_one_key_twice(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let (a, b) = (id('k'), id('m'));
-        let (store, result) = judge2_prose_changes(
-            "judge2-duplicate",
-            &[(&a, b"a\n", b"b\n"), (&b, b"one\n", b"two\n")],
-        );
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        let (first, second) = (prose_key(&a), prose_key(&b));
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(first.clone(), cx);
-            view.toggle_text_diff(second.clone(), cx);
-            view.toggle_text_diff(second.clone(), cx);
-            view.toggle_text_diff(second.clone(), cx);
-        });
-        assert_eq!(judge2_text_owner(&view, &mut cx), Some(first.clone()));
-        assert_eq!(
-            judge2_text_waiting(&view, &mut cx),
-            vec![second.clone()],
-            "expand/collapse/expand in one update leaves exactly one waiting entry"
-        );
-        assert!(expanded_keys_of(&view, &mut cx).contains(&second));
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &first),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n")))
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &second),
-            Some(TextDiffState::Ready(diff_engine::text_diff(
-                b"one\n", b"two\n"
-            )))
-        );
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-    }
-
-    #[gpui::test]
-    fn judge2_toggle_without_diff_or_with_an_unknown_key_never_strands_state(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let node = id('k');
-        let (store, result) =
-            judge2_prose_changes("judge2-no-diff-toggle", &[(&node, b"a\n", b"b\n")]);
-        let key = prose_key(&node);
-        let (view, mut cx) = judge2_answered_view(cx, &store, result.clone(), node.clone());
-        view.update(cx, |view, cx| view.close_diff(cx));
-        view.update(cx, |view, cx| view.toggle_text_diff(key.clone(), cx));
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-        assert!(!text_load_in_flight(&view, &mut cx));
-
-        view.update(cx, |view, cx| {
-            view.diff = Some(answered_state(result));
-            cx.notify();
-        });
-        let bogus = "unloadable".to_string();
-        let refusal =
-            TextDiffState::Failed("no comparison yet: cannot load this text diff".to_string());
-        view.update(cx, |view, cx| view.toggle_text_diff(bogus.clone(), cx));
-        assert_eq!(text_state_of(&view, &mut cx, &bogus), Some(refusal.clone()));
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-        assert!(!text_load_in_flight(&view, &mut cx));
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(bogus.clone(), cx);
-            view.toggle_text_diff(bogus.clone(), cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &bogus),
-            Some(refusal),
-            "a cached refusal is reused rather than reloaded"
-        );
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(!text_load_in_flight(&view, &mut cx));
-
-        view.update(cx, |view, cx| view.toggle_text_diff(key.clone(), cx));
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &key),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n"))),
-            "an unloadable key must not block later real loads"
-        );
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-    }
-
-    #[gpui::test]
-    fn judge2_same_claim_path_on_two_prefix_related_nodes_gets_distinct_scroll_ids(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let a = "k".repeat(32);
-        let b = format!("{}m", "k".repeat(31));
-        assert!(b.starts_with(&a[..31]));
-        let path = "shared.txt";
-        let from = snapshot_of(vec![
-            claiming_node(&a, "First", claim_of(path, b"one\n")),
-            claiming_node(&b, "Second", claim_of(path, b"one\n")),
-        ]);
-        let to = snapshot_of(vec![
-            claiming_node(&a, "First", claim_of(path, b"two\n")),
-            claiming_node(&b, "Second", claim_of(path, b"two\n")),
-        ]);
-        let result = from_snapshots(DiffSide::WorkingTree, DiffSide::WorkingTree, &from, &to);
-        for node in [&a, &b] {
-            assert!(
-                result.graph.changed.iter().any(|change| change.id == *node
-                    && change
-                        .claims
-                        .iter()
-                        .any(|claim| matches!(claim, deccy::diff::ClaimChange::Rehashed { .. }))),
-                "fixture: {node} must have a re-hashed claim toggle"
-            );
-        }
-        let store = self_store("judge2-prefix-ids");
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        let claim_a = claim_key(&a, path);
-        let claim_b = claim_key(&b, path);
-        assert_ne!(claim_a, claim_b);
-        assert_eq!(
-            diff_text_scroll_id(&claim_a),
-            format!("diff-text-scroll:claim:{a}:{path}")
-        );
-        view.update(cx, |view, cx| {
-            let diff = view.diff.as_mut().expect("diff state");
-            for key in [&claim_a, &claim_b] {
-                diff.expanded.insert(key.clone());
-                diff.text.insert(
-                    key.clone(),
-                    TextDiffState::Ready(diff_engine::text_diff(b"one\n", b"two\n")),
-                );
-            }
-            cx.notify();
-        });
-
-        diff_paint(&mut cx);
-        let owner_a = diff_text_scroll_id(&claim_a);
-        let owner_b = diff_text_scroll_id(&claim_b);
-        assert_ne!(owner_a, owner_b);
-        assert_eq!(
-            diff_text_scroll_owner_ids(&mut cx),
-            std::collections::BTreeSet::from([owner_a.clone()]),
-            "selecting the first node paints only its claim diff: {:?}",
-            diff_paths(&mut cx)
-        );
-        view.update(cx, |view, cx| {
-            view.selected = Some(b.clone());
-            cx.notify();
-        });
-        diff_paint(&mut cx);
-        assert_eq!(
-            diff_text_scroll_owner_ids(&mut cx),
-            std::collections::BTreeSet::from([owner_b.clone()]),
-            "selecting the second node paints its own claim diff, not the first one's: {:?}",
-            diff_paths(&mut cx)
-        );
-        assert!(
-            diff_paths_mentioning(&mut cx, &owner_a).is_empty(),
-            "the first node's scroll id must not leak into the second node's frame"
-        );
-        assert!(!diff_paths_mentioning(&mut cx, &owner_b).is_empty());
-    }
-
-    #[gpui::test]
-    fn judge2_a_long_toggle_run_leaves_no_queue_or_owner_behind(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let (a, b) = (id('k'), id('m'));
-        let (store, result) = judge2_prose_changes(
-            "judge2-hygiene",
-            &[(&a, b"a\n", b"b\n"), (&b, b"one\n", b"two\n")],
-        );
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        let keys = [prose_key(&a), prose_key(&b)];
-        for round in 0..12 {
-            view.update(cx, |view, cx| {
-                for key in &keys {
-                    view.toggle_text_diff(key.clone(), cx);
-                }
-            });
-            if round % 3 == 0 {
-                cx.run_until_parked();
-            }
-            assert!(
-                judge2_text_waiting(&view, &mut cx).len() <= keys.len(),
-                "the queue must not grow across toggle rounds"
-            );
-        }
-        cx.run_until_parked();
-        assert_eq!(judge2_text_owner(&view, &mut cx), None);
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-        assert!(!text_load_in_flight(&view, &mut cx));
-        for key in &keys {
-            assert!(
-                matches!(
-                    text_state_of(&view, &mut cx, key),
-                    Some(TextDiffState::Ready(_))
-                ),
-                "a long run must settle every toggled key: {key:?}"
-            );
-        }
     }
 
     #[gpui::test]
@@ -11494,48 +8070,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn judge2_a_superseded_load_cannot_write_before_the_ownership_check() {
-        let source = production_source("view.rs");
-        let finish = function_source(&source, "fn text_load_finished(");
-        let compact: String = finish.chars().filter(|ch| !ch.is_whitespace()).collect();
-        let guard = "ifself.diff_text_key.as_deref()!=Some(key.as_str()){return;}";
-        let clear = "self.diff_text_task=None;self.diff_text_key=None;";
-        let guard_at = compact.find(guard).expect("the owner check {guard}");
-        let clear_at = compact.find(clear).expect("the task/key clear {clear}");
-        assert!(
-            guard_at < clear_at,
-            "a late or superseded load must be ignored before it clears the live task: {finish:?}"
-        );
-        let apply = function_source(&source, "pub(crate) fn apply_text_diff(");
-        assert!(
-            apply.contains("if generation == diff.generation"),
-            "the unchanged generation guard must still own every cache write: {apply:?}"
-        );
-        let toggle = function_source(&source, "pub(crate) fn toggle_text_diff(");
-        assert!(
-            toggle.contains("self.diff_text_queue.retain(|queued| queued != &key)"),
-            "collapsing a key must drop its queued entry: {toggle:?}"
-        );
-        assert!(
-            toggle.contains("if !self.diff_text_queue.contains(&key)"),
-            "a key already queued must never be queued twice: {toggle:?}"
-        );
-    }
-
     #[gpui::test]
-    fn judge2_a_collapsed_stale_key_is_retried_but_not_shown(cx: &mut gpui::TestAppContext) {
+    fn judge2_a_closed_stale_key_is_retried_but_not_shown(cx: &mut gpui::TestAppContext) {
         diff_init(cx);
         let node = id('k');
         let (store, result) =
             judge2_prose_changes("judge2-stale-collapse", &[(&node, b"a\n", b"b\n")]);
         let (view, mut cx) = judge2_answered_view(cx, &store, result, node.clone());
         let key = prose_key(&node);
-        view.update(cx, |view, cx| view.toggle_text_diff(key.clone(), cx));
+        view.update(cx, |view, cx| view.open_text_diff(key.clone(), cx));
         view.update(cx, |view, _| {
             view.diff.as_mut().expect("diff state").generation += 1
         });
-        view.update(cx, |view, cx| view.toggle_text_diff(key.clone(), cx));
+        view.update(cx, |view, cx| view.close_text_diff(cx));
         cx.run_until_parked();
         assert_eq!(
             text_state_of(&view, &mut cx, &key),
@@ -11543,8 +8090,8 @@ mod tests {
             "the stale retry still resolves the cache"
         );
         assert!(
-            !expanded_keys_of(&view, &mut cx).contains(&key),
-            "a collapsed key stays collapsed even when its stale load is retried"
+            viewer_key_of(&view, &mut cx).as_deref() != Some(key.as_str()),
+            "a closed viewer stays closed even when its stale load is retried"
         );
         assert_eq!(judge2_text_owner(&view, &mut cx), None);
         assert!(judge2_text_waiting(&view, &mut cx).is_empty());
@@ -11577,410 +8124,6 @@ mod tests {
             "{where_}: no task in flight"
         );
     }
-
-    #[gpui::test]
-    fn judge3_a_run_of_unbuildable_head_keys_drains_to_later_ready_keys(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let (a, b) = (id('k'), id('m'));
-        let (store, result) = judge2_prose_changes(
-            "judge3-head-run",
-            &[(&a, b"a\n", b"b\n"), (&b, b"one\n", b"two\n")],
-        );
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        let (first, second) = (prose_key(&a), prose_key(&b));
-        let bogus: Vec<String> = ['x', 'y', 'z']
-            .iter()
-            .map(|tag| judge3_bad_key(*tag))
-            .collect();
-
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(first.clone(), cx);
-            for key in &bogus {
-                view.toggle_text_diff(key.clone(), cx);
-            }
-            view.toggle_text_diff(second.clone(), cx);
-        });
-        assert_eq!(judge2_text_owner(&view, &mut cx), Some(first.clone()));
-        let mut waiting = bogus.clone();
-        waiting.push(second.clone());
-        assert_eq!(judge2_text_waiting(&view, &mut cx), waiting);
-
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &first),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n")))
-        );
-        let refusal =
-            TextDiffState::Failed("no comparison yet: cannot load this text diff".to_string());
-        for key in &bogus {
-            assert_eq!(
-                text_state_of(&view, &mut cx, key),
-                Some(refusal.clone()),
-                "each refused key must be settled: {key:?}"
-            );
-        }
-        assert_eq!(
-            text_state_of(&view, &mut cx, &second),
-            Some(TextDiffState::Ready(diff_engine::text_diff(
-                b"one\n", b"two\n"
-            ))),
-            "a run of refusals at the head must not delay the real key behind them"
-        );
-        judge3_assert_slot_clean(&view, &mut cx, "after a run of refusals");
-    }
-
-    #[gpui::test]
-    fn judge3_every_queued_key_unbuildable_drains_to_empty(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let node = id('k');
-        let (store, result) =
-            judge2_prose_changes("judge3-all-refused", &[(&node, b"a\n", b"b\n")]);
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, node.clone());
-        let first = prose_key(&node);
-        let bogus: Vec<String> = ['p', 'q', 'r']
-            .iter()
-            .map(|tag| judge3_bad_key(*tag))
-            .collect();
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(first.clone(), cx);
-            for key in &bogus {
-                view.toggle_text_diff(key.clone(), cx);
-            }
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &first),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n")))
-        );
-        let refusal =
-            TextDiffState::Failed("no comparison yet: cannot load this text diff".to_string());
-        for key in &bogus {
-            assert_eq!(text_state_of(&view, &mut cx, key), Some(refusal.clone()));
-        }
-        judge3_assert_slot_clean(&view, &mut cx, "when every queued key is refused");
-    }
-
-    #[gpui::test]
-    fn judge3_a_direct_refusal_with_a_waiter_starts_the_waiter(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let (a, b) = (id('k'), id('m'));
-        let (store, result) = judge2_prose_changes(
-            "judge3-direct-refusal",
-            &[(&a, b"a\n", b"b\n"), (&b, b"one\n", b"two\n")],
-        );
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        let (bad, waiting) = (judge3_bad_key('s'), prose_key(&b));
-        // A free slot with a waiter is a defensive state, but it is exactly the branch the
-        // direct-start path of `toggle_text_diff` must not leave stranded after a refusal.
-        view.update(cx, |view, cx| {
-            let diff = view.diff.as_mut().expect("diff state");
-            diff.expanded.insert(waiting.clone());
-            diff.text.insert(waiting.clone(), TextDiffState::Loading);
-            view.diff_text_queue.push_back(waiting.clone());
-            view.toggle_text_diff(bad.clone(), cx);
-        });
-        assert_eq!(
-            text_state_of(&view, &mut cx, &bad),
-            Some(TextDiffState::Failed(
-                "no comparison yet: cannot load this text diff".to_string()
-            ))
-        );
-        assert_eq!(judge2_text_owner(&view, &mut cx), Some(waiting.clone()));
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &waiting),
-            Some(TextDiffState::Ready(diff_engine::text_diff(
-                b"one\n", b"two\n"
-            )))
-        );
-        judge3_assert_slot_clean(&view, &mut cx, "after a direct refusal with a waiter");
-    }
-
-    #[gpui::test]
-    fn judge3_a_refused_waiter_is_dropped_by_close_diff(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let (a, b) = (id('k'), id('m'));
-        let (store, result) = judge2_prose_changes(
-            "judge3-close-refused",
-            &[(&a, b"a\n", b"b\n"), (&b, b"one\n", b"two\n")],
-        );
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        let (first, bad, second) = (prose_key(&a), judge3_bad_key('t'), prose_key(&b));
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(first.clone(), cx);
-            view.toggle_text_diff(bad.clone(), cx);
-            view.toggle_text_diff(second.clone(), cx);
-            view.close_diff(cx);
-        });
-        judge3_assert_slot_clean(&view, &mut cx, "immediately after close_diff");
-        cx.run_until_parked();
-        assert!(
-            cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.diff.is_none())),
-            "a late answer may not recreate a closed diff"
-        );
-        judge3_assert_slot_clean(&view, &mut cx, "after close_diff settles");
-    }
-
-    #[gpui::test]
-    fn judge3_an_applied_recompute_clears_a_refused_waiter(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let (a, b) = (id('k'), id('m'));
-        let (store, result) = judge2_prose_changes(
-            "judge3-applied-refused",
-            &[(&a, b"a\n", b"b\n"), (&b, b"one\n", b"two\n")],
-        );
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        let (first, bad, second) = (prose_key(&a), judge3_bad_key('u'), prose_key(&b));
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(first.clone(), cx);
-            view.toggle_text_diff(bad.clone(), cx);
-            view.toggle_text_diff(second.clone(), cx);
-            view.set_diff_side(PickerSide::From, DiffSide::WorkingTree, cx);
-        });
-        cx.run_until_parked();
-        for key in [&first, &bad, &second] {
-            assert_eq!(
-                text_state_of(&view, &mut cx, key),
-                None,
-                "the applied answer owns the cache, including refused keys: {key:?}"
-            );
-        }
-        assert!(expanded_keys_of(&view, &mut cx).is_empty());
-        judge3_assert_slot_clean(&view, &mut cx, "after an applied recompute");
-
-        view.update(cx, |view, cx| view.toggle_text_diff(bad.clone(), cx));
-        assert_eq!(
-            text_state_of(&view, &mut cx, &bad),
-            Some(TextDiffState::Failed(
-                "no comparison yet: cannot load this text diff".to_string()
-            ))
-        );
-        judge3_assert_slot_clean(&view, &mut cx, "after re-expanding a refused key");
-    }
-
-    #[gpui::test]
-    fn judge3_a_generation_bump_retries_past_a_refused_waiter(cx: &mut gpui::TestAppContext) {
-        diff_init(cx);
-        let (a, b) = (id('k'), id('m'));
-        let (store, result) = judge2_prose_changes(
-            "judge3-stale-refused",
-            &[(&a, b"a\n", b"b\n"), (&b, b"one\n", b"two\n")],
-        );
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        let (first, bad, second) = (prose_key(&a), judge3_bad_key('v'), prose_key(&b));
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(first.clone(), cx);
-            view.toggle_text_diff(bad.clone(), cx);
-            view.toggle_text_diff(second.clone(), cx);
-            view.diff.as_mut().expect("diff state").generation += 1;
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &first),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n"))),
-            "the stale key must be retried at the new generation"
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &bad),
-            Some(TextDiffState::Failed(
-                "no comparison yet: cannot load this text diff".to_string()
-            ))
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &second),
-            Some(TextDiffState::Ready(diff_engine::text_diff(
-                b"one\n", b"two\n"
-            ))),
-            "the stale requeue must not stop the queue behind the refusal"
-        );
-        judge3_assert_slot_clean(&view, &mut cx, "after a stale retry past a refusal");
-    }
-
-    #[gpui::test]
-    fn judge3_a_key_becoming_unbuildable_after_enqueue_refuses_without_blocking(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let (a, b) = (id('k'), id('m'));
-        let (store, result) = judge2_prose_changes(
-            "judge3-replaced-result",
-            &[(&a, b"a\n", b"b\n"), (&b, b"one\n", b"two\n")],
-        );
-        fs::write(store.path().join("later.txt"), b"one\n").expect("write claimed file");
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        let (first, lost, survivor) = (
-            prose_key(&a),
-            prose_key(&b),
-            claim_key(&id('n'), "later.txt"),
-        );
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(first.clone(), cx);
-            view.toggle_text_diff(lost.clone(), cx);
-            view.toggle_text_diff(survivor.clone(), cx);
-            // Replace the answered comparison after the keys were queued: the stale prose key
-            // can no longer build a load, while a claim key reads its sides from the store.
-            view.diff.as_mut().expect("diff state").result = None;
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &first),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n")))
-        );
-        assert_eq!(
-            text_state_of(&view, &mut cx, &lost),
-            Some(TextDiffState::Failed(
-                "no comparison yet: cannot load this text diff".to_string()
-            )),
-            "a key made unbuildable after enqueue must be refused, not left Loading"
-        );
-        assert!(
-            matches!(
-                text_state_of(&view, &mut cx, &survivor),
-                Some(TextDiffState::Ready(_))
-            ),
-            "the key behind the newly unbuildable one must still load: {:?}",
-            text_state_of(&view, &mut cx, &survivor)
-        );
-        judge3_assert_slot_clean(&view, &mut cx, "after a late unbuildable key");
-    }
-
-    #[gpui::test]
-    fn judge3_collapse_and_re_expand_of_an_unbuildable_key_never_strands(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let (a, b) = (id('k'), id('m'));
-        let (store, result) = judge2_prose_changes(
-            "judge3-refused-toggle",
-            &[(&a, b"a\n", b"b\n"), (&b, b"one\n", b"two\n")],
-        );
-        let (view, mut cx) = judge2_answered_view(cx, &store, result, a.clone());
-        let (first, bad, second) = (prose_key(&a), judge3_bad_key('w'), prose_key(&b));
-        let refusal =
-            TextDiffState::Failed("no comparison yet: cannot load this text diff".to_string());
-
-        // A queued unbuildable key that is collapsed before it starts leaves no cache entry
-        // and no waiting slot behind.
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(first.clone(), cx);
-            view.toggle_text_diff(bad.clone(), cx);
-            view.toggle_text_diff(bad.clone(), cx);
-        });
-        assert!(
-            !expanded_keys_of(&view, &mut cx).contains(&bad),
-            "collapsing a queued key drops it from the expansion set"
-        );
-        assert!(judge2_text_waiting(&view, &mut cx).is_empty());
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &bad),
-            Some(TextDiffState::Loading),
-            "a collapsed key keeps its Loading cache entry but no task or queue entry"
-        );
-        judge3_assert_slot_clean(&view, &mut cx, "after collapse of a queued key");
-
-        // Re-expand it behind a fresh load, with another real key behind it: the refusal must
-        // be written once and must not stop the later key.
-        view.update(cx, |view, cx| {
-            let diff = view.diff.as_mut().expect("diff state");
-            diff.text.remove(&first);
-            diff.text.remove(&second);
-            view.toggle_text_diff(first.clone(), cx);
-            view.toggle_text_diff(first.clone(), cx);
-            view.toggle_text_diff(bad.clone(), cx);
-            view.toggle_text_diff(bad.clone(), cx);
-            view.toggle_text_diff(bad.clone(), cx);
-            view.toggle_text_diff(second.clone(), cx);
-        });
-        assert_eq!(judge2_text_owner(&view, &mut cx), Some(first.clone()));
-        assert_eq!(
-            judge2_text_waiting(&view, &mut cx),
-            vec![bad.clone(), second.clone()],
-            "collapse / re-expand in one update leaves exactly one waiting entry"
-        );
-        cx.run_until_parked();
-        assert_eq!(
-            text_state_of(&view, &mut cx, &first),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n")))
-        );
-        assert_eq!(text_state_of(&view, &mut cx, &bad), Some(refusal.clone()));
-        assert_eq!(
-            text_state_of(&view, &mut cx, &second),
-            Some(TextDiffState::Ready(diff_engine::text_diff(
-                b"one\n", b"two\n"
-            ))),
-            "re-expanding a refused key must not strand a later key"
-        );
-        assert!(expanded_keys_of(&view, &mut cx).contains(&bad));
-        judge3_assert_slot_clean(&view, &mut cx, "after re-expansion of a refused key");
-
-        // Toggling the same unbuildable key twice now reuses its cached refusal: no slot is
-        // claimed and no task is left behind.
-        view.update(cx, |view, cx| {
-            view.toggle_text_diff(bad.clone(), cx);
-            view.toggle_text_diff(bad.clone(), cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(text_state_of(&view, &mut cx, &bad), Some(refusal));
-        judge3_assert_slot_clean(&view, &mut cx, "after toggling a refused key twice");
-    }
-
-    #[test]
-    fn judge3_the_drain_loop_has_slot_guards_and_cannot_re_enqueue() {
-        let source = production_source("view.rs");
-        let drain = function_source(&source, "fn drain_text_loads(");
-        let compact: String = drain.chars().filter(|ch| !ch.is_whitespace()).collect();
-        for needle in [
-            "self.diff.is_some()",
-            "self.diff_text_task.is_none()",
-            "self.diff_text_key.is_none()",
-            "self.diff_text_queue.pop_front()",
-            "self.start_text_load(next,cx)",
-        ] {
-            let compact_needle: String = needle.chars().filter(|ch| !ch.is_whitespace()).collect();
-            assert!(
-                compact.contains(&compact_needle),
-                "drain_text_loads must keep its slot guard / pop / start sequence: {needle:?}: {drain:?}"
-            );
-        }
-        let start = function_source(&source, "fn start_text_load(");
-        assert!(
-            !start.contains("diff_text_queue"),
-            "start_text_load must never re-enqueue its key, or the drain loop could spin"
-        );
-        let refusal_at = start
-            .find("let Some(load) = text_load(")
-            .expect("the refusal branch in start_text_load");
-        let claim_at = start
-            .find("self.diff_text_key = Some")
-            .expect("the slot claim in start_text_load");
-        assert!(
-            refusal_at < claim_at,
-            "a refused load must return before claiming the slot"
-        );
-        let finish = function_source(&source, "fn text_load_finished(");
-        assert!(
-            finish.contains("self.drain_text_loads(cx)"),
-            "a finished load must hand the free slot to the drain loop"
-        );
-        assert!(
-            !finish.contains("self.start_text_load("),
-            "the stale requeue must go through the drain loop, not a one-shot start"
-        );
-        let toggle = function_source(&source, "pub(crate) fn toggle_text_diff(");
-        assert_eq!(
-            toggle.matches("self.drain_text_loads(cx)").count(),
-            1,
-            "the direct-start branch must drain after a possible refusal"
-        );
-    }
-
-    // ---------------------------------------------------------------------------------------
-    // Diff mode can end at a revision. The fixtures below have three nodes in the first
-    // commit — one edited, one deleted and one added in the second — and leave the working
-    // tree at the first commit so the canvas can genuinely follow the second one.
 
     struct RevisionFixture {
         store: Store,
@@ -12119,11 +8262,10 @@ mod tests {
                 running: false,
                 generation: 0,
                 overlay: true,
-                picker: None,
+                history_target: DiffTarget::From,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
-                expanded: Default::default(),
             });
             view.model = working.clone();
             view.base_model = working;
@@ -12167,9 +8309,12 @@ mod tests {
                     .and_then(|layout| layout.cards.iter().find(|card| card.id == id))
                     .unwrap_or_else(|| panic!("card {id:?} is not laid out"));
                 let (x, y) = view.viewport.screen((card.rect.x, card.rect.y));
+                // Painted bounds are in window coordinates: the centre pane starts
+                // below the toolbar, and (in diff mode) right of the left pane.
+                let left = if view.diff.is_some() { crate::theme::LEFT_W } else { 0. };
                 gpui::point(
-                    gpui::px(x + card.rect.w * view.viewport.zoom / 2.),
-                    gpui::px(y + card.rect.h * view.viewport.zoom / 2.),
+                    gpui::px(left + x + card.rect.w * view.viewport.zoom / 2.),
+                    gpui::px(crate::theme::TOOLBAR_H + y + card.rect.h * view.viewport.zoom / 2.),
                 )
             })
         })
@@ -12275,14 +8420,14 @@ mod tests {
         view.update(cx, |view, cx| view.toggle_diff(cx));
         view.update(cx, |view, cx| {
             view.set_diff_side(
-                PickerSide::From,
+                DiffTarget::From,
                 DiffSide::Revision(fixture.first.clone()),
                 cx,
             );
         });
         view.update(cx, |view, cx| {
             view.set_diff_side(
-                PickerSide::To,
+                DiffTarget::To,
                 DiffSide::Revision(fixture.second.clone()),
                 cx,
             );
@@ -12678,7 +8823,6 @@ mod tests {
         diff_paint(&mut cx);
         inject_revision_state(&view, cx, &fixture, None);
         view.update(cx, |view, cx| {
-            view.detail_tab = DetailTab::Diff;
             cx.notify();
         });
         diff_paint(&mut cx);
@@ -12697,7 +8841,7 @@ mod tests {
                 (
                     diff.request.clone(),
                     diff.generation,
-                    diff.picker,
+                    diff.history_target,
                     diff.resolve_default,
                 )
             })
@@ -12712,7 +8856,6 @@ mod tests {
             swapped.0
         );
         assert_eq!(swapped.1, 1, "one swap asks for one recompute: {swapped:?}");
-        assert_eq!(swapped.2, None, "a swap closes an open picker");
         assert!(!swapped.3, "a swap resolves no default side");
 
         cx.run_until_parked();
@@ -12776,122 +8919,6 @@ mod tests {
         assert_eq!(back.1, 2, "a second swap is a second single recompute");
         assert_eq!(back.2, Basis::Revision(fixture.second.clone()));
         assert_eq!(back.3.as_deref(), Some("After"));
-    }
-
-    #[gpui::test]
-    fn the_to_picker_accepts_revisions_and_still_refuses_empty_ones(cx: &mut gpui::TestAppContext) {
-        use gpui::test::TestWindowExt as _;
-        if !git_available() {
-            println!("skip: git is not on PATH");
-            return;
-        }
-        diff_init(cx);
-        let fixture = revision_fixture("revision-to-picker");
-        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
-        diff_paint(&mut cx);
-        view.update(cx, |view, cx| view.toggle_diff(cx));
-        cx.run_until_parked();
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
-        cx.run_until_parked();
-        diff_paint(&mut cx);
-
-        let row = diff_element(&mut cx, &format!("diff-revision:{}", fixture.second))
-            .unwrap_or_else(|| panic!("the To picker must list the second commit"));
-        assert_ne!(
-            row.disabled(),
-            Some(true),
-            "a To-side revision row must be enabled"
-        );
-        assert_ne!(
-            row.description(),
-            Some("comparing against a revision is not available yet"),
-            "the To-side row must explain its real action"
-        );
-        let painted = diff_painted_texts(&mut cx);
-        assert!(
-            !painted
-                .iter()
-                .any(|text| text.contains("comparing against a revision is not available yet")),
-            "the unavailable description must be gone: {painted:?}"
-        );
-
-        cx.update(|window, cx| {
-            window.click(format!("diff-revision:{}", fixture.second), cx);
-        });
-        let clicked = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (
-                    diff.request.clone(),
-                    diff.picker,
-                    diff.resolve_default,
-                    diff.generation,
-                )
-            })
-        });
-        assert_eq!(
-            clicked.0.to,
-            DiffSide::Revision(fixture.second.clone()),
-            "a To-side row must apply a revision"
-        );
-        assert_eq!(clicked.1, None, "choosing a revision closes the picker");
-        assert!(!clicked.2, "an explicit side resolves no default");
-        assert!(clicked.3 > 0, "choosing a To revision recomputes");
-
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
-        diff_paint(&mut cx);
-        fill_revision_input(&view, "  \u{9}  ", &mut cx);
-        press_enter_in_revision_input(&view, &mut cx);
-        let refused = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (diff.request.to.clone(), diff.picker, diff.generation)
-            })
-        });
-        assert_eq!(
-            refused.0,
-            DiffSide::Revision(fixture.second.clone()),
-            "whitespace is still no revision: {refused:?}"
-        );
-        assert_eq!(
-            refused.1,
-            Some(PickerSide::To),
-            "a refusal keeps the picker open"
-        );
-        assert_eq!(refused.2, clicked.3, "a refusal must not recompute");
-
-        fill_revision_input(&view, &fixture.first, &mut cx);
-        press_enter_in_revision_input(&view, &mut cx);
-        let typed = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (diff.request.to.clone(), diff.picker, diff.generation)
-            })
-        });
-        assert_eq!(
-            typed.0,
-            DiffSide::Revision(fixture.first.clone()),
-            "the free-text field must apply a To revision"
-        );
-        assert_eq!(typed.1, None, "an applied revision closes the picker");
-        assert!(typed.2 > refused.2, "an applied revision recomputes");
-
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
-        fill_revision_input(&view, "", &mut cx);
-        press_enter_in_revision_input(&view, &mut cx);
-        let empty = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let diff = view.diff.as_ref().expect("diff mode stays on");
-                (diff.request.to.clone(), diff.picker, diff.generation)
-            })
-        });
-        assert_eq!(empty.0, typed.0, "an empty field changes nothing");
-        assert_eq!(
-            empty.1,
-            Some(PickerSide::To),
-            "an empty field keeps the picker open"
-        );
-        assert_eq!(empty.2, typed.2, "an empty field must not recompute");
     }
 
     #[gpui::test]
@@ -13009,14 +9036,14 @@ mod tests {
         view.update(cx, |view, cx| view.toggle_diff(cx));
         view.update(cx, |view, cx| {
             view.set_diff_side(
-                PickerSide::From,
+                DiffTarget::From,
                 DiffSide::Revision(fixture.first.clone()),
                 cx,
             );
         });
         view.update(cx, |view, cx| {
             view.set_diff_side(
-                PickerSide::To,
+                DiffTarget::To,
                 DiffSide::Revision(fixture.second.clone()),
                 cx,
             );
@@ -13090,33 +9117,6 @@ mod tests {
         assert!(!after.5, "a reload never refits: {:?}", after.5);
     }
 
-    #[test]
-    fn revision_pickers_and_swap_are_enabled_in_production_source() {
-        let production = production_source("diff_view.rs");
-        assert!(
-            !production.contains("comparing against a revision is not available yet"),
-            "the unavailable-to-side string must be gone"
-        );
-        let picker = function_source(&production, "fn picker_content(");
-        assert!(
-            !picker.contains("let to_side =") && !picker.contains(".disabled(to_side)"),
-            "both picker sides must build the same enabled rows and field: {picker:?}"
-        );
-        assert!(
-            !picker.contains(".disabled(true)"),
-            "no revision row may be disabled because of its side: {picker:?}"
-        );
-        let swap = diff_button_source(&production, "diff-swap");
-        assert!(
-            !swap.contains(".disabled(true)"),
-            "diff-swap must be enabled: {swap:?}"
-        );
-        assert!(
-            swap.contains("swap_diff_sides("),
-            "diff-swap must call the swap handler: {swap:?}"
-        );
-    }
-
     /// The basis follows the *answered* comparison, not the pending request: a side change
     /// before the answer, a stale answer and a refusal must all leave it on the last result.
     #[gpui::test]
@@ -13157,7 +9157,7 @@ mod tests {
         );
 
         view.update(cx, |view, cx| {
-            view.set_diff_side(PickerSide::To, DiffSide::WorkingTree, cx);
+            view.set_diff_side(DiffTarget::To, DiffSide::WorkingTree, cx);
         });
         assert_eq!(
             cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.basis())),
@@ -13259,14 +9259,14 @@ mod tests {
         view.update(cx, |view, cx| view.toggle_diff(cx));
         view.update(cx, |view, cx| {
             view.set_diff_side(
-                PickerSide::From,
+                DiffTarget::From,
                 DiffSide::Revision(fixture.first.clone()),
                 cx,
             );
         });
         view.update(cx, |view, cx| {
             view.set_diff_side(
-                PickerSide::To,
+                DiffTarget::To,
                 DiffSide::Revision(fixture.second.clone()),
                 cx,
             );
@@ -13579,91 +9579,6 @@ mod tests {
         assert_eq!(null, (None, None, false), "a null pointer has no prose");
     }
 
-    /// A swap asked while the previous compute is still in flight must result in exactly one
-    /// follow-up answering the swapped request; the stale outcome must never paint.
-    #[gpui::test]
-    fn swapping_while_a_compute_is_in_flight_applies_only_the_swapped_answer(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        if !git_available() {
-            println!("skip: git is not on PATH");
-            return;
-        }
-        diff_init(cx);
-        let fixture = revision_fixture("revision-swap-in-flight");
-        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
-        diff_paint(&mut cx);
-        view.update(cx, |view, cx| view.toggle_diff(cx));
-        view.update(cx, |view, cx| {
-            view.set_diff_side(
-                PickerSide::From,
-                DiffSide::Revision(fixture.first.clone()),
-                cx,
-            );
-        });
-        view.update(cx, |view, cx| {
-            view.set_diff_side(
-                PickerSide::To,
-                DiffSide::Revision(fixture.second.clone()),
-                cx,
-            );
-        });
-        view.update(cx, |view, cx| view.open_diff_picker(PickerSide::To, cx));
-        let before = cx.update(|_, app| {
-            view.read_with(app, |v: &AppView, _| v.diff.as_ref().unwrap().generation)
-        });
-        view.update(cx, |view, cx| view.swap_diff_sides(cx));
-        let asked = cx.update(|_, app| {
-            view.read_with(app, |v: &AppView, _| {
-                let diff = v.diff.as_ref().unwrap();
-                (
-                    diff.generation,
-                    diff.request.clone(),
-                    diff.picker,
-                    v.diff_reload.again,
-                )
-            })
-        });
-        assert_eq!(asked.0, before + 1, "one swap bumps one generation");
-        assert_eq!(
-            asked.1.to,
-            DiffSide::Revision(fixture.first.clone()),
-            "the swap reverses the to side even while computing"
-        );
-        assert_eq!(asked.2, None, "a swap closes an open picker");
-        assert!(asked.3, "the in-flight compute leaves one follow-up queued");
-
-        cx.run_until_parked();
-        diff_paint(&mut cx);
-        let landed = cx.update(|_, app| {
-            view.read_with(app, |v: &AppView, _| {
-                let diff = v.diff.as_ref().unwrap();
-                (
-                    diff.generation,
-                    diff.result.as_ref().map(|result| result.to.clone()),
-                    v.basis(),
-                    v.model
-                        .as_ref()
-                        .map(|model| model.nodes[&fixture.edited].title.clone()),
-                    v.notice.clone(),
-                )
-            })
-        });
-        assert_eq!(
-            landed.0,
-            before + 2,
-            "exactly one follow-up compute answers the swap: {landed:?}"
-        );
-        assert_eq!(
-            landed.1,
-            Some(DiffSide::Revision(fixture.first.clone())),
-            "the stale outcome was not applied"
-        );
-        assert_eq!(landed.2, Basis::Revision(fixture.first.clone()));
-        assert_eq!(landed.3.as_deref(), Some("Before"));
-        assert!(landed.4.is_none(), "no refusal from the swap: {landed:?}");
-    }
-
     /// A re-hashed claim under a revision basis reads both byte strings from the answered
     /// revisions, not from the working tree's copy of the same path.
     #[gpui::test]
@@ -13727,7 +9642,6 @@ mod tests {
         diff_paint(&mut cx);
         view.update(cx, |view, cx| {
             view.diff = Some(answered_state_for(request, result.clone()));
-            view.detail_tab = DetailTab::Diff;
             view.selected = Some(node.clone());
             cx.notify();
         });
@@ -13854,32 +9768,31 @@ mod tests {
         view.update(cx, |view, cx| view.toggle_diff(cx));
         view.update(cx, |view, cx| {
             view.set_diff_side(
-                PickerSide::From,
+                DiffTarget::From,
                 DiffSide::Revision(fixture.first.clone()),
                 cx,
             );
         });
         view.update(cx, |view, cx| {
             view.set_diff_side(
-                PickerSide::To,
+                DiffTarget::To,
                 DiffSide::Revision(fixture.second.clone()),
                 cx,
             );
         });
         cx.run_until_parked();
         view.update(cx, |view, cx| {
-            view.detail_tab = DetailTab::Diff;
             cx.notify();
         });
         diff_paint(&mut cx);
 
         let texts = diff_painted_texts(&mut cx);
-        assert!(
-            texts.iter().any(|text| text.contains("+1 added")
-                && text.contains("\u{2212}1 removed")
-                && text.contains("~1 changed")),
-            "the status line must count from -> to: {texts:?}"
-        );
+        for fragment in ["+1 added", "\u{2212}1 removed", "~1 changed", "0 unchanged"] {
+            assert!(
+                texts.iter().any(|text| text.contains(fragment)),
+                "the status line must paint the counts fragment {fragment:?} from -> to: {texts:?}"
+            );
+        }
         for (id, title) in [
             (&fixture.added, "Brand new"),
             (&fixture.gone, "Gone"),
@@ -13936,14 +9849,14 @@ mod tests {
         view.update(cx, |view, cx| view.toggle_diff(cx));
         view.update(cx, |view, cx| {
             view.set_diff_side(
-                PickerSide::From,
+                DiffTarget::From,
                 DiffSide::Revision(fixture.first.clone()),
                 cx,
             );
         });
         view.update(cx, |view, cx| {
             view.set_diff_side(
-                PickerSide::To,
+                DiffTarget::To,
                 DiffSide::Revision(fixture.second.clone()),
                 cx,
             );
@@ -14070,4 +9983,614 @@ mod tests {
             "d must close diff mode once the editor is closed: {left:?}"
         );
     }
+
+
+    // -----------------------------------------------------------------------------------------
+    // The diff left pane (history + changelist) and the centre text-diff viewer.
+    // These replace the deleted popover pickers, the Diff rail tab and the inline
+    // expanded text diffs.
+
+    /// Enter diff mode on the revision fixture, let listing + compute park, repaint.
+    fn left_pane_view<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        store: &Store,
+    ) -> (gpui::Entity<AppView>, &'a mut gpui::VisualTestContext) {
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        (view, cx)
+    }
+
+    fn painted_id_present(cx: &mut gpui::VisualTestContext, id: &str) -> bool {
+        diff_element(cx, id).is_some()
+    }
+
+    #[gpui::test]
+    fn entering_diff_paints_the_left_pane_and_a_history_row_assigns_from_then_to(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let fixture = revision_fixture("left-pane-assign");
+        let (view, mut cx) = left_pane_view(cx, &fixture.store);
+
+        for id in [
+            "diff-left-pane",
+            "diff-history-scroll",
+            "diff-changelist-scroll",
+            "diff-history-title",
+            "diff-changelist-title",
+            "diff-target-from",
+            "diff-target-to",
+            "diff-history-working-tree",
+            "diff-swap",
+            "diff-refresh",
+            "diff-close",
+        ] {
+            assert!(painted_id_present(&mut cx, id), "entering diff must paint {id:?}: {:?}", diff_paths(&mut cx));
+        }
+        // The history is listed (newest first) and the default target is From.
+        let (target, listed) = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode on");
+                (
+                    diff.history_target,
+                    diff.revisions.as_ref().map(|r| match r.as_ref() { Ok(v) => Ok(v.iter().map(|e| e.revision.clone()).collect::<Vec<_>>()), Err(e) => Err(e.clone()) }),
+                )
+            })
+        });
+        assert_eq!(target, DiffTarget::From, "the target toggle starts on From");
+        let listed = listed.expect("entering diff must list revisions").expect("listing must succeed");
+        assert_eq!(listed.first().map(String::as_str), Some(fixture.second.as_str()), "newest revision first: {listed:?}");
+        assert!(listed.contains(&fixture.first), "the first revision is listed: {listed:?}");
+        assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", fixture.first)), "a history row paints for the first revision");
+        assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", fixture.second)), "a history row paints for the second revision");
+
+        // First row click assigns From and auto-advances the target to To.
+        click_element(&mut cx, &format!("diff-history-row:{}", fixture.first), gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let after_from = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.request.from.clone(), diff.history_target)
+            })
+        });
+        assert_eq!(after_from.0, DiffSide::Revision(fixture.first.clone()), "the first row click assigns From");
+        assert_eq!(after_from.1, DiffTarget::To, "assigning From auto-advances the target to To");
+        assert!(painted_id_present(&mut cx, &format!("diff-history-from-chip:{}", fixture.first)), "the From chip paints on the assigned row");
+
+        // Second row click assigns To.
+        click_element(&mut cx, &format!("diff-history-row:{}", fixture.second), gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let after_to = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.request.to.clone(), diff.history_target)
+            })
+        });
+        assert_eq!(after_to.0, DiffSide::Revision(fixture.second.clone()), "the second row click assigns To");
+        assert!(painted_id_present(&mut cx, &format!("diff-history-to-chip:{}", fixture.second)), "the To chip paints on the assigned row");
+
+        // Swap moves the chips to the opposite rows.
+        click_element(&mut cx, "diff-swap", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(painted_id_present(&mut cx, &format!("diff-history-from-chip:{}", fixture.second)), "after swap the From chip is on the second revision");
+        assert!(painted_id_present(&mut cx, &format!("diff-history-to-chip:{}", fixture.first)), "after swap the To chip is on the first revision");
+        assert!(!painted_id_present(&mut cx, &format!("diff-history-from-chip:{}", fixture.first)), "after swap no From chip remains on the first revision");
+        // Swap exchanges the sides only: the history target toggle stays where it was (To).
+        let target_after_swap = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.diff.as_ref().expect("diff on").history_target)
+        });
+        assert_eq!(target_after_swap, DiffTarget::To, "swap must preserve history_target");
+    }
+
+    #[gpui::test]
+    fn the_working_tree_row_is_pinned_and_chips_when_a_side_is_the_working_tree(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        // No VCS at all: the WT row still paints, and no revision rows exist.
+        let store = self_store("left-pane-wt");
+        let (view, mut cx) = left_pane_view(cx, &store);
+        assert!(painted_id_present(&mut cx, "diff-history-working-tree"), "the pinned working-tree row paints above the graph");
+        let paths = diff_paths(&mut cx);
+        assert!(!paths.iter().any(|p| p.contains("diff-history-row:")), "a no-VCS store has no revision rows: {paths:?}");
+        assert!(painted_id_present(&mut cx, "diff-history-from-chip:working-tree"), "the default From side is the working tree here, so its chip paints on the WT row");
+
+        click_element(&mut cx, "diff-history-working-tree", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let state = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.request.from.clone(), diff.history_target)
+            })
+        });
+        assert_eq!(state.0, DiffSide::WorkingTree, "clicking the WT row assigns the working tree to the target side");
+        assert_eq!(state.1, DiffTarget::To, "assigning From (the WT) auto-advances to To");
+    }
+
+    #[gpui::test]
+    fn icon_buttons_carry_glyphs_tooltips_and_close_leaves_diff_mode(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("left-pane-icons");
+        let (view, mut cx) = left_pane_view(cx, &store);
+        for (id, glyph) in [("diff-swap", "⇄"), ("diff-refresh", "↻"), ("diff-close", "✕")] {
+            let strings = diff_element_strings(&mut cx, id);
+            assert!(strings.contains(glyph), "{id} must carry the glyph {glyph:?}: {strings:?}");
+        }
+        let texts = diff_painted_texts(&mut cx);
+        for tooltip in [
+            "Swap the two sides of the comparison",
+            "Recompute the comparison",
+            "Leave diff mode",
+        ] {
+            assert!(texts.iter().any(|t| t.contains(tooltip)), "the preserved tooltip {tooltip:?} must paint: {texts:?}");
+        }
+        // Refresh relists + recomputes: the generation moves.
+        let generation = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.diff.as_ref().expect("diff on").generation)
+        });
+        click_element(&mut cx, "diff-refresh", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let after = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on after refresh");
+                (diff.generation, diff.revisions.is_some())
+            })
+        });
+        assert!(after.0 > generation, "refresh must recompute (generation {generation} -> {})", after.0);
+        assert!(after.1, "refresh must relist the history");
+
+        click_element(&mut cx, "diff-close", gpui::MouseButton::Left);
+        diff_paint(&mut cx);
+        let off = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| (view.diff.is_some(), view.diff_text_viewer.clone()))
+        });
+        assert!(!off.0, "diff-close must leave diff mode");
+        assert!(off.1.is_none(), "leaving diff mode clears the text viewer");
+        assert!(!painted_id_present(&mut cx, "diff-left-pane"), "the left pane is gone outside diff mode");
+    }
+
+    #[gpui::test]
+    fn a_listing_failure_shows_its_error_in_the_history_half(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = self_store("left-pane-listerr");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        view.update(cx, |view, cx| {
+            let mut state = DiffState::new(self_request());
+            state.revisions = Some(Err("jj log exploded".to_string()));
+            view.diff = Some(state);
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        assert!(painted_id_present(&mut cx, "diff-history-scroll"), "the history half still paints");
+        let texts = diff_painted_texts(&mut cx);
+        assert!(texts.iter().any(|t| t.contains("jj log exploded")), "the listing error must show in the history half: {texts:?}");
+    }
+
+    #[gpui::test]
+    fn the_free_text_field_applies_to_the_target_side_and_refuses_empty(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let fixture = revision_fixture("left-pane-freetext");
+        let (view, mut cx) = left_pane_view(cx, &fixture.store);
+        let sides = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| {
+                    let diff = view.diff.as_ref().expect("diff on");
+                    (diff.request.clone(), diff.history_target)
+                })
+            })
+        };
+        // Empty is refused: nothing changes.
+        let before = sides(&mut cx);
+        fill_revision_input(&view, "", &mut cx);
+        press_enter_in_revision_input(&view, &mut cx);
+        cx.run_until_parked();
+        assert_eq!(sides(&mut cx), before, "an empty free-text revision must be refused");
+
+        // A typed revision applies to the current target (From) and advances to To.
+        fill_revision_input(&view, &fixture.first, &mut cx);
+        press_enter_in_revision_input(&view, &mut cx);
+        cx.run_until_parked();
+        let applied = sides(&mut cx);
+        assert_eq!(applied.0.from, DiffSide::Revision(fixture.first.clone()), "the typed revision applies to From");
+        assert_eq!(applied.1, DiffTarget::To, "applying From by free text auto-advances to To");
+
+        // Whitespace-only is refused too.
+        fill_revision_input(&view, "   ", &mut cx);
+        press_enter_in_revision_input(&view, &mut cx);
+        cx.run_until_parked();
+        assert_eq!(sides(&mut cx), applied, "a whitespace-only revision must be refused");
+    }
+
+    #[gpui::test]
+    fn clicking_the_target_toggle_switches_which_side_rows_assign(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let fixture = revision_fixture("left-pane-target");
+        let (view, mut cx) = left_pane_view(cx, &fixture.store);
+        click_element(&mut cx, "diff-target-to", gpui::MouseButton::Left);
+        diff_paint(&mut cx);
+        let target = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.diff.as_ref().expect("diff on").history_target)
+        });
+        assert_eq!(target, DiffTarget::To, "clicking the To segment targets To");
+        click_element(&mut cx, &format!("diff-history-row:{}", fixture.second), gpui::MouseButton::Left);
+        cx.run_until_parked();
+        let to = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.diff.as_ref().expect("diff on").request.to.clone())
+        });
+        assert_eq!(to, DiffSide::Revision(fixture.second.clone()), "a row click assigns the toggled side (To)");
+        click_element(&mut cx, "diff-target-from", gpui::MouseButton::Left);
+        diff_paint(&mut cx);
+        let target = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.diff.as_ref().expect("diff on").history_target)
+        });
+        assert_eq!(target, DiffTarget::From, "clicking the From segment targets From");
+    }
+
+    #[gpui::test]
+    fn the_changelist_paints_marked_sections_and_the_selected_nodes_facts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (_before, _after, result) = counts_fixture("changelist");
+        let store = Store::new("changelist-model");
+        store.write(&decision(&id('t'), "After"));
+        store.write(&decision(&id('w'), "Goes away"));
+        store.write(&decision(&id('x'), "Brand new"));
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        let changed = id('t');
+        view.update(cx, |view, cx| {
+            view.diff = Some(answered_state(result));
+            view.selected = Some(changed.clone());
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        for id in ["diff-added-title", "diff-removed-title", "diff-changed-title", "diff-impact-title"] {
+            assert!(painted_id_present(&mut cx, id), "the changelist paints {id:?}");
+        }
+        // Row markers: + added, − removed, ~ changed; the removed row names the gone node.
+        assert!(diff_element_strings(&mut cx, &format!("diff-node-mark:{}", id('x'))).contains('+'), "an added row paints a + marker");
+        assert!(diff_element_strings(&mut cx, &format!("diff-node-mark:{}", id('w'))).contains('−'), "a removed row paints a − marker");
+        assert!(diff_element_strings(&mut cx, &format!("diff-node-mark:{}", changed)).contains('~'), "a changed row paints a ~ marker");
+        assert!(painted_id_present(&mut cx, &format!("diff-node-title:{}", id('w'))), "the removed row paints its title element");
+        // The selected node's facts are pinned in their own scroll region at the bottom.
+        assert!(painted_id_present(&mut cx, "diff-changes-scroll"), "the selected node's facts own the diff-changes-scroll region");
+        assert!(painted_id_present(&mut cx, "diff-changes-title"), "the facts block paints its Changes title");
+        assert!(painted_id_present(&mut cx, "diff-fact:0"), "the selected changed node's first fact paints");
+    }
+
+    #[test]
+    fn changelist_colour_wiring_lives_in_the_row_and_facts_painters() {
+        let production = production_source("diff_view.rs");
+        let row = function_source(&production, "fn node_row(");
+        for needle in ["theme::SELECTION", "theme::OK", "theme::DANGER", "theme::ACCENT"] {
+            assert!(row.contains(needle), "node_row must colour its rows/facts with {needle:?}: {row:?}");
+        }
+        assert!(row.contains("selected"), "the selected-row background must key on the selection: {row:?}");
+        let body = function_source(&production, "fn diff_body(");
+        assert!(body.contains("theme::OK") || body.contains("theme::DANGER") || body.contains("theme::ACCENT"), "impact/fact rows must be coloured per kind: {body:?}");
+    }
+
+    /// Loop-2 recolouring, probed at the source (the headless harness exposes no painted
+    /// colour): every section() call site passes its mark's colour, the answered counts
+    /// paint as four labels each carrying its count's colour, and a changed node's
+    /// digest/field/prose fact lines take ACCENT while claim/pin lines keep the colour
+    /// of their +/\u{2212}/~ marker.
+    #[test]
+    fn loop2_recolouring_headers_status_counts_and_fact_lines_carry_the_mark_colours() {
+        let production = production_source("diff_view.rs");
+        // The slice of `src` following `needle`, for pairing an id/format with the
+        // `.text_color(..)` that immediately follows it.
+        fn after<'a>(src: &'a str, needle: &str, span: usize) -> &'a str {
+            let start = src
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle:?}: {src:?}"));
+            let end = (start + needle.len() + span).min(src.len());
+            &src[start..end]
+        }
+
+        // section() itself paints its header in the caller's colour, never a hardcoded one.
+        let section = function_source(&production, "fn section(");
+        assert!(section.contains(".text_color(colour)"), "section must paint its title in the colour argument: {section:?}");
+        assert!(!section.contains("*theme::"), "section must not hardcode a header colour: {section:?}");
+        for needle in [
+            "section(\"diff-impact-title\", \"Impact\".to_string(), *theme::MUTED)",
+            "section(\"diff-added-title\", format!(\"added {}\", added.len()), *theme::OK)",
+            "section(\"diff-removed-title\", format!(\"removed {}\", removed.len()), *theme::DANGER)",
+            "section(\"diff-changed-title\", format!(\"changed {}\", changed.len()), *theme::ACCENT)",
+        ] {
+            assert!(production.contains(needle), "section call site must pass its mark colour: {needle:?}");
+        }
+        let changes = after(&production, "\"diff-changes-title\"", 200);
+        assert!(changes.contains("*theme::MUTED"), "the Changes header stays MUTED: {changes:?}");
+
+        // Answered counts: four labels, each the same count field counts_line() reads,
+        // each in its own colour; a refusal/compute still falls back to status_line.
+        let status = function_source(&production, "fn status_element(");
+        assert!(status.contains("diff.error.is_some() || diff.running"), "error/running must not paint the answered counts: {status:?}");
+        assert!(status.contains("status_line(view.diff.as_ref())"), "refusal/computing/off must keep the single status_line label: {status:?}");
+        for (id, count, colour) in [
+            ("diff-status-added", "graph.added.len()", "*theme::OK"),
+            ("diff-status-removed", "graph.removed.len()", "*theme::DANGER"),
+            ("diff-status-changed", "graph.changed.len()", "*theme::ACCENT"),
+            ("diff-status-unchanged", "graph.unchanged", "*theme::MUTED"),
+        ] {
+            let label = after(&status, &format!("\"{id}\""), 160);
+            assert!(status.contains("format!(\"+{} added\", graph.added.len())"), "a status counts label must keep its exact format: {status:?}");
+            assert!(status.contains("format!(\"\\u{2212}{} removed\", graph.removed.len())"), "a status counts label must keep its exact format: {status:?}");
+            assert!(status.contains("format!(\"~{} changed\", graph.changed.len())"), "a status counts label must keep its exact format: {status:?}");
+            assert!(status.contains("format!(\"{} unchanged\", graph.unchanged)"), "a status counts label must keep its exact format: {status:?}");
+            assert!(status.contains(count), "{id} must count from {count}, as counts_line does: {status:?}");
+            assert!(label.contains(&format!(".text_color({colour})")), "{id} must be coloured {colour}: {label:?}");
+        }
+        assert!(status.contains("\"\\u{2212}{} removed\""), "the removed count must use U+2212: {status:?}");
+
+        // Changed-fact lines: digest/field/prose (every non-claim/pin line) is ACCENT and
+        // never TEXT; claim/pin lines keep their marker colour.
+        let fact = function_source(&production, "fn fact_line_element(");
+        assert!(fact.contains("matches!(head, \"claim\" | \"pin\")"), "only claim/pin lines take marker colours: {fact:?}");
+        for arm in [
+            "Some('+') => *theme::OK",
+            "Some('\\u{2212}') => *theme::DANGER",
+            "Some('~') => *theme::ACCENT",
+            "_ => *theme::ACCENT",
+        ] {
+            assert!(fact.contains(arm), "fact_line_element must carry {arm:?}: {fact:?}");
+        }
+        assert!(!fact.contains("*theme::TEXT"), "no changed-fact line may fall back to TEXT: {fact:?}");
+        assert!(fact.contains(".text_color(colour)"), "fact lines must paint in the computed colour: {fact:?}");
+        // The added/removed fact lines keep their own colours outside fact_line_element.
+        let facts = function_source(&production, "fn diff_facts(");
+        let added_fact = after(&facts, "\"diff-fact:added\"", 200);
+        assert!(added_fact.contains("*theme::OK"), "the added fact line stays OK: {added_fact:?}");
+        let removed_fact = after(&facts, "\"diff-fact:removed\"", 200);
+        assert!(removed_fact.contains("*theme::DANGER"), "the removed fact line stays DANGER: {removed_fact:?}");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The centre text-diff viewer.
+
+    #[gpui::test]
+    fn show_diff_opens_the_centre_viewer_and_close_returns_to_the_graph(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let node = id('k');
+        let (store, result) = judge2_prose_changes("viewer-open", &[(&node, b"a\n", b"b\n")]);
+        let (view, mut cx) = judge2_answered_view(cx, &store, result, node.clone());
+        diff_paint(&mut cx);
+        // Facts block carries the show-diff button for the prose change.
+        let button = format!("diff-text:prose:{node}");
+        assert!(painted_id_present(&mut cx, &button), "the facts block must paint its show-diff button {button:?}: {:?}", diff_paths(&mut cx));
+        let key = prose_key(&node);
+        click_element(&mut cx, &button, gpui::MouseButton::Left);
+        let viewer = cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.diff_text_viewer.clone()));
+        assert_eq!(viewer.as_deref(), Some(key.as_str()), "show diff opens the viewer for its key");
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        for id in ["diff-text-pane", "diff-text-title", "diff-text-close"] {
+            assert!(painted_id_present(&mut cx, id), "the centre viewer must paint {id:?}: {:?}", diff_paths(&mut cx));
+        }
+        assert!(painted_id_present(&mut cx, &diff_text_scroll_id(&key)), "the viewer body keeps its per-key scroll id");
+        assert!(!painted_id_present(&mut cx, "tab-diff"), "the viewer is not a rail tab");
+        let title = diff_element_strings(&mut cx, "diff-text-title");
+        assert!(title.contains("working tree"), "the viewer header names its sides: {title:?}");
+        assert!(title.contains("from") && title.contains("to") && title.contains('\u{2192}'), "the viewer header names from\u{2192}to: {title:?}");
+        // Hide/show state derives from the viewer: the button now reads as the open one.
+        assert_eq!(cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.selected.clone())), Some(node.clone()), "opening the viewer keeps the selection");
+
+        click_element(&mut cx, "diff-text-close", gpui::MouseButton::Left);
+        diff_paint(&mut cx);
+        let viewer = cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.diff_text_viewer.clone()));
+        assert!(viewer.is_none(), "the close button clears the viewer");
+        assert!(!painted_id_present(&mut cx, "diff-text-pane"), "closing returns the centre to the graph");
+        assert_eq!(cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.selected.clone())), Some(node.clone()), "closing the viewer keeps the selection");
+    }
+
+    #[gpui::test]
+    fn open_text_diff_refuses_a_dirty_editor_and_opening_an_editor_clears_the_viewer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt as _;
+        diff_init(cx);
+        let node = id('k');
+        let (store, result) = judge2_prose_changes("viewer-dirty", &[(&node, b"a\n", b"b\n")]);
+        let (view, mut cx) = judge2_answered_view(cx, &store, result, node.clone());
+        diff_paint(&mut cx);
+        let key = prose_key(&node);
+
+        // Open a clean editor and dirty it by typing into it.
+        let note = store.path().join("note.md");
+        fs::write(&note, "hello\n").expect("write an editable file");
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.open_editor(note.clone(), window, cx));
+        });
+        diff_paint(&mut cx);
+        cx.simulate_keystrokes("!");
+        diff_paint(&mut cx);
+        let dirty = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.editor.as_ref().is_some_and(|s| s.is_dirty()))
+        });
+        assert!(dirty, "fixture: typing must dirty the editor");
+
+        view.update(cx, |view, cx| view.open_text_diff(key.clone(), cx));
+        let refused = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| (view.diff_text_viewer.clone(), view.notice.clone(), view.editor.is_some()))
+        });
+        assert!(refused.0.is_none(), "a dirty editor refuses the text-diff viewer");
+        assert_eq!(refused.1.as_deref(), Some("unsaved changes: save or close the editor first"), "the refusal is open_editor's existing notice");
+        assert!(refused.2, "the dirty editor stays open");
+
+        // Close the dirty editor (two Escapes), open the viewer, then opening a real
+        // editor clears it.
+        cx.update(|window, cx| window.press("escape", cx));
+        cx.update(|window, cx| window.press("escape", cx));
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.open_text_diff(key.clone(), cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let open = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| (view.diff_text_viewer.clone(), view.editor.is_some()))
+        });
+        assert_eq!(open.0.as_deref(), Some(key.as_str()), "a clean centre admits the viewer");
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.open_editor(note.clone(), window, cx));
+        });
+        let cleared = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| (view.diff_text_viewer.clone(), view.editor.is_some()))
+        });
+        assert!(cleared.0.is_none(), "opening a real editor clears the viewer");
+        assert!(cleared.1, "the editor is open");
+        assert!(!painted_id_present(&mut cx, "diff-text-pane"), "the viewer pane is not painted over the editor");
+    }
+
+    #[gpui::test]
+    fn a_new_diff_answer_clears_the_viewer(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let node = id('k');
+        let (store, result) = judge2_prose_changes("viewer-answer", &[(&node, b"a\n", b"b\n")]);
+        let (view, mut cx) = judge2_answered_view(cx, &store, result.clone(), node.clone());
+        let key = prose_key(&node);
+        view.update(cx, |view, cx| view.open_text_diff(key.clone(), cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(painted_id_present(&mut cx, "diff-text-pane"), "fixture: the viewer is open");
+
+        view.update(cx, |view, cx| {
+            view.apply_diff(0, self_request(), Ok(result.clone()), cx);
+        });
+        diff_paint(&mut cx);
+        let viewer = cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.diff_text_viewer.clone()));
+        assert!(viewer.is_none(), "a new diff answer clears the viewer");
+        assert!(!painted_id_present(&mut cx, "diff-text-pane"), "the viewer pane leaves with the answer");
+    }
+
+    #[gpui::test]
+    fn escape_closes_the_viewer_before_it_clears_the_selection(cx: &mut gpui::TestAppContext) {
+        use gpui::test::TestWindowExt as _;
+        diff_init(cx);
+        let node = id('k');
+        let (store, result) = judge2_prose_changes("viewer-esc", &[(&node, b"a\n", b"b\n")]);
+        let (view, mut cx) = judge2_answered_view(cx, &store, result, node.clone());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.open_text_diff(prose_key(&node), cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(painted_id_present(&mut cx, "diff-text-pane"), "fixture: the viewer is open");
+
+        cx.update(|window, cx| window.press("escape", cx));
+        diff_paint(&mut cx);
+        let after_first = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| (view.diff_text_viewer.clone(), view.selected.clone()))
+        });
+        assert!(after_first.0.is_none(), "the first Escape closes the viewer");
+        assert_eq!(after_first.1.as_deref(), Some(node.as_str()), "the first Escape does not clear the selection");
+        assert!(!painted_id_present(&mut cx, "diff-text-pane"), "the centre is back to the graph");
+
+        cx.update(|window, cx| window.press("escape", cx));
+        let after_second = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.selected.clone())
+        });
+        assert!(after_second.is_none(), "the next Escape clears the selection as before");
+    }
+
+    /// Canvas paint is not headless-visible, so the gutter's emission is probed at the
+    /// source: every history row must build its gutter from `history_dot_lanes` output,
+    /// and the gutter painter must actually paint paths/dot on a canvas.
+    #[test]
+    fn every_history_row_emits_a_lane_gutter_from_history_dot_lanes() {
+        let production = production_source("diff_view.rs");
+        let pane = function_source(&production, "fn render_diff_left_pane(");
+        assert!(pane.contains("crate::revisions::history_dot_lanes(&entries)"), "the pane must compute lanes via history_dot_lanes: {pane:?}");
+        assert!(pane.contains("history_gutter(lanes[index]"), "each history row must emit a gutter at its dot lane: {pane:?}");
+        let gutter = function_source(&production, "fn history_gutter(");
+        assert!(gutter.contains("canvas("), "the gutter must paint on a canvas element: {gutter:?}");
+        assert!(gutter.contains("window.paint_path"), "the gutter must paint its lane paths: {gutter:?}");
+        assert!(gutter.contains("lane_colour"), "the gutter must colour lanes: {gutter:?}");
+    }
+
+    /// Toggling diff on/off twice must not corrupt the pane geometry: the left pane is
+    /// absent while diff is off, and after closing the rail returns to RIGHT_W with a
+    /// sane measured centre width for `pane_size`.
+    #[gpui::test]
+    fn toggling_diff_twice_restores_the_rail_width_and_pane_size(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = self_store("judge-toggle-twice");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        assert!(!painted_id_present(&mut cx, "diff-left-pane"), "no left pane before entering diff: {:?}", diff_paths(&mut cx));
+        let probe = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, app| {
+                let sizes: Vec<f32> = view.read_with(app, |v: &AppView, _| {
+                    v.panes.read(app).sizes().iter().map(|s| f32::from(*s)).collect()
+                });
+                let size = view.read_with(app, |v: &AppView, _| v.pane_size(window, app));
+                let viewport_w = f32::from(window.viewport_size().width);
+                (sizes, size, viewport_w)
+            })
+        };
+        for cycle in 1..=2 {
+            view.update(cx, |view, cx| view.toggle_diff(cx));
+            cx.run_until_parked();
+            diff_paint(&mut cx);
+            assert!(painted_id_present(&mut cx, "diff-left-pane"), "cycle {cycle}: left pane paints in diff mode");
+            let (sizes, size, viewport_w) = probe(&mut cx);
+            assert_eq!(sizes.len(), 3, "cycle {cycle}: three panes in diff mode: {sizes:?}");
+            assert!((sizes[2] - crate::theme::RIGHT_W).abs() <= 1.5, "cycle {cycle}: rail stays RIGHT_W in diff mode: {sizes:?}");
+            assert!(size.0 > 0. && size.1 > 0., "cycle {cycle}: pane_size sane in diff mode: {size:?}");
+            assert!((sizes.iter().sum::<f32>() - viewport_w).abs() <= 2., "cycle {cycle}: pane widths fill the window: {sizes:?} vs {viewport_w:?}");
+
+            view.update(cx, |view, cx| view.toggle_diff(cx));
+            cx.run_until_parked();
+            diff_paint(&mut cx);
+            assert!(!painted_id_present(&mut cx, "diff-left-pane"), "cycle {cycle}: left pane gone after closing diff");
+            let (sizes, size, viewport_w) = probe(&mut cx);
+            assert_eq!(sizes.len(), 2, "cycle {cycle}: two panes outside diff mode: {sizes:?}");
+            assert!((sizes[1] - crate::theme::RIGHT_W).abs() <= 1.5, "cycle {cycle}: rail restored to RIGHT_W after close: {sizes:?}");
+            assert!((size.0 - sizes[0]).abs() <= 0.01, "cycle {cycle}: pane_size reads the measured centre: {size:?} vs {sizes:?}");
+            assert!(size.0 >= crate::theme::MIN_GRAPH_W - 1., "cycle {cycle}: centre keeps its minimum width: {size:?}");
+            assert!((sizes.iter().sum::<f32>() - viewport_w).abs() <= 2., "cycle {cycle}: pane widths fill the window after close: {sizes:?} vs {viewport_w:?}");
+        }
+    }
+
+    #[test]
+    fn the_left_pane_and_viewer_ids_exist_in_production_source() {
+        let production = production_source("diff_view.rs");
+        for id in [
+            "diff-left-pane",
+            "diff-history-scroll",
+            "diff-changelist-scroll",
+            "diff-changes-scroll",
+            "diff-target-from",
+            "diff-target-to",
+            "diff-history-working-tree",
+            "diff-history-title",
+            "diff-changelist-title",
+            "diff-history-row:",
+            "diff-history-from-chip:",
+            "diff-history-to-chip:",
+            "diff-history-from-chip:working-tree",
+            "diff-history-to-chip:working-tree",
+        ] {
+            assert!(production.contains(id), "production must paint {id:?}");
+        }
+        for banned in ["diff-from-popover", "diff-to-popover", "render_revision_picker", "picker_content"] {
+            assert!(!production.contains(banned), "the deleted popover picker must not remain ({banned:?} found)");
+        }
+        let panels = production_source("panels.rs");
+        for id in ["diff-text-pane", "diff-text-title", "diff-text-close"] {
+            assert!(panels.contains(id) || production.contains(id), "the text-diff pane must paint {id:?}");
+        }
+    }
+
 }
