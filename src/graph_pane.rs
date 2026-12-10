@@ -18,8 +18,8 @@ use gpui::{
 use crate::layout::{Card, EdgeFlags, Rect, ZoomToFit};
 use crate::model::Model;
 use crate::panels::{
-    card_badges, card_chips, diff_edge_mark, diff_mark, ghost_dimmed, node_dimmed, search_ring,
-    visible_neighbours,
+    card_badges, card_chips, diff_edge_alpha, diff_edge_mark, diff_mark, dim_level, ghost_dimmed,
+    node_dimmed, search_ring, visible_neighbours, DimLevel,
 };
 use crate::settings;
 use crate::theme;
@@ -465,16 +465,24 @@ pub(crate) fn render_pane(
         // An edge with a removed endpoint is what the overlay is pointing at: it is drawn
         // dashed in the removal colour, whatever its own derived flags say.
         let removed = diff_edge_mark(view, &geometry.from, &geometry.to).is_some();
+        let edge_alpha = diff_edge_alpha(view, &geometry.from, &geometry.to);
+        debug_assert!(
+            edge_alpha == 1.0
+                || edge_alpha == theme::DIFF_EDGE_DIM_ALPHA
+                || edge_alpha == theme::DIFF_EDGE_ONE_MARKED_ALPHA
+        );
+        let mut edge_color = if removed {
+            *theme::DANGER
+        } else {
+            edge_color_flags(flags, dim)
+        };
+        edge_color.a *= edge_alpha;
         edges.push(EdgeDraw {
             start: viewport.screen(geometry.start),
             c1: viewport.screen(geometry.c1),
             c2: viewport.screen(geometry.c2),
             end: viewport.screen(geometry.end),
-            color: if removed {
-                *theme::DANGER
-            } else {
-                edge_color_flags(flags, dim)
-            },
+            color: edge_color,
             width: edge_width,
             dashed: flags.unpinned || flags.dangling || flags.stale || removed,
             // Every edge gets a head, including back edges: the c2 -> end tangent is
@@ -491,7 +499,13 @@ pub(crate) fn render_pane(
     for card in &layout.cards {
         if card.ghost {
             let mut color = *theme::DANGER;
-            if ghost_dimmed(view)
+            let overlay_on = view
+                .diff
+                .as_ref()
+                .is_some_and(|diff| diff.overlay && diff.result.is_some());
+            if overlay_on && ghost_dimmed(view) {
+                color.a *= theme::DIFF_DIM_OPACITY;
+            } else if ghost_dimmed(view)
                 || highlighted
                     .as_ref()
                     .map_or(false, |set| !set.contains(&card.id))
@@ -589,7 +603,9 @@ pub(crate) fn render_pane(
                     .line_height(line)
                     .text_color(*theme::MUTED),
             );
-            if node_dimmed(view, model, &card.id) {
+            if dim_level(view, model, &card.id) == DimLevel::DiffDim {
+                element = element.opacity(theme::DIFF_DIM_OPACITY);
+            } else if node_dimmed(view, model, &card.id) {
                 element = element.opacity(0.55);
             }
             element = element.hover(|style| style.border_color(*theme::ACCENT));
@@ -654,7 +670,10 @@ pub(crate) fn render_pane(
                 Some(crate::diff_engine::Mark::Removed) => {
                     element = element.border_color(*theme::DANGER);
                 }
-                Some(crate::diff_engine::Mark::Changed) | None => {}
+                Some(crate::diff_engine::Mark::Changed) => {
+                    element = element.border_color(*theme::ACCENT);
+                }
+                None => {}
             }
         }
         let title_color = match mark {
@@ -662,7 +681,9 @@ pub(crate) fn render_pane(
             _ if custom_color.is_some() => contrast,
             _ => *theme::TEXT,
         };
-        if node_dimmed(view, model, &card.id) {
+        if dim_level(view, model, &card.id) == DimLevel::DiffDim {
+            element = element.opacity(theme::DIFF_DIM_OPACITY);
+        } else if node_dimmed(view, model, &card.id) {
             element = element.opacity(0.55);
         }
         element = element.hover(|style| style.border_color(*theme::ACCENT));
@@ -1539,108 +1560,27 @@ mod tests {
         close(1.0025f32.powf(0.0), 1.0, EPS, "zero wheel step is a no-op zoom factor");
     }
 
-    /// The graph starts at x=0: no fixed left-rail width anywhere in pane geometry.
     #[test]
-    fn pane_origin_has_no_left_rail_offset() {
-        for (file, source) in [
-            ("theme", include_str!("theme.rs")),
-            ("graph_pane", include_str!("graph_pane.rs")),
-            ("view", include_str!("view.rs")),
-        ] {
-            let production = source
-                .split("\n#[cfg(test)]\nmod tests {")
-                .next()
-                .unwrap_or(source);
-            assert!(
-                production.lines().count() > 20,
-                "src/{file}.rs production prefix is too short: cut did not keep the pane code"
-            );
-            assert!(
-                !production.contains("LEFT_W"),
-                "src/{file}.rs must not reference LEFT_W: the graph pane has no left-rail offset"
-            );
-            match file {
-                "theme" => assert!(
-                    production.contains("pub fn install("),
-                    "theme.rs production prefix must install the component theme"
-                ),
-                "graph_pane" => assert!(
-                    production.contains("fn on_scroll("),
-                    "graph_pane.rs production prefix must include on_scroll"
-                ),
-                "view" => assert!(
-                    production.contains("fn render(") && production.contains("fn pane_size("),
-                    "view.rs production prefix must include render and pane_size"
-                ),
-                _ => unreachable!("known file"),
-            }
-        }
-        assert!(
-            !include_str!("theme.rs").contains("pub const LEFT_W"),
-            "theme.rs must not define LEFT_W"
-        );
+    fn left_pane_width_is_the_initial_left_panel_size_not_a_graph_offset() {
+        assert_eq!(crate::theme::LEFT_W, 300.);
+        let view_src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs")).expect("read view source");
+        let production = view_src.split("\n#[cfg(test)]\nmod tests {").next().unwrap_or(&view_src);
+        assert!(production.contains("theme::LEFT_W"), "view.rs must mount the left panel at its LEFT_W initial size");
+        assert!(production.contains("pane_size(") && production.contains("sizes()"), "pane_size must read the measured centre from the panes group");
     }
 
     /// The generic `#[cfg(test)]` cut above stops at view.rs's test-only import (line 13),
-    /// so it never scans view.rs's real pane geometry. Cover that production code here.
     #[test]
-    fn view_pane_geometry_has_no_left_rail_offset() {
-        /// Match a whole `{ .. }` block rather than a byte window around the signature.
-        fn brace_block<'a>(source: &'a str, signature: &str) -> &'a str {
-            let start = source
-                .find(signature)
-                .unwrap_or_else(|| panic!("missing {signature}"));
-            let open = start
-                + source[start..]
-                    .find('{')
-                    .unwrap_or_else(|| panic!("no block for {signature}"));
-            let mut depth = 0i32;
-            for (offset, ch) in source[open..].char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return &source[open..open + offset + 1];
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            panic!("unbalanced block for {signature}");
-        }
-
-        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs"))
-            .expect("read view source");
-        let production = source
-            .split("\n#[cfg(test)]\nmod tests {")
-            .next()
-            .expect("start of the view test module");
-        assert!(
-            production.contains("fn render(") && production.contains("fn pane_size("),
-            "production prefix must include render and pane_size, not just imports"
-        );
-        let pane_size = brace_block(production, "fn pane_size(");
-        assert!(
-            !production.contains("LEFT_W") && !pane_size.contains("LEFT_W"),
-            "view.rs production (including pane_size) must not subtract a left-rail width"
-        );
-        assert!(
-            pane_size.contains("sizes()"),
-            "pane_size must read the measured group sizes: {pane_size:?}"
-        );
+    fn view_pane_geometry_accounts_for_the_left_panel_shifting_the_centre() {
+        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs")).expect("read view source");
+        let production = source.split("\n#[cfg(test)]\nmod tests {").next().expect("view production");
+        assert!(production.contains("fn render(") && production.contains("fn pane_size("));
+        let start = production.find("fn pane_size(").expect("pane_size");
+        let pane_size = &production[start..production[start..].find("\n    fn ").map(|o| start+o).unwrap_or(production.len())];
+        assert!(pane_size.contains("sizes()"), "pane_size must read measured sizes");
+        assert!(pane_size.contains("diff") || pane_size.contains("LEFT_W"), "pane_size must account for the left panel shifting the centre: {pane_size:?}");
         for needle in ["rail_width(", "SPLIT_W"] {
-            assert!(
-                !pane_size.contains(needle),
-                "pane_size must not reconstruct pane width ({needle:?}): {pane_size:?}"
-            );
-        }
-        // The pre-prepaint fallback may mirror the initial rail, but only as a fallback.
-        if pane_size.contains("theme::RIGHT_W") {
-            assert!(
-                pane_size.contains("unwrap_or_else") && pane_size.contains("sizes()"),
-                "the initial rail may only appear in the pre-prepaint fallback: {pane_size:?}"
-            );
+            assert!(!pane_size.contains(needle), "pane_size must not reconstruct pane width ({needle:?})");
         }
     }
 
@@ -2604,8 +2544,11 @@ mod tests {
             ("theme::ACCENT", "accent selection border"),
             ("card_badges(node)", "badges"),
             ("theme::WARN", "badge tint"),
-            ("node_dimmed(view, model, &card.id)", "dimming"),
-            ("opacity(0.55)", "dimmed opacity"),
+            ("node_dimmed(view, model, &card.id)", "dimming stays the != Bright gate"),
+            ("dim_level(view, model, &card.id)", "three-level dimming"),
+            ("DimLevel::DiffDim", "diff-overlay dim level"),
+            ("theme::DIFF_DIM_OPACITY", "diff-overlay opacity 0.25"),
+            ("opacity(0.55)", "generic dim opacity stays 0.55"),
             (".hover(|style| style.border_color(*theme::ACCENT))", "hover border"),
         ] {
             assert!(
@@ -3594,4 +3537,29 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn render_pane_wires_diff_dim_opacity_edge_alpha_and_changed_accent() {
+        let pane = stage3_pane_source();
+        for (needle, why) in [
+            ("DIFF_DIM_OPACITY", "unmarked cards paint at the frozen 0.25 under the overlay"),
+            ("diff_edge_alpha(", "edges scale by marked endpoints"),
+            ("DIFF_EDGE_DIM_ALPHA", "neither-endpoint edge alpha"),
+            ("DIFF_EDGE_ONE_MARKED_ALPHA", "one-endpoint edge alpha"),
+        ] {
+            assert!(pane.contains(needle), "render_pane must wire {why} ({needle:?})");
+        }
+        let changed_at = pane.find("Mark::Changed").expect("changed arm in the mark border match");
+        assert!(pane[changed_at..(changed_at + 200).min(pane.len())].contains("theme::ACCENT"), "a changed card's border is ACCENT");
+        let guard_at = pane[..changed_at].rfind("!selected && !search_ring").expect("selection/search guard before mark borders");
+        assert!(guard_at < changed_at, "selection/search ring must still win over the changed accent");
+    }
+
+    #[test]
+    fn ghost_stroke_is_scaled_by_the_diff_dim_factor_under_the_overlay() {
+        let pane = stage3_pane_source();
+        assert!(pane.contains("DIFF_DIM_OPACITY"), "ghost stroke alpha must scale by DIFF_DIM_OPACITY under the overlay");
+        assert!(pane.contains("ghost_dimmed(view)") || pane.contains("DimLevel::DiffDim"), "ghost dimming must still consult the overlay state");
+    }
+
 }

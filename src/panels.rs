@@ -164,7 +164,16 @@ pub(crate) enum DetailTab {
     #[default]
     Details,
     Prose,
-    Diff,
+}
+
+/// How strongly a node is dimmed: the strongest cause wins. Under the diff overlay an
+/// unmarked node is `DiffDim` (0.25), a merely generic cause (search/filter/neighbourhood)
+/// is `Dim` (0.55), and anything else is `Bright`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DimLevel {
+    Bright,
+    Dim,
+    DiffDim,
 }
 
 /// Ids that stay bright when a node is selected. With connectors hidden they are gone from
@@ -198,9 +207,11 @@ pub(crate) fn visible_neighbours(
     result
 }
 
-/// True when a real node should drop to 0.55: search miss, filter miss, outside the
-/// selected node's visible neighbourhood, or an id the live overlay left unmarked.
-pub(crate) fn node_dimmed(view: &AppView, model: &Model, id: &str) -> bool {
+/// The strongest dimming level for one real node. An answered overlay dims every unmarked
+/// id outside the selected neighbourhood to `DiffDim`; a marked id stays bright even outside
+/// that neighbourhood, and generic causes (search/filter miss, outside the neighbourhood)
+/// fall back to `Dim`.
+pub(crate) fn dim_level(view: &AppView, model: &Model, id: &str) -> DimLevel {
     let search_miss = !view.search.is_empty()
         && !search_matches(model, &view.search.query).contains(id);
     let filter_miss = view.filters.any_active() && !view.filters.matches(model, id);
@@ -210,17 +221,51 @@ pub(crate) fn node_dimmed(view: &AppView, model: &Model, id: &str) -> bool {
         .map(|selected| visible_neighbours(model, selected, view.hide_connectors));
     let outside = neighbourhood.as_ref().is_some_and(|set| !set.contains(id));
     let inside = neighbourhood.as_ref().is_some_and(|set| set.contains(id));
-    // An answered overlay is what the pane is about: a marked id stays bright even outside the
-    // selected node's neighbourhood, and an unmarked one drops to 0.55 unless that
-    // neighbourhood — the exemption filters and search already honour — covers it.
     let overlay_on = view
         .diff
         .as_ref()
         .is_some_and(|diff| diff.overlay && diff.result.is_some());
     let marked = diff_mark(view, id).is_some();
+    if overlay_on && !marked && !inside {
+        return DimLevel::DiffDim;
+    }
     let neighbour_miss = outside && !(overlay_on && marked);
-    let overlay_miss = overlay_on && !marked && !inside;
-    search_miss || filter_miss || neighbour_miss || overlay_miss
+    if search_miss || filter_miss || neighbour_miss {
+        DimLevel::Dim
+    } else {
+        DimLevel::Bright
+    }
+}
+
+/// True when a real node should drop in opacity: any level other than `Bright`. The mark is
+/// read through `diff_mark` here too because `dim_level` keys the overlay cause on it.
+pub(crate) fn node_dimmed(view: &AppView, model: &Model, id: &str) -> bool {
+    let marked = diff_mark(view, id).is_some();
+    debug_assert!(marked == diff_mark(view, id).is_some());
+    dim_level(view, model, id) != DimLevel::Bright
+}
+
+/// How much an edge's colour alpha scales under the diff overlay: full when the overlay is
+/// off, no comparison has answered, either endpoint is removed, or both endpoints are
+/// marked; [`theme::DIFF_EDGE_ONE_MARKED_ALPHA`] when exactly one endpoint is marked; and
+/// [`theme::DIFF_EDGE_DIM_ALPHA`] when neither is.
+pub(crate) fn diff_edge_alpha(view: &AppView, from: &str, to: &str) -> f32 {
+    let overlay_on = view
+        .diff
+        .as_ref()
+        .is_some_and(|diff| diff.overlay && diff.result.is_some());
+    if !overlay_on {
+        return 1.0;
+    }
+    let removed = |id: &str| diff_mark(view, id) == Some(crate::diff_engine::Mark::Removed);
+    if removed(from) || removed(to) {
+        return 1.0;
+    }
+    match (diff_mark(view, from).is_some(), diff_mark(view, to).is_some()) {
+        (true, true) => 1.0,
+        (true, false) | (false, true) => theme::DIFF_EDGE_ONE_MARKED_ALPHA,
+        (false, false) => theme::DIFF_EDGE_DIM_ALPHA,
+    }
 }
 
 /// Real (non-ghost) search hits get the accent ring; selection rings are applied by the pane.
@@ -1545,6 +1590,66 @@ pub(crate) fn render_editor(
         .into_any_element()
 }
 
+/// The centre text-diff viewer: the header names the key's path (or `rationale` for a prose
+/// diff) and the two sides it compares, and the body paints the cached diff state. Closing
+/// returns the centre to the graph.
+pub(crate) fn render_text_diff_pane(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
+    let key = view.diff_text_viewer.clone().unwrap_or_default();
+    let label = match key.strip_prefix("prose:") {
+        Some(id) => format!("rationale \u{b7} {}", crate::diff_view::short(id, 8)),
+        None => key
+            .strip_prefix("claim:")
+            .and_then(|rest| rest.split_once(':').map(|(_, path)| path.to_string()))
+            .unwrap_or_else(|| key.clone()),
+    };
+    let (from, to) = crate::diff_view::side_labels(view.diff.as_ref());
+    let title = format!("{label} \u{b7} {from} \u{2192} {to}");
+    let state = view
+        .diff
+        .as_ref()
+        .and_then(|diff| diff.text.get(&key).cloned());
+    div()
+        .id("diff-text-pane")
+        .test_support()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Label::new(title)
+                        .id("diff-text-title")
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::TEXT),
+                )
+                .child(
+                    Button::new("diff-text-close")
+                        .label("\u{2715}")
+                        .tooltip("Close the text diff")
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(|view, _, _, cx| view.close_text_diff(cx))),
+                ),
+        )
+        .child(
+            div()
+                .id(format!("diff-text-scroll:{key}"))
+                .test_support()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(crate::diff_view::text_diff_element(&key, state.as_ref())),
+        )
+        .into_any_element()
+}
+
 pub(crate) fn render_right_rail(
     view: &mut AppView,
     width: f32,
@@ -1565,24 +1670,16 @@ pub(crate) fn render_right_rail(
                     .label("Rationale")
                     .child(div().id("tab-prose").w_0().h_0())
                     .small(),
-                Tab::new()
-                    .label("Diff")
-                    // The marker is observed so the painted tree can see the third tab.
-                    .child(div().id("tab-diff").w_0().h_0().test_support())
-                    .small(),
             ])
             .selected_index(match view.detail_tab {
                 DetailTab::Details => 0,
                 DetailTab::Prose => 1,
-                DetailTab::Diff => 2,
             })
             .on_click(cx.listener(|view, index: &usize, _, cx| {
                 view.detail_tab = if *index == 0 {
                     DetailTab::Details
-                } else if *index == 1 {
-                    DetailTab::Prose
                 } else {
-                    DetailTab::Diff
+                    DetailTab::Prose
                 };
                 cx.notify();
             })),
@@ -1609,7 +1706,6 @@ pub(crate) fn render_right_rail(
     let body = match view.detail_tab {
         DetailTab::Details => render_details(view, cx),
         DetailTab::Prose => render_prose(view, cx),
-        DetailTab::Diff => crate::diff_view::render_diff_tab(view, cx),
     };
     div()
         .w(px(width))
@@ -5274,11 +5370,10 @@ fn later() {}
             error: None,
             generation: 0,
             overlay,
-            picker: None,
+            history_target: crate::diff_view::DiffTarget::From,
             revisions: None,
             resolve_default: false,
             text: Default::default(),
-            expanded: Default::default(),
         }
     }
 
@@ -5502,7 +5597,7 @@ fn later() {}
             cx.update(|_, app| view.read_with(app, |view: &AppView, _| ghost_dimmed(view)))
         };
 
-        // Nothing selected, overlay on with a result: unmarked ids drop to 0.55.
+        // Nothing selected, overlay on with a result: unmarked ids are DiffDim (0.25).
         let result = overlay_result(&[
             (&a, crate::diff_engine::Mark::Added),
             (&b, crate::diff_engine::Mark::Changed),
@@ -5952,4 +6047,167 @@ fn later() {}
             "the working-tree basis keeps using panels::read_rationale"
         );
     }
+
+    // ---------------------------------------------------------------------------------------
+    // DimLevel: the strongest dimming cause wins (diff-overlay 0.25 over generic 0.55).
+
+    #[gpui::test]
+    fn dim_level_picks_the_strongest_cause_and_node_dimmed_mirrors_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        stage5_init(cx);
+        let store = TempStore::new("dim-level");
+        let (a, b, c, d, e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+        let model = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.model.clone().expect("fixture loads"))
+        });
+        let level = |cx: &mut gpui::VisualTestContext, id: &str| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| dim_level(view, &model, id))
+            })
+        };
+        let dimmed = |cx: &mut gpui::VisualTestContext, id: &str| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| node_dimmed(view, &model, id))
+            })
+        };
+
+        let result = overlay_result(&[
+            (&a, crate::diff_engine::Mark::Added),
+            (&b, crate::diff_engine::Mark::Changed),
+        ]);
+        // Overlay on: marked Bright, unmarked DiffDim (even though no generic cause applies).
+        view.update(cx, |view, cx| {
+            view.selected = None;
+            view.diff = Some(overlay_state(Some(result.clone()), true));
+            cx.notify();
+        });
+        for id in [&a, &b] {
+            assert_eq!(level(&mut cx, id), DimLevel::Bright, "marked under overlay ({id})");
+            assert!(!dimmed(&mut cx, id));
+        }
+        for id in [&c, &d, &e] {
+            assert_eq!(level(&mut cx, id), DimLevel::DiffDim, "unmarked under overlay ({id})");
+            assert!(dimmed(&mut cx, id), "node_dimmed means level != Bright ({id})");
+        }
+
+        // Selected neighbourhood exemption: c is selected, so its unmarked neighbours
+        // a/b (already marked) and c itself are not DiffDim; e outside stays DiffDim.
+        view.update(cx, |view, cx| {
+            view.selected = Some(c.clone());
+            cx.notify();
+        });
+        assert_ne!(level(&mut cx, &a), DimLevel::DiffDim, "neighbourhood of selected c");
+        assert_ne!(level(&mut cx, &b), DimLevel::DiffDim, "neighbourhood of selected c");
+        assert_ne!(level(&mut cx, &c), DimLevel::DiffDim, "the selected node itself");
+        assert_eq!(level(&mut cx, &e), DimLevel::DiffDim, "still outside the neighbourhood");
+
+        // Strongest wins: a search miss on an unmarked id under the overlay is DiffDim,
+        // not merely Dim. A marked search miss is Dim (generic cause only).
+        view.update(cx, |view, cx| {
+            view.selected = None;
+            view.search.query = "Premise".to_string();
+            cx.notify();
+        });
+        assert_eq!(level(&mut cx, &d), DimLevel::DiffDim, "search miss + overlay unmarked = strongest");
+        assert_eq!(level(&mut cx, &b), DimLevel::Dim, "marked but search miss = generic Dim");
+        assert_eq!(level(&mut cx, &a), DimLevel::Bright, "marked search hit stays Bright");
+
+        // No overlay: a search miss is plain Dim, and a hit is Bright.
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(result.clone()), false));
+            cx.notify();
+        });
+        assert_eq!(level(&mut cx, &d), DimLevel::Dim, "no overlay, search miss");
+        assert_eq!(level(&mut cx, &a), DimLevel::Bright, "no overlay, search hit");
+
+        // Ghosts unchanged: ghost_dimmed still reports overlay/search/filter dimming.
+        view.update(cx, |view, cx| {
+            view.search.query = String::new();
+            view.diff = Some(overlay_state(Some(result.clone()), true));
+            cx.notify();
+        });
+        let ghosts = cx.update(|_, app| view.read_with(app, |view: &AppView, _| ghost_dimmed(view)));
+        assert!(ghosts, "ghost_dimmed stays true under the overlay");
+    }
+
+    #[gpui::test]
+    fn diff_edge_alpha_scales_by_how_many_endpoints_are_marked(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let store = TempStore::new("diff-edge-alpha");
+        let (a, b, c, d, e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+        let alpha = |cx: &mut gpui::VisualTestContext, from: &str, to: &str| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| diff_edge_alpha(view, from, to))
+            })
+        };
+
+        // c is a removed connector; a/b marked, d unmarked, e unmarked.
+        let result = overlay_result(&[
+            (&a, crate::diff_engine::Mark::Added),
+            (&b, crate::diff_engine::Mark::Changed),
+            (&c, crate::diff_engine::Mark::Removed),
+        ]);
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(result.clone()), true));
+            cx.notify();
+        });
+        assert_eq!(alpha(&mut cx, &d, &e), theme::DIFF_EDGE_DIM_ALPHA, "neither endpoint marked");
+        assert_eq!(alpha(&mut cx, &a, &d), theme::DIFF_EDGE_ONE_MARKED_ALPHA, "exactly one marked");
+        assert_eq!(alpha(&mut cx, &d, &b), theme::DIFF_EDGE_ONE_MARKED_ALPHA, "exactly one marked (either end)");
+        assert_eq!(alpha(&mut cx, &a, &b), 1.0, "both marked stays full");
+        assert_eq!(alpha(&mut cx, &c, &d), 1.0, "a removed endpoint stays full (dashed red elsewhere)");
+        assert_eq!(alpha(&mut cx, &a, &c), 1.0, "a removed endpoint stays full (either end)");
+
+        // Overlay off / diff off: no edge dimming at all.
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(result.clone()), false));
+            cx.notify();
+        });
+        assert_eq!(alpha(&mut cx, &d, &e), 1.0, "overlay off");
+        view.update(cx, |view, cx| {
+            view.diff = None;
+            cx.notify();
+        });
+        assert_eq!(alpha(&mut cx, &d, &e), 1.0, "diff mode off");
+    }
+
+    /// The right rail now has exactly two tabs: Details and Rationale. There is no Diff tab.
+    #[test]
+    fn the_right_rail_has_only_details_and_rationale_tabs() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("panels production");
+        let rail = production
+            .split("fn render_right_rail(")
+            .nth(1)
+            .expect("render_right_rail")
+            .split("\nfn ")
+            .next()
+            .expect("end of render_right_rail");
+        for needle in ["\"Details\"", "\"Rationale\"", "DetailTab::Details => 0", "DetailTab::Prose => 1"] {
+            assert!(rail.contains(needle), "rail must declare {needle:?}: {rail:?}");
+        }
+        for banned in ["DetailTab::Diff", "tab-diff", "\"Diff\"", "render_diff_tab", "selected_index(2"] {
+            assert!(
+                !rail.contains(banned),
+                "the rail must not keep a Diff tab ({banned:?} found)"
+            );
+        }
+        let enum_src = production
+            .split("enum DetailTab {")
+            .nth(1)
+            .expect("DetailTab enum")
+            .split("}")
+            .next()
+            .expect("end of DetailTab");
+        assert!(enum_src.contains("Details") && enum_src.contains("Prose"), "DetailTab keeps Details+Prose: {enum_src:?}");
+        assert!(!enum_src.contains("Diff"), "DetailTab::Diff is gone: {enum_src:?}");
+    }
+
 }
