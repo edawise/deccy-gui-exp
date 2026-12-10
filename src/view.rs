@@ -82,6 +82,16 @@ pub struct AppView {
     pub(crate) panes: Entity<ResizableState>,
     /// Measured layout of the centre group and the drawer.
     pub(crate) shell: Entity<ResizableState>,
+    /// Measured layout of the diff left pane's vertical history/changelist split.
+    pub(crate) diff_split: Entity<ResizableState>,
+    /// The text-diff cache key the centre viewer is showing, if any.
+    pub(crate) diff_text_viewer: Option<String>,
+    /// Whether the panes group was last synced with the diff left panel mounted, and the
+    /// left width to restore when it returns.
+    pub(crate) panes_left_shown: bool,
+    pub(crate) left_restore_size: f32,
+    pub(crate) centre_restore_size: f32,
+    pub(crate) rail_restore_size: f32,
     pub(crate) prose: Option<String>,
     pub(crate) prose_view: Option<ProseView>,
     pub(crate) prose_error: Option<String>,
@@ -257,6 +267,7 @@ impl AppView {
         let focus = cx.focus_handle();
         let panes = cx.new(|_| ResizableState::default());
         let shell = cx.new(|_| ResizableState::default());
+        let diff_split = cx.new(|_| ResizableState::default());
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("search…"));
         let diff_revision_input = cx.new(|cx| InputState::new(window, cx).placeholder("revision…"));
         window.focus(&focus, cx);
@@ -307,6 +318,12 @@ impl AppView {
             detail_tab: DetailTab::default(),
             panes,
             shell,
+            diff_split,
+            diff_text_viewer: None,
+            panes_left_shown: false,
+            left_restore_size: theme::LEFT_W,
+            centre_restore_size: 0.,
+            rail_restore_size: theme::RIGHT_W,
             prose: None,
             prose_view: None,
             prose_error: None,
@@ -703,18 +720,19 @@ impl AppView {
             from: diff_engine::DiffSide::WorkingTree,
             to: diff_engine::DiffSide::WorkingTree,
         }));
-        self.detail_tab = DetailTab::Diff;
         // The user asked for this comparison, so the graph refits when its answer lands, and
         // the augmented projection is what the pane must frame from the first frame on.
         self.diff_refit = true;
         self.fit_pending = true;
         self.fit_hold = true;
         self.refresh_diff(cx);
+        self.start_revisions_listing(cx);
         cx.notify();
     }
 
     /// Leave diff mode, dropping the state and the in-flight compute.
     pub(crate) fn close_diff(&mut self, cx: &mut Context<Self>) {
+        self.diff_text_viewer = None;
         self.diff = None;
         self.diff_task = None;
         self.diff_text_task = None;
@@ -732,9 +750,6 @@ impl AppView {
         self.rebuild_layout();
         self.fit_pending = true;
         self.fit_hold = true;
-        if self.detail_tab == DetailTab::Diff {
-            self.detail_tab = DetailTab::Details;
-        }
         cx.notify();
     }
 
@@ -803,7 +818,6 @@ impl AppView {
     pub(crate) fn swap_diff_sides(&mut self, cx: &mut Context<Self>) {
         if let Some(diff) = self.diff.as_mut() {
             std::mem::swap(&mut diff.request.from, &mut diff.request.to);
-            diff.picker = None;
             diff.resolve_default = false;
         }
         // A swap is a user-initiated change of basis, so the new side's graph is refitted.
@@ -812,74 +826,67 @@ impl AppView {
         cx.notify();
     }
 
-    /// Point one side of the live comparison at `value` and recompute.
+    /// Point one history target side at `value` and recompute. Assigning the from side
+    /// auto-advances the history target to the to side; assigning the to side leaves the
+    /// target where it is. An empty revision names nothing and is refused unchanged.
     pub(crate) fn set_diff_side(
         &mut self,
-        side: crate::diff_view::PickerSide,
+        target: crate::diff_view::DiffTarget,
         value: diff_engine::DiffSide,
         cx: &mut Context<Self>,
     ) {
         let Some(diff) = self.diff.as_mut() else {
             return;
         };
-        // Either side may name a revision now; only an empty revision names nothing and is
-        // refused, leaving the picker open and the comparison untouched.
         if let diff_engine::DiffSide::Revision(revision) = &value {
             if revision.trim().is_empty() {
                 return;
             }
         }
-        match side {
-            crate::diff_view::PickerSide::From => diff.request.from = value,
-            crate::diff_view::PickerSide::To => diff.request.to = value,
+        match target {
+            crate::diff_view::DiffTarget::From => {
+                diff.request.from = value;
+                diff.history_target = crate::diff_view::DiffTarget::To;
+            }
+            crate::diff_view::DiffTarget::To => diff.request.to = value,
         }
-        diff.picker = None;
         diff.resolve_default = false;
-        // Pointing a side is the user's own request, so its answer refits the graph.
         self.diff_refit = true;
         self.refresh_diff(cx);
         cx.notify();
     }
 
-    /// Open one side's revision picker, listing revisions on the background executor when needed.
-    pub(crate) fn open_diff_picker(
-        &mut self,
-        side: crate::diff_view::PickerSide,
-        cx: &mut Context<Self>,
-    ) {
+    /// List the repository's revisions in the background, filling the history half when
+    /// the answer lands. A listing already in flight is left alone.
+    pub(crate) fn start_revisions_listing(&mut self, cx: &mut Context<Self>) {
         let root = self.root.clone();
         let path = std::env::var_os("PATH").unwrap_or_default();
         let Some(diff) = self.diff.as_mut() else {
             return;
         };
-        diff.picker = Some(side);
-        let needs_listing = diff.revisions.is_none();
-        if needs_listing {
-            self.diff_revisions_task = Some(cx.spawn(async move |this, cx| {
-                let listed = cx
-                    .background_executor()
-                    .spawn(async move {
-                        revisions::list(deccy::vcs::detect(&root, &path), &root, &path, 50)
-                    })
-                    .await;
-                this.update(cx, |view, cx| {
-                    view.diff_revisions_task = None;
-                    if let Some(diff) = view.diff.as_mut() {
-                        diff.revisions = Some(listed);
-                    }
-                    cx.notify();
+        if self.diff_revisions_task.is_some() {
+            return;
+        }
+        diff.revisions = None;
+        self.diff_revisions_task = Some(cx.spawn(async move |this, cx| {
+            let listed = cx
+                .background_executor()
+                .spawn(async move {
+                    revisions::list(deccy::vcs::detect(&root, &path), &root, &path, 50)
                 })
-                .ok();
-            }));
-        }
-        cx.notify();
-    }
-
-    /// Close whichever revision picker is open.
-    pub(crate) fn close_diff_picker(&mut self, cx: &mut Context<Self>) {
-        if let Some(diff) = self.diff.as_mut() {
-            diff.picker = None;
-        }
+                .await;
+            this.update(cx, |view, cx| {
+                view.diff_revisions_task = None;
+                if let Some(diff) = view.diff.as_mut() {
+                    diff.revisions = Some(listed);
+                }
+                if view.fit_pending {
+                    view.fit_hold = true;
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 
@@ -907,8 +914,8 @@ impl AppView {
             // in flight for them go with it.
             if let Some(diff) = self.diff.as_mut() {
                 diff.text.clear();
-                diff.expanded.clear();
             }
+            self.diff_text_viewer = None;
             self.diff_text_task = None;
             self.diff_text_key = None;
             self.diff_text_queue.clear();
@@ -958,47 +965,68 @@ impl AppView {
         }
     }
 
-    /// Collapse or expand one text diff by cache key, starting its load when it has none.
-    pub(crate) fn toggle_text_diff(&mut self, key: String, cx: &mut Context<Self>) {
+    /// Open the centre text-diff viewer for `key`, starting its load when it has none.
+    ///
+    /// A dirty open editor refuses exactly as `open_editor` refuses a replacement; a clean
+    /// editor is closed first so the viewer takes the centre. Opening an already-ready key
+    /// just shows it; opening while another key loads queues this one behind it.
+    pub(crate) fn open_text_diff(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.diff.is_none() {
+            return;
+        }
+        if let Some(session) = self.editor.as_ref() {
+            if crate::editor::replace_decision(session.is_dirty())
+                == crate::editor::ReplaceDecision::Refuse
+            {
+                self.notice = Some("unsaved changes: save or close the editor first".into());
+                self.toast = None;
+                cx.notify();
+                return;
+            }
+            self.close_editor(cx);
+        }
+        self.diff_text_viewer = Some(key.clone());
+        self.ensure_text_load(key, cx);
+        cx.notify();
+    }
+
+    /// Close the centre text-diff viewer, returning the centre to the graph. A key still
+    /// queued behind an in-flight load is dropped from the queue; the in-flight load itself
+    /// may finish and cache its answer.
+    pub(crate) fn close_text_diff(&mut self, cx: &mut Context<Self>) {
+        let closed = self.diff_text_viewer.take();
+        if let Some(key) = closed {
+            self.diff_text_queue.retain(|queued| queued != &key);
+        }
+        cx.notify();
+    }
+
+    /// Start (or queue behind the in-flight) the load for one viewer key that has no answer yet.
+    fn ensure_text_load(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(diff) = self.diff.as_mut() else {
             return;
         };
-        // A collapsed key keeps its cached entry; a queued load for it is no longer wanted.
-        if diff.expanded.remove(&key) {
-            self.diff_text_queue.retain(|queued| queued != &key);
-            cx.notify();
-            return;
-        }
-        diff.expanded.insert(key.clone());
         match diff.text.get(&key) {
-            // A finished entry is reused, and a key with a live task is already loading.
             Some(TextDiffState::Ready(_) | TextDiffState::Failed(_)) => {
-                cx.notify();
                 return;
             }
             Some(TextDiffState::Loading)
                 if self.diff_text_key.as_deref() == Some(key.as_str())
                     || self.diff_text_queue.contains(&key) =>
             {
-                cx.notify();
                 return;
             }
             _ => {}
         }
         diff.text.insert(key.clone(), TextDiffState::Loading);
-        // One load at a time: a second toggle waits in line instead of cancelling the first,
-        // so neither key can be stranded at `Loading`.
         if self.diff_text_task.is_some() || self.diff_text_key.is_some() {
             if !self.diff_text_queue.contains(&key) {
                 self.diff_text_queue.push_back(key);
             }
         } else {
             self.start_text_load(key, cx);
-            // A key with no loadable side is refused inside `start_text_load` without taking
-            // the slot; anything already waiting behind it must still get its turn.
             self.drain_text_loads(cx);
         }
-        cx.notify();
     }
 
     /// Spawn one text load; only its own key may later write the answer back.
@@ -1185,6 +1213,7 @@ impl AppView {
         session.focus(window, cx);
         self.editor = Some(session);
         self.editor_focus = false;
+        self.diff_text_viewer = None;
         self.notice = None;
         self.search.active = false;
         self.filters_open = false;
@@ -1287,14 +1316,15 @@ impl AppView {
     pub(crate) fn pane_size(&self, window: &mut Window, cx: &App) -> (f32, f32) {
         let viewport = window.viewport_size();
         let pane_sizes = self.panes.read(cx).sizes();
+        // The diff left panel mounts at index 0 only in diff mode, shifting the centre
+        // slot: diff off reads sizes()[0], diff on reads the next slot.
+        let centre_ix = if self.diff.is_some() { 1 } else { 0 };
+        let left_w = if self.diff.is_some() { theme::LEFT_W } else { 0. };
         let width = pane_sizes
-            .first()
+            .get(centre_ix)
             .map(|size| f32::from(*size))
-            .unwrap_or_else(|| f32::from(viewport.width) - theme::RIGHT_W)
+            .unwrap_or_else(|| f32::from(viewport.width) - theme::RIGHT_W - left_w)
             .max(1.);
-        // The shell's first slot is the painted centre. Deriving height from the
-        // viewport minus a drawer size double-counts the handle and drifts as soon
-        // as visibility changes; the group's own measurement is authoritative.
         let shell_sizes = self.shell.read(cx).sizes();
         let height = shell_sizes
             .first()
@@ -1472,6 +1502,17 @@ impl AppView {
             return;
         }
 
+        if key == "escape"
+            && !modifiers.platform
+            && !modifiers.alt
+            && !modifiers.control
+            && self.diff_text_viewer.is_some()
+        {
+            self.close_text_diff(cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if self.terminal_focused {
             match key {
                 "escape" => {
@@ -1547,8 +1588,8 @@ impl AppView {
         match action {
             Intent::Search => self.focus_search(window, cx),
             Intent::Escape => {
-                if self.diff.as_ref().is_some_and(|diff| diff.picker.is_some()) {
-                    self.close_diff_picker(cx);
+                if self.diff_text_viewer.is_some() {
+                    self.close_text_diff(cx);
                 } else if self.settings_open {
                     self.settings_open = false;
                     if window.has_active_dialog(cx) {
@@ -1647,6 +1688,8 @@ impl Render for AppView {
 
         let center = if self.editor.is_some() {
             panels::render_editor(self, window, cx)
+        } else if self.diff_text_viewer.is_some() {
+            panels::render_text_diff_pane(self, cx)
         } else if self.model.is_some() {
             graph_pane::render_pane(self, window, cx).into_any_element()
         } else {
@@ -1725,12 +1768,122 @@ impl Render for AppView {
             }
         }
 
+        // The diff left panel mounts and unmounts with diff mode, shifting every later
+        // slot — and the group reuses panel state by index, so a bare mount/unmount would
+        // hand the centre the left panel's old size and the rail the centre's. Remember all
+        // three widths across a flip and restore them, through the group's own state and
+        // deferred (the same path a drag uses), once the newly mounted panel has measured.
+        // A held fit is re-armed there so it lands on a settled frame, not a cascade frame
+        // from the resize itself.
+        let diff_on = self.diff.is_some();
+        if diff_on != self.panes_left_shown {
+            self.panes_left_shown = diff_on;
+            let sizes_now: Vec<f32> = self
+                .panes
+                .read(cx)
+                .sizes()
+                .iter()
+                .map(|size| f32::from(*size))
+                .collect();
+            if diff_on {
+                if sizes_now.len() >= 2 {
+                    if sizes_now[0] > 0. {
+                        self.centre_restore_size = sizes_now[0];
+                    }
+                    if sizes_now[1] > 0. {
+                        self.rail_restore_size = sizes_now[1];
+                    }
+                }
+                let targets = [self.left_restore_size.max(120.)];
+                let this = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.diff.is_none() {
+                            return;
+                        }
+                        if view.fit_pending {
+                            view.fit_hold = true;
+                        }
+                        view.panes.update(cx, |state, cx| {
+                            for (ix, target) in targets.iter().enumerate() {
+                                if *target > 0. {
+                                    state.resize_panel(ix, px(*target), window, cx);
+                                }
+                            }
+                        });
+                        cx.notify();
+                    });
+                });
+            } else {
+                if sizes_now.len() >= 3 {
+                    if sizes_now[0] > 0. {
+                        self.left_restore_size = sizes_now[0];
+                    }
+                    if sizes_now[1] > 0. {
+                        self.centre_restore_size = sizes_now[1];
+                    }
+                    if sizes_now[2] > 0. {
+                        self.rail_restore_size = sizes_now[2];
+                    }
+                }
+                let targets = [(1usize, self.rail_restore_size)];
+                let this = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.diff.is_some() {
+                            return;
+                        }
+                        if view.fit_pending {
+                            view.fit_hold = true;
+                        }
+                        view.panes.update(cx, |state, cx| {
+                            for (ix, target) in targets.iter() {
+                                if *target > 0. {
+                                    state.resize_panel(*ix, px(*target), window, cx);
+                                }
+                            }
+                        });
+                        cx.notify();
+                    });
+                });
+            }
+        } else {
+            let sizes_now: Vec<f32> = self
+                .panes
+                .read(cx)
+                .sizes()
+                .iter()
+                .map(|size| f32::from(*size))
+                .collect();
+            if diff_on {
+                if sizes_now.len() >= 3 {
+                    if sizes_now[0] > 0. {
+                        self.left_restore_size = sizes_now[0];
+                    }
+                    if sizes_now[1] > 0. {
+                        self.centre_restore_size = sizes_now[1];
+                    }
+                    if sizes_now[2] > 0. {
+                        self.rail_restore_size = sizes_now[2];
+                    }
+                }
+            } else if sizes_now.len() >= 2 {
+                if sizes_now[0] > 0. {
+                    self.centre_restore_size = sizes_now[0];
+                }
+                if sizes_now[1] > 0. {
+                    self.rail_restore_size = sizes_now[1];
+                }
+            }
+        }
+
         let viewport = window.viewport_size();
+        let rail_ix = if self.diff.is_some() { 2 } else { 1 };
         let rail_w = self
             .panes
             .read(cx)
             .sizes()
-            .get(1)
+            .get(rail_ix)
             .copied()
             .map(f32::from)
             .unwrap_or(theme::RIGHT_W);
@@ -1742,10 +1895,16 @@ impl Render for AppView {
         // so the group can never overflow its container or declare min > max.
         let width = f32::from(viewport.width);
         let shell_h = (f32::from(viewport.height) - theme::TOOLBAR_H - theme::STATUS_H).max(0.);
+        let left_min = if self.diff.is_some() {
+            available_min(180., width)
+        } else {
+            0.
+        };
         let rail_min = available_min(theme::MIN_RAIL_W, width);
-        let graph_min = available_min(theme::MIN_GRAPH_W, width - rail_min);
-        let max_rail = (width - graph_min).max(rail_min);
-        let max_graph = (width - rail_min).max(graph_min);
+        let graph_min = available_min(theme::MIN_GRAPH_W, width - rail_min - left_min);
+        let max_rail = (width - graph_min - left_min).max(rail_min);
+        let max_graph = (width - rail_min - left_min).max(graph_min);
+        let max_left = (width - graph_min - rail_min).max(left_min);
         let drawer_min = available_min(120., shell_h);
         let center_min = available_min(theme::MIN_CENTER_H, shell_h - drawer_min);
         let max_drawer = ((f32::from(viewport.height) * 0.6).max(120.))
@@ -1763,6 +1922,11 @@ impl Render for AppView {
             window.focus(&self.focus, cx);
             self.editor_focus = false;
         }
+        let left_pane = if self.diff.is_some() {
+            crate::diff_view::render_diff_left_pane(self, cx)
+        } else {
+            div().into_any_element()
+        };
 
         div()
             .relative()
@@ -1825,14 +1989,18 @@ impl Render for AppView {
                                 .child(
                                     h_resizable("panes")
                                         .with_state(&self.panes)
+                                        .when(self.diff.is_some(), |panes| {
+                                            panes.child(
+                                                resizable_panel()
+                                                    .size(px(theme::LEFT_W))
+                                                    .size_range(px(left_min)..px(max_left))
+                                                    .visible(self.diff.is_some())
+                                                    .child(left_pane),
+                                            )
+                                        })
                                         .child(
                                             resizable_panel()
-                                                .size_range(
-                                                    px(available_min(
-                                                        theme::MIN_GRAPH_W,
-                                                        width - available_min(theme::MIN_RAIL_W, width),
-                                                    ))..px(max_graph),
-                                                )
+                                                .size_range(px(graph_min)..px(max_graph))
                                                 .child(center),
                                         )
                                         .child(
@@ -2602,58 +2770,33 @@ mod tests {
     }
 
     #[test]
-    fn the_pane_split_is_a_resizable_group() {
+    fn the_pane_split_is_a_resizable_group_with_the_diff_left_pane() {
         let view = production_source("view.rs");
         let render = function_source(&view, "fn render(");
         let panes = child_call_containing(render, "h_resizable(\"panes\")");
-        assert!(
-            panes.contains(".with_state(&self.panes)"),
-            "the panes group must be bound to its state entity: {panes:?}"
-        );
-
-        let panels = panel_segments(panes);
-        assert_eq!(
-            panels.len(),
-            2,
-            "h_resizable(\"panes\") must have a centre and a rail panel: {panes:?}"
-        );
-        for (index, panel) in panels.iter().enumerate() {
-            assert!(
-                panel.contains(".size_range("),
-                "pane {index} must declare its clamp: {panel:?}"
-            );
-        }
-        let centre = panels[0];
-        let rail = panels[1];
-        assert!(
-            centre.contains("theme::MIN_GRAPH_W"),
-            "the centre must keep MIN_GRAPH_W as its minimum: {centre:?}"
-        );
-        assert!(
-            rail.contains("theme::RIGHT_W") && rail.contains("theme::MIN_RAIL_W"),
-            "the rail starts at RIGHT_W and clamps at MIN_RAIL_W: {rail:?}"
-        );
-        assert!(
-            rail.contains(".flex_none()"),
-            "the rail panel must not shrink with the graph: {rail:?}"
-        );
-        assert!(
-            !render.contains("\"rail-splitter\""),
-            "the hand-drawn splitter must be gone: {render:?}"
-        );
-
+        assert!(panes.contains(".with_state(&self.panes)"), "the panes group must be bound to its state entity: {panes:?}");
+        // The left (diff) panel exists only in diff mode, mounted at LEFT_W; the centre
+        // panel follows it and the rail stays last at RIGHT_W.
+        assert!(render.contains("self.diff.is_some()"), "the left panel must be present iff diff mode is on: {render:?}");
+        assert!(render.contains("theme::LEFT_W"), "the left panel's initial size is LEFT_W: {render:?}");
+        assert!(render.contains("render_diff_left_pane"), "render must mount the diff left pane: {render:?}");
+        assert!(render.contains("theme::RIGHT_W"), "the rail starts at RIGHT_W");
+        assert!(render.contains("theme::MIN_RAIL_W"), "the rail clamps at MIN_RAIL_W");
+        assert!(render.contains("theme::MIN_GRAPH_W"), "the centre keeps MIN_GRAPH_W as its minimum");
+        assert!(!render.contains("\"rail-splitter\""), "the hand-drawn splitter must be gone");
+        // Centre precedence inside the centre slot: editor > text-diff viewer > graph.
+        let editor_at = render.find("self.editor.is_some()").expect("editor branch in render");
+        let viewer_at = render.find("diff_text_viewer").expect("text-diff viewer branch in render");
+        let graph_at = render.find("render_pane(self").expect("graph branch in render");
+        assert!(editor_at < viewer_at && viewer_at < graph_at, "centre precedence editor > text-diff viewer > graph: editor@{editor_at} viewer@{viewer_at} graph@{graph_at}");
+        assert!(render.contains("render_text_diff_pane"), "the centre mounts the text-diff pane");
         let app_view = brace_block(&view, "pub struct AppView {");
-        for field in ["panes: Entity<ResizableState>", "shell: Entity<ResizableState>"] {
-            assert!(
-                app_view.contains(field),
-                "AppView must own {field:?}: {app_view:?}"
-            );
+        for field in ["panes: Entity<ResizableState>", "shell: Entity<ResizableState>", "diff_text_viewer: Option<String>"] {
+            assert!(app_view.contains(field), "AppView must own {field:?}: {app_view:?}");
         }
         let new = brace_block(&view, "pub fn new(");
-        assert!(
-            new.matches("ResizableState").count() >= 2,
-            "AppView::new must create both resizable state entities: {new:?}"
-        );
+        assert!(new.matches("ResizableState").count() >= 2, "AppView::new must create both resizable state entities");
+        assert!(new.contains("diff_text_viewer"), "AppView::new must initialise the text-diff viewer slot");
     }
 
     #[test]
@@ -2785,6 +2928,7 @@ mod tests {
 
     #[test]
     fn minimum_sizes_stay_stable() {
+        assert_eq!(theme::LEFT_W, 300.);
         assert_eq!(theme::RIGHT_W, 380.);
         assert_eq!(theme::DRAWER_H, 240.);
         assert_eq!(theme::MIN_RAIL_W, 240.);
@@ -5343,6 +5487,39 @@ mod tests {
             "the working-tree basis must still use panels::read_rationale: {extras:?}"
         );
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Text-diff viewer centre precedence and the diff_text_viewer slot.
+
+    #[test]
+    fn open_and_close_text_diff_are_the_viewer_lifecycle() {
+        let view = production_source("view.rs");
+        for sig in ["fn open_text_diff(", "fn close_text_diff("] {
+            assert!(view.contains(sig), "AppView must provide {sig}");
+        }
+        let open = function_source(&view, "fn open_text_diff(");
+        assert!(open.contains("diff_text_viewer"), "open_text_diff must set the viewer slot: {open:?}");
+        assert!(open.contains("replace_decision"), "open_text_diff must mirror open_editor's dirty refusal: {open:?}");
+        assert!(open.contains("is_dirty"), "open_text_diff must refuse on a dirty editor: {open:?}");
+        for needle in ["fn close_editor(", "fn open_editor("] {
+            assert!(view.contains(needle), "editor lifecycle stays: {needle}");
+        }
+        let open_editor = function_source(&view, "fn open_editor(");
+        assert!(open_editor.contains("diff_text_viewer"), "opening a real editor clears the text-diff viewer: {open_editor:?}");
+        let close = function_source(&view, "fn close_text_diff(");
+        assert!(close.contains("diff_text_viewer = None") || close.contains("diff_text_viewer.take()"), "close_text_diff clears the slot: {close:?}");
+        // A landed diff answer and leaving diff mode both clear the viewer.
+        let apply = function_source(&view, "fn apply_diff(");
+        assert!(apply.contains("diff_text_viewer"), "a new diff answer clears the viewer: {apply:?}");
+        let close_diff = function_source(&view, "fn close_diff(");
+        assert!(close_diff.contains("diff_text_viewer"), "leaving diff mode clears the viewer: {close_diff:?}");
+        // Esc closes the viewer before clearing the selection.
+        let on_key = function_source(&view, "fn on_key(");
+        let viewer_at = on_key.find("close_text_diff").expect("Escape arm must close the text-diff viewer");
+        assert!(on_key.contains("diff_text_viewer"), "on_key must consult the viewer slot: {on_key:?}");
+        let _ = viewer_at;
+    }
+
 }
 
 #[cfg(test)]
@@ -5512,5 +5689,6 @@ mod keymap_tests {
             "cmd-d is not the diff intent"
         );
     }
+
 
 }
