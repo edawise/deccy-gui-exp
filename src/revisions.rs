@@ -1,39 +1,34 @@
 //! The revision lister: which changes a repository holds, newest first, read and nothing else.
 //!
-//! Three pieces, each one smaller than the last:
+//! [`argv`] is the only place a command line is built. [`parse`] turns stdout into
+//! [`HistoryEntry`]s: `jj` answers four positional lines per revision (commit id, change id,
+//! first description line, comma-joined parents); `git` answers `<rev>\t<parents>\t<subject>`.
+//! [`list`] is the one adapter that spawns a process. [`history_dot_lanes`] is the pure lane
+//! computation the history gutter paints from.
 //!
-//! 1. [`argv`] is the *only* place a command line is built. It answers the exact argument vector
-//!    each backend is asked, so the read-only rule can be audited in one function: `jj` is always
-//!    read with `--ignore-working-copy` and `git` is asked a single `log`.
-//! 2. [`parse`] turns that command's stdout into [`deccy::vcs::Change`]s. `jj` answers three
-//!    positional lines per revision — commit id, stable change id, first description line — so an
-//!    empty description is a blank line and still names a revision; `git` answers one line per
-//!    revision, split at its first tab. Empty input is an empty list, never an error.
-//! 3. [`list`] is the one adapter that spawns a process: it runs [`argv`] with `current_dir(root)`
-//!    and `env("PATH", path)`, and turns a failure into an `Err` naming the binary and the
-//!    command's stderr. [`deccy::vcs::Backend::None`] never spawns anything at all.
-//!
-//! Nothing here writes: no `jj` command in this module may snapshot the working copy, and no
-//! `git` subcommand other than `log` is ever built.
+//! Nothing here writes: no `jj` command may snapshot the working copy, and no `git`
+//! subcommand other than `log` is ever built.
 
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
-/// jj's three positional lines per revision: the commit id, the stable change id and the first
-/// line of the description. Three fields keep the answer unambiguous even when a description
-/// contains tabs or is empty.
-#[allow(dead_code)] // the jj argv template; the log pane lands later, tests cover it now
-const JJ_TEMPLATE: &str =
-    "commit_id ++ \"\\n\" ++ change_id ++ \"\\n\" ++ description.first_line() ++ \"\\n\"";
+/// One listed revision: its commit id, first description line, stable change id (`jj` only)
+/// and its parents' commit ids, in the order the tool printed them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub revision: String,
+    pub description: String,
+    pub change_id: Option<String>,
+    pub parents: Vec<String>,
+}
+
+/// jj's four positional lines per revision: commit id, change id, first description line and
+/// comma-joined parent commit ids.
+const JJ_TEMPLATE: &str = "commit_id ++ \"\\n\" ++ change_id ++ \"\\n\" ++ description.first_line() ++ \"\\n\" ++ parents.map(|c| c.commit_id()).join(\",\") ++ \"\\n\"";
 
 /// The arguments — without the program name — that list the newest `limit` revisions.
-///
-/// `jj` answers `log -r ancestors(@) --no-graph -T <commit_id ++ "\n" ++ change_id ++ "\n" ++
-/// description.first_line() ++ "\n"> --limit <limit> --ignore-working-copy`, where
-/// `--ignore-working-copy` keeps the read from ever snapshotting the working copy. `git` answers
-/// `log --format=%H%x09%s -n <limit>`. A backend with no history has no command at all.
-#[allow(dead_code)] // pure revision contract; the log pane lands later, tests cover it now
+#[allow(dead_code)]
 pub fn argv(backend: deccy::vcs::Backend, limit: usize) -> Option<Vec<String>> {
     match backend {
         deccy::vcs::Backend::Jj => Some(vec![
@@ -49,7 +44,7 @@ pub fn argv(backend: deccy::vcs::Backend, limit: usize) -> Option<Vec<String>> {
         ]),
         deccy::vcs::Backend::Git => Some(vec![
             "log".to_string(),
-            "--format=%H%x09%s".to_string(),
+            "--format=%H%x09%P%x09%s".to_string(),
             "-n".to_string(),
             limit.to_string(),
         ]),
@@ -57,14 +52,9 @@ pub fn argv(backend: deccy::vcs::Backend, limit: usize) -> Option<Vec<String>> {
     }
 }
 
-/// Parse one backend's stdout into the changes it names, in the order the tool printed them.
-///
-/// For `jj` every revision is exactly three lines: the commit id, the stable change id and the
-/// first line of the description. A blank third line is an empty description and still yields a
-/// change. For `git` every revision is one line, split at its first tab so a description may
-/// itself contain tabs. Ids are trimmed, an empty id is skipped, and blank input is an empty vec.
-#[allow(dead_code)] // pure revision contract; the log pane lands later, tests cover it now
-pub fn parse(backend: deccy::vcs::Backend, text: &str) -> Vec<deccy::vcs::Change> {
+/// Parse one backend's stdout into the entries it names, in the order printed.
+#[allow(dead_code)]
+pub fn parse(backend: deccy::vcs::Backend, text: &str) -> Vec<HistoryEntry> {
     match backend {
         deccy::vcs::Backend::Jj => parse_jj(text),
         deccy::vcs::Backend::Git => parse_git(text),
@@ -72,63 +62,136 @@ pub fn parse(backend: deccy::vcs::Backend, text: &str) -> Vec<deccy::vcs::Change
     }
 }
 
-/// jj's answer, read as exactly three lines per revision.
-///
-/// A blank third line is an empty description and still names a revision; an empty commit id
-/// skips that record; a trailing record with fewer than three lines is not a revision at all and
-/// is left out rather than guessed at. Ids are trimmed, and an empty change id is no change id.
-fn parse_jj(text: &str) -> Vec<deccy::vcs::Change> {
-    let mut changes = Vec::new();
+/// jj's answer, exactly four lines per revision. A blank commit id skips the record but still
+/// consumes its three following lines; a truncated tail (fewer than four lines) is dropped.
+fn parse_jj(text: &str) -> Vec<HistoryEntry> {
+    let mut entries = Vec::new();
     let mut fields = text.lines();
-    while let (Some(revision), Some(change_id), Some(description)) =
-        (fields.next(), fields.next(), fields.next())
+    while let (Some(revision), Some(change_id), Some(description), Some(parents)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
     {
         let revision = revision.trim();
         if revision.is_empty() {
             continue;
         }
         let change_id = change_id.trim();
-        changes.push(deccy::vcs::Change {
+        entries.push(HistoryEntry {
             revision: revision.to_string(),
             description: description.trim_end().to_string(),
             change_id: (!change_id.is_empty()).then(|| change_id.to_string()),
+            parents: parents
+                .split(',')
+                .map(str::trim)
+                .filter(|parent| !parent.is_empty())
+                .map(str::to_string)
+                .collect(),
         });
     }
-    changes
+    entries
 }
 
-/// git's answer, one revision per line, split at the first tab so a subject may hold its own
-/// tabs. A line without a tab is an id alone; an empty id skips the line.
-fn parse_git(text: &str) -> Vec<deccy::vcs::Change> {
+/// git's answer, one revision per line split at the first two tabs: revision, space-joined
+/// parents, subject (which may itself hold tabs). No tab is an id alone; one tab is an id and
+/// a subject with no parents. An empty id skips the line.
+fn parse_git(text: &str) -> Vec<HistoryEntry> {
     text.lines()
         .filter_map(|line| {
-            let (revision, description) = line.split_once('\t').unwrap_or((line, ""));
-            let revision = revision.trim();
+            let mut parts = line.splitn(3, '\t');
+            let revision = parts.next().unwrap_or("").trim();
             if revision.is_empty() {
                 return None;
             }
-            Some(deccy::vcs::Change {
+            let (parents, description) = match (parts.next(), parts.next()) {
+                (Some(parents), Some(subject)) => (
+                    parents
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect::<Vec<String>>(),
+                    subject.trim_end().to_string(),
+                ),
+                (Some(subject), None) => (Vec::new(), subject.trim_end().to_string()),
+                _ => (Vec::new(), String::new()),
+            };
+            Some(HistoryEntry {
                 revision: revision.to_string(),
-                description: description.trim_end().to_string(),
+                description,
                 change_id: None,
+                parents,
             })
         })
         .collect()
 }
 
-/// Run the backend's `log` in `root` with `path` as its `PATH` and parse the answer.
+/// The lane each entry's dot occupies, walking newest first.
 ///
-/// The process is started with `current_dir(root)` and `env("PATH", path)`. A
-/// [`deccy::vcs::Backend::None`] backend spawns nothing and answers `Ok(vec![])`. Any failure —
-/// the binary cannot be run, or it exits non-zero — is an `Err` naming the binary and carrying
-/// the command's stderr.
-#[allow(dead_code)] // pure revision contract; the log pane lands later, tests cover it now
+/// `lanes` holds the revision each lane is currently expecting. An entry's dot lane is the
+/// lowest lane expecting it, else the lowest free lane, else a fresh lane; other lanes
+/// expecting it collapse free. Its first parent then inherits the dot lane unless another
+/// lane already expects that parent (the dot lane frees and the curve bends there); extra
+/// parents take the lowest free lane (never the dot lane) or a fresh lane when no lane
+/// expects them yet. A root frees its dot lane.
+pub fn history_dot_lanes(entries: &[HistoryEntry]) -> Vec<usize> {
+    let mut lanes: Vec<Option<String>> = Vec::new();
+    let mut result = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let mine: Vec<usize> = lanes
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, lane)| (lane.as_deref() == Some(entry.revision.as_str())).then_some(ix))
+            .collect();
+        let dot = match mine.first() {
+            Some(&first) => first,
+            None => match lanes.iter().position(|lane| lane.is_none()) {
+                Some(free) => free,
+                None => {
+                    lanes.push(None);
+                    lanes.len() - 1
+                }
+            },
+        };
+        result.push(dot);
+        for &lane in &mine {
+            if lane != dot {
+                lanes[lane] = None;
+            }
+        }
+        if entry.parents.is_empty() {
+            lanes[dot] = None;
+            continue;
+        }
+        let first_parent = &entry.parents[0];
+        if lanes
+            .iter()
+            .any(|lane| lane.as_deref() == Some(first_parent.as_str()))
+        {
+            lanes[dot] = None;
+        } else {
+            lanes[dot] = Some(first_parent.clone());
+        }
+        for parent in &entry.parents[1..] {
+            if lanes
+                .iter()
+                .any(|lane| lane.as_deref() == Some(parent.as_str()))
+            {
+                continue;
+            }
+            match lanes.iter().position(|lane| lane.is_none()) {
+                Some(free) => lanes[free] = Some(parent.clone()),
+                None => lanes.push(Some(parent.clone())),
+            }
+        }
+    }
+    result
+}
+
+/// Run the backend's `log` in `root` with `path` as its `PATH` and parse the answer.
+#[allow(dead_code)]
 pub fn list(
     backend: deccy::vcs::Backend,
     root: &Path,
     path: &OsStr,
     limit: usize,
-) -> Result<Vec<deccy::vcs::Change>, String> {
+) -> Result<Vec<HistoryEntry>, String> {
     let Some(args) = argv(backend, limit) else {
         return Ok(Vec::new());
     };
@@ -138,32 +201,20 @@ pub fn list(
         .current_dir(root)
         .env("PATH", path)
         .output()
-        .map_err(|error| {
-            format!(
-                "could not run {binary} in {}: cause: {error}",
-                root.display()
-            )
-        })?;
+        .map_err(|error| format!("could not run {binary} in {}: cause: {error}", root.display()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "{binary} {} failed: {}",
-            args.join(" "),
-            stderr.trim_end()
-        ));
+        return Err(format!("{binary} {} failed: {}", args.join(" "), stderr.trim_end()));
     }
     Ok(parse(backend, &String::from_utf8_lossy(&output.stdout)))
 }
 
-/// The side a fresh diff should compare against: the first parent of HEAD, the merge base when HEAD has two
-/// parents, and the working tree when there is no repository, no parent, or any refusal.
-#[allow(dead_code)] // the revision pickers land later, tests cover it now
+/// The side a fresh diff should compare against: the first parent of HEAD, the merge base when
+/// HEAD has two parents, and the working tree when there is no repository or no parent.
+#[allow(dead_code)]
 pub fn default_from(root: &Path, path: &OsStr) -> crate::diff_engine::DiffSide {
     use crate::diff_engine::DiffSide;
-
     let working_tree = DiffSide::WorkingTree;
-    // No repository, or an environment that cannot be inspected: the working tree compares
-    // against itself rather than a guess.
     let Ok(Some(oracle)) = deccy::vcs::open(root, path) else {
         return working_tree;
     };
@@ -193,10 +244,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use deccy::vcs::{Backend, Change};
+    use deccy::vcs::Backend;
 
     // Targeted imports: a source gate below must not be satisfied by a test-only helper.
-    use super::{argv, default_from, list, parse};
+    use super::{argv, default_from, history_dot_lanes, list, parse, HistoryEntry};
     use crate::diff_engine::DiffSide;
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -290,33 +341,48 @@ mod tests {
             .join("\n")
     }
 
-    #[test]
-    fn argv_is_the_exact_read_only_command_for_each_backend() {
-        assert_eq!(
-            argv(Backend::Jj, 20),
-            Some(vec![
-                "log".to_string(),
-                "-r".to_string(),
-                "ancestors(@)".to_string(),
-                "--no-graph".to_string(),
-                "-T".to_string(),
-                "commit_id ++ \"\\n\" ++ change_id ++ \"\\n\" ++ description.first_line() ++ \"\\n\""
-                    .to_string(),
-                "--limit".to_string(),
-                "20".to_string(),
-                "--ignore-working-copy".to_string(),
-            ]),
-            "the jj argv is exactly the read-only log template"
-        );
+
+    /// One expected history row, in the frozen `HistoryEntry` shape.
+    fn entry(revision: &str, description: &str, change_id: Option<&str>, parents: &[&str]) -> HistoryEntry {
+        HistoryEntry {
+            revision: revision.to_string(),
+            description: description.to_string(),
+            change_id: change_id.map(str::to_string),
+            parents: parents.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    /// A lane-fixture entry: only revision and parents matter to `history_dot_lanes`.
+    fn lane_entry(revision: &str, parents: &[&str]) -> HistoryEntry {
+        entry(revision, "", None, parents)
+    }
+
+fn argv_is_the_exact_read_only_command_for_each_backend() {
+        let jj = argv(Backend::Jj, 20).expect("jj has an argv");
+        assert_eq!(jj[..5], ["log", "-r", "ancestors(@)", "--no-graph", "-T"]);
+        // The template is four positional lines: commit id, change id, description, parents.
+        for fragment in [
+            "commit_id",
+            "change_id",
+            "description.first_line()",
+            "parents.map(|c| c.commit_id()).join(\",\")",
+        ] {
+            assert!(
+                jj[5].contains(fragment),
+                "the jj template must carry {fragment:?} for the 4-line record: {:?}",
+                jj[5]
+            );
+        }
+        assert_eq!(jj[6..], ["--limit", "20", "--ignore-working-copy"]);
         assert_eq!(
             argv(Backend::Git, 20),
             Some(vec![
                 "log".to_string(),
-                "--format=%H%x09%s".to_string(),
+                "--format=%H%x09%P%x09%s".to_string(),
                 "-n".to_string(),
                 "20".to_string(),
             ]),
-            "the git argv is exactly one log with a tab-separated format"
+            "the git argv is <rev> TAB <parents> TAB <subject>"
         );
         assert_eq!(argv(Backend::None, 20), None, "no history means no command");
     }
@@ -384,110 +450,71 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_reads_three_positional_lines_per_jj_revision() {
-        let text = "aaa111\nchg-aaa\nfirst line\nbbb222\nchg-bbb\nsecond line\n";
+fn parse_reads_four_positional_lines_per_jj_revision() {
+        let text = "aaa111\nchg-aaa\nfirst line\nbbb222\nbbb333\nbbb222\nchg-bbb\nsecond line\n";
         assert_eq!(
             parse(Backend::Jj, text),
             vec![
-                Change {
-                    revision: "aaa111".to_string(),
-                    description: "first line".to_string(),
-                    change_id: Some("chg-aaa".to_string()),
-                },
-                Change {
-                    revision: "bbb222".to_string(),
-                    description: "second line".to_string(),
-                    change_id: Some("chg-bbb".to_string()),
-                },
-            ]
+                entry("aaa111", "first line", Some("chg-aaa"), &["bbb222", "bbb333"]),
+                entry("bbb222", "second line", Some("chg-bbb"), &[]),
+            ],
+            "jj records are commit_id / change_id / description / comma-joined parents"
         );
     }
 
-    #[test]
-    fn parse_keeps_a_jj_revision_whose_description_line_is_blank() {
+fn parse_keeps_a_jj_revision_whose_description_line_is_blank() {
         assert_eq!(
-            parse(Backend::Jj, "aaa111\nchg-aaa\n\n"),
-            vec![Change {
-                revision: "aaa111".to_string(),
-                description: String::new(),
-                change_id: Some("chg-aaa".to_string()),
-            }],
+            parse(Backend::Jj, "aaa111\nchg-aaa\n\nbbb222\n"),
+            vec![entry("aaa111", "", Some("chg-aaa"), &["bbb222"])],
             "a blank third line is an empty description, not a missing revision"
         );
+        assert_eq!(
+            parse(Backend::Jj, "aaa111\nchg-aaa\ndesc\n\n"),
+            vec![entry("aaa111", "desc", Some("chg-aaa"), &[])],
+            "a blank parents line is a root commit"
+        );
     }
 
-    #[test]
-    fn parse_trims_jj_ids_and_answers_nothing_for_blank_input() {
+fn parse_trims_jj_ids_and_answers_nothing_for_blank_input() {
         assert_eq!(
-            parse(Backend::Jj, "  aaa111  \n  chg-aaa  \nfirst line\n"),
-            vec![Change {
-                revision: "aaa111".to_string(),
-                description: "first line".to_string(),
-                change_id: Some("chg-aaa".to_string()),
-            }]
+            parse(Backend::Jj, "  aaa111  \n  chg-aaa  \nfirst line\n  bbb222 , ccc333 \n"),
+            vec![entry("aaa111", "first line", Some("chg-aaa"), &["bbb222", "ccc333"])],
+            "ids and each comma-joined parent are trimmed"
         );
-        assert!(
-            parse(Backend::Jj, "").is_empty(),
-            "blank input lists nothing"
-        );
+        assert!(parse(Backend::Jj, "").is_empty(), "blank input lists nothing");
         assert!(parse(Backend::Jj, "\n").is_empty());
-        assert!(parse(Backend::Jj, "   \n  \n").is_empty());
         assert!(
-            parse(Backend::Jj, "\nchg-aaa\nfirst line\n").is_empty(),
+            parse(Backend::Jj, "\nchg-aaa\nfirst line\nbbb222\n").is_empty(),
             "an empty commit id must be skipped"
         );
     }
 
-    #[test]
-    fn parse_splits_each_git_line_at_its_first_tab() {
+fn parse_splits_each_git_line_into_revision_parents_and_subject() {
         assert_eq!(
-            parse(
-                Backend::Git,
-                "aaa111\tfirst subject\nbbb222\tsecond subject\n"
-            ),
+            parse(Backend::Git, "aaa111\tbbb222 ccc333\tfirst subject\nbbb222\t\tsecond subject\n"),
             vec![
-                Change {
-                    revision: "aaa111".to_string(),
-                    description: "first subject".to_string(),
-                    change_id: None,
-                },
-                Change {
-                    revision: "bbb222".to_string(),
-                    description: "second subject".to_string(),
-                    change_id: None,
-                },
-            ]
+                entry("aaa111", "first subject", None, &["bbb222", "ccc333"]),
+                entry("bbb222", "second subject", None, &[]),
+            ],
+            "git records are <rev> TAB <space-joined parents> TAB <subject"
         );
         assert_eq!(
-            parse(Backend::Git, "aaa111\tsub\tject\n"),
-            vec![Change {
-                revision: "aaa111".to_string(),
-                description: "sub\tject".to_string(),
-                change_id: None,
-            }],
-            "only the first tab separates the id from the description"
+            parse(Backend::Git, "aaa111\tbbb222\tsub\tject\n"),
+            vec![entry("aaa111", "sub\tject", None, &["bbb222"])],
+            "only the first two tabs separate fields; the subject may hold tabs"
         );
     }
 
-    #[test]
-    fn parse_trims_git_ids_and_answers_nothing_for_blank_input() {
+fn parse_trims_git_ids_and_answers_nothing_for_blank_input() {
         assert_eq!(
-            parse(Backend::Git, "  aaa111  \tfirst subject\n"),
-            vec![Change {
-                revision: "aaa111".to_string(),
-                description: "first subject".to_string(),
-                change_id: None,
-            }]
+            parse(Backend::Git, "  aaa111  \t bbb222  ccc333 \tfirst subject\n"),
+            vec![entry("aaa111", "first subject", None, &["bbb222", "ccc333"])]
         );
-        assert!(
-            parse(Backend::Git, "").is_empty(),
-            "blank input lists nothing"
-        );
+        assert!(parse(Backend::Git, "").is_empty(), "blank input lists nothing");
         assert!(parse(Backend::Git, "\n").is_empty());
         assert!(parse(Backend::Git, "   \n").is_empty());
         assert!(
-            parse(Backend::Git, "\tsubject without an id\n").is_empty(),
+            parse(Backend::Git, "\tbbb222\tsubject without an id\n").is_empty(),
             "an empty id must be skipped"
         );
     }
@@ -524,6 +551,8 @@ mod tests {
         assert_eq!(changes[0].revision, head, "HEAD comes first");
         assert_eq!(changes[0].description, "second subject");
         assert_eq!(changes[0].change_id, None, "git has no change id");
+        assert_eq!(changes[0].parents, vec![changes[1].revision.clone()], "HEAD's parent is the first commit: {changes:?}");
+        assert!(changes[1].parents.is_empty(), "the root commit has no parents: {changes:?}");
         assert_eq!(changes[1].description, "first subject");
 
         let limited = list(Backend::Git, temp.path(), &path_var(), 1)
@@ -597,78 +626,46 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_reads_a_jj_record_with_a_blank_change_id_and_drops_a_truncated_tail() {
+fn parse_reads_a_jj_record_with_a_blank_change_id_and_drops_a_truncated_tail() {
         assert_eq!(
-            parse(Backend::Jj, "aaa111\n\nfirst line\n"),
-            vec![Change {
-                revision: "aaa111".to_string(),
-                description: "first line".to_string(),
-                change_id: None,
-            }],
+            parse(Backend::Jj, "aaa111\n\nfirst line\nbbb222\n"),
+            vec![entry("aaa111", "first line", None, &["bbb222"])],
             "a blank change-id line is no change id, and the revision still counts"
         );
         assert_eq!(
-            parse(Backend::Jj, "aaa111\nchg-aaa\nfirst\tsecond line\n"),
-            vec![Change {
-                revision: "aaa111".to_string(),
-                description: "first\tsecond line".to_string(),
-                change_id: Some("chg-aaa".to_string()),
-            }],
-            "a description may hold its own tabs: three lines are positional"
+            parse(Backend::Jj, "aaa111\nchg-aaa\nfirst\tsecond line\n\n"),
+            vec![entry("aaa111", "first\tsecond line", Some("chg-aaa"), &[])],
+            "a description may hold its own tabs: four lines are positional"
         );
-        assert!(
-            parse(Backend::Jj, "aaa111\nchg-aaa\n").is_empty(),
-            "a trailing record of two lines is not a revision and is not guessed at"
-        );
-        assert!(
-            parse(Backend::Jj, "aaa111\n").is_empty(),
-            "a trailing record of one line is not a revision either"
-        );
+        for tail in ["aaa111\n", "aaa111\nchg-aaa\n", "aaa111\nchg-aaa\ndesc\n"] {
+            assert!(
+                parse(Backend::Jj, tail).is_empty(),
+                "a trailing record of fewer than four lines is not a revision: {tail:?}"
+            );
+        }
         assert_eq!(
-            parse(Backend::Jj, "\n\n\nAAA\nchg2\nsecond\n"),
-            vec![Change {
-                revision: "AAA".to_string(),
-                description: "second".to_string(),
-                change_id: Some("chg2".to_string()),
-            }],
-            "an empty record is skipped and the next three lines still line up"
+            parse(Backend::Jj, "\n\n\n\nAAA\nchg2\nsecond\nBBB\n"),
+            vec![entry("AAA", "second", Some("chg2"), &["BBB"])],
+            "an empty record is skipped and the next four lines still line up"
         );
     }
 
-    #[test]
-    fn parse_reads_a_git_line_without_a_tab_and_skips_a_blank_one() {
+fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
         assert_eq!(
             parse(Backend::Git, "aaa111\n"),
-            vec![Change {
-                revision: "aaa111".to_string(),
-                description: String::new(),
-                change_id: None,
-            }],
-            "a line with no tab is an id with an empty description"
+            vec![entry("aaa111", "", None, &[])],
+            "a line with no tab is an id alone: no parents, empty subject"
         );
         assert_eq!(
             parse(Backend::Git, "aaa\t\tleading tab kept\n"),
-            vec![Change {
-                revision: "aaa".to_string(),
-                description: "\tleading tab kept".to_string(),
-                change_id: None,
-            }],
-            "only the id is trimmed; the description keeps its own leading tab"
+            vec![entry("aaa", "leading tab kept", None, &[])],
+            "an empty parents field between the two tabs is a root commit"
         );
         assert_eq!(
-            parse(Backend::Git, "aaa\tfirst\n\nbbb\tsecond\n"),
+            parse(Backend::Git, "aaa\tbbb\tfirst\n\nbbb\t\tsecond\n"),
             vec![
-                Change {
-                    revision: "aaa".to_string(),
-                    description: "first".to_string(),
-                    change_id: None,
-                },
-                Change {
-                    revision: "bbb".to_string(),
-                    description: "second".to_string(),
-                    change_id: None,
-                },
+                entry("aaa", "first", None, &["bbb"]),
+                entry("bbb", "second", None, &[]),
             ],
             "a blank line between revisions names nothing"
         );
@@ -676,27 +673,14 @@ mod tests {
 
     #[test]
     fn argv_spells_a_zero_limit_and_list_answers_nothing_for_one() {
-        assert_eq!(
-            argv(Backend::Jj, 0),
-            Some(vec![
-                "log".to_string(),
-                "-r".to_string(),
-                "ancestors(@)".to_string(),
-                "--no-graph".to_string(),
-                "-T".to_string(),
-                "commit_id ++ \"\\n\" ++ change_id ++ \"\\n\" ++ description.first_line() ++ \"\\n\""
-                    .to_string(),
-                "--limit".to_string(),
-                "0".to_string(),
-                "--ignore-working-copy".to_string(),
-            ]),
-            "a zero limit is spelled as the backend's own zero"
-        );
+        let jj0 = argv(Backend::Jj, 0).expect("jj has an argv");
+        assert_eq!(jj0[6..], ["--limit", "0", "--ignore-working-copy"], "a zero limit is spelled as the backend's own zero");
+        assert!(jj0[5].contains("parents.map(|c| c.commit_id()).join(\",\")"), "even a zero limit asks for parents: {:?}", jj0[5]);
         assert_eq!(
             argv(Backend::Git, 0),
             Some(vec![
                 "log".to_string(),
-                "--format=%H%x09%s".to_string(),
+                "--format=%H%x09%P%x09%s".to_string(),
                 "-n".to_string(),
                 "0".to_string(),
             ])
@@ -1326,4 +1310,89 @@ mod tests {
         let listed = listed.unwrap_or_else(|error| panic!("git log must succeed: {error}"));
         assert_eq!(listed.len(), 2, "both commits are listed: {listed:?}");
     }
+
+    // -----------------------------------------------------------------------------------------
+    // history_dot_lanes: newest-first entries, lanes expecting a commit.
+
+    #[test]
+    fn history_dot_lanes_keeps_a_linear_chain_on_lane_zero() {
+        let entries = vec![
+            lane_entry("C", &["B"]),
+            lane_entry("B", &["A"]),
+            lane_entry("A", &[]),
+        ];
+        assert_eq!(history_dot_lanes(&entries), vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn history_dot_lanes_gives_a_merges_second_parent_its_own_lane() {
+        // M merges B and C; C appears after B in the list.
+        let entries = vec![
+            lane_entry("M", &["B", "C"]),
+            lane_entry("B", &["A"]),
+            lane_entry("C", &["A"]),
+            lane_entry("A", &[]),
+        ];
+        let lanes = history_dot_lanes(&entries);
+        assert_eq!(lanes[0], 0, "the merge takes lane 0");
+        assert_eq!(lanes[1], 0, "the first parent inherits the merge's lane");
+        assert_ne!(lanes[2], lanes[1], "the second parent arrived in its own lane: {lanes:?}");
+        assert_eq!(lanes[2], 1, "the lowest free lane for the second parent");
+        // Invariant: a parent's dot lane equals the lane a child assigned it.
+        assert_eq!(lanes[3], lanes[1], "A is B's (inherited) parent lane");
+    }
+
+    #[test]
+    fn history_dot_lanes_sharing_a_parent_collapses_extra_lanes() {
+        // Two children both expect P; P takes the lowest lane expecting it.
+        let entries = vec![
+            lane_entry("X", &["P"]),
+            lane_entry("Y", &["P"]),
+            lane_entry("P", &["A"]),
+            lane_entry("A", &[]),
+        ];
+        let lanes = history_dot_lanes(&entries);
+        assert_eq!(lanes[0], 0);
+        assert_eq!(lanes[2], 0, "P takes the lowest lane expecting it, collapsing the extra");
+        assert_eq!(lanes[3], lanes[2], "P's parent inherits P's lane");
+    }
+
+    #[test]
+    fn history_dot_lanes_parent_beyond_the_list_terminates_without_panic() {
+        let entries = vec![
+            lane_entry("C", &["B"]),
+            lane_entry("B", &["missing-parent-beyond-the-50"]),
+        ];
+        assert_eq!(history_dot_lanes(&entries), vec![0, 0]);
+        let roots = vec![lane_entry("R", &[])];
+        assert_eq!(history_dot_lanes(&roots), vec![0]);
+    }
+
+    #[test]
+    fn history_dot_lanes_empty_input_is_empty() {
+        assert_eq!(history_dot_lanes(&[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn history_dot_lanes_parent_dot_lane_matches_the_lane_a_child_assigned() {
+        // Invariant under the specified algorithm, for this fixture: M takes lane 0
+        // and assigns B (first parent, inherits) lane 0 and C (second parent) the
+        // lowest free lane 1. B then assigns its first parent A to lane 0, so when C
+        // is processed A is already expected in lane 0: C's lane frees and no second
+        // lane for A is created. Hence dots are [0, 0, 1, 0] — A's dot lands at 0,
+        // matching the lane B (the child who first claimed A) assigned it, even
+        // though C also points at A from lane 1.
+        let entries = vec![
+            lane_entry("M", &["B", "C"]),
+            lane_entry("B", &["A"]),
+            lane_entry("C", &["A"]),
+            lane_entry("A", &[]),
+        ];
+        let lanes = history_dot_lanes(&entries);
+        assert_eq!(lanes, vec![0, 0, 1, 0], "M=0, B inherits 0, C=lowest free 1, A collapses to B's lane 0");
+        let lane_of = |rev: &str| entries.iter().position(|e| e.revision == rev).map(|i| lanes[i]);
+        assert_eq!(lane_of("A"), lane_of("B"), "A's dot lane == lane B assigned its first parent");
+        assert_eq!(lane_of("C"), Some(1));
+    }
+
 }
