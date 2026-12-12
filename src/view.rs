@@ -826,9 +826,10 @@ impl AppView {
         cx.notify();
     }
 
-    /// Point one history target side at `value` and recompute. Assigning the from side
-    /// auto-advances the history target to the to side; assigning the to side leaves the
-    /// target where it is. An empty revision names nothing and is refused unchanged.
+    /// Point one history target side at `value` and recompute. Assigning a side drops
+    /// the relocated marker (`history_target` back to `None`), so the next history-row
+    /// click previews instead of assigning. An empty revision names nothing and is
+    /// refused unchanged.
     pub(crate) fn set_diff_side(
         &mut self,
         target: crate::diff_view::DiffTarget,
@@ -844,12 +845,74 @@ impl AppView {
             }
         }
         match target {
-            crate::diff_view::DiffTarget::From => {
-                diff.request.from = value;
-                diff.history_target = crate::diff_view::DiffTarget::To;
-            }
+            crate::diff_view::DiffTarget::From => diff.request.from = value,
             crate::diff_view::DiffTarget::To => diff.request.to = value,
         }
+        diff.history_target = None;
+        diff.resolve_default = false;
+        self.diff_refit = true;
+        self.refresh_diff(cx);
+        cx.notify();
+    }
+
+    /// Preview one history entry's edits: compare its first parent against the entry
+    /// itself. A root entry has no parent to compare against and changes nothing.
+    pub(crate) fn preview_history_revision(
+        &mut self,
+        revision: String,
+        parents: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(diff) = self.diff.as_mut() else {
+            return;
+        };
+        let Some(parent) = parents.first() else {
+            cx.notify();
+            return;
+        };
+        diff.request.from = diff_engine::DiffSide::Revision(parent.clone());
+        diff.request.to = diff_engine::DiffSide::Revision(revision);
+        diff.history_target = None;
+        diff.resolve_default = false;
+        self.diff_refit = true;
+        self.refresh_diff(cx);
+        cx.notify();
+    }
+
+    /// Preview the working tree's edits against the previous change: `HEAD` for git,
+    /// the working-copy change's parent (`@-`) for jj, whose `@` row is the working
+    /// tree itself. With no listed history there is nothing to compare against.
+    pub(crate) fn preview_working_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(diff) = self.diff.as_mut() else {
+            return;
+        };
+        let entries = match diff.revisions.clone() {
+            Some(Ok(entries)) => entries,
+            _ => {
+                cx.notify();
+                return;
+            }
+        };
+        let Some(first) = entries.first() else {
+            cx.notify();
+            return;
+        };
+        let from_revision = if first.change_id.is_some() {
+            first
+                .parents
+                .first()
+                .cloned()
+                .or_else(|| entries.get(1).map(|entry| entry.revision.clone()))
+        } else {
+            Some(first.revision.clone())
+        };
+        let Some(from_revision) = from_revision else {
+            cx.notify();
+            return;
+        };
+        diff.request.from = diff_engine::DiffSide::Revision(from_revision);
+        diff.request.to = diff_engine::DiffSide::WorkingTree;
+        diff.history_target = None;
         diff.resolve_default = false;
         self.diff_refit = true;
         self.refresh_diff(cx);

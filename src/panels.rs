@@ -5370,7 +5370,7 @@ fn later() {}
             error: None,
             generation: 0,
             overlay,
-            history_target: crate::diff_view::DiffTarget::From,
+            history_target: None,
             revisions: None,
             resolve_default: false,
             text: Default::default(),

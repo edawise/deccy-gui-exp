@@ -64,8 +64,10 @@ pub(crate) struct DiffState {
     pub running: bool,
     pub generation: u64,
     pub overlay: bool,
-    /// The side whose revision picker is open, if any.
-    pub history_target: DiffTarget,
+    /// The marker being relocated: `Some(From)`/`Some(To)` while a history-row
+    /// click should move that side; `None` when no marker is armed, so a row
+    /// click previews that change against its parent instead.
+    pub history_target: Option<DiffTarget>,
     /// The revisions the background lister has answered with, once it has.
     pub revisions: Option<Result<Vec<crate::revisions::HistoryEntry>, String>>,
     /// True for a fresh session until the default side has been resolved.
@@ -84,7 +86,7 @@ impl DiffState {
             running: true,
             generation: 0,
             overlay: true,
-            history_target: DiffTarget::From,
+            history_target: None,
             revisions: None,
             resolve_default: true,
             text: std::collections::BTreeMap::new(),
@@ -115,14 +117,13 @@ impl DiffState {
     }
 }
 
-/// `+2 added · −1 removed · ~3 changed · 9 unchanged` from deccy's own GraphDiff counts.
+/// `+2 added · −1 removed · ~3 changed` from deccy's own GraphDiff counts.
 pub(crate) fn counts_line(graph: &deccy::diff::GraphDiff) -> String {
     format!(
-        "+{} added · −{} removed · ~{} changed · {} unchanged",
+        "+{} added · −{} removed · ~{} changed",
         graph.added.len(),
         graph.removed.len(),
-        graph.changed.len(),
-        graph.unchanged
+        graph.changed.len()
     )
 }
 
@@ -398,7 +399,7 @@ struct NodeRowText<'a> {
     summary: Option<String>,
 }
 
-/// One node row: its mark, its abbreviated id, `kind · type`, its title, a changed node's
+/// One node row: its mark, its abbreviated id, its title, `kind · type`, a changed node's
 /// summary, and the muted note when the id is gone from the working tree. Marker and id take
 /// the mark's colour (added `theme::OK`, removed `theme::DANGER`, changed `theme::ACCENT`),
 /// a removed title takes `theme::DANGER`, and the selected row — only when its id is the
@@ -451,16 +452,16 @@ fn node_row(
                 .text_color(mark_color),
         )
         .child(
-            Label::new(format!("{kind} \u{b7} {kind_type}"))
-                .id(format!("diff-node-kind:{id}"))
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::MUTED),
-        )
-        .child(
             Label::new(title.to_string())
                 .id(format!("diff-node-title:{id}"))
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(title_color),
+        )
+        .child(
+            Label::new(format!("{kind} \u{b7} {kind_type}"))
+                .id(format!("diff-node-kind:{id}"))
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::MUTED),
         );
     if selected {
         row = row.bg(*theme::SELECTION);
@@ -506,51 +507,96 @@ fn changed_meta(result: &diff_engine::DiffResult, id: &str) -> (String, String, 
     }
 }
 
-/// The changelist's status line: a refusal or a pending compute as one muted/danger line,
-/// otherwise the counts as four separately coloured labels (added `theme::OK`, removed
-/// `theme::DANGER`, changed `theme::ACCENT`, unchanged `theme::MUTED`) carrying the same
-/// counts [`counts_line`] builds its string from.
-fn status_element(view: &AppView) -> gpui::AnyElement {
-    let answered = view.diff.as_ref().and_then(|diff| {
-        if diff.error.is_some() || diff.running {
-            None
+/// The impact rows merged into the changelist overview: one row per category that moved,
+/// introduced counts in `theme::DANGER`, resolved-only rows in `theme::OK`, clickable
+/// when every delta names the same node in the displayed graph.
+fn impact_element(
+    view: &mut AppView,
+    cx: &mut gpui::Context<AppView>,
+    result: &diff_engine::DiffResult,
+) -> gpui::AnyElement {
+    let mut block = div().flex().flex_col().gap_1();
+    for row in impact_rows(&result.graph.impact) {
+        let text = format!("{} +{} \u{2212}{}", row.label, row.introduced, row.resolved);
+        let node = row.node.clone();
+        let known = node.as_ref().is_some_and(|id| {
+            view.model
+                .as_ref()
+                .is_some_and(|m| m.nodes.contains_key(id))
+        });
+        let impact_color = if row.introduced > 0 {
+            *theme::DANGER
         } else {
-            diff.result.as_ref()
-        }
-    });
-    if let Some(result) = answered {
-        let graph = &result.graph;
-        return div()
-            .id("diff-status")
+            *theme::OK
+        };
+        let mut item = div()
+            .id(format!("diff-impact:{}", row.label))
             .test_support()
             .flex()
             .items_center()
             .gap_1()
             .child(
-                Label::new(format!("+{} added", graph.added.len()))
-                    .id("diff-status-added")
+                Label::new(text)
+                    .id(format!("diff-impact-text:{}", row.label))
                     .text_size(px(theme::TEXT_SMALL))
-                    .text_color(*theme::OK),
-            )
+                    .text_color(impact_color),
+            );
+        if let (true, Some(id)) = (known, node) {
+            item = item.on_click(cx.listener(move |view, _, _, cx| view.select(id.clone(), cx)));
+        }
+        block = block.child(item);
+    }
+    block.into_any_element()
+}
+
+/// The changelist overview: a refusal or a pending compute as one muted/danger line,
+/// otherwise the counts as three separately coloured labels (added `theme::OK`, removed
+/// `theme::DANGER`, changed `theme::ACCENT`) carrying the same counts [`counts_line`]
+/// builds its string from, with the impact rows merged directly beneath them.
+fn status_element(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> gpui::AnyElement {
+    let answered = view.diff.as_ref().and_then(|diff| {
+        if diff.error.is_some() || diff.running {
+            None
+        } else {
+            diff.result.clone()
+        }
+    });
+    if let Some(result) = answered {
+        let graph = &result.graph;
+        let mut overview = div()
+            .id("diff-status")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_1()
             .child(
-                Label::new(format!("\u{2212}{} removed", graph.removed.len()))
-                    .id("diff-status-removed")
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(*theme::DANGER),
-            )
-            .child(
-                Label::new(format!("~{} changed", graph.changed.len()))
-                    .id("diff-status-changed")
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(*theme::ACCENT),
-            )
-            .child(
-                Label::new(format!("{} unchanged", graph.unchanged))
-                    .id("diff-status-unchanged")
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(*theme::MUTED),
-            )
-            .into_any_element();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Label::new(format!("+{} added", graph.added.len()))
+                            .id("diff-status-added")
+                            .text_size(px(theme::TEXT_SMALL))
+                            .text_color(*theme::OK),
+                    )
+                    .child(
+                        Label::new(format!("\u{2212}{} removed", graph.removed.len()))
+                            .id("diff-status-removed")
+                            .text_size(px(theme::TEXT_SMALL))
+                            .text_color(*theme::DANGER),
+                    )
+                    .child(
+                        Label::new(format!("~{} changed", graph.changed.len()))
+                            .id("diff-status-changed")
+                            .text_size(px(theme::TEXT_SMALL))
+                            .text_color(*theme::ACCENT),
+                    ),
+            );
+        if !impact_rows(&graph.impact).is_empty() {
+            overview = overview.child(impact_element(view, cx, &result));
+        }
+        return overview.into_any_element();
     }
     let (status, status_color) = status_line(view.diff.as_ref());
     Label::new(status)
@@ -560,50 +606,14 @@ fn status_element(view: &AppView) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// The changelist body below the status line: impact, then the added, removed and changed
-/// node sections. The selected node's facts live in [`diff_facts`], pinned below this scroll.
+/// The changelist body below the overview: the added, removed and changed node
+/// sections. Impact lives in the overview itself ([`status_element`]); the selected
+/// node's facts live in [`diff_facts`], pinned below this scroll.
 fn diff_body(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> Vec<gpui::AnyElement> {
     let Some(result) = view.diff.as_ref().and_then(|diff| diff.result.clone()) else {
         return Vec::new();
     };
     let mut sections: Vec<gpui::AnyElement> = Vec::new();
-
-    let impact = impact_rows(&result.graph.impact);
-    if !impact.is_empty() {
-        let mut block = section("diff-impact-title", "Impact".to_string(), *theme::MUTED);
-        for row in impact {
-            let text = format!("{} +{} \u{2212}{}", row.label, row.introduced, row.resolved);
-            let node = row.node.clone();
-            let known = node.as_ref().is_some_and(|id| {
-                view.model
-                    .as_ref()
-                    .is_some_and(|m| m.nodes.contains_key(id))
-            });
-            let impact_color = if row.introduced > 0 {
-                *theme::DANGER
-            } else {
-                *theme::OK
-            };
-            let mut item = div()
-                .id(format!("diff-impact:{}", row.label))
-                .test_support()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    Label::new(text)
-                        .id(format!("diff-impact-text:{}", row.label))
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(impact_color),
-                );
-            if let (true, Some(id)) = (known, node) {
-                item =
-                    item.on_click(cx.listener(move |view, _, _, cx| view.select(id.clone(), cx)));
-            }
-            block = block.child(item);
-        }
-        sections.push(block.into_any_element());
-    }
 
     let added = &result.graph.added;
     if !added.is_empty() {
@@ -872,10 +882,69 @@ pub(crate) fn render_diff_left_pane(
         });
     let revisions = view.diff.as_ref().and_then(|diff| diff.revisions.clone());
 
-    let header = div()
+    // The marker being relocated, if any: armed by the From/To toggle beside it, and
+    // dropped back to nothing by an assignment or by toggling it off again.
+    let target = view
+        .diff
+        .as_ref()
+        .map(|diff| diff.history_target)
+        .unwrap_or(None);
+    let (relocating_text, relocating_colour) = match target {
+        Some(DiffTarget::From) => (
+            "relocating from marker \u{2014} click a change",
+            *theme::ACCENT,
+        ),
+        Some(DiffTarget::To) => (
+            "relocating to marker \u{2014} click a change",
+            *theme::PURPLE,
+        ),
+        None => (
+            "no marker selected \u{2014} click a change to view it",
+            *theme::MUTED,
+        ),
+    };
+    // From/To target toggle with the swap/refresh/close icon buttons beside it.
+    let target_row = div()
         .flex()
         .items_center()
-        .gap_2()
+        .gap_1()
+        .child(
+            Button::new("diff-target-from")
+                .label("From")
+                .tooltip("Relocate the from marker: click a change to move it there")
+                .ghost()
+                .outline()
+                .small()
+                .on_click(cx.listener(|view, _, _, cx| {
+                    if let Some(diff) = view.diff.as_mut() {
+                        diff.history_target = if diff.history_target == Some(DiffTarget::From) {
+                            None
+                        } else {
+                            Some(DiffTarget::From)
+                        };
+                    }
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("diff-target-to")
+                .label("To")
+                .tooltip("Relocate the to marker: click a change to move it there")
+                .ghost()
+                .outline()
+                .small()
+                .on_click(cx.listener(|view, _, _, cx| {
+                    if let Some(diff) = view.diff.as_mut() {
+                        diff.history_target = if diff.history_target == Some(DiffTarget::To) {
+                            None
+                        } else {
+                            Some(DiffTarget::To)
+                        };
+                    }
+                    cx.notify();
+                })),
+        )
+        .child(div().flex_1())
         .child(
             Button::new("diff-swap")
                 .label("⇄")
@@ -927,8 +996,13 @@ pub(crate) fn render_diff_left_pane(
                 .diff
                 .as_ref()
                 .map(|diff| diff.history_target)
-                .unwrap_or(DiffTarget::From);
-            view.set_diff_side(target, diff_engine::DiffSide::WorkingTree, cx);
+                .unwrap_or(None);
+            match target {
+                Some(target) => {
+                    view.set_diff_side(target, diff_engine::DiffSide::WorkingTree, cx)
+                }
+                None => view.preview_working_tree(cx),
+            }
         }))
         .child(
             Label::new("working tree")
@@ -988,6 +1062,10 @@ pub(crate) fn render_diff_left_pane(
             }
             for (index, entry) in entries.iter().enumerate() {
                 let revision = entry.revision.clone();
+                let parents = entry.parents.clone();
+                let current_id = revision.clone();
+                // jj names its changes by change id; git only has the commit id.
+                let display_id = entry.change_id.as_deref().unwrap_or(&entry.revision);
                 let description = if entry.description.is_empty() {
                     "(no description)".to_string()
                 } else {
@@ -1014,22 +1092,39 @@ pub(crate) fn render_diff_left_pane(
                             .diff
                             .as_ref()
                             .map(|diff| diff.history_target)
-                            .unwrap_or(DiffTarget::From);
-                        view.set_diff_side(
-                            target,
-                            diff_engine::DiffSide::Revision(revision.clone()),
-                            cx,
-                        );
+                            .unwrap_or(None);
+                        match target {
+                            Some(target) => view.set_diff_side(
+                                target,
+                                diff_engine::DiffSide::Revision(revision.clone()),
+                                cx,
+                            ),
+                            None => {
+                                view.preview_history_revision(revision.clone(), parents.clone(), cx)
+                            }
+                        }
                     }))
                     .child(history_gutter(lanes[index], &parent_lanes, lane_count))
                     .child(
-                        Label::new(format!(
-                            "{} \u{b7} {description}",
-                            short(&entry.revision, 8)
-                        ))
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::TEXT),
+                        Label::new(format!("{} \u{b7} {description}", short(display_id, 8)))
+                            .text_size(px(theme::TEXT_SMALL))
+                            .text_color(*theme::TEXT),
                     );
+                // The current change/commit — the first listed entry: jj's green `@`
+                // working-copy change, or git's `HEAD`.
+                if index == 0 {
+                    let (marker, colour) = if entry.change_id.is_some() {
+                        ("@", *theme::OK)
+                    } else {
+                        ("HEAD", *theme::ACCENT)
+                    };
+                    row = row.child(
+                        Label::new(marker)
+                            .id(format!("diff-history-current:{current_id}"))
+                            .text_size(px(theme::TEXT_SMALL))
+                            .text_color(colour),
+                    );
+                }
                 if request.from == diff_engine::DiffSide::Revision(entry.revision.clone()) {
                     row = row.child(wt_chip(
                         "F",
@@ -1064,8 +1159,11 @@ pub(crate) fn render_diff_left_pane(
                     .diff
                     .as_ref()
                     .map(|diff| diff.history_target)
-                    .unwrap_or(DiffTarget::From);
-                view.set_diff_side(target, diff_engine::DiffSide::Revision(text), cx);
+                    .unwrap_or(None);
+                // With no marker armed there is no side for a typed revision to move.
+                if let Some(target) = target {
+                    view.set_diff_side(target, diff_engine::DiffSide::Revision(text), cx);
+                }
             });
         })
         .child(
@@ -1089,39 +1187,12 @@ pub(crate) fn render_diff_left_pane(
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(*theme::MUTED),
         )
+        .child(target_row)
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    Button::new("diff-target-from")
-                        .label("From")
-                        .tooltip("Assign history rows to the from side")
-                        .ghost()
-                        .outline()
-                        .small()
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            if let Some(diff) = view.diff.as_mut() {
-                                diff.history_target = DiffTarget::From;
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("diff-target-to")
-                        .label("To")
-                        .tooltip("Assign history rows to the to side")
-                        .ghost()
-                        .outline()
-                        .small()
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            if let Some(diff) = view.diff.as_mut() {
-                                diff.history_target = DiffTarget::To;
-                            }
-                            cx.notify();
-                        })),
-                ),
+            Label::new(relocating_text)
+                .id("diff-relocating")
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(relocating_colour),
         )
         .child(field)
         .child(
@@ -1160,7 +1231,7 @@ pub(crate) fn render_diff_left_pane(
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(*theme::MUTED),
         )
-        .child(status_element(view))
+        .child(status_element(view, cx))
         .child(
             div()
                 .id("diff-changelist-scroll")
@@ -1197,7 +1268,6 @@ pub(crate) fn render_diff_left_pane(
         .pt_2()
         .px_2()
         .bg(background)
-        .child(header)
         .child(
             div()
                 .flex_1()
@@ -1622,7 +1692,7 @@ mod tests {
 
         assert_eq!(
             counts_line(&result.graph),
-            "+2 added · −1 removed · ~3 changed · 9 unchanged"
+            "+2 added · −1 removed · ~3 changed"
         );
     }
 
@@ -1759,7 +1829,7 @@ mod tests {
             running: false,
             generation: 0,
             overlay: true,
-            history_target: DiffTarget::From,
+            history_target: None,
             revisions: None,
             resolve_default: false,
             text: Default::default(),
@@ -2022,7 +2092,7 @@ mod tests {
                 running: false,
                 generation: 0,
                 overlay: true,
-                history_target: DiffTarget::From,
+                history_target: None,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
@@ -2070,7 +2140,7 @@ mod tests {
                 running: true,
                 generation: 3,
                 overlay: true,
-                history_target: DiffTarget::From,
+                history_target: None,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
@@ -2135,7 +2205,7 @@ mod tests {
                 running: true,
                 generation: 7,
                 overlay: true,
-                history_target: DiffTarget::From,
+                history_target: None,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
@@ -2618,7 +2688,7 @@ mod tests {
                 running: true,
                 generation: 1,
                 overlay: true,
-                history_target: DiffTarget::From,
+                history_target: None,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
@@ -2692,7 +2762,7 @@ mod tests {
         assert_eq!(state.3, None, "a clean store must not refuse");
         assert_eq!(
             state.4.as_deref(),
-            Some("+0 added · −0 removed · ~0 changed · 1 unchanged"),
+            Some("+0 added · −0 removed · ~0 changed"),
             "a running action must not stop the diff from answering"
         );
         assert_eq!(state.5, None, "a successful diff must not raise a notice");
@@ -3087,7 +3157,7 @@ mod tests {
         assert!(!healed.2, "the recompute must have finished");
         assert_eq!(
             healed.4.as_deref(),
-            Some("+0 added · −0 removed · ~0 changed · 1 unchanged"),
+            Some("+0 added · −0 removed · ~0 changed"),
             "the recomputed counts must come back"
         );
         assert_eq!(
@@ -3140,8 +3210,8 @@ mod tests {
         );
         assert_eq!(
             counts_line(&zero.graph),
-            "+0 added · −0 removed · ~0 changed · 0 unchanged",
-            "an empty comparison must still render all four counts"
+            "+0 added · −0 removed · ~0 changed",
+            "an empty comparison must still render all three counts"
         );
 
         // A `GraphDiff` holding the widest count the type can carry: the summary must render
@@ -3161,11 +3231,8 @@ mod tests {
         };
         assert_eq!(
             counts_line(&widest),
-            format!(
-                "+0 added · −0 removed · ~0 changed · {} unchanged",
-                usize::MAX
-            ),
-            "a very large unchanged count must render in full"
+            "+0 added · −0 removed · ~0 changed",
+            "the unchanged count is not shown, however large it is"
         );
     }
 
@@ -3186,7 +3253,7 @@ mod tests {
         assert_eq!(result.graph.unchanged, 1, "fixture: one unchanged id");
         assert_eq!(
             counts_line(&result.graph),
-            "+1 added · −0 removed · ~0 changed · 1 unchanged",
+            "+1 added · −0 removed · ~0 changed",
             "a non-ASCII title must never reach the summary line"
         );
     }
@@ -3607,9 +3674,9 @@ mod tests {
     }
 
     #[test]
-    fn diff_state_new_starts_targeting_from_with_no_revisions_and_an_unresolved_default_side() {
+    fn diff_state_new_arms_no_marker_with_no_revisions_and_an_unresolved_default_side() {
         let state = DiffState::new(self_request());
-        assert_eq!(state.history_target, DiffTarget::From, "a new state targets the From side by default");
+        assert_eq!(state.history_target, None, "a new state has no marker armed by default");
         assert_eq!(state.revisions, None, "a new state has listed no revisions yet");
         assert!(state.resolve_default, "a fresh session must still resolve its default side");
     }
@@ -3855,7 +3922,7 @@ mod tests {
                 running: true,
                 generation: 0,
                 overlay: true,
-                history_target: DiffTarget::From,
+                history_target: None,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
@@ -3970,7 +4037,7 @@ mod tests {
                 running: true,
                 generation: 3,
                 overlay: true,
-                history_target: DiffTarget::From,
+                history_target: None,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
@@ -4028,7 +4095,7 @@ mod tests {
             running: true,
             generation: 0,
             overlay: true,
-            history_target: DiffTarget::From,
+            history_target: None,
             revisions: None,
             resolve_default,
             text: Default::default(),
@@ -4656,7 +4723,7 @@ mod tests {
         diff_paint(&mut cx);
 
         let order = [
-            "diff-impact-title",
+            "diff-status-added",
             "diff-added-title",
             "diff-removed-title",
             "diff-changed-title",
@@ -4674,8 +4741,10 @@ mod tests {
             previous = top;
         }
 
-        // The changelist scroll owner holds every section.
+        // The changelist scroll owner holds the node sections; the counts and impact
+        // merged into the overview above it paint first (asserted by the order above).
         assert!(diff_element(&mut cx, "diff-changelist-scroll").is_some(), "the changelist scroll owner is painted");
+        assert!(!painted_id_present(&mut cx, "diff-impact-title"), "impact has no title of its own any more: it merges into the overview");
     }
 
     #[gpui::test]
@@ -5161,7 +5230,7 @@ mod tests {
             running: true,
             generation: 0,
             overlay: true,
-            history_target: DiffTarget::From,
+            history_target: None,
             revisions: None,
             resolve_default: false,
             text: Default::default(),
@@ -5885,14 +5954,14 @@ mod tests {
             working_at < gone_at,
             "the muted suffix must be decided by the working-tree model: {row:?}"
         );
-        let body = function_source(&tab, "fn diff_body(");
+        let impact = function_source(&tab, "fn impact_element(");
         assert!(
-            body.contains("view.model"),
-            "impact rows select by the displayed-model rule: {body:?}"
+            impact.contains("view.model"),
+            "impact rows select by the displayed-model rule: {impact:?}"
         );
         assert!(
-            !body.contains("view.working_model()"),
-            "impact rows must not read the working-tree model: {body:?}"
+            !impact.contains("view.working_model()"),
+            "impact rows must not read the working-tree model: {impact:?}"
         );
     }
 
@@ -8262,7 +8331,7 @@ mod tests {
                 running: false,
                 generation: 0,
                 overlay: true,
-                history_target: DiffTarget::From,
+                history_target: None,
                 revisions: None,
                 resolve_default: false,
                 text: Default::default(),
@@ -9787,7 +9856,7 @@ mod tests {
         diff_paint(&mut cx);
 
         let texts = diff_painted_texts(&mut cx);
-        for fragment in ["+1 added", "\u{2212}1 removed", "~1 changed", "0 unchanged"] {
+        for fragment in ["+1 added", "\u{2212}1 removed", "~1 changed"] {
             assert!(
                 texts.iter().any(|text| text.contains(fragment)),
                 "the status line must paint the counts fragment {fragment:?} from -> to: {texts:?}"
@@ -10029,7 +10098,7 @@ mod tests {
         ] {
             assert!(painted_id_present(&mut cx, id), "entering diff must paint {id:?}: {:?}", diff_paths(&mut cx));
         }
-        // The history is listed (newest first) and the default target is From.
+        // The history is listed (newest first) and no marker is armed by default.
         let (target, listed) = cx.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
                 let diff = view.diff.as_ref().expect("diff mode on");
@@ -10039,15 +10108,39 @@ mod tests {
                 )
             })
         });
-        assert_eq!(target, DiffTarget::From, "the target toggle starts on From");
+        assert_eq!(target, None, "no marker is armed when the pane opens");
+        assert!(painted_id_present(&mut cx, "diff-relocating"), "the relocating indicator paints");
+        let relocating = diff_painted_texts(&mut cx);
+        assert!(relocating.iter().any(|t| t.contains("no marker selected")), "the indicator says no marker is selected: {relocating:?}");
         let listed = listed.expect("entering diff must list revisions").expect("listing must succeed");
         assert_eq!(listed.first().map(String::as_str), Some(fixture.second.as_str()), "newest revision first: {listed:?}");
         assert!(listed.contains(&fixture.first), "the first revision is listed: {listed:?}");
         assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", fixture.first)), "a history row paints for the first revision");
         assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", fixture.second)), "a history row paints for the second revision");
+        assert!(painted_id_present(&mut cx, &format!("diff-history-current:{}", fixture.second)), "the current git commit (newest listed) carries the HEAD marker");
+        assert!(diff_element_strings(&mut cx, &format!("diff-history-current:{}", fixture.second)).contains("HEAD"), "the git current marker reads HEAD");
 
-        // First row click assigns From and auto-advances the target to To.
-        click_element(&mut cx, &format!("diff-history-row:{}", fixture.first), gpui::MouseButton::Left);
+        // With no marker armed, a row click previews that change against its parent:
+        // the second change's parent is the first change.
+        click_element(&mut cx, &format!("diff-history-row:{}", fixture.second), gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let previewed = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.request.from.clone(), diff.request.to.clone(), diff.history_target)
+            })
+        });
+        assert_eq!(previewed.0, DiffSide::Revision(fixture.first.clone()), "an unarmed row click previews against the previous change");
+        assert_eq!(previewed.1, DiffSide::Revision(fixture.second.clone()), "the previewed change is the to side");
+        assert_eq!(previewed.2, None, "previewing arms no marker");
+
+        // Arm the From marker, then a row click relocates it there and disarms.
+        click_element(&mut cx, "diff-target-from", gpui::MouseButton::Left);
+        diff_paint(&mut cx);
+        let relocating = diff_painted_texts(&mut cx);
+        assert!(relocating.iter().any(|t| t.contains("relocating from marker")), "the indicator shows the from marker is being relocated: {relocating:?}");
+        click_element(&mut cx, &format!("diff-history-row:{}", fixture.second), gpui::MouseButton::Left);
         cx.run_until_parked();
         diff_paint(&mut cx);
         let after_from = cx.update(|_, app| {
@@ -10056,12 +10149,16 @@ mod tests {
                 (diff.request.from.clone(), diff.history_target)
             })
         });
-        assert_eq!(after_from.0, DiffSide::Revision(fixture.first.clone()), "the first row click assigns From");
-        assert_eq!(after_from.1, DiffTarget::To, "assigning From auto-advances the target to To");
-        assert!(painted_id_present(&mut cx, &format!("diff-history-from-chip:{}", fixture.first)), "the From chip paints on the assigned row");
+        assert_eq!(after_from.0, DiffSide::Revision(fixture.second.clone()), "an armed From click assigns From");
+        assert_eq!(after_from.1, None, "assigning a marker disarms it");
+        assert!(painted_id_present(&mut cx, &format!("diff-history-from-chip:{}", fixture.second)), "the From chip paints on the assigned row");
 
-        // Second row click assigns To.
-        click_element(&mut cx, &format!("diff-history-row:{}", fixture.second), gpui::MouseButton::Left);
+        // Arm the To marker and relocate it to the first change.
+        click_element(&mut cx, "diff-target-to", gpui::MouseButton::Left);
+        diff_paint(&mut cx);
+        let relocating = diff_painted_texts(&mut cx);
+        assert!(relocating.iter().any(|t| t.contains("relocating to marker")), "the indicator shows the to marker is being relocated: {relocating:?}");
+        click_element(&mut cx, &format!("diff-history-row:{}", fixture.first), gpui::MouseButton::Left);
         cx.run_until_parked();
         diff_paint(&mut cx);
         let after_to = cx.update(|_, app| {
@@ -10070,21 +10167,55 @@ mod tests {
                 (diff.request.to.clone(), diff.history_target)
             })
         });
-        assert_eq!(after_to.0, DiffSide::Revision(fixture.second.clone()), "the second row click assigns To");
-        assert!(painted_id_present(&mut cx, &format!("diff-history-to-chip:{}", fixture.second)), "the To chip paints on the assigned row");
+        assert_eq!(after_to.0, DiffSide::Revision(fixture.first.clone()), "an armed To click assigns To");
+        assert_eq!(after_to.1, None, "assigning the to marker disarms it");
+        assert!(painted_id_present(&mut cx, &format!("diff-history-to-chip:{}", fixture.first)), "the To chip paints on the assigned row");
 
         // Swap moves the chips to the opposite rows.
         click_element(&mut cx, "diff-swap", gpui::MouseButton::Left);
         cx.run_until_parked();
         diff_paint(&mut cx);
-        assert!(painted_id_present(&mut cx, &format!("diff-history-from-chip:{}", fixture.second)), "after swap the From chip is on the second revision");
-        assert!(painted_id_present(&mut cx, &format!("diff-history-to-chip:{}", fixture.first)), "after swap the To chip is on the first revision");
-        assert!(!painted_id_present(&mut cx, &format!("diff-history-from-chip:{}", fixture.first)), "after swap no From chip remains on the first revision");
-        // Swap exchanges the sides only: the history target toggle stays where it was (To).
+        assert!(painted_id_present(&mut cx, &format!("diff-history-from-chip:{}", fixture.first)), "after swap the From chip is on the first revision");
+        assert!(painted_id_present(&mut cx, &format!("diff-history-to-chip:{}", fixture.second)), "after swap the To chip is on the second revision");
+        assert!(!painted_id_present(&mut cx, &format!("diff-history-from-chip:{}", fixture.second)), "after swap no From chip remains on the second revision");
+        // Swap exchanges the sides only: the marker arming stays where it was (none).
         let target_after_swap = cx.update(|_, app| {
             view.read_with(app, |view: &AppView, _| view.diff.as_ref().expect("diff on").history_target)
         });
-        assert_eq!(target_after_swap, DiffTarget::To, "swap must preserve history_target");
+        assert_eq!(target_after_swap, None, "swap must preserve history_target");
+    }
+
+    #[gpui::test]
+    fn history_rows_show_jj_change_ids_and_the_green_at_marker(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = self_store("history-jj-current");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        let head = "c".repeat(40);
+        view.update(cx, |view, cx| {
+            let mut state = DiffState::new(self_request());
+            state.revisions = Some(Ok(vec![
+                crate::revisions::HistoryEntry {
+                    revision: head.clone(),
+                    description: "wip change".to_string(),
+                    change_id: Some("z".repeat(32)),
+                    parents: vec!["b".repeat(40)],
+                },
+                crate::revisions::HistoryEntry {
+                    revision: "b".repeat(40),
+                    description: "base".to_string(),
+                    change_id: Some("y".repeat(32)),
+                    parents: Vec::new(),
+                },
+            ]));
+            view.diff = Some(state);
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        let texts = diff_painted_texts(&mut cx);
+        assert!(texts.iter().any(|t| t.contains("zzzzzzzz") && t.contains("wip change")), "a jj row shows the short change id, not the commit id: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("cccccccc")), "the commit id short form must not paint for a jj row: {texts:?}");
+        assert!(painted_id_present(&mut cx, &format!("diff-history-current:{head}")), "the current jj change carries the @ marker");
+        assert!(diff_element_strings(&mut cx, &format!("diff-history-current:{head}")).contains('@'), "the jj current marker is @");
     }
 
     #[gpui::test]
@@ -10109,8 +10240,8 @@ mod tests {
                 (diff.request.from.clone(), diff.history_target)
             })
         });
-        assert_eq!(state.0, DiffSide::WorkingTree, "clicking the WT row assigns the working tree to the target side");
-        assert_eq!(state.1, DiffTarget::To, "assigning From (the WT) auto-advances to To");
+        assert_eq!(state.0, DiffSide::WorkingTree, "with no VCS history the WT preview has no previous change, so From stays the working tree");
+        assert_eq!(state.1, None, "an unarmed WT click arms no marker");
     }
 
     #[gpui::test]
@@ -10190,26 +10321,45 @@ mod tests {
                 })
             })
         };
-        // Empty is refused: nothing changes.
+        // Empty is refused (and with no marker armed a typed revision moves nothing):
+        // nothing changes.
         let before = sides(&mut cx);
         fill_revision_input(&view, "", &mut cx);
         press_enter_in_revision_input(&view, &mut cx);
         cx.run_until_parked();
         assert_eq!(sides(&mut cx), before, "an empty free-text revision must be refused");
+        fill_revision_input(&view, &fixture.first, &mut cx);
+        press_enter_in_revision_input(&view, &mut cx);
+        cx.run_until_parked();
+        assert_eq!(sides(&mut cx), before, "with no marker armed a typed revision applies nowhere");
 
-        // A typed revision applies to the current target (From) and advances to To.
+        // Arm From: an empty revision is still refused (marker stays armed), then a
+        // typed revision applies to From and disarms the marker.
+        click_element(&mut cx, "diff-target-from", gpui::MouseButton::Left);
+        diff_paint(&mut cx);
+        fill_revision_input(&view, "", &mut cx);
+        press_enter_in_revision_input(&view, &mut cx);
+        cx.run_until_parked();
+        let armed_empty = sides(&mut cx);
+        assert_eq!(armed_empty.0, before.0, "an empty free-text revision must be refused while armed");
+        assert_eq!(armed_empty.1, Some(DiffTarget::From), "refusing an empty revision keeps the marker armed");
+
         fill_revision_input(&view, &fixture.first, &mut cx);
         press_enter_in_revision_input(&view, &mut cx);
         cx.run_until_parked();
         let applied = sides(&mut cx);
-        assert_eq!(applied.0.from, DiffSide::Revision(fixture.first.clone()), "the typed revision applies to From");
-        assert_eq!(applied.1, DiffTarget::To, "applying From by free text auto-advances to To");
+        assert_eq!(applied.0.from, DiffSide::Revision(fixture.first.clone()), "the typed revision applies to the armed From marker");
+        assert_eq!(applied.1, None, "applying by free text disarms the marker");
 
         // Whitespace-only is refused too.
+        click_element(&mut cx, "diff-target-to", gpui::MouseButton::Left);
+        diff_paint(&mut cx);
         fill_revision_input(&view, "   ", &mut cx);
         press_enter_in_revision_input(&view, &mut cx);
         cx.run_until_parked();
-        assert_eq!(sides(&mut cx), applied, "a whitespace-only revision must be refused");
+        let whitespace = sides(&mut cx);
+        assert_eq!(whitespace.0, applied.0, "a whitespace-only revision must be refused");
+        assert_eq!(whitespace.1, Some(DiffTarget::To), "refusing whitespace keeps the marker armed");
     }
 
     #[gpui::test]
@@ -10217,24 +10367,33 @@ mod tests {
         diff_init(cx);
         let fixture = revision_fixture("left-pane-target");
         let (view, mut cx) = left_pane_view(cx, &fixture.store);
+        let target_of = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| view.diff.as_ref().expect("diff on").history_target)
+            })
+        };
+        assert_eq!(target_of(&mut cx), None, "no marker is armed at first");
         click_element(&mut cx, "diff-target-to", gpui::MouseButton::Left);
         diff_paint(&mut cx);
-        let target = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| view.diff.as_ref().expect("diff on").history_target)
-        });
-        assert_eq!(target, DiffTarget::To, "clicking the To segment targets To");
+        assert_eq!(target_of(&mut cx), Some(DiffTarget::To), "clicking the To segment arms To");
         click_element(&mut cx, &format!("diff-history-row:{}", fixture.second), gpui::MouseButton::Left);
         cx.run_until_parked();
         let to = cx.update(|_, app| {
             view.read_with(app, |view: &AppView, _| view.diff.as_ref().expect("diff on").request.to.clone())
         });
-        assert_eq!(to, DiffSide::Revision(fixture.second.clone()), "a row click assigns the toggled side (To)");
+        assert_eq!(to, DiffSide::Revision(fixture.second.clone()), "a row click assigns the armed side (To)");
+        assert_eq!(target_of(&mut cx), None, "assigning disarms the marker");
         click_element(&mut cx, "diff-target-from", gpui::MouseButton::Left);
         diff_paint(&mut cx);
-        let target = cx.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| view.diff.as_ref().expect("diff on").history_target)
-        });
-        assert_eq!(target, DiffTarget::From, "clicking the From segment targets From");
+        assert_eq!(target_of(&mut cx), Some(DiffTarget::From), "clicking the From segment arms From");
+        click_element(&mut cx, "diff-target-from", gpui::MouseButton::Left);
+        diff_paint(&mut cx);
+        assert_eq!(target_of(&mut cx), None, "clicking the armed segment again disarms it");
+        click_element(&mut cx, "diff-target-to", gpui::MouseButton::Left);
+        diff_paint(&mut cx);
+        click_element(&mut cx, "diff-target-from", gpui::MouseButton::Left);
+        diff_paint(&mut cx);
+        assert_eq!(target_of(&mut cx), Some(DiffTarget::From), "clicking the other segment moves the armed marker");
     }
 
     #[gpui::test]
@@ -10255,9 +10414,16 @@ mod tests {
             cx.notify();
         });
         diff_paint(&mut cx);
-        for id in ["diff-added-title", "diff-removed-title", "diff-changed-title", "diff-impact-title"] {
+        for id in ["diff-added-title", "diff-removed-title", "diff-changed-title"] {
             assert!(painted_id_present(&mut cx, id), "the changelist paints {id:?}");
         }
+        assert!(!painted_id_present(&mut cx, "diff-impact-title"), "impact merges into the overview with no title of its own");
+        assert!(painted_id_present(&mut cx, "diff-status"), "the overview paints above the changelist");
+        // Title comes before kind · type on a node row.
+        let texts = diff_painted_texts(&mut cx);
+        let title_at = texts.iter().position(|t| t == "After").expect("a changed row paints its title");
+        let kind_at = texts[title_at..].iter().position(|t| t.contains("decision")).map(|off| title_at + off).expect("the kind paints after the title");
+        assert!(title_at < kind_at, "title must precede kind · type: {texts:?}");
         // Row markers: + added, − removed, ~ changed; the removed row names the gone node.
         assert!(diff_element_strings(&mut cx, &format!("diff-node-mark:{}", id('x'))).contains('+'), "an added row paints a + marker");
         assert!(diff_element_strings(&mut cx, &format!("diff-node-mark:{}", id('w'))).contains('−'), "a removed row paints a − marker");
@@ -10303,8 +10469,8 @@ mod tests {
         let section = function_source(&production, "fn section(");
         assert!(section.contains(".text_color(colour)"), "section must paint its title in the colour argument: {section:?}");
         assert!(!section.contains("*theme::"), "section must not hardcode a header colour: {section:?}");
+        assert!(!production.contains("section(\"diff-impact-title\""), "impact no longer paints as its own titled section: it merges into the overview");
         for needle in [
-            "section(\"diff-impact-title\", \"Impact\".to_string(), *theme::MUTED)",
             "section(\"diff-added-title\", format!(\"added {}\", added.len()), *theme::OK)",
             "section(\"diff-removed-title\", format!(\"removed {}\", removed.len()), *theme::DANGER)",
             "section(\"diff-changed-title\", format!(\"changed {}\", changed.len()), *theme::ACCENT)",
@@ -10314,7 +10480,7 @@ mod tests {
         let changes = after(&production, "\"diff-changes-title\"", 200);
         assert!(changes.contains("*theme::MUTED"), "the Changes header stays MUTED: {changes:?}");
 
-        // Answered counts: four labels, each the same count field counts_line() reads,
+        // Answered counts: three labels, each the same count field counts_line() reads,
         // each in its own colour; a refusal/compute still falls back to status_line.
         let status = function_source(&production, "fn status_element(");
         assert!(status.contains("diff.error.is_some() || diff.running"), "error/running must not paint the answered counts: {status:?}");
@@ -10323,16 +10489,16 @@ mod tests {
             ("diff-status-added", "graph.added.len()", "*theme::OK"),
             ("diff-status-removed", "graph.removed.len()", "*theme::DANGER"),
             ("diff-status-changed", "graph.changed.len()", "*theme::ACCENT"),
-            ("diff-status-unchanged", "graph.unchanged", "*theme::MUTED"),
         ] {
             let label = after(&status, &format!("\"{id}\""), 160);
             assert!(status.contains("format!(\"+{} added\", graph.added.len())"), "a status counts label must keep its exact format: {status:?}");
             assert!(status.contains("format!(\"\\u{2212}{} removed\", graph.removed.len())"), "a status counts label must keep its exact format: {status:?}");
             assert!(status.contains("format!(\"~{} changed\", graph.changed.len())"), "a status counts label must keep its exact format: {status:?}");
-            assert!(status.contains("format!(\"{} unchanged\", graph.unchanged)"), "a status counts label must keep its exact format: {status:?}");
             assert!(status.contains(count), "{id} must count from {count}, as counts_line does: {status:?}");
             assert!(label.contains(&format!(".text_color({colour})")), "{id} must be coloured {colour}: {label:?}");
         }
+        assert!(!status.contains("unchanged"), "the overview shows no unchanged count: {status:?}");
+        assert!(status.contains("impact_element(view, cx, &result)"), "impact merges into the overview: {status:?}");
         assert!(status.contains("\"\\u{2212}{} removed\""), "the removed count must use U+2212: {status:?}");
 
         // Changed-fact lines: digest/field/prose (every non-claim/pin line) is ACCENT and
