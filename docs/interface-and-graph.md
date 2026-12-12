@@ -89,12 +89,12 @@ Unmarked cards dim to `25%` under the overlay unless they are in the selected no
 
 Hovering the cursor over any real node card opens a `320px` popover anchored to the card containing details that may be clipped on the card face:
 
-- `<kind> · <type>` header
-- Full node title
-- 12-character digest prefix in monospace
-- Finding count and up to 3 finding lines (plus `<n> more findings` if more exist)
+- `<kind> · <type>` header in muted small text
+- Full node title, large
+- Warnings as plain coloured text lines (no digest, no node id), each shown once
+- Finding count and up to 3 human-readable finding lines (plus `<n> more findings` if more exist)
 
-Ghost cards do not have hover popovers.
+Ghost cards do not have hover popovers, and no popover opens while you are dragging a card or panning the graph.
 
 ---
 
@@ -104,7 +104,7 @@ Ghost cards do not have hover popovers.
 
 - **Pan with Mouse**: Click and drag empty space on the graph canvas.
 - **Pan with Wheel / Trackpad**: Hold `Shift` while scrolling, or perform a purely horizontal scroll gesture.
-- **Zoom**: Scroll the mouse wheel or trackpad vertically over the graph. Scrolling up (away from you) zooms in; scrolling down zooms out. Zooming is anchored at the cursor position and clamped between **`0.35×`** and **`2.5×`**.
+- **Zoom**: Scroll the mouse wheel or trackpad vertically over the graph. Scrolling up (away from you) zooms in; scrolling down zooms out. Zooming is anchored at the cursor when the cursor is inside the graph pane, or at the pane centre otherwise, and clamped between **`0.35×`** and **`2.5×`**.
 - **Fit to Pane (`f`)**: Press `f` at any time to zoom and pan so the entire graph fits centered inside the current graph pane.
 - **Centre on Node (`Enter`)**: With a node selected (and search inactive), press `Enter` — or right-click any card and choose `centre on card` — to pan the selected card to the center of the pane without changing your current zoom level.
 
@@ -113,13 +113,13 @@ Ghost cards do not have hover popovers.
 - **Mouse Selection**: Left-click any node card to select it. Clicking a card selects it without copying its ID.
 - **Keyboard Selection (`j` / `k` or `↓` / `↑`)**: Steps forward (`j` / `↓`) or backward (`k` / `↑`) through nodes in store order (all decisions sorted by ID, followed by all connectors sorted by ID), wrapping around at the ends. When `hide connectors` is enabled, keyboard navigation skips connectors.
 - **Deselecting**: Click empty space on the graph canvas, or press `Esc` when no modal, menu, or search is active.
-- **Neighbourhood Dimming**: Outside diff mode, while a node is selected, only that node and its directly connected neighbours (plus the edges between them) remain at full opacity; all other cards and edges dim (`55%` card opacity, `50%` edge alpha). In diff mode marked cards stay bright (generic causes dim them only to `55%`) and unmarked ones drop to `25%` instead (see [Diff Overlay](#diff-overlay)). When `hide connectors` is enabled, nodes linked through a hidden connector are treated as visible neighbours and remain bright.
+- **Neighbourhood Dimming**: Outside diff mode, while a node is selected, only that node and its directly connected neighbours (plus the edges between them) remain at full opacity; all other cards, ghosts and edges dim at diff-overlay strength (`25%` card opacity, `15%` edge alpha — the same as an unmarked card in the diff overlay). Search/filter misses with no selection dim only to `55%` / `50%`. In diff mode marked cards stay bright (generic causes dim them only to `55%`) and unmarked ones drop to `25%` instead (see [Diff Overlay](#diff-overlay)). When `hide connectors` is enabled, nodes linked through a hidden connector are treated as visible neighbours and remain bright.
 
 ### Moving Cards & Resetting Layout
 
 - **Drag a Card**: Click and drag any node card (or ghost card) to reposition it. The dragged card renders on top of all other cards while moving, and all attached edges re-route smoothly in real time.
 - **Persistence Across Reloads**: Manual card positions are kept in memory across automatic file-watcher reloads and manual reloads (`r`) for as long as the node ID remains in the store.
-- **Reset Layout**: Moving any card reveals a `reset layout` button on the right side of the top toolbar. Clicking `reset layout` discards all manual card positions, restores the automatic layered layout, and refits the graph to the pane.
+- **Reset Layout**: Moving any card reveals a `reset` button on the right side of the top toolbar. Clicking `reset` discards all manual card positions, restores the automatic layered layout, and refits the graph to the pane.
 
 ---
 
