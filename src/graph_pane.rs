@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use gpui::component::hover_card::HoverCard;
 use gpui::component::menu::{ContextMenuExt, PopupMenuItem};
-use gpui::component::{label::Label, tag::Tag};
+use gpui::component::{label::Label, tag::Tag, ElementExt as _};
 use gpui::prelude::*;
 use gpui::{
     canvas, div, point, px, Anchor, AnyElement, Bounds, Context, MouseButton, MouseDownEvent,
@@ -18,7 +18,7 @@ use gpui::{
 use crate::layout::{Card, EdgeFlags, Rect, ZoomToFit};
 use crate::model::Model;
 use crate::panels::{
-    card_badges, card_chips, diff_edge_alpha, diff_edge_mark, diff_mark, dim_level, ghost_dimmed,
+    card_badges, card_chips, diff_edge_alpha, diff_edge_mark, diff_mark, dim_level,
     node_dimmed, search_ring, visible_neighbours, DimLevel,
 };
 use crate::settings;
@@ -268,6 +268,126 @@ pub(crate) fn edge_color_flags(flags: EdgeFlags, dim: bool) -> Rgba {
     color
 }
 
+/// The pane-local point a zoom should anchor on: the cursor when it lies inside the
+/// half-open pane rect `[0,w)x[0,h)`, otherwise the pane centre. A degenerate or
+/// non-finite pane has no centre worth trusting and anchors on the origin.
+fn zoom_anchor(cursor: (f32, f32), pane: (f32, f32)) -> (f32, f32) {
+    if !pane.0.is_finite() || !pane.1.is_finite() || pane.0 <= 0. || pane.1 <= 0. {
+        return (0., 0.);
+    }
+    if cursor.0.is_finite()
+        && cursor.1.is_finite()
+        && cursor.0 >= 0.
+        && cursor.1 >= 0.
+        && cursor.0 < pane.0
+        && cursor.1 < pane.1
+    {
+        return cursor;
+    }
+    (pane.0 * 0.5, pane.1 * 0.5)
+}
+
+/// One finding as a short human phrase with no ids in it: known codes map to their
+/// phrase, and anything else falls back to the finding's own line with id tokens
+/// stripped out. Real finding lines can embed full 32-char deccy ids (reverse-hex
+/// alphabet `k..z` plus digits, not hex), `<id>.json` node filenames, and 64-char
+/// hex digests, so the fallback strips all of those as well as the older short
+/// (8-char) hex id forms. The fallback also drops any whitespace-delimited token
+/// containing a >=32-char run of the deccy alphabet or a >=64-char hex run
+/// anywhere inside it (e.g. `store/<id>`, `rationale/<id>.md`, `id=<id>`,
+/// `sha256:<64hex>`), while preserving the older whole-token short-hex stripping.
+fn hover_finding_label(code: &str, line: &str) -> String {
+    match code {
+        "no-rationale" => "No rationale".to_string(),
+        "missing-rationale" => "Missing rationale".to_string(),
+        "missing_rationale" => "Missing rationale".to_string(),
+        "missing-claim" => "Missing claim".to_string(),
+        "collision" => "Collision".to_string(),
+        "conflicted" => "Conflicted".to_string(),
+        "broken" => "Broken".to_string(),
+        "stale" => "Stale pin".to_string(),
+        "drift" => "Drifted claim".to_string(),
+        "unpinned" => "Unpinned".to_string(),
+        "dangling" => "Dangling pin".to_string(),
+        "cycle" => "In a cycle".to_string(),
+        "orphan" => "Orphan".to_string(),
+        _ => {
+            let is_deccy_id = |core: &str| {
+                core.len() == 32
+                    && core
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'k'..=b'z').contains(&b))
+            };
+            let has_long_deccy_run = |token: &str| {
+                let mut run = 0usize;
+                token.bytes().any(|b| {
+                    if b.is_ascii_digit() || (b'k'..=b'z').contains(&b) {
+                        run += 1;
+                        run >= 32
+                    } else {
+                        run = 0;
+                        false
+                    }
+                })
+            };
+            let has_long_hex_run = |token: &str| {
+                let mut run = 0usize;
+                token.bytes().any(|b| {
+                    if b.is_ascii_digit()
+                        || (b'a'..=b'f').contains(&b)
+                        || (b'A'..=b'F').contains(&b)
+                    {
+                        run += 1;
+                        run >= 64
+                    } else {
+                        run = 0;
+                        false
+                    }
+                })
+            };
+            let is_id_token = |token: &str| {
+                if has_long_deccy_run(token) || has_long_hex_run(token) {
+                    return true;
+                }
+                let core = token.trim_matches(|c| {
+                    matches!(
+                        c,
+                        ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
+                    )
+                });
+                // `<id>.json` node filenames (possibly behind a path prefix).
+                let file = core.rsplit('/').next().unwrap_or(core);
+                if let Some(stem) = file.strip_suffix(".json") {
+                    if is_deccy_id(stem)
+                        || ((8..=64).contains(&stem.len())
+                            && stem.chars().all(|c| c.is_ascii_hexdigit()))
+                    {
+                        return true;
+                    }
+                }
+                is_deccy_id(core)
+                    // Short and full hex ids (8..=32 chars), kept from before.
+                    || ((8..=32).contains(&core.len())
+                        && core.chars().all(|c| c.is_ascii_hexdigit()))
+                    // 64-char hex digests.
+                    || (core.len() == 64 && core.chars().all(|c| c.is_ascii_hexdigit()))
+            };
+            let cleaned = line
+                .split_whitespace()
+                .filter(|token| !is_id_token(token))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim()
+                .to_string();
+            if cleaned.is_empty() {
+                code.to_string()
+            } else {
+                cleaned
+            }
+        }
+    }
+}
+
 impl AppView {
     pub(crate) fn select(&mut self, id: String, cx: &mut Context<Self>) {
         if self.hide_connectors && self.model.as_ref().and_then(|model| model.nodes.get(&id))
@@ -281,22 +401,37 @@ impl AppView {
     }
 
     /// Plain scroll zooms at the cursor; `shift` or horizontal-only scroll pans.
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
         const LINE_PX: f32 = 12.0;
         let (dx, dy) = match event.delta {
             ScrollDelta::Pixels(delta) => (fx(delta.x), fy(delta.y)),
             ScrollDelta::Lines(delta) => (delta.x * LINE_PX, delta.y * LINE_PX),
         };
-        let local = (
-            fx(event.position.x),
-            fy(event.position.y) - theme::TOOLBAR_H,
-        );
+        let (local, pane_wh) = match self.graph_pane_bounds {
+            Some(bounds) => (
+                (
+                    fx(event.position.x) - fx(bounds.origin.x),
+                    fy(event.position.y) - fy(bounds.origin.y),
+                ),
+                (fx(bounds.size.width), fy(bounds.size.height)),
+            ),
+            None => (
+                (
+                    fx(event.position.x),
+                    fy(event.position.y) - theme::TOOLBAR_H,
+                ),
+                self.pane_size(window, cx),
+            ),
+        };
         match scroll_intent(event.modifiers.shift, (dx, dy)) {
             ScrollIntent::Pan((dx, dy)) => {
                 let (px, py) = scroll_pan((dx, dy));
                 self.viewport.pan_by(px, py);
             }
-            ScrollIntent::Zoom(dy) => self.viewport.zoom_at(local, zoom_factor(dy)),
+            ScrollIntent::Zoom(dy) => {
+                let anchor = zoom_anchor(local, pane_wh);
+                self.viewport.zoom_at(anchor, zoom_factor(dy));
+            }
         }
         cx.notify();
     }
@@ -374,8 +509,8 @@ struct CardHoverDetails {
     kind: String,
     kind_type: String,
     title: String,
-    digest: String,
     findings: Vec<String>,
+    finding_total: usize,
     more_findings: String,
     badges: Vec<(String, Rgba)>,
 }
@@ -471,12 +606,20 @@ pub(crate) fn render_pane(
                 || edge_alpha == theme::DIFF_EDGE_DIM_ALPHA
                 || edge_alpha == theme::DIFF_EDGE_ONE_MARKED_ALPHA
         );
+        let selected_outside_edge = !removed
+            && view.selected.is_some()
+            && (dim_level(view, model, &geometry.from) == DimLevel::DiffDim
+                || dim_level(view, model, &geometry.to) == DimLevel::DiffDim);
         let mut edge_color = if removed {
             *theme::DANGER
         } else {
-            edge_color_flags(flags, dim)
+            edge_color_flags(flags, dim && !selected_outside_edge)
         };
-        edge_color.a *= edge_alpha;
+        edge_color.a *= if selected_outside_edge {
+            theme::DIFF_EDGE_DIM_ALPHA.min(edge_alpha)
+        } else {
+            edge_alpha
+        };
         edges.push(EdgeDraw {
             start: viewport.screen(geometry.start),
             c1: viewport.screen(geometry.c1),
@@ -499,17 +642,9 @@ pub(crate) fn render_pane(
     for card in &layout.cards {
         if card.ghost {
             let mut color = *theme::DANGER;
-            let overlay_on = view
-                .diff
-                .as_ref()
-                .is_some_and(|diff| diff.overlay && diff.result.is_some());
-            if overlay_on && ghost_dimmed(view) {
+            if dim_level(view, model, &card.id) == DimLevel::DiffDim {
                 color.a *= theme::DIFF_DIM_OPACITY;
-            } else if ghost_dimmed(view)
-                || highlighted
-                    .as_ref()
-                    .map_or(false, |set| !set.contains(&card.id))
-            {
+            } else if node_dimmed(view, model, &card.id) {
                 color.a *= 0.55;
             }
             ghosts.push(GhostDraw {
@@ -622,23 +757,33 @@ pub(crate) fn render_pane(
         let hover_top = top;
         let hover_width = width;
         let hover_height = height;
+        // Dedupe labels first (full list, first occurrence wins), then take the
+        // first three for display: the header total and the "more" count are
+        // over distinct labels, so e.g. four stale pins read as one finding.
+        let mut seen: Vec<String> = Vec::new();
+        for finding in node.findings.iter().filter_map(|index| model.findings.get(*index)) {
+            let label = hover_finding_label(&finding.code, &finding.line);
+            if !seen.contains(&label) {
+                seen.push(label);
+            }
+        }
+        let finding_total = seen.len();
         let hover_node = CardHoverDetails {
             kind: format!("{:?}", node.kind).to_lowercase(),
             kind_type: node.kind_type.clone(),
             title: node.title.clone(),
-            digest: node.digest.chars().take(12).collect::<String>(),
-            findings: node
-                .findings
-                .iter()
-                .filter_map(|index| model.findings.get(*index))
-                .map(|finding| format!("{} · {}", finding.code, finding.line))
-                .take(3)
-                .collect::<Vec<_>>(),
-            more_findings: if node.findings.len() > 3 {
-                format!("{} more findings", node.findings.len() - 3)
+            more_findings: if finding_total > 3 {
+                let more = finding_total - 3;
+                if more == 1 {
+                    "1 more finding".to_string()
+                } else {
+                    format!("{} more findings", more)
+                }
             } else {
                 String::new()
             },
+            findings: seen.into_iter().take(3).collect::<Vec<_>>(),
+            finding_total,
             badges: Vec::new(),
         };
         let decision = node.kind == deccy::record::Kind::Decision;
@@ -752,6 +897,8 @@ pub(crate) fn render_pane(
         // The card's full title and warnings are clipped on the graph; carry them here.
         let mut hover_node = hover_node;
         hover_node.badges = chips.clone();
+        // Identical warnings were already deduped (full list, first occurrence
+        // wins) when the hover details were built above, before `.take(3)`.
         element = element.child(
             div()
                 .text_size(small)
@@ -830,82 +977,102 @@ pub(crate) fn render_pane(
                 }),
             )
         });
-        // HoverCard's own style goes to the popover; `trigger_style` positions the
-        // container the parent lays out, which is where the card geometry belongs.
-        // BottomCenter anchors the popover to the trigger's bottom edge, so a card near
-        // the pane bottom gets its hover card above it rather than off-screen.
-        let hover = HoverCard::new(format!("card-hover:{}", card.id))
-            .anchor(Anchor::BottomCenter)
-            .trigger_style(
-                StyleRefinement::default()
+        if view.drag.is_some() || view.card_drag.is_some() {
+            surface = surface.child(
+                card_element
                     .absolute()
                     .left(hover_left)
                     .top(hover_top)
                     .w(hover_width)
                     .h(hover_height),
-            )
-            .trigger(card_element)
-            .content(move |_, _, _| {
-                let node = &hover_node;
-                let kind_label = format!("{} · {}", node.kind, node.kind_type);
-                let mut body = div()
-                    .w(px(320.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded(px(6.))
-                    .bg(*theme::PANEL)
-                    .text_size(px(theme::TEXT_SMALL))
-                    .child(
-                        div()
-                            .text_color(*theme::MUTED)
-                            .child(kind_label),
-                    )
-                    .child(
-                        div()
-                            .text_color(*theme::TEXT)
-                            .child(node.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .font_family("Menlo")
-                            .text_color(*theme::MUTED)
-                            .child(node.digest.clone()),
-                    );
-                if !node.findings.is_empty() {
-                    body = body.child(
-                        div()
-                            .text_color(*theme::WARN)
-                            .child(format!("{} findings", node.findings.len())),
-                    );
-                    for line in &node.findings {
-                        body = body.child(div().child(line.clone()));
-                    }
-                    if !node.more_findings.is_empty() {
-                        body = body.child(
+            );
+        } else {
+            // HoverCard's own style goes to the popover; `trigger_style` positions the
+            // container the parent lays out, which is where the card geometry belongs.
+            // BottomCenter anchors the popover to the trigger's bottom edge, so a card near
+            // the pane bottom gets its hover card above it rather than off-screen.
+            let hover = HoverCard::new(format!("card-hover:{}", card.id))
+                .anchor(Anchor::BottomCenter)
+                .trigger_style(
+                    StyleRefinement::default()
+                        .absolute()
+                        .left(hover_left)
+                        .top(hover_top)
+                        .w(hover_width)
+                        .h(hover_height),
+                )
+                .trigger(card_element)
+                .content(move |_, _, _| {
+                    let node = &hover_node;
+                    let kind_label = format!("{} · {}", node.kind, node.kind_type);
+                    let mut body = div()
+                        .w(px(320.))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .rounded(px(6.))
+                        .bg(*theme::PANEL)
+                        .text_size(px(theme::TEXT_SMALL))
+                        .child(
                             div()
                                 .text_color(*theme::MUTED)
-                                .child(node.more_findings.clone()),
+                                .child(kind_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_LARGE))
+                                .text_color(*theme::TEXT)
+                                .child(node.title.clone()),
                         );
-                    }
-                }
-                if !node.badges.is_empty() {
-                    let mut row = div().flex().flex_wrap().gap_1();
-                    for (label, color) in &node.badges {
-                        row = row.child(
-                            Tag::custom((*color).into(), (*color).into(), (*color).into())
-                                .child(label.clone()),
+                    if !node.findings.is_empty() {
+                        body = body.child(
+                            div()
+                                .text_color(*theme::WARN)
+                                .child(if node.finding_total == 1 {
+                                    "1 finding".to_string()
+                                } else {
+                                    format!("{} findings", node.finding_total)
+                                }),
                         );
+                        for line in &node.findings {
+                            body = body.child(div().child(line.clone()));
+                        }
+                        if !node.more_findings.is_empty() {
+                            body = body.child(
+                                div()
+                                    .text_color(*theme::MUTED)
+                                    .child(node.more_findings.clone()),
+                            );
+                        }
                     }
-                    body = body.child(row);
-                }
-                body
-            });
-        surface = surface.child(hover);
+                    if !node.badges.is_empty() {
+                        for (label, color) in &node.badges {
+                            body = body.child(
+                                div()
+                                    .text_color(*color)
+                                    .child(label.clone()),
+                            );
+                        }
+                    }
+                    body
+                });
+            surface = surface.child(hover);
+        }
     }
 
+    let pane_entity = cx.entity();
     surface
+        .on_prepaint({
+            let entity = pane_entity.clone();
+            move |bounds, _window, cx| {
+                let _ = entity.update(cx, |view, _cx| {
+                    if view.graph_pane_bounds != Some(bounds) {
+                        view.graph_pane_bounds = Some(bounds);
+                    }
+                });
+            }
+        })
         .id("graph-pane")
         .on_mouse_down(
             MouseButton::Left,
@@ -1404,6 +1571,88 @@ mod tests {
         );
     }
 
+    /// Judge (Stage B): behavioural pin for the pure `zoom_anchor` contract, beyond
+    /// the source-shape pin later in this module. Inside (half-open) returns the
+    /// cursor; any outside side or a non-finite cursor centres; a degenerate or
+    /// non-finite pane falls back to the origin.
+    #[test]
+    fn stage_b_judge_zoom_anchor_behaviour() {
+        let pane = (800., 600.);
+        for cursor in [(0., 0.), (400., 300.), (799.9, 599.9)] {
+            assert_eq!(zoom_anchor(cursor, pane), cursor, "inside cursor {cursor:?}");
+        }
+        for cursor in [(-1., 5.), (5., -1.), (800., 5.), (5., 600.), (900., 700.)] {
+            assert_eq!(zoom_anchor(cursor, pane), (400., 300.), "outside cursor {cursor:?} centres");
+        }
+        for cursor in [(f32::NAN, 5.), (5., f32::INFINITY), (f32::NEG_INFINITY, 5.)] {
+            assert_eq!(zoom_anchor(cursor, pane), (400., 300.), "non-finite cursor {cursor:?} centres");
+        }
+        for bad_pane in [(0., 600.), (800., 0.), (-5., 600.), (f32::NAN, 600.), (800., f32::INFINITY)] {
+            assert_eq!(zoom_anchor((5., 5.), bad_pane), (0., 0.), "degenerate pane {bad_pane:?} anchors at origin");
+        }
+    }
+
+    /// Judge (Stage B): behavioural pin for `hover_finding_label`: known codes map
+    /// to id-free phrases; the fallback strips standalone 32-char deccy ids
+    /// (reverse-hex alphabet `k..z`, not hex), `<id>.json` filenames, 64-char hex
+    /// digests, and short (8-char) hex id tokens (including punctuation-wrapped
+    /// ones), keeps ordinary words and paths, and returns the code itself when
+    /// nothing else remains.
+    #[test]
+    fn stage_b_judge_hover_finding_label_behaviour() {
+        let id32 = "k".repeat(32);
+        let other32 = "z".repeat(32);
+        let digest64 = "a".repeat(64);
+        assert_eq!(id32.len(), 32);
+        assert_eq!(hover_finding_label("no-rationale", &format!("no-rationale {id32}")), "No rationale");
+        assert_eq!(hover_finding_label("missing-rationale", "whatever"), "Missing rationale");
+        let realistic_id = "kz97".repeat(8);
+        assert_eq!(realistic_id.len(), 32);
+        let realistic_line = format!(
+            "missing_rationale: node {realistic_id} is missing rationale rationale/{realistic_id}.md some title text could not inspect /tmp/x/.deccy/rationale/{realistic_id}.md: No such file or directory"
+        );
+        let missing_rationale_label = hover_finding_label("missing_rationale", &realistic_line);
+        assert_eq!(missing_rationale_label, "Missing rationale");
+        assert!(
+            !missing_rationale_label.contains(&realistic_id),
+            "missing_rationale label leaks an id: {missing_rationale_label:?}"
+        );
+        assert_eq!(hover_finding_label("missing-claim", &format!("missing-claim {id32}")), "Missing claim");
+        assert_eq!(hover_finding_label("stale", "whatever"), "Stale pin");
+        assert_eq!(hover_finding_label("drift", "whatever"), "Drifted claim");
+        assert_eq!(hover_finding_label("orphan", &format!("orphan {id32}")), "Orphan");
+        assert_eq!(hover_finding_label("broken", &format!("broken record for {id32} in store")), "Broken");
+        assert_eq!(hover_finding_label("conflicted", &format!("conflicted {id32} {digest64}")), "Conflicted");
+        let collision = hover_finding_label("collision", &format!("collision {id32} {other32}"));
+        assert_eq!(collision, "Collision");
+        assert!(!collision.contains(&id32) && !collision.contains(&other32), "collision label leaks an id: {collision:?}");
+        assert_eq!(
+            hover_finding_label("mystery", &format!("probe record for {id32} in store")),
+            "probe record for in store"
+        );
+        assert_eq!(
+            hover_finding_label("mystery", &format!("probe ({id32}), abc12345 kept deadline alpha.md")),
+            "probe kept deadline alpha.md",
+            "wrapped 32-char and bare short ids strip; ordinary words/paths stay"
+        );
+        assert_eq!(
+            hover_finding_label("mystery", &format!("probe {id32} {digest64} {other32}.json kept alpha.md")),
+            "probe kept alpha.md",
+            "deccy id, 64-hex digest, and <id>.json filename all strip from the fallback"
+        );
+        assert_eq!(
+            hover_finding_label(
+                "mystery",
+                &format!(
+                    "probe store/{id32} rationale/{id32}.md {id32}.md id={id32} record:{id32} {id32}/ {id32}-deadbeef blob{other32} sha256:{digest64} digests/{digest64} hash={digest64} pre{digest64}post /tmp/x/.deccy/rationale/{id32}.md: kept alpha.md rationale/notes.md deadline"
+                )
+            ),
+            "probe kept alpha.md rationale/notes.md deadline",
+            "tokens embedding a >=32 deccy run or a >=64 hex run anywhere strip whole; ordinary words/paths stay"
+        );
+        assert_eq!(hover_finding_label("mystery", &id32), "mystery", "id-only line falls back to the code");
+    }
+
     #[test]
     fn arrowhead_zero_size_and_vertical_axis_are_finite() {
         let zero = arrowhead((8., 9.), (2., 3.), 0.);
@@ -1431,8 +1680,12 @@ mod tests {
     #[test]
     fn fixture_deccy_new_matches_the_stored_graph() {
         let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../deccy-new"));
-        if !root.exists() {
-            println!("skipping fixture_deccy_new_matches_the_stored_graph: {} missing", root.display());
+        // A sibling mount may exist without being a deccy store (e.g. a sandbox
+        // mount of the repo tree): only run when `.deccy/nodes` actually loads,
+        // otherwise `Model::load` panics on a store that was never there.
+        let nodes = root.join(".deccy").join("nodes");
+        if !nodes.is_dir() {
+            println!("skipping fixture_deccy_new_matches_the_stored_graph: {} missing", nodes.display());
             return;
         }
         let model = Model::load(root).expect("load ../deccy-new fixture");
@@ -2161,8 +2414,10 @@ mod tests {
         let stale = EdgeFlags { stale: true, ..Default::default() };
         let bright = edge_color_flags(stale, false);
         assert_eq!(bright, *theme::WARN, "a stale, undimmed edge must be WARN: {bright:?}");
+        // Generic (no-selection) dimming still halves alpha; the stronger
+        // selected-outside edge strength is pinned separately in Stage B tests.
         let dim = edge_color_flags(stale, true);
-        close(dim.a, bright.a * 0.5, EPS, "a dimmed stale edge must halve its alpha");
+        close(dim.a, bright.a * 0.5, EPS, "a generically dimmed stale edge must halve its alpha");
         assert!(dim.a < bright.a, "dimming must lower alpha from {bright:?}, got {dim:?}");
     }
 
@@ -2249,7 +2504,7 @@ mod tests {
             let bright = edge_color_flags(flags, false);
             assert_eq!(bright, expected, "{name} edge colour");
             let dim = edge_color_flags(flags, true);
-            close(dim.a, bright.a * 0.5, EPS, &format!("{name} dimmed alpha"));
+            close(dim.a, bright.a * 0.5, EPS, &format!("{name} generic dimmed alpha (no-selection path)"));
         }
     }
 
@@ -2358,9 +2613,52 @@ mod tests {
         &pane[at..]
     }
 
+    /// Stage-B helpers: production source with line comments stripped (so a
+    /// commented-out call cannot satisfy a pin), whitespace-free compaction for
+    /// spelling-tolerant token checks, and one free function's body.
+    fn stage_b_production() -> String {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/graph_pane.rs"
+        ))
+        .expect("read graph_pane source");
+        source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("start of graph_pane test module")
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn stage_b_compact(s: &str) -> String {
+        s.chars().filter(|ch| !ch.is_whitespace()).collect()
+    }
+
+    fn stage_b_contains_any(haystack: &str, needles: &[&str]) -> bool {
+        needles.iter().any(|needle| haystack.contains(needle))
+    }
+
+    fn stage_b_fn_body<'a>(src: &'a str, marker: &str) -> &'a str {
+        let at = src
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing {marker:?} in production source"));
+        let rest = &src[at..];
+        let after = &rest[marker.len()..];
+        let end = ["\nfn ", "\npub(crate) fn ", "\npub fn ", "\nstruct ", "\nimpl ", "\n#[derive"]
+            .iter()
+            .filter_map(|end_marker| after.find(end_marker).map(|offset| offset + marker.len()))
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
     /// HoverCard is Styled: the absolute geometry lives on the wrapper, while the
     /// card element itself becomes the full-size trigger. Content must carry the
-    /// details the clipped card cannot show (full title, digest, findings, badges).
+    /// details the clipped card cannot show (full title, humanized findings,
+    /// badges). Stage B supersedes the old contract: no digest, no node id/short,
+    /// no Tag pills in the hover content, and a TEXT_LARGE title.
     #[test]
     fn stage3_real_cards_wrap_the_card_in_a_positioned_hover_card() {
         let pane = stage3_pane_source();
@@ -2429,7 +2727,6 @@ mod tests {
             ("kind_label", "kind label"),
             ("kind_type", "type"),
             ("node.title", "full title"),
-            ("digest", "short digest"),
             ("finding", "findings summary"),
             ("badge", "badges"),
         ] {
@@ -2441,6 +2738,31 @@ mod tests {
                 "hover content must include the {why} ({needle}): {content:?}"
             );
         }
+
+        // Stage B: the digest is gone from the tooltip entirely, the title is
+        // TEXT_LARGE, and the content uses no Tag pills and no ids.
+        assert!(
+            !lower.contains("digest"),
+            "hover content must not show a digest any more: {content:?}"
+        );
+        assert!(
+            content.contains("theme::TEXT_LARGE"),
+            "hover title must be TEXT_LARGE: {content:?}"
+        );
+        assert!(
+            !content.contains("Tag::"),
+            "hover content must not use Tag pills (plain coloured text instead): {content:?}"
+        );
+        for banned in ["node.id", "node.short", ".short"] {
+            assert!(
+                !content.contains(banned),
+                "hover content must not contain the node id/short ({banned:?}): {content:?}"
+            );
+        }
+        assert!(
+            real.contains("hover_finding_label("),
+            "hover findings must be built through hover_finding_label (humanized, id-free): {real:?}"
+        );
 
         // The component defaults are 0.6s open / 0.3s close; leave them untouched rather
         // than re-specifying a duration in the wrong unit.
@@ -2548,7 +2870,7 @@ mod tests {
             ("dim_level(view, model, &card.id)", "three-level dimming"),
             ("DimLevel::DiffDim", "diff-overlay dim level"),
             ("theme::DIFF_DIM_OPACITY", "diff-overlay opacity 0.25"),
-            ("opacity(0.55)", "generic dim opacity stays 0.55"),
+            ("opacity(0.55)", "generic (no-selection) dim opacity stays 0.55"),
             (".hover(|style| style.border_color(*theme::ACCENT))", "hover border"),
         ] {
             assert!(
@@ -3560,6 +3882,449 @@ mod tests {
         let pane = stage3_pane_source();
         assert!(pane.contains("DIFF_DIM_OPACITY"), "ghost stroke alpha must scale by DIFF_DIM_OPACITY under the overlay");
         assert!(pane.contains("ghost_dimmed(view)") || pane.contains("DimLevel::DiffDim"), "ghost dimming must still consult the overlay state");
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Stage B.1: selected-outside edges/ghosts go to diff strength, not generic half.
+
+    /// Edge-colour pin: where the edge colour is finally assembled for
+    /// `edges.push`, a selected-outside edge must be scaled by
+    /// `theme::DIFF_EDGE_DIM_ALPHA` (0.15) — via that constant, a level-aware
+    /// helper, or the strongest DimLevel — instead of only the generic
+    /// `edge_color_flags(flags, dim)` halving. The generic bool path itself is
+    /// the preserved no-selection behaviour and is pinned by the older tests.
+    #[test]
+    fn stage_b_selected_outside_edges_use_diff_edge_alpha_not_generic_half() {
+        let pane = stage3_pane_source();
+        let color_at = pane
+            .find("let mut edge_color")
+            .expect("edge colour assembly in render_pane");
+        let push_at = pane[color_at..]
+            .find("edges.push")
+            .map(|offset| color_at + offset)
+            .expect("edges.push after the edge colour");
+        let assembly = &pane[color_at..push_at];
+        assert!(
+            stage_b_contains_any(
+                assembly,
+                &[
+                    "DIFF_EDGE_DIM_ALPHA",
+                    "SelectedDim",
+                    "DimLevel",
+                    "dim_level(",
+                    "edge_color_level",
+                    "edge_color_flags_at",
+                    "selected_dim",
+                    "strong",
+                ]
+            ),
+            "selected-outside edges must scale by DIFF_EDGE_DIM_ALPHA (0.15), not only the generic 0.5: {assembly:?}"
+        );
+    }
+
+    /// Ghost-stroke pin: at least one `DIFF_DIM_OPACITY` scaling in the canvas
+    /// ghost loop must be guarded by the selected-outside cause (highlighted /
+    /// selected / strongest level), not only by the diff overlay. Today the
+    /// only DIFF branch is `overlay_on && ghost_dimmed(view)` and selected
+    /// ghosts fall into the generic `*= 0.55` branch.
+    #[test]
+    fn stage_b_selected_outside_ghosts_use_diff_dim_opacity_not_generic() {
+        let pane = stage3_pane_source();
+        let ghosts_at = pane.find("let mut ghosts").expect("canvas ghost loop");
+        let draws_at = pane[ghosts_at..]
+            .find("let draws")
+            .map(|offset| ghosts_at + offset)
+            .expect("CanvasDraws assembly after ghosts");
+        let block = &pane[ghosts_at..draws_at];
+        let mut guarded = false;
+        for (at, _) in block.match_indices("DIFF_DIM_OPACITY") {
+            let window_start = at.saturating_sub(400);
+            let window = &block[window_start..at];
+            if stage_b_contains_any(
+                window,
+                &["highlighted", "selected", "DimLevel", "SelectedDim", "outside", "strong"],
+            ) {
+                guarded = true;
+            }
+        }
+        assert!(
+            guarded,
+            "a ghost stroke scaled by DIFF_DIM_OPACITY (0.25) must be guarded by the selected-outside cause: {block:?}"
+        );
+    }
+
+    /// Judge (Stage B): the canvas ghost stroke must use the same `dim_level` as
+    /// the ghost card element. A ghost inside the selected neighbourhood is
+    /// Bright (or Dim on a search miss) as a card, so the stroke's DIFF branch
+    /// must not also fire on the bare `overlay_on && ghost_dimmed(view)` shortcut
+    /// (`ghost_dimmed` is true whenever the overlay toggle is on). Currently
+    /// FAILING: that shortcut is still a disjunct of the DIFF condition.
+    #[test]
+    fn stage_b_judge_ghost_canvas_diff_branch_must_not_fire_for_inside_ghosts() {
+        let pane = stage3_pane_source();
+        let ghosts_at = pane.find("let mut ghosts").expect("canvas ghost loop");
+        let draws_at = pane[ghosts_at..]
+            .find("let draws")
+            .map(|offset| ghosts_at + offset)
+            .expect("CanvasDraws assembly after ghosts");
+        let block = &pane[ghosts_at..draws_at];
+        let scale_at = block
+            .find("color.a *= theme::DIFF_DIM_OPACITY")
+            .expect("ghost stroke DIFF scaling");
+        let if_at = block[..scale_at].rfind("if ").expect("if guarding the ghost DIFF scaling");
+        let condition = &block[if_at..scale_at];
+        assert!(
+            condition.contains("DiffDim")
+                || condition.contains("selected_outside_ghost")
+                || condition.contains("dim_level("),
+            "ghost DIFF branch must be keyed on dim_level: {condition:?}"
+        );
+        assert!(
+            !condition.contains("ghost_dimmed"),
+            "ghost DIFF branch must not fire on bare ghost_dimmed (true under any answered overlay, \
+             including for ghosts inside the selected neighbourhood, whose card stays Bright/Dim): {condition:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Stage B.2: zoom anchor.
+
+    /// Pure-helper contract for `zoom_anchor(cursor, pane)`, pinned on its body:
+    /// a finite cursor inside the half-open pane rect `[0,w)x[0,h)` is returned
+    /// unchanged; a cursor outside any side (left/top/right/bottom, including
+    /// the `x == w` / `y == h` boundary), a NaN/infinite cursor, or a
+    /// degenerate/non-finite pane falls back — centre `(w/2, h/2)` for a sound
+    /// pane, `(0., 0.)` for a degenerate/non-finite one.
+    #[test]
+    fn stage_b_zoom_anchor_inside_outside_boundary_and_nonfinite() {
+        let production = stage_b_production();
+        let body = stage_b_fn_body(&production, "fn zoom_anchor(");
+        let compact = stage_b_compact(body);
+        assert!(
+            compact.contains("zoom_anchor(cursor:(f32,f32),pane:(f32,f32))->(f32,f32)"),
+            "zoom_anchor signature must be (cursor, pane) -> (f32, f32): {body:?}"
+        );
+        assert!(
+            compact.contains("is_finite"),
+            "zoom_anchor must guard non-finite inputs: {body:?}"
+        );
+        // Inside: lower bounds on both axes, returned unchanged.
+        assert!(
+            stage_b_contains_any(&compact, &["cursor.0>=0.", "0.<=cursor.0"]),
+            "left inside bound (cursor.0 >= 0): {body:?}"
+        );
+        assert!(
+            stage_b_contains_any(&compact, &["cursor.1>=0.", "0.<=cursor.1"]),
+            "top inside bound (cursor.1 >= 0): {body:?}"
+        );
+        // Inside: half-open upper bounds on both axes (x == w / y == h are OUTSIDE).
+        assert!(
+            stage_b_contains_any(&compact, &["cursor.0<pane.0", "pane.0>cursor.0"]),
+            "right inside bound must be half-open (cursor.0 < pane.0): {body:?}"
+        );
+        assert!(
+            stage_b_contains_any(&compact, &["cursor.1<pane.1", "pane.1>cursor.1"]),
+            "bottom inside bound must be half-open (cursor.1 < pane.1): {body:?}"
+        );
+        assert!(
+            stage_b_contains_any(&compact, &["=>cursor", "returncursor", "{cursor}", "(cursor.0,cursor.1)"]),
+            "an inside cursor must be returned unchanged: {body:?}"
+        );
+        // Outside / unusable cursor on a sound pane: the pane centre.
+        assert!(
+            stage_b_contains_any(&compact, &["pane.0*0.5", "pane.0/2.", "pane.0/2"]),
+            "outside fallback must centre x (pane.0 * 0.5): {body:?}"
+        );
+        assert!(
+            stage_b_contains_any(&compact, &["pane.1*0.5", "pane.1/2.", "pane.1/2"]),
+            "outside fallback must centre y (pane.1 * 0.5): {body:?}"
+        );
+        // Degenerate / non-finite pane: the pinned (0., 0.) fallback.
+        assert!(
+            stage_b_contains_any(&compact, &["pane.0<=0.", "pane.0<=0"])
+                || stage_b_contains_any(&compact, &["pane.1<=0.", "pane.1<=0"]),
+            "degenerate pane sizes must be rejected: {body:?}"
+        );
+        assert!(
+            stage_b_contains_any(&compact, &["(0.,0.)", "(0.0,0.0)"]),
+            "degenerate/non-finite pane must fall back to (0., 0.): {body:?}"
+        );
+    }
+
+    /// Wiring pin: `on_scroll` must validate the pane-local cursor through
+    /// `zoom_anchor` (using the measured `graph_pane_bounds`, falling back to
+    /// `pane_size()` / the toolbar-offset math) instead of unconditionally
+    /// zooming at the raw cursor. Scroll intent/factor behaviour is preserved.
+    #[test]
+    fn stage_b_on_scroll_zooms_at_the_validated_pane_anchor() {
+        let production = stage_b_production();
+        let start = production.find("fn on_scroll(").expect("AppView::on_scroll");
+        let end = production[start..]
+            .find("\nfn paint_canvas")
+            .map(|offset| start + offset)
+            .unwrap_or(production.len());
+        let body = &production[start..end];
+        assert!(
+            body.contains("scroll_intent(") && body.contains("zoom_factor("),
+            "on_scroll must keep scroll_intent/zoom_factor behaviour: {body:?}"
+        );
+        assert!(
+            body.contains("zoom_anchor("),
+            "on_scroll must compute its zoom anchor via zoom_anchor: {body:?}"
+        );
+        assert!(
+            stage_b_contains_any(
+                body,
+                &["zoom_anchor(local", "zoom_anchor(cursor", "zoom_anchor(pane_local", "zoom_anchor((fx(event.position"]
+            ),
+            "the anchor must be computed from the pane-local cursor position: {body:?}"
+        );
+        assert!(
+            body.contains("graph_pane_bounds"),
+            "on_scroll must use the measured graph_pane_bounds when known: {body:?}"
+        );
+        assert!(
+            body.contains("pane_size("),
+            "on_scroll must fall back to pane_size() when bounds are unknown: {body:?}"
+        );
+        assert!(
+            !body.contains("zoom_at(local"),
+            "on_scroll must no longer zoom unconditionally at the raw local cursor: {body:?}"
+        );
+    }
+
+    /// The pane surface must measure itself (`on_prepaint`) into the
+    /// `graph_pane_bounds` field, which `AppView::new` initializes.
+    #[test]
+    fn stage_b_graph_pane_bounds_are_measured_on_prepaint_and_initialized() {
+        let pane = stage3_pane_source();
+        let prepaint_at = pane
+            .find(".on_prepaint(")
+            .expect("the graph pane surface must measure itself with on_prepaint");
+        let prepaint = stage3_call_source(&pane[prepaint_at..], ".on_prepaint(")
+            .expect("balanced on_prepaint call");
+        assert!(
+            prepaint.contains("graph_pane_bounds"),
+            "on_prepaint must store the measured bounds into graph_pane_bounds: {prepaint:?}"
+        );
+        let view_src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs"))
+            .expect("read view source");
+        let production = view_src
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("view production");
+        assert!(
+            production.contains("graph_pane_bounds"),
+            "AppView must declare a graph_pane_bounds field"
+        );
+        let new_at = production.find("pub fn new(").expect("AppView::new");
+        let new_region = &production[new_at..(new_at + 6000).min(production.len())];
+        assert!(
+            new_region.contains("graph_pane_bounds:"),
+            "AppView::new must initialize graph_pane_bounds: {new_region:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Stage B.3: no hover tooltip while dragging.
+
+    /// While a pan (`view.drag`) or a card drag (`view.card_drag`) is in
+    /// progress, cards must be plain positioned cards (same geometry,
+    /// handlers and menu), not wrapped in a HoverCard. The drag condition
+    /// must gate the HoverCard construction in the render loop, with the
+    /// plain branch adding the positioned card to the surface directly.
+    #[test]
+    fn stage_b_no_hover_tooltip_while_dragging() {
+        let pane = stage3_pane_source();
+        let hover_at = pane.find("HoverCard::new(").expect("HoverCard construction");
+        let before_hover = &pane[..hover_at];
+        let pan_at = before_hover
+            .find("drag.is_some()")
+            .expect("pan-drag check (view.drag.is_some()) must gate the HoverCard before it is built");
+        let card_drag_at = before_hover
+            .find("card_drag.is_some()")
+            .expect("card-drag check (view.card_drag.is_some()) must gate the HoverCard before it is built");
+        let gate_at = pan_at.min(card_drag_at);
+        let plain_branch = &pane[gate_at..hover_at];
+        assert!(
+            plain_branch.contains(".absolute()"),
+            "the dragging branch must position the plain card absolutely (same geometry, no wrapper): {plain_branch:?}"
+        );
+        assert!(
+            plain_branch.contains("surface.child("),
+            "the dragging branch must add the plain positioned card to the surface directly: {plain_branch:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Stage B.4: hover tooltip cleanup.
+
+    /// The hover content builder must not carry a digest, node ids, or Tag
+    /// pills; the title is TEXT_LARGE, kind/type stays plain muted text, and
+    /// badges/warnings render as plain coloured text lines.
+    #[test]
+    fn stage_b_hover_content_has_no_digest_no_pills_and_no_ids() {
+        let production = stage_b_production();
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
+
+        let struct_at = production
+            .find("struct CardHoverDetails")
+            .expect("CardHoverDetails struct");
+        let struct_end = production[struct_at..]
+            .find("fn render_pane(")
+            .map(|offset| struct_at + offset)
+            .unwrap_or(production.len());
+        let details = &production[struct_at..struct_end];
+        assert!(
+            !details.to_lowercase().contains("digest"),
+            "CardHoverDetails must have no digest field: {details:?}"
+        );
+        assert!(
+            !details.contains("short"),
+            "CardHoverDetails must not carry the node short id: {details:?}"
+        );
+
+        // Dedupe-first restructure: labels are built/deduped in the `seen` loop
+        // immediately before the `CardHoverDetails` literal, so the construction
+        // region starts there.
+        let build_at = real.find("let mut seen").expect("hover details construction");
+        let build_end = real[build_at..]
+            .find("};")
+            .map(|offset| build_at + offset + 2)
+            .expect("end of hover details construction");
+        let build = &real[build_at..build_end];
+        assert!(
+            !build.to_lowercase().contains("digest"),
+            "hover construction must not copy a digest: {build:?}"
+        );
+        assert!(
+            !build.contains("node.id") && !build.contains("node.short"),
+            "hover construction must not copy the node id/short: {build:?}"
+        );
+        assert!(
+            build.contains("hover_finding_label("),
+            "hover findings must be humanized via hover_finding_label: {build:?}"
+        );
+
+        let hover_at = real.find("HoverCard::new(").expect("HoverCard construction");
+        let hover_end = real[hover_at..]
+            .find("surface = surface.child(")
+            .map(|offset| hover_at + offset)
+            .unwrap_or(real.len());
+        let hover = &real[hover_at..hover_end];
+        let content = stage3_call_source(hover, ".content(")
+            .expect("hover content builder");
+        let lower = content.to_lowercase();
+        assert!(!lower.contains("digest"), "hover content must not render a digest: {content:?}");
+        assert!(
+            !content.contains("Tag::"),
+            "hover content must not use Tag pills (plain coloured text lines instead): {content:?}"
+        );
+        assert!(
+            !content.contains("node.id") && !content.contains("node.short"),
+            "hover content must not render the node id/short: {content:?}"
+        );
+        assert!(
+            content.contains("theme::TEXT_LARGE"),
+            "hover title must use theme::TEXT_LARGE: {content:?}"
+        );
+        assert!(
+            content.contains("kind_label") || content.contains("node.kind"),
+            "kind/type line must stay: {content:?}"
+        );
+        assert!(
+            content.contains("theme::MUTED"),
+            "kind/type line must stay plain muted text: {content:?}"
+        );
+        let badges_at = content.find("badge").expect("badges in hover content");
+        let badges_region = &content[badges_at..];
+        assert!(
+            badges_region.contains(".text_color("),
+            "hover badges must render as plain coloured text, not pills: {badges_region:?}"
+        );
+    }
+
+    /// `hover_finding_label(code, line)` maps finding codes to human phrases
+    /// with no ids (e.g. "no-rationale <32-char id>" -> "No rationale", once),
+    /// and the findings construction dedupes identical labels so no warning —
+    /// in particular "No rationale" — appears twice. Unknown codes fall back
+    /// to the line with 32-char (and short) ids stripped.
+    #[test]
+    fn stage_b_hover_finding_label_humanizes_codes_without_ids_and_dedupes() {
+        let production = stage_b_production();
+        let body = stage_b_fn_body(&production, "fn hover_finding_label(");
+        let compact = stage_b_compact(body);
+        assert!(
+            compact.contains("hover_finding_label(code:") && compact.contains("line:") && compact.contains("->String"),
+            "hover_finding_label signature must be (code, line) -> String: {body:?}"
+        );
+        for (code, phrase) in [
+            ("no-rationale", "No rationale"),
+            ("missing-rationale", "Missing rationale"),
+            ("missing_rationale", "Missing rationale"),
+        ] {
+            assert!(
+                body.contains(code) && body.contains(phrase),
+                "code {code:?} must map to {phrase:?}: {body:?}"
+            );
+        }
+        for phrase in ["Stale pin", "Drifted claim", "Unpinned", "Dangling pin", "In a cycle", "Orphan"] {
+            assert!(
+                body.contains(phrase),
+                "hover_finding_label must humanize a finding as {phrase:?}: {body:?}"
+            );
+        }
+        assert!(
+            stage_b_contains_any(
+                &compact,
+                &["is_ascii_hexdigit", "32", "filter(", "split_whitespace", "retain("]
+            ),
+            "the fallback must strip 32-char (and short) ids from the line: {body:?}"
+        );
+        assert!(
+            compact.contains(">=32") && compact.contains(">=64"),
+            "the fallback must drop tokens containing >=32-char deccy or >=64-char hex runs: {body:?}"
+        );
+        assert!(
+            !compact.contains("no-rationale{") || body.contains("\"No rationale\""),
+            "the no-rationale label must be the phrase, not the raw code token: {body:?}"
+        );
+
+        // Dedupe: identical labels (above all "No rationale") appear once.
+        // Dedupe-first restructure: the `seen` loop now sits immediately before
+        // the `CardHoverDetails` literal, so the region starts there.
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
+        let build_at = real.find("let mut seen").expect("hover construction");
+        let hover_at = real.find("HoverCard::new(").expect("HoverCard construction");
+        let region = &real[build_at..hover_at];
+        assert!(
+            region.contains("hover_finding_label("),
+            "findings must be built through hover_finding_label: {region:?}"
+        );
+        let region_compact = stage_b_compact(&region);
+        assert!(
+            region.contains("\"1 more finding\""),
+            "a single hidden finding must read as the singular more-finding text: {region:?}"
+        );
+        assert!(
+            region_compact.contains("finding_total-3==1") || region_compact.contains("more==1"),
+            "the singular branch must trigger when finding_total - 3 == 1: {region:?}"
+        );
+        assert!(
+            region.contains("\"{} more findings\""),
+            "the plural branch must keep the more-findings format: {region:?}"
+        );
+        assert!(
+            stage_b_contains_any(&region, &["dedup", "unique", "seen", "BTreeSet", "HashSet"]) || {
+                let content_at = real[hover_at..].find(".content(").map(|offset| hover_at + offset);
+                content_at.is_some_and(|at| {
+                    stage_b_contains_any(&real[at..], &["dedup", "unique", "seen", "BTreeSet", "HashSet"])
+                })
+            },
+            "hover findings must be deduped so each warning (incl. No rationale) appears once: {region:?}"
+        );
     }
 
 }
