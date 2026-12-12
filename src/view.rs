@@ -56,6 +56,9 @@ pub struct AppView {
     pub(crate) layout: Option<Layout>,
     pub(crate) viewport: Viewport,
     pub(crate) selected: Option<String>,
+    /// Measured bounds of the graph pane surface, recorded on prepaint so scroll
+    /// zoom can anchor on the pane-local cursor; `None` until the first paint.
+    pub(crate) graph_pane_bounds: Option<Bounds<Pixels>>,
     pub(crate) drag: Option<(Point<Pixels>, (f32, f32))>,
     /// Manual card centres, kept across watcher reloads for ids that still exist.
     pub(crate) positions: BTreeMap<String, (f32, f32)>,
@@ -301,6 +304,7 @@ impl AppView {
             layout: None,
             viewport: Viewport::new(),
             selected: None,
+            graph_pane_bounds: None,
             drag: None,
             positions: BTreeMap::new(),
             card_drag: None,
