@@ -11353,6 +11353,376 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Rail-flip pane geometry (user bug: "left pane width varies depending on if
+    // right pane is open, should be consistent like right pane").
+    //
+    // Headless reproduction (measured, viewport 1920 wide): entering diff with
+    // the rail hidden and dragging the left pane to 420 gives sizes
+    // [420, 1500, 0]; selecting a node then opens the rail at RIGHT_W and the
+    // left pane shrinks to 337 (420 - 420/1920*380), the centre to 1203, and
+    // the steady-state capture memorizes 337 as the left restore size, so
+    // later cycles stay at the shrunk width. The same shrink happens when the
+    // left pane is dragged wider while the rail is hidden (520 -> 417 on
+    // reselect). Hiding then re-showing the rail with no intervening hidden
+    // drag is currently stable (420 stays 420) because the centre keeps its
+    // stale basis while hidden; those phases are pinned below as guards.
+
+    fn settle_diff_panes(cx: &mut gpui::VisualTestContext) {
+        cx.run_until_parked();
+        diff_paint(cx);
+        cx.run_until_parked();
+        diff_paint(cx);
+    }
+
+    /// `(sizes, pane_size().0, viewport_width)` for the panes group.
+    fn diff_pane_snapshot(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (Vec<f32>, f32, f32) {
+        cx.update(|window, app| {
+            let sizes: Vec<f32> = view.read_with(app, |v: &AppView, _| {
+                v.panes
+                    .read(app)
+                    .sizes()
+                    .iter()
+                    .map(|s| f32::from(*s))
+                    .collect()
+            });
+            let centre = view.read_with(app, |v: &AppView, _| v.pane_size(window, app).0);
+            let viewport_w = f32::from(window.viewport_size().width);
+            (sizes, centre, viewport_w)
+        })
+    }
+
+    /// Drag the diff left pane to `target` through the group's own state (the
+    /// path a handle drag uses) and settle the resulting frames.
+    fn drag_diff_left_pane(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+        target: f32,
+    ) {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.panes.update(cx, |state, cx| {
+                    state.resize_panel(0, gpui::px(target), window, cx);
+                });
+                cx.notify();
+            });
+        });
+        settle_diff_panes(cx);
+    }
+
+    fn assert_diff_left_width(sizes: &[f32], target: f32, phase: &str) {
+        assert_eq!(sizes.len(), 3, "{phase}: three panes in diff mode: {sizes:?}");
+        assert!(
+            (sizes[0] - target).abs() <= 2.,
+            "{phase}: left pane must stay at the user-set width {target}: {sizes:?}"
+        );
+    }
+
+    /// The left pane width the user set must survive the rail hiding *and*
+    /// showing again in diff mode, like the rail's own RIGHT_W does: hiding
+    /// the rail frees its slot without moving the left pane, dragging the
+    /// left pane while the rail is hidden sets the width the show must keep,
+    /// and `pane_size` must read the centre that follows from those widths.
+    #[gpui::test]
+    fn left_pane_width_stays_consistent_across_rail_hide_and_show_in_diff_mode(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("judge-left-width-rail-hide-show");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(&mut cx);
+        assert!(
+            painted_id_present(&mut cx, "diff-left-pane"),
+            "left pane paints in diff mode"
+        );
+
+        // User drags the left pane wider than LEFT_W with the rail open.
+        let open_w = crate::theme::LEFT_W + 120.;
+        drag_diff_left_pane(&view, &mut cx, open_w);
+        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes, open_w, "selected + dragged");
+        assert!(
+            (sizes[2] - crate::theme::RIGHT_W).abs() <= 2.,
+            "rail open at RIGHT_W: {sizes:?}"
+        );
+        assert!(
+            (centre - (viewport_w - open_w - crate::theme::RIGHT_W)).abs() <= 2.,
+            "pane_size centre with rail open: {centre} vs {sizes:?} (viewport {viewport_w})"
+        );
+
+        // Hiding the rail (deselect) must not move the left pane, and the
+        // centre `pane_size` reports is the whole remainder beside it.
+        view.update(cx, |view, cx| {
+            view.selected = None;
+            cx.notify();
+        });
+        settle_diff_panes(&mut cx);
+        assert!(
+            view.read_with(cx, |v: &AppView, _| v.selected.is_none()),
+            "rail hidden after deselect"
+        );
+        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes, open_w, "rail hidden");
+        assert!(
+            (centre - (viewport_w - open_w)).abs() <= 2.,
+            "pane_size centre with rail hidden must be viewport - left: {centre} vs {sizes:?} (viewport {viewport_w})"
+        );
+
+        // The user drags the left pane to a new width while the rail is
+        // hidden; that width is now the one that must survive the show.
+        let hidden_w = crate::theme::LEFT_W + 220.;
+        drag_diff_left_pane(&view, &mut cx, hidden_w);
+        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes, hidden_w, "rail hidden + dragged");
+        assert!(
+            (centre - (viewport_w - hidden_w)).abs() <= 2.,
+            "pane_size centre after hidden drag: {centre} vs {sizes:?} (viewport {viewport_w})"
+        );
+
+        // Showing the rail again takes its RIGHT_W from the centre, not from
+        // the left pane: the left width and the centre `pane_size` follows.
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes, hidden_w, "rail shown again");
+        assert!(
+            (sizes[2] - crate::theme::RIGHT_W).abs() <= 2.,
+            "rail restored to RIGHT_W on show: {sizes:?}"
+        );
+        assert!(
+            (centre - sizes[1]).abs() <= 2.,
+            "pane_size reads the measured centre on show: {centre} vs {sizes:?}"
+        );
+        assert!(
+            (centre - (viewport_w - hidden_w - crate::theme::RIGHT_W)).abs() <= 2.,
+            "pane_size centre on show must be viewport - left - rail: {centre} vs {sizes:?} (viewport {viewport_w})"
+        );
+        assert!(
+            (sizes.iter().sum::<f32>() - viewport_w).abs() <= 2.,
+            "pane widths fill the window on show: {sizes:?} vs {viewport_w}"
+        );
+    }
+
+    /// Entering diff with no selection (rail hidden), setting the left width,
+    /// then selecting a node must open the rail without shrinking the left
+    /// pane; the centre yields the rail's width and `pane_size` follows, and
+    /// hiding the rail again leaves the left width where the user set it.
+    #[gpui::test]
+    fn entering_diff_with_rail_hidden_then_selecting_does_not_change_left_width(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("judge-left-width-enter-hidden-select");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            assert!(view.selected.is_none(), "this case enters diff with the rail hidden");
+            view.toggle_diff(cx);
+        });
+        settle_diff_panes(&mut cx);
+        assert!(
+            painted_id_present(&mut cx, "diff-left-pane"),
+            "left pane paints in diff mode"
+        );
+
+        let target = crate::theme::LEFT_W + 120.;
+        drag_diff_left_pane(&view, &mut cx, target);
+        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes, target, "hidden rail + dragged");
+        assert!(
+            (centre - (viewport_w - target)).abs() <= 2.,
+            "pane_size centre with rail hidden: {centre} vs {sizes:?} (viewport {viewport_w})"
+        );
+
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes, target, "after selecting (rail opens)");
+        assert!(
+            (sizes[2] - crate::theme::RIGHT_W).abs() <= 2.,
+            "rail opens at RIGHT_W: {sizes:?}"
+        );
+        assert!(
+            (centre - sizes[1]).abs() <= 2.,
+            "pane_size reads the measured centre after select: {centre} vs {sizes:?}"
+        );
+        assert!(
+            (centre - (viewport_w - target - crate::theme::RIGHT_W)).abs() <= 2.,
+            "pane_size centre after select must be viewport - left - rail: {centre} vs {sizes:?} (viewport {viewport_w})"
+        );
+
+        view.update(cx, |view, cx| {
+            view.selected = None;
+            cx.notify();
+        });
+        settle_diff_panes(&mut cx);
+        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes, target, "after deselecting again");
+        assert!(
+            (centre - (viewport_w - target)).abs() <= 2.,
+            "pane_size centre after deselect must be viewport - left: {centre} vs {sizes:?} (viewport {viewport_w})"
+        );
+    }
+
+    /// The default-width form of the hidden-enter case: whatever width the
+    /// left pane measured at with the rail hidden is the width it keeps when
+    /// the rail opens — opening the right pane must not shrink it (nor grow
+    /// the centre by more than the rail's slot).
+    #[gpui::test]
+    fn opening_the_rail_in_diff_does_not_resize_the_left_pane(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("judge-left-width-rail-opens-default");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            assert!(view.selected.is_none(), "this case enters diff with the rail hidden");
+            view.toggle_diff(cx);
+        });
+        settle_diff_panes(&mut cx);
+        assert!(
+            painted_id_present(&mut cx, "diff-left-pane"),
+            "left pane paints in diff mode"
+        );
+        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_eq!(sizes.len(), 3, "three panes in diff mode: {sizes:?}");
+        assert!(sizes[0] > 0., "left pane measured before selecting: {sizes:?}");
+        let hidden_left = sizes[0];
+        assert!(
+            (centre - (viewport_w - hidden_left)).abs() <= 2.,
+            "pane_size centre with rail hidden: {centre} vs {sizes:?} (viewport {viewport_w})"
+        );
+
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes, hidden_left, "after selecting (rail opens)");
+        assert!(
+            (sizes[2] - crate::theme::RIGHT_W).abs() <= 2.,
+            "rail opens at RIGHT_W: {sizes:?}"
+        );
+        assert!(
+            (centre - (viewport_w - hidden_left - crate::theme::RIGHT_W)).abs() <= 2.,
+            "pane_size centre after select must be viewport - left - rail: {centre} vs {sizes:?} (viewport {viewport_w})"
+        );
+    }
+
+    /// Diff entered and a node selected in the same and a node selected in the same
+    /// update, so the rail flip and the diff flip land in one frame, with the
+    /// panel indices shifting under the group state.
+    #[gpui::test]
+    fn simultaneous_diff_enter_and_select_keeps_left_and_rail_widths(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("judge-simultaneous-enter-select");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            assert!(view.selected.is_none() && view.diff.is_none());
+            view.toggle_diff(cx);
+            view.select(id('k'), cx);
+        });
+        settle_diff_panes(&mut cx);
+        let (sizes, _centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes, crate::theme::LEFT_W, "simultaneous enter+select");
+        assert!((sizes[2] - crate::theme::RIGHT_W).abs() <= 2., "rail at RIGHT_W: {sizes:?}");
+        assert!((sizes.iter().sum::<f32>() - viewport_w).abs() <= 2., "widths fill window: {sizes:?} vs {viewport_w}");
+    }
+
+    /// Left dragged very wide with the rail hidden so with the rail hidden so
+    /// that left + RIGHT_W + MIN_GRAPH exceeds the viewport; showing the rail
+    /// cannot satisfy all three constraints at once.
+    #[gpui::test]
+    fn rail_show_with_centre_at_minimum_keeps_left_width(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("judge-centre-min-rail-show");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(&mut cx);
+        let wide = 1300.;
+        drag_diff_left_pane(&view, &mut cx, wide);
+        let (sizes, _centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes, wide, "hidden wide drag");
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        let (sizes, _centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes, wide, "shown with centre at minimum");
+        assert!(sizes[1] >= crate::theme::MIN_GRAPH_W - 2., "centre keeps minimum: {sizes:?}");
+        assert!(sizes[2] >= crate::theme::MIN_RAIL_W - 2., "rail keeps minimum: {sizes:?}");
+        assert!((sizes.iter().sum::<f32>() - viewport_w).abs() <= 2., "widths fill window: {sizes:?} vs {viewport_w}");
+        // A second hide/show cycle: the left width is still the user's, and
+        // the three widths still satisfy both minimums and fill the window
+        // (420/380/320 cannot all fit at once here, so the rail is the one
+        // that gives, down toward — never below — its minimum).
+        view.update(cx, |view, cx| { view.selected = None; cx.notify(); });
+        settle_diff_panes(&mut cx);
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        let (sizes2, _c2, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes2, wide, "reshown with centre at minimum");
+        assert!(sizes2[1] >= crate::theme::MIN_GRAPH_W - 2., "centre keeps minimum on reshow: {sizes2:?}");
+        assert!(sizes2[2] >= crate::theme::MIN_RAIL_W - 2., "rail keeps minimum on reshow: {sizes2:?}");
+        assert!((sizes2.iter().sum::<f32>() - viewport_w).abs() <= 2., "widths fill window on reshow: {sizes2:?} vs {viewport_w}");
+    }
+
+    /// Narrow (1000px) window: showing the rail in diff mode after a wide
+    /// hidden drag keeps the left width, the centre and rail minimums, and
+    /// the widths still fill the window.
+    #[gpui::test]
+    fn narrow_window_rail_show_keeps_left_width_in_diff_mode(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("judge-narrow-rail-show");
+        let root = store.path().to_path_buf();
+        let captured = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let capture = captured.clone();
+        let handle = cx.open_window(
+            gpui::size(gpui::px(1000.), gpui::px(900.)),
+            move |window, app| {
+                use gpui::AppContext as _;
+                let view = app.new(|cx| AppView::new(root.clone(), None, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                gpui::component::Root::new(view, window, app)
+            },
+        );
+        let view = captured.borrow().clone().expect("capture AppView");
+        let mut cx_owned = gpui::VisualTestContext::from_window(
+            *std::ops::Deref::deref(&handle),
+            cx,
+        );
+        let mut cx = &mut cx_owned;
+        diff_paint(cx);
+        settle_diff_panes(cx);
+        let viewport0 = f32::from(cx.update(|window, _| window.viewport_size().width));
+        assert!((viewport0 - 1000.).abs() <= 2., "test window must be narrow: {viewport0}");
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(&mut cx);
+        let wide = 420.;
+        drag_diff_left_pane(&view, &mut cx, wide);
+        let (sizes, _c, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes, wide, "narrow hidden drag");
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        let (sizes, _centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert_diff_left_width(&sizes, wide, "narrow shown");
+        assert!(sizes[1] >= crate::theme::MIN_GRAPH_W - 2., "centre keeps minimum: {sizes:?}");
+        assert!(sizes[2] >= crate::theme::MIN_RAIL_W - 2., "rail keeps minimum: {sizes:?}");
+        assert!((sizes.iter().sum::<f32>() - viewport_w).abs() <= 2., "widths fill window: {sizes:?} vs {viewport_w}");
+    }
+
     #[test]
     fn the_left_pane_and_viewer_ids_exist_in_production_source() {
         let production = production_source("diff_view.rs");

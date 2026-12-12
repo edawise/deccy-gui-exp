@@ -1794,6 +1794,27 @@ impl Render for AppView {
         // the group's own sync only restores the rail slot, leaving the
         // centre's stale basis in `sizes` for `pane_size`/fit to read. Hold a
         // pending fit for one frame so it lands on the settled sizes.
+        //
+        // In diff mode the group's sync restores the rail slot by shrinking
+        // the left and centre panels proportionally, which would move the
+        // left pane the user sized (and the steady-state capture below would
+        // then memorise the shrunk width). So when diff is on, re-drive the
+        // left panel to its captured width in the same deferred block: by
+        // defer time the newly shown rail has painted at its restored size
+        // (it is `flex_none`, so flex never shrinks it), and `resize_panel(0)`
+        // transfers the left pane's delta to the following panels in order
+        // — centre first, then the rail only if the centre is already at its
+        // minimum, which cannot happen while the implied centre
+        // (viewport - left - rail) is at or above that minimum — so the
+        // centre absorbs the whole delta and settles on the remainder, and
+        // the rail keeps its restored width. A single call is essential:
+        // `resize_panel_at_handle` rebuilds its size vector from the last
+        // painted panel bounds on every call, so further calls in the same
+        // deferred block (centre, then rail) would rebuild from the same
+        // shrunk bounds and clobber the left pane back to them; only one
+        // call per painted frame moves the handles. The left width is
+        // captured here, before this frame's group sync and steady-state
+        // capture can overwrite `left_restore_size` with shrunk sizes.
         let rail_on = self.selected.is_some();
         if rail_on != self.rail_shown {
             self.rail_shown = rail_on;
@@ -1803,14 +1824,23 @@ impl Render for AppView {
                 }
                 let rail_panel_ix = if self.diff.is_some() { 2 } else { 1 };
                 let target = self.rail_restore_size.max(120.);
+                let diff_on = self.diff.is_some();
+                let left_target = self.left_restore_size.max(120.);
                 let this = cx.entity();
                 window.defer(cx, move |window, cx| {
                     let _ = this.update(cx, |view, cx| {
                         if view.selected.is_none() {
                             return;
                         }
+                        if diff_on && view.diff.is_none() {
+                            return;
+                        }
                         view.panes.update(cx, |state, cx| {
-                            state.resize_panel(rail_panel_ix, px(target), window, cx);
+                            if diff_on {
+                                state.resize_panel(0, px(left_target), window, cx);
+                            } else {
+                                state.resize_panel(rail_panel_ix, px(target), window, cx);
+                            }
                         });
                         cx.notify();
                     });
