@@ -28,8 +28,8 @@ use gpui::component::{
 use gpui::prelude::*;
 use gpui::{
     div, font, px, rgb, relative, Anchor, AnyElement, App, Context, CursorStyle, Entity, Hsla,
-    KeyDownEvent, MouseButton, Rgba, ScrollDelta, ScrollWheelEvent, StyledText,
-    TextRun, Window,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Rgba, ScrollDelta,
+    ScrollWheelEvent, StyledText, TextRun, Window,
 };
 
 use crate::graph_pane::neighbours;
@@ -1329,14 +1329,75 @@ pub(crate) fn render_drawer(
                 .text_size(px(theme::TEXT_MONO))
                 .line_height(px(cell_height))
                 .whitespace_nowrap()
-                .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
-                    window.focus(&view.focus, cx);
-                    view.terminal_focused = true;
-                    view.search.active = false;
-                    view.filters_open = false;
-                    cx.stop_propagation();
-                    cx.notify();
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                        window.focus(&view.focus, cx);
+                        view.terminal_focused = true;
+                        view.search.active = false;
+                        view.filters_open = false;
+                        let (cell_w, cell_h) = terminal::cell_metrics(theme::TEXT_MONO);
+                        let (cols, rows) = view
+                            .terminal_size
+                            .map(|size| (size.cols, size.rows))
+                            .unwrap_or((80u16, 24u16));
+                        let cell = terminal::cell_at(
+                            f32::from(event.position.x) - view.terminal_pane_origin.0,
+                            f32::from(event.position.y) - view.terminal_pane_origin.1,
+                            cell_w,
+                            cell_h,
+                            cols,
+                            rows,
+                        );
+                        view.terminal_selection = Some(terminal::TermSelection {
+                            anchor: cell,
+                            head: cell,
+                        });
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                    if event.pressed_button == Some(MouseButton::Left)
+                        && view.terminal_selection.is_some()
+                    {
+                        let (cell_w, cell_h) = terminal::cell_metrics(theme::TEXT_MONO);
+                        let (cols, rows) = view
+                            .terminal_size
+                            .map(|size| (size.cols, size.rows))
+                            .unwrap_or((80u16, 24u16));
+                        let head = terminal::cell_at(
+                            f32::from(event.position.x) - view.terminal_pane_origin.0,
+                            f32::from(event.position.y) - view.terminal_pane_origin.1,
+                            cell_w,
+                            cell_h,
+                            cols,
+                            rows,
+                        );
+                        let changed = view
+                            .terminal_selection
+                            .is_some_and(|sel| sel.head != head);
+                        if let Some(sel) = view.terminal_selection.as_mut() {
+                            sel.head = head;
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    }
                 }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|view, _event: &MouseUpEvent, _, cx| {
+                        if let Some(terminal::TermSelection { anchor, head }) =
+                            view.terminal_selection
+                        {
+                            if anchor == head {
+                                view.terminal_selection = None;
+                                cx.notify();
+                            }
+                        }
+                    }),
+                )
                 .on_scroll_wheel(cx.listener(move |view, event: &ScrollWheelEvent, _, cx| {
                     let dy = match event.delta {
                         ScrollDelta::Pixels(delta) => f32::from(delta.y),
@@ -1364,13 +1425,27 @@ pub(crate) fn render_drawer(
                             f32::from(bounds.size.height),
                             theme::TEXT_MONO,
                         );
-                        if this.read_with(cx, |view: &AppView, _| view.terminal_size == Some(size))
-                        {
+                        let pane_origin = (
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.origin.y),
+                        );
+                        let (size_changed, origin_changed) = this.read_with(cx, |view: &AppView, _| {
+                            (
+                                view.terminal_size != Some(size),
+                                view.terminal_pane_origin != pane_origin,
+                            )
+                        });
+                        if !size_changed && !origin_changed {
                             return;
                         }
+                        // The origin store alone must not notify (no repaint loop);
+                        // only a grid resize notifies, as before.
                         let this = this.clone();
                         window.defer(cx, move |_, cx| {
                             this.update(cx, |view, cx| {
+                                if view.terminal_pane_origin != pane_origin {
+                                    view.terminal_pane_origin = pane_origin;
+                                }
                                 if view.terminal_size != Some(size) {
                                     if let Some(session) = view.terminal.as_mut() {
                                         if let Err(error) = session.resize(size) {
@@ -1397,43 +1472,71 @@ pub(crate) fn render_drawer(
                 let (rows, _) = screen.size();
                 let (cursor_row, cursor_col) = screen.cursor_position();
                 let show_cursor = !screen.hide_cursor();
+                let selection = view.terminal_selection;
                 for row in 0..rows {
                     let specs = terminal::row_runs(screen, row);
                     let mut runs = Vec::new();
                     let mut line = String::new();
                     let mut column = 0usize;
                     for spec in specs {
-                        let cells = spec.text.chars().collect::<Vec<_>>();
-                        let cursor_here = show_cursor
-                            && row == cursor_row
-                            && usize::from(cursor_col) >= column
-                            && usize::from(cursor_col) < column + cells.len();
-                        let cursor_fg = rgba_bytes(*theme::BACKGROUND);
-                        let cursor_bg = rgba_bytes(*theme::ACCENT);
-                        if cursor_here {
-                            let at = usize::from(cursor_col) - column;
+                        // Group consecutive cells sharing one resolved style:
+                        // the cursor wins over the selection, which wins over
+                        // the cell's own colours.
+                        let mut segment = String::new();
+                        let mut segment_style: Option<(
+                            Option<[u8; 3]>,
+                            Option<[u8; 3]>,
+                            bool,
+                            bool,
+                        )> = None;
+                        for ch in spec.text.chars() {
+                            let cursor_under = show_cursor
+                                && row == cursor_row
+                                && column == usize::from(cursor_col);
+                            let selected = selection.is_some_and(|sel| {
+                                terminal::selection_contains(&sel, column, row as usize)
+                            });
+                            let style = if cursor_under {
+                                (
+                                    Some(rgba_bytes(*theme::BACKGROUND)),
+                                    Some(rgba_bytes(*theme::ACCENT)),
+                                    false,
+                                    false,
+                                )
+                            } else if selected {
+                                (
+                                    Some(rgba_bytes(*theme::TEXT)),
+                                    Some(rgba_bytes(*theme::SELECTION)),
+                                    spec.bold,
+                                    false,
+                                )
+                            } else {
+                                (spec.fg, spec.bg, spec.bold, spec.inverse)
+                            };
+                            if segment_style == Some(style) {
+                                segment.push(ch);
+                            } else {
+                                if let Some((fg, bg, bold, inverse)) = segment_style {
+                                    push_terminal_run(
+                                        &mut runs,
+                                        &mut line,
+                                        std::mem::take(&mut segment),
+                                        fg,
+                                        bg,
+                                        bold,
+                                        inverse,
+                                    );
+                                }
+                                segment_style = Some(style);
+                                segment.push(ch);
+                            }
+                            column += 1;
+                        }
+                        if let Some((fg, bg, bold, inverse)) = segment_style {
                             push_terminal_run(
-                                &mut runs, &mut line,
-                                cells[..at].iter().collect(),
-                                spec.fg, spec.bg, spec.bold, spec.inverse,
-                            );
-                            push_terminal_run(
-                                &mut runs, &mut line, cells[at].to_string(),
-                                Some(cursor_fg), Some(cursor_bg),
-                                false, false,
-                            );
-                            push_terminal_run(
-                                &mut runs, &mut line,
-                                cells[at + 1..].iter().collect(),
-                                spec.fg, spec.bg, spec.bold, spec.inverse,
-                            );
-                        } else {
-                            push_terminal_run(
-                                &mut runs, &mut line, spec.text,
-                                spec.fg, spec.bg, spec.bold, spec.inverse,
+                                &mut runs, &mut line, segment, fg, bg, bold, inverse,
                             );
                         }
-                        column += cells.len();
                     }
                     let cursor_visible = show_cursor && !screen.hide_cursor();
                     if cursor_visible && row == cursor_row && usize::from(cursor_col) >= column {
@@ -6727,4 +6830,326 @@ fn later() {}
             "with a selection the rail tabs must paint: {paths:?}"
         );
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Stage D: terminal text selection -- pane origin, drag selection, selection paint.
+
+    fn stage_d_production(file: &str) -> String {
+        let source = fs::read_to_string(format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or_else(|error| panic!("read src/{file}: {error}"));
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .unwrap_or_else(|| panic!("src/{file} must have a test-module marker"));
+        // Drop `//` comments so pins assert code tokens, not prose.
+        source[..cut]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn stage_d_fn<'a>(production: &'a str, signature: &str) -> &'a str {
+        let start = production
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing function {signature}"));
+        let rest = &production[start..];
+        let end = [
+            "\nfn ",
+            "\npub fn ",
+            "\npub(crate) fn ",
+            "\n    fn ",
+            "\n    pub fn ",
+            "\n    pub(crate) fn ",
+        ]
+        .iter()
+        .filter_map(|marker| rest[1..].find(marker).map(|offset| offset + 1))
+        .min()
+        .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    fn stage_d_terminal_arm<'a>(drawer: &'a str) -> &'a str {
+        let terminal_at = drawer
+            .find("DrawerTab::Terminal =>")
+            .unwrap_or_else(|| panic!("terminal match arm in render_drawer: {drawer:?}"));
+        let outputs_at = drawer[terminal_at..]
+            .find("DrawerTab::Outputs =>")
+            .map(|offset| terminal_at + offset)
+            .unwrap_or_else(|| panic!("outputs match arm in render_drawer: {drawer:?}"));
+        &drawer[terminal_at..outputs_at]
+    }
+
+    /// The balanced `(...)` call starting at `marker` (first occurrence in `source`).
+    fn stage_d_call<'a>(source: &'a str, marker: &str) -> &'a str {
+        let start = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing call {marker}"));
+        let open = start
+            + source[start..]
+                .find('(')
+                .unwrap_or_else(|| panic!("no call parens for {marker}"));
+        let mut depth = 0i32;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[start..open + offset + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced call for {marker}");
+    }
+
+    fn stage_d_compact(source: &str) -> String {
+        source.chars().filter(|ch| !ch.is_whitespace()).collect()
+    }
+
+    #[test]
+    fn stage_d_terminal_pane_prepaint_stores_bounds_origin() {
+        let panels = stage_d_production("panels.rs");
+        let drawer = stage_d_fn(&panels, "fn render_drawer(");
+        let arm = stage_d_terminal_arm(drawer);
+        let prepaint = stage_d_call(arm, ".on_prepaint(");
+        let compact = stage_d_compact(prepaint);
+        // The origin store must ride the pane's own prepaint (the same hook that
+        // measures the grid), and the measured grid sizing must stay there.
+        assert!(
+            compact.contains("grid_size("),
+            "the sliced prepaint must be the terminal pane's own prepaint: {prepaint:?}"
+        );
+        assert!(
+            compact.contains("bounds.origin"),
+            "prepaint must read bounds.origin into the pane origin: {prepaint:?}"
+        );
+        assert!(
+            compact.contains("terminal_pane_origin"),
+            "prepaint must store into terminal_pane_origin: {prepaint:?}"
+        );
+        assert!(
+            compact.contains("terminal_pane_origin=") || compact.contains("terminal_pane_origin.0="),
+            "prepaint must assign terminal_pane_origin from bounds.origin: {prepaint:?}"
+        );
+    }
+
+    #[test]
+    fn stage_d_terminal_pane_mouse_down_move_and_up_drive_selection() {
+        let panels = stage_d_production("panels.rs");
+        let drawer = stage_d_fn(&panels, "fn render_drawer(");
+        let arm = stage_d_terminal_arm(drawer);
+        let pane_at = arm
+            .find(".id(\"terminal-pane\")")
+            .unwrap_or_else(|| panic!("terminal pane element in drawer terminal arm: {arm:?}"));
+
+        // Mouse-down: focus (existing behavior) plus begin a selection at the
+        // pressed cell -- anchor == head == cell_at(relative to the pane origin).
+        let down_at = arm
+            .find(".on_mouse_down(")
+            .unwrap_or_else(|| panic!("terminal pane on_mouse_down: {arm:?}"));
+        assert!(down_at > pane_at, "on_mouse_down must hang on the terminal pane element");
+        let down = stage_d_call(arm, ".on_mouse_down(");
+        let down_compact = stage_d_compact(down);
+        for needle in [
+            "MouseButton::Left",
+            "terminal_focused=true",
+            "terminal::cell_at(",
+            "terminal_pane_origin",
+            "terminal_selection=Some(",
+        ] {
+            assert!(
+                down_compact.contains(needle),
+                "terminal on_mouse_down must contain {needle:?}: {down:?}"
+            );
+        }
+        assert!(
+            down_compact.contains("anchor") && down_compact.contains("head"),
+            "mouse-down must seed both anchor and head of the selection: {down:?}"
+        );
+        let cell_at_at = down_compact.find("cell_at(").expect("cell_at in on_mouse_down");
+        let assign_at = down_compact
+            .find("terminal_selection=Some(")
+            .expect("selection assignment in on_mouse_down");
+        assert!(
+            cell_at_at < assign_at,
+            "the pressed cell must be computed before the selection is seeded: {down:?}"
+        );
+
+        // Mouse-move: while the left button is pressed, update the head cell.
+        let move_at = arm
+            .find(".on_mouse_move(")
+            .unwrap_or_else(|| panic!("terminal pane on_mouse_move must update the selection head: {arm:?}"));
+        assert!(move_at > pane_at, "on_mouse_move must hang on the terminal pane element");
+        let mouse_move = stage_d_call(arm, ".on_mouse_move(");
+        let move_compact = stage_d_compact(mouse_move);
+        for needle in [
+            "pressed_button",
+            "MouseButton::Left",
+            "terminal_selection",
+            "cell_at(",
+            "terminal_pane_origin",
+        ] {
+            assert!(
+                move_compact.contains(needle),
+                "terminal on_mouse_move must contain {needle:?}: {mouse_move:?}"
+            );
+        }
+        assert!(
+            move_compact.contains(".head=") || move_compact.contains("head:"),
+            "on_mouse_move must update the selection head: {mouse_move:?}"
+        );
+
+        // Mouse-up: finalize -- a zero-width selection (anchor == head) collapses
+        // to None instead of persisting as an invisible selection.
+        let up_at = arm
+            .find(".on_mouse_up(")
+            .unwrap_or_else(|| panic!("terminal pane on_mouse_up must finalize the selection: {arm:?}"));
+        assert!(up_at > pane_at, "on_mouse_up must hang on the terminal pane element");
+        let mouse_up = stage_d_call(arm, ".on_mouse_up(");
+        let up_compact = stage_d_compact(mouse_up);
+        for needle in ["MouseButton::Left", "terminal_selection"] {
+            assert!(
+                up_compact.contains(needle),
+                "terminal on_mouse_up must contain {needle:?}: {mouse_up:?}"
+            );
+        }
+        let collapse_at = up_compact
+            .find("anchor==head")
+            .unwrap_or_else(|| panic!("mouse-up must collapse when anchor==head: {mouse_up:?}"));
+        let clear_at = up_compact
+            .find("terminal_selection=None")
+            .unwrap_or_else(|| panic!("mouse-up must clear terminal_selection to None: {mouse_up:?}"));
+        assert!(
+            collapse_at < clear_at,
+            "the anchor==head check must gate the None collapse: {mouse_up:?}"
+        );
+    }
+
+    #[test]
+    fn stage_d_terminal_selected_cells_paint_with_selection_bg() {
+        let panels = stage_d_production("panels.rs");
+        let drawer = stage_d_fn(&panels, "fn render_drawer(");
+        let arm = stage_d_terminal_arm(drawer);
+        let compact = stage_d_compact(arm);
+
+        let contains_at = compact
+            .find("selection_contains(")
+            .unwrap_or_else(|| panic!("terminal arm must test cells with selection_contains(: {arm:?}"));
+        let selection_at = compact
+            .find("rgba_bytes(*theme::SELECTION)")
+            .unwrap_or_else(|| panic!("selected cells must override bg with the bytes of theme::SELECTION: {arm:?}"));
+        assert!(
+            compact.contains("theme::SELECTION"),
+            "terminal arm must reference theme::SELECTION: {arm:?}"
+        );
+        assert!(
+            contains_at < selection_at,
+            "the selection_contains test must gate the SELECTION background: {arm:?}"
+        );
+        let view_sel_at = compact
+            .find("view.terminal_selection")
+            .unwrap_or_else(|| panic!("terminal arm must read view.terminal_selection: {arm:?}"));
+        assert!(
+            view_sel_at < contains_at,
+            "the row rendering must read the selection before testing cells against it: {arm:?}"
+        );
+    }
+
+    #[test]
+    fn stage_d_terminal_wheel_feeds_unnegated_dy_to_flipped_scroll_delta() {
+        // End-to-end sign pin (judge addition): panels must pass delta.y through
+        // unnegated into the flipped scroll_delta(remainder + delta_y) and add
+        // the steps to terminal_scroll. A negation in either place would
+        // silently re-invert the direction the unit test in terminal.rs pins.
+        let panels = stage_d_production("panels.rs");
+        let drawer = stage_d_fn(&panels, "fn render_drawer(");
+        let arm = stage_d_terminal_arm(drawer);
+        let wheel = stage_d_call(arm, ".on_scroll_wheel(");
+        let compact = stage_d_compact(wheel);
+        for needle in [
+            "f32::from(delta.y)",
+            "delta.y*cell_height",
+            "scroll_delta(view.terminal_scroll_rem,dy,cell_height)",
+            "terminal_scrollasi32+steps",
+            "scroll_to(target)",
+        ] {
+            assert!(
+                compact.contains(needle),
+                "terminal wheel handler must contain {needle:?}: {wheel:?}"
+            );
+        }
+        assert!(
+            !compact.contains("-delta.y"),
+            "terminal wheel handler must not negate delta.y (the flip lives in scroll_delta): {wheel:?}"
+        );
+    }
+
+    #[test]
+    fn stage_d_terminal_cursor_paint_wins_over_selection() {
+        // Judge addition: the cursor cell keeps its BACKGROUND-on-ACCENT style
+        // even when it is inside the selection; the SELECTION bg applies only
+        // to selected non-cursor cells.
+        let panels = stage_d_production("panels.rs");
+        let drawer = stage_d_fn(&panels, "fn render_drawer(");
+        let arm = stage_d_terminal_arm(drawer);
+        let compact = stage_d_compact(arm);
+        let cursor_at = compact
+            .find("ifcursor_under{")
+            .unwrap_or_else(|| panic!("cursor-under branch must come first: {arm:?}"));
+        let selected_at = compact[cursor_at..]
+            .find("}elseifselected{")
+            .map(|offset| cursor_at + offset)
+            .unwrap_or_else(|| panic!("selected branch must follow the cursor branch: {arm:?}"));
+        let cursor_branch = &compact[cursor_at..selected_at];
+        for needle in ["rgba_bytes(*theme::BACKGROUND)", "rgba_bytes(*theme::ACCENT)"] {
+            assert!(
+                cursor_branch.contains(needle),
+                "cursor branch must use {needle:?}: {cursor_branch:?}"
+            );
+        }
+        let selected_branch = &compact[selected_at..selected_at + 300];
+        assert!(
+            selected_branch.contains("rgba_bytes(*theme::SELECTION)"),
+            "selected branch must use the SELECTION bg: {selected_branch:?}"
+        );
+    }
+
+    #[test]
+    fn stage_d_terminal_prepaint_origin_store_alone_does_not_notify() {
+        // Judge addition (notify-loop safety): storing a changed pane origin
+        // in the deferred prepaint update must not cx.notify(); only an actual
+        // grid resize notifies, exactly as before Stage D.
+        let panels = stage_d_production("panels.rs");
+        let drawer = stage_d_fn(&panels, "fn render_drawer(");
+        let arm = stage_d_terminal_arm(drawer);
+        let prepaint = stage_d_call(arm, ".on_prepaint(");
+        let compact = stage_d_compact(prepaint);
+        assert!(
+            compact.contains("if!size_changed&&!origin_changed{return;}"),
+            "prepaint must early-return when neither size nor origin changed: {prepaint:?}"
+        );
+        let defer_at = compact
+            .find("window.defer(")
+            .unwrap_or_else(|| panic!("prepaint must defer the view update: {prepaint:?}"));
+        let deferred = &compact[defer_at..];
+        let origin_at = deferred
+            .find("view.terminal_pane_origin=pane_origin")
+            .unwrap_or_else(|| panic!("deferred update must store the origin: {prepaint:?}"));
+        let size_if_at = deferred[origin_at..]
+            .find("ifview.terminal_size!=Some(size){")
+            .map(|offset| origin_at + offset)
+            .unwrap_or_else(|| panic!("deferred update must gate resize on size change: {prepaint:?}"));
+        let origin_store = &deferred[origin_at..size_if_at];
+        assert!(
+            !origin_store.contains("cx.notify()"),
+            "the origin store alone must not notify (repaint loop): {origin_store:?}"
+        );
+        assert!(
+            deferred[size_if_at..].contains("cx.notify()"),
+            "a grid resize must still notify: {prepaint:?}"
+        );
+    }
+
 }
