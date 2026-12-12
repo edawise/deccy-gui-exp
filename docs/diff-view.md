@@ -37,9 +37,9 @@ a revision there makes it the graph the canvas shows once the comparison lands.
 History is listed automatically on entering diff mode (and again on `↻`): the most recent **50**
 revisions from a read-only `jj log` (`--ignore-working-copy`, so the working copy is never
 snapshotted) or `git log`, newest first. A **`From`/`To`** toggle pair above the history arms one
-marker for relocation — the line under it says `relocating from marker — click a change` (or `to`)
-while a marker is armed, and `no marker selected — click a change to view it` when none is. It
-starts with no marker armed; clicking the armed toggle again disarms it. Rows are:
+marker for relocation — while a marker is armed, a line under the toggle says `relocating from
+marker — click a change` (or `to`); with no marker armed it paints nothing. It starts with no
+marker armed; clicking the armed toggle again disarms it. Rows are:
 
 - The pinned **`working tree`** row at the top, above the revision graph.
 - One row per listed revision, newest first, showing a mini graph gutter (one lane per commit,
@@ -54,10 +54,7 @@ relocates it to the working tree) and recomputes; the marker is then disarmed, s
 previews. With **no marker armed**, clicking a row previews that change's edits: the comparison
 becomes the change's first parent against the change itself (a root change has no parent and
 changes nothing). Clicking the working-tree row with no marker armed previews the working tree
-against the previous change — `HEAD` for git, the working-copy change's parent for jj. A free-text
-field (placeholder `revision…`) below the toggle applies any revision string to the armed marker
-on `Enter` (with no marker armed it applies nowhere); an empty or whitespace-only value is refused
-and changes nothing, leaving the marker armed.
+against the previous change — `HEAD` for git, the working-copy change's parent for jj.
 
 While the list loads, the history half says `listing revisions…`; a listing failure paints the VCS
 tool's own refusal in red in the history half, and the working-tree row stays usable. With no VCS
@@ -219,6 +216,6 @@ Navigation](interface-and-graph.md#diff-overlay).
 - A revision side with no `.deccy/nodes`, or a working tree with a stray file in `.deccy/nodes`, is
   refused with the loader's own refusal — the GUI does not invent an explanation.
 - Only text within the byte and line caps is diffed; over-cap prose or claim sides produce `too
-  large to diff (…)` or a refusal, and binary bytes produce `binary content differs (…)`.
-- The history free-text field's revision strings are passed through to the VCS untouched; whether a string is a valid
-  revision or revset is decided by the repository, not by `deccy-gui`.
+  large to diff (…)` or a refusal, and binary bytes produce `binary content differs (…)`. There
+  is no free-text revision field: sides are picked from the history rows (working tree or one of
+  the 50 listed revisions), so every side this view can ask for is a revision the VCS listed.
