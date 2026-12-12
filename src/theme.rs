@@ -10,29 +10,29 @@ use gpui::component::highlighter::HighlightTheme;
 use gpui::component::{Theme, ThemeMode};
 use gpui::{App, Hsla, Rgba, px, rgb, rgba};
 
-pub static BACKGROUND: LazyLock<Rgba> = LazyLock::new(|| rgb(0x11151b));
-pub static PANEL: LazyLock<Rgba> = LazyLock::new(|| rgb(0x171d26));
-pub static BORDER: LazyLock<Rgba> = LazyLock::new(|| rgb(0x2b3442));
-pub static EDGE: LazyLock<Rgba> = LazyLock::new(|| rgb(0x526176));
-pub static TEXT: LazyLock<Rgba> = LazyLock::new(|| rgb(0xdce4ee));
-pub static MUTED: LazyLock<Rgba> = LazyLock::new(|| rgb(0x8b98ab));
-pub static ACCENT: LazyLock<Rgba> = LazyLock::new(|| rgb(0x6fb6ff));
-pub static WARN: LazyLock<Rgba> = LazyLock::new(|| rgb(0xf0b95c));
-pub static DANGER: LazyLock<Rgba> = LazyLock::new(|| rgb(0xff7070));
-pub static OK: LazyLock<Rgba> = LazyLock::new(|| rgb(0x61d39a));
-pub static PURPLE: LazyLock<Rgba> = LazyLock::new(|| rgb(0xb48cff));
+pub static BACKGROUND: LazyLock<Rgba> = LazyLock::new(|| rgb(0x020617));
+pub static PANEL: LazyLock<Rgba> = LazyLock::new(|| rgb(0x0f172a));
+pub static BORDER: LazyLock<Rgba> = LazyLock::new(|| rgb(0x334155));
+pub static EDGE: LazyLock<Rgba> = LazyLock::new(|| rgb(0x64748b));
+pub static TEXT: LazyLock<Rgba> = LazyLock::new(|| rgb(0xe2e8f0));
+pub static MUTED: LazyLock<Rgba> = LazyLock::new(|| rgb(0x94a3b8));
+pub static ACCENT: LazyLock<Rgba> = LazyLock::new(|| rgb(0x38bdf8));
+pub static WARN: LazyLock<Rgba> = LazyLock::new(|| rgb(0xfbbf24));
+pub static DANGER: LazyLock<Rgba> = LazyLock::new(|| rgb(0xfb7185));
+pub static OK: LazyLock<Rgba> = LazyLock::new(|| rgb(0x34d399));
+pub static PURPLE: LazyLock<Rgba> = LazyLock::new(|| rgb(0xa78bfa));
 
 /// Hover/pressed chrome: one step above [`PANEL`].
-pub static RAISED: LazyLock<Rgba> = LazyLock::new(|| rgb(0x1e2631));
+pub static RAISED: LazyLock<Rgba> = LazyLock::new(|| rgb(0x1e293b));
 
 /// Text selection and active-row fills built from [`ACCENT`].
-pub static SELECTION: LazyLock<Rgba> = LazyLock::new(|| rgba(0x6fb6ff2e));
+pub static SELECTION: LazyLock<Rgba> = LazyLock::new(|| rgba(0x38bdf82e));
 
 /// Modal backdrop.
-pub static OVERLAY: LazyLock<Rgba> = LazyLock::new(|| rgba(0x05070aa6));
+pub static OVERLAY: LazyLock<Rgba> = LazyLock::new(|| rgba(0x020617a6));
 
 /// The current-line band in the editor.
-pub static ACTIVE_LINE: LazyLock<Rgba> = LazyLock::new(|| rgba(0xdce4ee0c));
+pub static ACTIVE_LINE: LazyLock<Rgba> = LazyLock::new(|| rgba(0xe2e8f00c));
 
 pub const TEXT_MONO: f32 = 11.;
 pub const TEXT_SMALL: f32 = 12.;
@@ -224,6 +224,35 @@ mod tests {
         assert!(LEFT_W < RIGHT_W);
         assert!(DIFF_EDGE_DIM_ALPHA < DIFF_EDGE_ONE_MARKED_ALPHA);
         assert!(DIFF_EDGE_ONE_MARKED_ALPHA < 1.0);
+    }
+
+    /// Stage A: the palette is Tailwind slate (plus sky/amber/rose/emerald/violet-400
+    /// accents), pinned to the exact hex values; SELECTION is translucent ACCENT.
+    #[test]
+    fn palette_is_the_tailwind_slate_palette() {
+        assert_eq!(*BACKGROUND, rgb(0x020617), "BACKGROUND is slate-950");
+        assert_eq!(*PANEL, rgb(0x0f172a), "PANEL is slate-900");
+        assert_eq!(*RAISED, rgb(0x1e293b), "RAISED is slate-800");
+        assert_eq!(*BORDER, rgb(0x334155), "BORDER is slate-700");
+        assert_eq!(*EDGE, rgb(0x64748b), "EDGE is slate-500");
+        assert_eq!(*TEXT, rgb(0xe2e8f0), "TEXT is slate-200");
+        assert_eq!(*MUTED, rgb(0x94a3b8), "MUTED is slate-400");
+        assert_eq!(*ACCENT, rgb(0x38bdf8), "ACCENT is sky-400");
+        assert_eq!(*WARN, rgb(0xfbbf24), "WARN is amber-400");
+        assert_eq!(*DANGER, rgb(0xfb7185), "DANGER is rose-400");
+        assert_eq!(*OK, rgb(0x34d399), "OK is emerald-400");
+        assert_eq!(*PURPLE, rgb(0xa78bfa), "PURPLE is violet-400");
+        assert_eq!(
+            *SELECTION,
+            rgba(0x38bdf82e),
+            "SELECTION is ACCENT at alpha 0x2e"
+        );
+        assert_eq!(
+            SELECTION.r, ACCENT.r,
+            "SELECTION's red channel is ACCENT's (it is translucent ACCENT, not a new colour)"
+        );
+        assert_eq!(SELECTION.g, ACCENT.g, "SELECTION's green channel is ACCENT's");
+        assert_eq!(SELECTION.b, ACCENT.b, "SELECTION's blue channel is ACCENT's");
     }
 
     #[test]
