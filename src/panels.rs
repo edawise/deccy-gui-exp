@@ -208,9 +208,10 @@ pub(crate) fn visible_neighbours(
 }
 
 /// The strongest dimming level for one real node. An answered overlay dims every unmarked
-/// id outside the selected neighbourhood to `DiffDim`; a marked id stays bright even outside
-/// that neighbourhood, and generic causes (search/filter miss, outside the neighbourhood)
-/// fall back to `Dim`.
+/// id outside the selected neighbourhood to `DiffDim`, and so does falling outside the
+/// selected neighbourhood on its own; a marked id under the overlay stays bright even
+/// outside that neighbourhood, and generic causes (search/filter miss inside the
+/// neighbourhood, or with no selection) fall back to `Dim`.
 pub(crate) fn dim_level(view: &AppView, model: &Model, id: &str) -> DimLevel {
     let search_miss = !view.search.is_empty()
         && !search_matches(model, &view.search.query).contains(id);
@@ -226,7 +227,7 @@ pub(crate) fn dim_level(view: &AppView, model: &Model, id: &str) -> DimLevel {
         .as_ref()
         .is_some_and(|diff| diff.overlay && diff.result.is_some());
     let marked = diff_mark(view, id).is_some();
-    if overlay_on && !marked && !inside {
+    if (overlay_on && !marked && !inside) || (outside && !(overlay_on && marked)) {
         return DimLevel::DiffDim;
     }
     let neighbour_miss = outside && !(overlay_on && marked);
@@ -6101,7 +6102,11 @@ fn later() {}
         assert_ne!(level(&mut cx, &a), DimLevel::DiffDim, "neighbourhood of selected c");
         assert_ne!(level(&mut cx, &b), DimLevel::DiffDim, "neighbourhood of selected c");
         assert_ne!(level(&mut cx, &c), DimLevel::DiffDim, "the selected node itself");
-        assert_eq!(level(&mut cx, &e), DimLevel::DiffDim, "still outside the neighbourhood");
+        // Stage B: with a selection, e (outside the neighbourhood, under the overlay) is
+        // at the strongest dim strength — DiffDim, or a dedicated SelectedDim if GREEN
+        // adds one; never merely generic Dim and never Bright.
+        assert_ne!(level(&mut cx, &e), DimLevel::Bright, "still outside the neighbourhood");
+        assert_ne!(level(&mut cx, &e), DimLevel::Dim, "selected-outside must be strongest, not generic Dim");
 
         // Strongest wins: a search miss on an unmarked id under the overlay is DiffDim,
         // not merely Dim. A marked search miss is Dim (generic cause only).
@@ -6208,6 +6213,140 @@ fn later() {}
             .expect("end of DetailTab");
         assert!(enum_src.contains("Details") && enum_src.contains("Prose"), "DetailTab keeps Details+Prose: {enum_src:?}");
         assert!(!enum_src.contains("Diff"), "DetailTab::Diff is gone: {enum_src:?}");
+    }
+
+    // Stage B: with a selection, nodes dimmed because they are OUTSIDE the selected
+    // neighbourhood go to the strongest (diff) strength — cards/ghosts at
+    // theme::DIFF_DIM_OPACITY (0.25), edges at theme::DIFF_EDGE_DIM_ALPHA (0.15) —
+    // instead of generic Dim. Search/filter dimming with NO selection, and generic
+    // causes inside the neighbourhood, stay Dim (0.55 / edge 0.5). The strongest
+    // level may be DiffDim reused or a new SelectedDim variant; these tests pin
+    // the strength (neither Bright nor Dim), not the variant name.
+    #[gpui::test]
+    fn stage_b_selected_outside_dims_at_diff_strength_without_selection_generic_stays_dim(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        stage5_init(cx);
+        let store = TempStore::new("stage-b-selected-dim");
+        let (a, b, c, d, e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+        let model = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.model.clone().expect("fixture loads"))
+        });
+        let level = |cx: &mut gpui::VisualTestContext, id: &str| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| dim_level(view, &model, id))
+            })
+        };
+        let dimmed = |cx: &mut gpui::VisualTestContext, id: &str| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| node_dimmed(view, &model, id))
+            })
+        };
+        // "Strongest" = neither Bright nor generic Dim (DiffDim or SelectedDim).
+        let strong = |cx: &mut gpui::VisualTestContext, id: &str| {
+            let level = level(cx, id);
+            level != DimLevel::Bright && level != DimLevel::Dim
+        };
+
+        let result = overlay_result(&[
+            (&a, crate::diff_engine::Mark::Added),
+            (&b, crate::diff_engine::Mark::Changed),
+        ]);
+
+        // No overlay, no search/filter, c selected: its neighbourhood {a, b, c} stays
+        // Bright; d and e are dimmed ONLY because they are outside it, so they must
+        // be at diff strength (0.25/0.15), not generic Dim (0.55/0.5).
+        view.update(cx, |view, cx| {
+            view.selected = Some(c.clone());
+            view.search.query = String::new();
+            view.diff = Some(overlay_state(Some(result.clone()), false));
+            cx.notify();
+        });
+        for id in [&a, &b, &c] {
+            assert_eq!(level(&mut cx, id), DimLevel::Bright, "inside selected neighbourhood ({id})");
+            assert!(!dimmed(&mut cx, id));
+        }
+        for id in [&d, &e] {
+            assert!(strong(&mut cx, id), "selected-outside, no overlay ({id}) must be strongest, got {:?}", level(&mut cx, id));
+            assert!(dimmed(&mut cx, id), "node_dimmed mirrors strongest != Bright ({id})");
+        }
+
+        // A generic cause INSIDE the neighbourhood stays generic Dim: searching
+        // "Premise" hits only a; b and the selected c itself miss but are inside,
+        // so they are Dim — while d (outside AND a miss) takes the strongest cause.
+        view.update(cx, |view, cx| {
+            view.search.query = "Premise".to_string();
+            cx.notify();
+        });
+        assert_eq!(level(&mut cx, &a), DimLevel::Bright, "inside + search hit");
+        assert_eq!(level(&mut cx, &b), DimLevel::Dim, "inside + search miss = generic Dim");
+        assert_eq!(level(&mut cx, &c), DimLevel::Dim, "selected itself + search miss = generic Dim");
+        assert!(strong(&mut cx, &d), "outside + search miss = strongest wins over Dim");
+
+        // No selection at all: the same search miss is plain generic Dim (the
+        // preserved no-selection path, 0.55 / edge 0.5).
+        view.update(cx, |view, cx| {
+            view.selected = None;
+            cx.notify();
+        });
+        assert_eq!(level(&mut cx, &d), DimLevel::Dim, "no selection, search miss = generic Dim");
+        assert_eq!(level(&mut cx, &a), DimLevel::Bright, "no selection, search hit stays Bright");
+
+        // Overlay on: a MARKED id outside the selected neighbourhood stays Bright
+        // (the existing marked exemption — it is not dimmed at all, so the
+        // selected-outside strengthening must not reach it); an unmarked outside
+        // id is strongest.
+        let marked_outside = overlay_result(&[
+            (&a, crate::diff_engine::Mark::Added),
+            (&d, crate::diff_engine::Mark::Added),
+        ]);
+        view.update(cx, |view, cx| {
+            view.search.query = String::new();
+            view.selected = Some(c.clone());
+            view.diff = Some(overlay_state(Some(marked_outside.clone()), true));
+            cx.notify();
+        });
+        assert_eq!(level(&mut cx, &d), DimLevel::Bright, "marked under overlay stays Bright even outside the neighbourhood");
+        assert!(strong(&mut cx, &e), "unmarked outside under overlay = strongest");
+        assert_eq!(level(&mut cx, &c), DimLevel::Bright, "selected itself stays Bright");
+    }
+
+    /// Source pin for the same contract at the `dim_level` level: the strongest
+    /// return must be reachable from the selected-outside cause (`outside` /
+    /// `selected`), not only from the diff overlay. Accepts DiffDim reused for
+    /// that cause or a dedicated SelectedDim variant.
+    #[test]
+    fn stage_b_dim_level_strongest_branch_is_driven_by_selected_outside() {
+        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
+            .expect("read panels source");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("panels production");
+        let start = production.find("fn dim_level(").expect("dim_level");
+        let end = production[start..]
+            .find("fn node_dimmed(")
+            .map(|offset| start + offset)
+            .unwrap_or(production.len());
+        let body = &production[start..end];
+        assert!(
+            body.contains("DimLevel::DiffDim") || body.contains("SelectedDim"),
+            "dim_level must have a strongest level: {body:?}"
+        );
+        // The condition guarding the first strongest return must name the
+        // selected-outside cause; today it is only `overlay_on && !marked && !inside`.
+        let strong_at = [body.find("DimLevel::DiffDim"), body.find("SelectedDim")]
+            .into_iter()
+            .flatten()
+            .min()
+            .expect("strongest return in dim_level");
+        let guard_start = body[..strong_at].rfind("if ").expect("if guarding the strongest return");
+        let guard = &body[guard_start..strong_at];
+        assert!(
+            guard.contains("outside") || guard.contains("selected") || guard.contains("SelectedDim"),
+            "the strongest branch must be driven by selected-outside, guard: {guard:?} in {body:?}"
+        );
     }
 
 }
