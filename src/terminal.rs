@@ -234,10 +234,11 @@ pub(crate) fn grid_size(width: f32, height: f32, font_size: f32) -> Size {
 
 /// Turn a wheel delta into whole scrollback rows and the leftover pixels.
 ///
-/// `remainder` is the signed, unspent travel from earlier deltas; negative `delta_y`
-/// (a wheel up) scrolls back, so it produces positive row steps and the remainder
-/// carries the opposite sign. An invalid line height cannot be divided by, so it
-/// resets the accumulator.
+/// `remainder` is the signed, unspent travel from earlier deltas; the accumulator
+/// is `remainder + delta_y`, so a positive `delta_y` (a wheel down) produces
+/// positive row steps (back into scrollback) and the remainder keeps the sign of
+/// the accumulator. An invalid line height cannot be divided by, so it resets
+/// the accumulator.
 pub(crate) fn scroll_delta(remainder: f32, delta_y: f32, line_height: f32) -> (i32, f32) {
     if !line_height.is_finite()
         || line_height <= 0.
@@ -246,7 +247,7 @@ pub(crate) fn scroll_delta(remainder: f32, delta_y: f32, line_height: f32) -> (i
     {
         return (0, 0.);
     }
-    let accum = remainder - delta_y;
+    let accum = remainder + delta_y;
     let steps = (accum / line_height)
         .trunc()
         .clamp(i32::MIN as f32, i32::MAX as f32);
@@ -288,6 +289,117 @@ pub(crate) fn row_runs(screen: &Screen, row: u16) -> Vec<RunSpec> {
         runs.push(spec);
     }
     runs
+}
+
+/// A terminal text selection between two `(col, row)` cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TermSelection {
+    pub(crate) anchor: (usize, usize),
+    pub(crate) head: (usize, usize),
+}
+
+impl TermSelection {
+    /// The selection endpoints normalized by `(row, col)`, regardless of drag direction.
+    pub(crate) fn range(&self) -> ((usize, usize), (usize, usize)) {
+        let key = |(col, row): &(usize, usize)| (*row, *col);
+        if key(&self.anchor) <= key(&self.head) {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+}
+
+/// Map pane-local pixel coordinates to the `(col, row)` cell under them.
+///
+/// Any non-finite coordinate, any non-finite or non-positive cell size, or a
+/// zero grid dimension yields the origin cell `(0, 0)` as a whole. Otherwise
+/// each axis floor-divides and clamps to the grid.
+pub(crate) fn cell_at(
+    x: f32,
+    y: f32,
+    cell_w: f32,
+    cell_h: f32,
+    cols: u16,
+    rows: u16,
+) -> (usize, usize) {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !cell_w.is_finite()
+        || cell_w <= 0.
+        || !cell_h.is_finite()
+        || cell_h <= 0.
+        || cols == 0
+        || rows == 0
+    {
+        return (0, 0);
+    }
+    let clamp_axis = |value: f32, cells: u16| -> usize {
+        let last = f32::from(cells - 1);
+        if value <= 0. {
+            0
+        } else if value >= last {
+            (cells - 1) as usize
+        } else {
+            value as usize
+        }
+    };
+    (
+        clamp_axis((x / cell_w).floor(), cols),
+        clamp_axis((y / cell_h).floor(), rows),
+    )
+}
+
+/// Whether `(col, row)` lies inside the selection's normalized `(row, col)` range.
+pub(crate) fn selection_contains(sel: &TermSelection, col: usize, row: usize) -> bool {
+    let ((start_col, start_row), (end_col, end_row)) = sel.range();
+    (row, col) >= (start_row, start_col) && (row, col) <= (end_row, end_col)
+}
+
+/// The text covered by `sel`, clamped to the screen.
+///
+/// Rows and columns of the normalized range are clamped to the screen (a
+/// selection wholly past the last row lands on that last row), wide
+/// continuations are skipped, empty cells contribute a space, each line is
+/// trimmed at the end, and lines are joined with `\n`.
+pub(crate) fn selected_text(screen: &Screen, sel: &TermSelection) -> String {
+    let (screen_rows, screen_cols) = screen.size();
+    if screen_rows == 0 || screen_cols == 0 {
+        return String::new();
+    }
+    let last_row = usize::from(screen_rows - 1);
+    let last_col = usize::from(screen_cols - 1);
+    let ((start_col, start_row), (end_col, end_row)) = sel.range();
+    let start_row = start_row.min(last_row);
+    let end_row = end_row.min(last_row);
+    let mut lines = Vec::new();
+    for row in start_row..=end_row {
+        let col_lo = if row == start_row { start_col } else { 0 };
+        let col_hi = if row == end_row {
+            end_col.min(last_col)
+        } else {
+            last_col
+        };
+        let mut line = String::new();
+        if col_lo <= col_hi {
+            for col in col_lo..=col_hi {
+                let Some(cell) = screen.cell(row as u16, col as u16) else {
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let text = cell.contents();
+                if text.is_empty() {
+                    line.push(' ');
+                } else {
+                    line.push_str(&text);
+                }
+            }
+        }
+        lines.push(line.trim_end().to_string());
+    }
+    lines.join("\n")
 }
 
 /// A live shell attached to a PTY, with a vt100 screen fed by a background reader thread.
@@ -445,8 +557,9 @@ mod tests {
     use vt100::{Color, Parser};
 
     use super::{
-        ansi_rgb, cell_metrics, default_shell, encode_key, grid_size, row_runs, shell_for, word_key,
-        ANSI, Session, Size,
+        ansi_rgb, cell_at, cell_metrics, default_shell, encode_key, grid_size, row_runs,
+        selected_text, selection_contains, shell_for, word_key, TermSelection, ANSI, Session,
+        Size,
     };
 
     static SHELL_ENV: Mutex<()> = Mutex::new(());
@@ -506,7 +619,14 @@ mod tests {
                 "ctrl-{key}"
             );
         }
-        for (key, key_char) in [("a", Some("a")), ("enter", None), ("v", Some("v"))] {
+        for (key, key_char) in [
+            ("a", Some("a")),
+            ("enter", None),
+            ("v", Some("v")),
+            // Judge pin: Cmd+C with no terminal selection (Stage D copy arm
+            // does not fire) must encode to nothing sent to the shell.
+            ("c", Some("c")),
+        ] {
             assert_eq!(
                 encode_key(key, key_char, false, false, true),
                 None,
@@ -769,18 +889,39 @@ mod tests {
     use super::scroll_delta;
 
     #[test]
-    fn scroll_delta_accumulates_and_directions_are_inverted() {
+    fn scroll_delta_accumulates_and_directions_are_flipped() {
+        // Stage D flip: accum = remainder + delta_y (was remainder - delta_y).
+        // Wheel up (-h) now steps -1 (forward / toward the bottom) and wheel
+        // down (+h) steps +1 (back into scrollback); the remainder keeps the
+        // sign of the flipped accumulator.
         let h = 20.;
-        assert_eq!(scroll_delta(0., -h, h), (1, 0.), "wheel up must scroll back");
-        assert_eq!(scroll_delta(0., h, h), (-1, 0.), "wheel down must scroll forward");
+        assert_eq!(
+            scroll_delta(0., -h, h),
+            (-1, 0.),
+            "wheel up (-h) must step -1 (forward/toward bottom) after the flip"
+        );
+        assert_eq!(
+            scroll_delta(0., h, h),
+            (1, 0.),
+            "wheel down (+h) must step +1 (back) after the flip"
+        );
 
         let (steps, rem) = scroll_delta(0., -h / 2., h);
-        assert_eq!((steps, rem), (0, h / 2.), "a partial wheel step must be retained");
-        assert_eq!(scroll_delta(rem, -h / 2., h), (1, 0.), "two halves make one step");
+        assert_eq!(
+            (steps, rem),
+            (0, -h / 2.),
+            "a partial wheel step must be retained with the flipped sign"
+        );
+        assert_eq!(
+            scroll_delta(rem, -h / 2., h),
+            (-1, 0.),
+            "two negative halves make one -1 step"
+        );
         assert_eq!(scroll_delta(rem, 0., h), (0, rem), "zero dy must keep the remainder");
 
-        assert_eq!(scroll_delta(0., h / 2., h), (0, -h / 2.));
-        assert_eq!(scroll_delta(-h / 2., -h / 2., h), (0, 0.), "mixed deltas must cancel");
+        assert_eq!(scroll_delta(0., h / 2., h), (0, h / 2.));
+        assert_eq!(scroll_delta(h / 2., -h / 2., h), (0, 0.), "mixed deltas must cancel");
+        assert_eq!(scroll_delta(-h / 2., h / 2., h), (0, 0.), "mixed deltas must cancel");
 
         let mut remainder: f32 = 0.;
         let mut total = 0;
@@ -789,8 +930,251 @@ mod tests {
             total += steps;
             remainder = next;
         }
-        assert_eq!(total, 30, "small repeated wheel deltas must not lose movement");
+        assert_eq!(
+            total, -30,
+            "100 small wheel-up deltas must total -30 after the flip (sign flipped)"
+        );
         assert!(remainder.abs() < 1e-5, "leftover remainder: {remainder}");
+
+        // Invalid-input guards are unchanged by the flip: any non-finite input
+        // or a non-positive/non-finite line height resets the accumulator.
+        for (remainder, delta_y, line_height) in [
+            (0., -20., 0.),
+            (0., -20., -20.),
+            (0., -20., f32::NAN),
+            (0., -20., f32::INFINITY),
+            (f32::NAN, -20., 20.),
+            (f32::INFINITY, 20., 20.),
+            (0., f32::NAN, 20.),
+            (0., f32::INFINITY, 20.),
+            (0., f32::NEG_INFINITY, 20.),
+        ] {
+            assert_eq!(
+                scroll_delta(remainder, delta_y, line_height),
+                (0, 0.),
+                "invalid scroll_delta({remainder}, {delta_y}, {line_height}) must reset to (0, 0.)"
+            );
+        }
+    }
+
+    #[test]
+    fn cell_at_maps_inside_boundaries_and_clamps() {
+        // 10x20 cells on an 80x24 grid: floor(x/cell_w), floor(y/cell_h),
+        // clamped per axis to [0, cols-1] x [0, rows-1]. Negative coordinates
+        // clamp per axis (the other axis still maps normally).
+        let (w, h, cols, rows) = (10., 20., 80u16, 24u16);
+        assert_eq!(cell_at(0., 0., w, h, cols, rows), (0, 0));
+        assert_eq!(cell_at(9.99, 19.99, w, h, cols, rows), (0, 0));
+        assert_eq!(
+            cell_at(10., 20., w, h, cols, rows),
+            (1, 1),
+            "an exact cell boundary belongs to the next cell (floor)"
+        );
+        assert_eq!(cell_at(15., 25., w, h, cols, rows), (1, 1));
+        assert_eq!(cell_at(799., 479., w, h, cols, rows), (79, 23));
+        assert_eq!(
+            cell_at(800., 480., w, h, cols, rows),
+            (79, 23),
+            "just past the last cell clamps to the last cell"
+        );
+        assert_eq!(cell_at(1e9, 1e9, w, h, cols, rows), (79, 23));
+        assert_eq!(
+            cell_at(-1., 25., w, h, cols, rows),
+            (0, 1),
+            "negative x clamps to column 0 while y still maps"
+        );
+        assert_eq!(
+            cell_at(15., -0.1, w, h, cols, rows),
+            (1, 0),
+            "negative y clamps to row 0 while x still maps"
+        );
+        assert_eq!(cell_at(-50., -50., w, h, cols, rows), (0, 0));
+    }
+
+    #[test]
+    fn cell_at_rejects_non_finite_and_invalid_sizes_as_origin() {
+        // Pinned Stage D semantics: a non-finite coordinate, an invalid cell
+        // size, or a zero grid dimension yields the whole cell (0, 0) -- not a
+        // per-axis clamp of the finite axis.
+        let (w, h, cols, rows) = (10., 20., 80u16, 24u16);
+        for (x, y) in [
+            (f32::NAN, 100.),
+            (100., f32::NAN),
+            (f32::INFINITY, 100.),
+            (100., f32::NEG_INFINITY),
+            (f32::NAN, f32::NAN),
+        ] {
+            assert_eq!(
+                cell_at(x, y, w, h, cols, rows),
+                (0, 0),
+                "non-finite coords ({x}, {y}) must map to (0, 0)"
+            );
+        }
+        for (cell_w, cell_h) in [
+            (0., h),
+            (-10., h),
+            (f32::NAN, h),
+            (f32::INFINITY, h),
+            (w, 0.),
+            (w, -20.),
+            (w, f32::NAN),
+            (w, f32::INFINITY),
+        ] {
+            assert_eq!(
+                cell_at(55., 66., cell_w, cell_h, cols, rows),
+                (0, 0),
+                "invalid cell size ({cell_w}, {cell_h}) must map to (0, 0)"
+            );
+        }
+        assert_eq!(cell_at(55., 66., w, h, 0, rows), (0, 0), "zero cols must map to (0, 0)");
+        assert_eq!(cell_at(55., 66., w, h, cols, 0), (0, 0), "zero rows must map to (0, 0)");
+        assert_eq!(cell_at(55., 66., w, h, 0, 0), (0, 0));
+    }
+
+    #[test]
+    fn term_selection_range_normalizes_by_row_then_col() {
+        // Cells are (col, row); range() normalizes lexicographically by
+        // (row, col), so the start is the cell on the earlier row (or, on the
+        // same row, the earlier column), regardless of anchor/head order.
+        let reversed = TermSelection { anchor: (5, 2), head: (1, 1) };
+        assert_eq!(reversed.range(), ((1, 1), (5, 2)));
+        let forward = TermSelection { anchor: (1, 1), head: (5, 2) };
+        assert_eq!(forward.range(), ((1, 1), (5, 2)));
+
+        // Earlier row wins even when its column is larger.
+        let row_first = TermSelection { anchor: (2, 3), head: (7, 1) };
+        assert_eq!(row_first.range(), ((7, 1), (2, 3)));
+
+        let same_row = TermSelection { anchor: (7, 1), head: (2, 1) };
+        assert_eq!(same_row.range(), ((2, 1), (7, 1)));
+
+        let single = TermSelection { anchor: (3, 3), head: (3, 3) };
+        assert_eq!(single.range(), ((3, 3), (3, 3)));
+
+        // Copy/Clone/Eq semantics the view state relies on.
+        let copied = reversed;
+        assert_eq!(copied, reversed);
+        assert_eq!(copied.clone(), reversed);
+    }
+
+    #[test]
+    fn selection_contains_uses_the_normalized_range_edges() {
+        // anchor (2,1) .. head (4,2) as (col,row): contains is inclusive
+        // lexicographic (row,col) membership in range(), so cells on the
+        // start row extend past the end column and cells on the end row
+        // start before the start column.
+        let sel = TermSelection { anchor: (2, 1), head: (4, 2) };
+        for (col, row) in [(2, 1), (4, 2), (3, 1), (99, 1), (0, 2), (4, 1), (2, 2)] {
+            assert!(selection_contains(&sel, col, row), "({col},{row}) must be inside {sel:?}");
+        }
+        for (col, row) in [(1, 1), (5, 2), (0, 0), (99, 3), (5, 3)] {
+            assert!(
+                !selection_contains(&sel, col, row),
+                "({col},{row}) must be outside {sel:?}"
+            );
+        }
+
+        // Reversed anchor/head contains exactly the same cells.
+        let reversed = TermSelection { anchor: (4, 2), head: (2, 1) };
+        assert_eq!(reversed.range(), sel.range());
+        for col in 0..8usize {
+            for row in 0..5usize {
+                assert_eq!(
+                    selection_contains(&reversed, col, row),
+                    selection_contains(&sel, col, row),
+                    "reversed range must contains-match at ({col},{row})"
+                );
+            }
+        }
+
+        let single = TermSelection { anchor: (3, 3), head: (3, 3) };
+        assert!(selection_contains(&single, 3, 3));
+        assert!(!selection_contains(&single, 2, 3));
+        assert!(!selection_contains(&single, 4, 3));
+        assert!(!selection_contains(&single, 3, 2));
+        assert!(!selection_contains(&single, 3, 4));
+    }
+
+    #[test]
+    fn selected_text_single_line_partial_interior_spaces_and_trim() {
+        let mut parser = Parser::new(24, 80, 0);
+        parser.process(b"hello world\r\nsecond line here\r\na  b");
+        let screen = parser.screen();
+
+        let all_first = TermSelection { anchor: (0, 0), head: (4, 0) };
+        assert_eq!(selected_text(screen, &all_first), "hello");
+
+        let partial = TermSelection { anchor: (6, 0), head: (10, 0) };
+        assert_eq!(selected_text(screen, &partial), "world");
+
+        // Selecting past the text into empty cells yields spaces that
+        // trim_end removes from the end of the line.
+        let trailing = TermSelection { anchor: (14, 1), head: (30, 1) };
+        assert_eq!(selected_text(screen, &trailing), "re", "trailing empty cells must trim");
+        let whole_second = TermSelection { anchor: (0, 1), head: (79, 1) };
+        assert_eq!(selected_text(screen, &whole_second), "second line here");
+
+        // Interior empty cells are spaces and are preserved.
+        let interior = TermSelection { anchor: (0, 2), head: (3, 2) };
+        assert_eq!(selected_text(screen, &interior), "a  b");
+    }
+
+    #[test]
+    fn selected_text_multi_line_with_reversed_anchor_and_head() {
+        let mut parser = Parser::new(24, 80, 0);
+        parser.process(b"hello world\r\nsecond line\r\nthird row");
+        let screen = parser.screen();
+
+        // Reversed: anchor below/right, head above/left. Normalized start is
+        // (2,0), end is (6,2): first row from col 2, middle row in full,
+        // last row through col 6, lines joined with '\n' and trimmed.
+        let reversed = TermSelection { anchor: (6, 2), head: (2, 0) };
+        assert_eq!(
+            selected_text(screen, &reversed),
+            "llo world\nsecond line\nthird r"
+        );
+        let forward = TermSelection { anchor: (2, 0), head: (6, 2) };
+        assert_eq!(
+            selected_text(screen, &forward),
+            "llo world\nsecond line\nthird r",
+            "anchor/head order must not change the copied text"
+        );
+    }
+
+    #[test]
+    fn selected_text_clamps_beyond_the_screen() {
+        let mut parser = Parser::new(3, 10, 0);
+        parser.process(b"abc\r\ndef\r\nghi");
+        let screen = parser.screen();
+
+        // End row past the screen clamps to the last row, not extra blank lines.
+        let past_end = TermSelection { anchor: (0, 0), head: (2, 99) };
+        assert_eq!(selected_text(screen, &past_end), "abc\ndef\nghi");
+
+        // A selection entirely beyond the last row clamps onto the last row.
+        let beyond = TermSelection { anchor: (1, 99), head: (2, 500) };
+        assert_eq!(selected_text(screen, &beyond), "hi");
+
+        // End column past the screen clamps to the last column (then trims).
+        let past_cols = TermSelection { anchor: (0, 0), head: (99, 0) };
+        assert_eq!(selected_text(screen, &past_cols), "abc");
+    }
+
+    #[test]
+    fn selected_text_skips_wide_continuations() {
+        let mut parser = Parser::new(4, 10, 0);
+        parser.process("\u{3042}x".as_bytes());
+        let screen = parser.screen();
+
+        // '\u{3042}' occupies cols 0-1 (col 1 is a wide continuation): selecting
+        // cols 0..=2 yields the character once, with no space for the continuation.
+        let whole = TermSelection { anchor: (0, 0), head: (2, 0) };
+        assert_eq!(selected_text(screen, &whole), "\u{3042}x");
+        let only_wide = TermSelection { anchor: (0, 0), head: (1, 0) };
+        assert_eq!(selected_text(screen, &only_wide), "\u{3042}");
+        // Starting on the continuation cell skips it entirely.
+        let from_continuation = TermSelection { anchor: (1, 0), head: (2, 0) };
+        assert_eq!(selected_text(screen, &from_continuation), "x");
     }
 
     #[test]
