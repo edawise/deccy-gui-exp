@@ -15,19 +15,19 @@ remains the only writer, and `Details` → `Actions` remains the place for `vali
 
 - Press **`d`** in graph view, or click **`diff`** in the toolbar (tooltip `Toggle diff mode (d — graph view)`). `d` keeps its typing meaning in the search field, built-in editor and terminal.
 - Entering opens the **left pane** (300px, resizable) beside the graph and starts a comparison, and lists the repository's recent revisions for the history half. The first request compares the default `from` side described below against the working tree. While it runs, the changelist says `computing diff…` and the bottom feedback bar says `computing diff…`. The right rail keeps only its `Details` and `Rationale` tabs; entering diff mode does not change the rail tab.
-- Leave diff mode with `d` again, the toolbar `diff` button, or the **`✕`** button in the left-pane header (tooltip `Leave diff mode`). Closing restores the working-tree model, drops a selection that named a card only the overlay had, cancels any compute or text-diff load still in flight, and clears the centre text-diff viewer.
+- Leave diff mode with `d` again, the toolbar `diff` button, or the **`✕`** button beside the history `From`/`To` toggle (tooltip `Leave diff mode`). Closing restores the working-tree model, drops a selection that named a card only the overlay had, cancels any compute or text-diff load still in flight, and clears the centre text-diff viewer.
 - **`Esc`** with the centre text-diff viewer open closes the viewer first (after any open editor); it does not leave diff mode or clear the selection. A second `Esc` follows the normal [Escape priority](shortcuts.md#escape-key-priority).
 - Entering, leaving, choosing a side and clicking `↻` all refit the graph viewport. A store reload recomputes a live comparison but never refits; see [Graph Overlay](#graph-overlay).
 
 ## Sides, History and the Left Pane
 
-The left pane's header carries three icon buttons: **`⇄`** swaps the two sides (tooltip `Swap the
-two sides of the comparison`), **`↻`** recomputes and relists the history (tooltip `Recompute the
-comparison`), and **`✕`** leaves diff mode (tooltip `Leave diff mode`). `swap` does not change
-which side the history rows assign to.
+Beside the history `From`/`To` toggle sit three icon buttons: **`⇄`** swaps the two sides (tooltip
+`Swap the two sides of the comparison`), **`↻`** recomputes and relists the history (tooltip
+`Recompute the comparison`), and **`✕`** leaves diff mode (tooltip `Leave diff mode`). `swap` does
+not change which marker (if any) the history rows are relocating.
 
-Below the header, the pane splits vertically into two resizable halves. The top half is the VCS
-history; the bottom half is the [changelist](#the-changelist).
+The pane splits vertically into two resizable halves. The top half is the VCS history; the bottom
+half is the [changelist](#the-changelist).
 
 A fresh session resolves its default `from` side once: the first parent of `HEAD`, or the merge
 base of the first two parents for a merge. With no repository, no parent, or a refusal while
@@ -36,21 +36,28 @@ a revision there makes it the graph the canvas shows once the comparison lands.
 
 History is listed automatically on entering diff mode (and again on `↻`): the most recent **50**
 revisions from a read-only `jj log` (`--ignore-working-copy`, so the working copy is never
-snapshotted) or `git log`, newest first. A **`From`/`To`** toggle pair above the history picks
-which side a row click assigns to (it starts on `From`). Rows are:
+snapshotted) or `git log`, newest first. A **`From`/`To`** toggle pair above the history arms one
+marker for relocation — the line under it says `relocating from marker — click a change` (or `to`)
+while a marker is armed, and `no marker selected — click a change to view it` when none is. It
+starts with no marker armed; clicking the armed toggle again disarms it. Rows are:
 
-- The pinned **`working tree`** row at the top, above the revision graph. It assigns the working
-  tree to the current target side.
+- The pinned **`working tree`** row at the top, above the revision graph.
 - One row per listed revision, newest first, showing a mini graph gutter (one lane per commit,
-  coloured from the accent/ok/warn/purple cycle), the 8-character id and its first description
-  line (`(no description)` when blank). A row that is the current `from` or `to` side carries an
-  `F` or `T` chip; the working-tree row's chips work the same way.
+  coloured from the accent/ok/warn/purple cycle), the 8-character id — the jj **change id** when
+  jj supplied one, otherwise the commit id — and its first description line (`(no description)`
+  when blank). The first (current) row carries a marker for the checked-out change: a green `@`
+  for jj's working-copy change, `HEAD` for git. A row that is the current `from` or `to` side
+  carries an `F` or `T` chip; the working-tree row's chips work the same way.
 
-Clicking a row (or the working-tree row) assigns that side and recomputes; assigning `from`
-auto-advances the target toggle to `to`, so the next click sets the other side. A free-text field
-(placeholder `revision…`) below the toggle applies any revision string to the current target side
-on `Enter`, with the same advance rule; an empty or whitespace-only value is refused and changes
-nothing.
+Clicking a row while a marker is armed relocates that marker to the row (the working-tree row
+relocates it to the working tree) and recomputes; the marker is then disarmed, so the next click
+previews. With **no marker armed**, clicking a row previews that change's edits: the comparison
+becomes the change's first parent against the change itself (a root change has no parent and
+changes nothing). Clicking the working-tree row with no marker armed previews the working tree
+against the previous change — `HEAD` for git, the working-copy change's parent for jj. A free-text
+field (placeholder `revision…`) below the toggle applies any revision string to the armed marker
+on `Enter` (with no marker armed it applies nowhere); an empty or whitespace-only value is refused
+and changes nothing, leaving the marker armed.
 
 While the list loads, the history half says `listing revisions…`; a listing failure paints the VCS
 tool's own refusal in red in the history half, and the working-tree row stays usable. With no VCS
@@ -64,12 +71,12 @@ repository is refused with `no .jj or .git with jj or git on PATH: a revision si
 
 ### Status and Impact
 
-The status line at the top of the changelist shows, in order of precedence, a refusal in red,
-`computing diff…` while a compute is pending, or deccy's own four counts (added in green, removed
+The overview at the top of the changelist shows, in order of precedence, a refusal in red,
+`computing diff…` while a compute is pending, or deccy's own three counts (added in green, removed
 in red, changed in accent blue):
 
 ```text
-+N added · −N removed · ~N changed · N unchanged
++N added · −N removed · ~N changed
 ```
 
 When diff mode is off the line says `diff mode is off` in muted text. A refusal paints its own text
@@ -77,19 +84,19 @@ in red, and `computing diff…` is muted while a compute is pending. The string
 `no comparison yet: cannot load this text diff` belongs to a text-diff toggle whose load could not
 be built, not to this status line.
 
-The body starts with an **`Impact`** section. There is one row per category with a delta, in this
-order: `stale`, `dangling`, `collisions`, `cycles`, `orphans`. Each row reads `<label> +<introduced>
-−<resolved>`, for example `stale +1 −1`; a category with no change has no row. A row is clickable
-when all of its deltas name the same node and that node is in the displayed graph, and selects that
-node.
+Directly beneath the counts, merged into the same overview, are the impact rows: one per category
+with a delta, in this order: `stale`, `dangling`, `collisions`, `cycles`, `orphans`. Each row reads
+`<label> +<introduced> −<resolved>`, for example `stale +1 −1`; a category with no change has no
+row. A row is clickable when all of its deltas name the same node and that node is in the displayed
+graph, and selects that node.
 
 ### Node Sections and Details
 
-Below `Impact`, the changelist paints **`added N`**, **`removed N`** and **`changed N`** sections,
+Below the overview, the changelist paints **`added N`**, **`removed N`** and **`changed N`** sections,
 each with one row per node. Marker and id take the mark's colour (green/red/blue); a removed row's
 title is red; the selected node's row fills with the selection colour:
 
-- The row's marker is `+`, `−` or `~`, followed by an 8-character ID, `<kind> · <type>`, the title,
+- The row's marker is `+`, `−` or `~`, followed by an 8-character ID, the title, `<kind> · <type>`,
   and — for changed nodes — a one-line summary of the changed facts, in record order (kind, type,
   title, rationale), then prose, claims and pins, with terms such as `claims +1 ~1` and `pins −1`
   omitted when that part did not change.
