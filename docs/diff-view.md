@@ -34,19 +34,21 @@ base of the first two parents for a merge. With no repository, no parent, or a r
 inspecting them, the base is the working tree. The `to` side starts as the working tree; choosing
 a revision there makes it the graph the canvas shows once the comparison lands.
 
-History is listed automatically on entering diff mode (and again on `↻`): the most recent **50**
-revisions from a read-only `jj log` (`--ignore-working-copy`, so the working copy is never
-snapshotted) or `git log`, newest first. A **`From`/`To`** toggle pair above the history arms one
+History is listed automatically on entering diff mode (and again on `↻`): the **full graph**
+from a read-only `jj log -r all()` (`--ignore-working-copy`, so the working copy is never
+snapshotted) or `git log --all`, newest first, with no revision cap. A **`From`/`To`** toggle pair above the history arms one
 marker for relocation — while a marker is armed, a line under the toggle says `relocating from
 marker — click a change` (or `to`); with no marker armed it paints nothing. It starts with no
 marker armed; clicking the armed toggle again disarms it. Rows are:
 
-- The pinned **`working tree`** row at the top, above the revision graph.
+- The pinned **`working tree`** row at the top, above the revision graph — except under jj,
+  where the working tree is the active change itself, so there is no separate row for it.
 - One row per listed revision, newest first, showing a mini graph gutter (one lane per commit,
   coloured from the accent/ok/warn/purple cycle), the 8-character id — the jj **change id** when
   jj supplied one, otherwise the commit id — and its first description line (`(no description)`
-  when blank). The first (current) row carries a marker for the checked-out change: a green `@`
-  for jj's working-copy change, `HEAD` for git. A row that is the current `from` or `to` side
+  when blank). The current change/commit carries its marker **in the graph gutter at the dot**,
+  not beside the title: a green `@` on jj's working-copy change, `HEAD` on git's HEAD commit
+  (wherever it falls in the full graph). A row that is the current `from` or `to` side
   carries an `F` or `T` chip; the working-tree row's chips work the same way.
 
 Clicking a row while a marker is armed relocates that marker to the row (the working-tree row
@@ -54,7 +56,8 @@ relocates it to the working tree) and recomputes; the marker is then disarmed, s
 previews. With **no marker armed**, clicking a row previews that change's edits: the comparison
 becomes the change's first parent against the change itself (a root change has no parent and
 changes nothing). Clicking the working-tree row with no marker armed previews the working tree
-against the previous change — `HEAD` for git, the working-copy change's parent for jj.
+against the previous change — `HEAD` for git; under jj there is no working-tree row, and
+clicking the `@` row previews the active change against its parent, which is the same thing.
 
 While the list loads, the history half says `listing revisions…`; a listing failure paints the VCS
 tool's own refusal in red in the history half, and the working-tree row stays usable. With no VCS
@@ -131,8 +134,8 @@ fills the centre pane — it is not capped at 320px — with its own scroll cont
 
 - a unified line diff with three context lines, hunk headers shaped `@@ -a,b +c,d @@`, and a
   right-aligned `old | new` gutter with a `+`, `−` or space marker before each line;
-- added rows tinted green (`#61d39a`), removed rows tinted red (`#ff7070`), hunk headers in accent
-  blue (`#6fb6ff`), in Menlo;
+- added rows tinted green (`#34d399`), removed rows tinted red (`#fb7185`), hunk headers in accent
+  blue (`#38bdf8`), in Menlo;
 - one muted line instead of a diff for a binary or over-limit side: `binary content differs
   (<N> → <M> bytes)` for non-UTF-8 bytes, or `too large to diff (<N> → <M> bytes)` when a side
   exceeds a cap.
@@ -152,9 +155,9 @@ deccy's graph diff and are carried by the rail's status strip and the card face 
 
 | Encoding | Meaning | Painted as |
 | --- | --- | --- |
-| `+ added` | ID present only on the `to` side (the displayed side) | Green chip (`#61d39a`). |
-| `~ changed` | ID on both sides with a changed fact | Blue chip (`#6fb6ff`) and an accent-blue card border. |
-| `− removed` | ID present only on the `from` side | Red chip (`#ff7070`), red card border and red title. |
+| `+ added` | ID present only on the `to` side (the displayed side) | Green chip (`#34d399`). |
+| `~ changed` | ID on both sides with a changed fact | Blue chip (`#38bdf8`) and an accent-blue card border. |
+| `− removed` | ID present only on the `from` side | Red chip (`#fb7185`), red card border and red title. |
 | Edge touching a removed node | Removal takes priority over stale/dangling/cycle flags | Dashed red line with its arrowhead kept. |
 | Removed card outline | Same dashed red path a ghost uses | The ghost of the same ID is dropped while its card is displayed. |
 | Unmarked node | No difference in the comparison | Dimmed to 25% opacity under the overlay, unless it is in the selected node's neighbourhood. Edges scale too: 15% alpha when neither endpoint is marked, 45% when exactly one is, full when both are or either endpoint is removed. A marked node hit by a generic cause (search/filter/neighbourhood) dims only to 55%. |
@@ -208,7 +211,7 @@ Navigation](interface-and-graph.md#diff-overlay).
 ## Limits
 
 - Diff mode only reads. There is no merge UI, no general VCS log browsing beyond the history
-  half's 50 recent revisions, and no side-by-side text diff view.
+  half's full revision graph, and no side-by-side text diff view.
 - Without a repository neither side can read a revision: `from` falls back to the working tree, so
   the first comparison compares the store with itself.
 - A revision basis is read-only: working-tree-only actions and editor commands are disabled (see
@@ -218,4 +221,4 @@ Navigation](interface-and-graph.md#diff-overlay).
 - Only text within the byte and line caps is diffed; over-cap prose or claim sides produce `too
   large to diff (…)` or a refusal, and binary bytes produce `binary content differs (…)`. There
   is no free-text revision field: sides are picked from the history rows (working tree or one of
-  the 50 listed revisions), so every side this view can ask for is a revision the VCS listed.
+  the listed revisions), so every side this view can ask for is a revision the VCS listed.

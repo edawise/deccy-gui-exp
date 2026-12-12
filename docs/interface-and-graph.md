@@ -52,9 +52,9 @@ Cards are drawn in front of edges and come in three shapes:
 
 #### Card Borders & Warning Chips
 
-- **Selected or Search Match**: `2px` accent-blue border (`#6fb6ff`).
+- **Selected or Search Match**: `2px` accent-blue border (`#38bdf8`).
 - **Hover**: `1px` accent-blue border.
-- **Stale or Drift Warning**: Cards with stale pins or drifted claims carry compact `stale <n>` and/or `drift <n>` chips in their top-right corner and a warning-amber border (`#f0b95c`) when not selected.
+- **Stale or Drift Warning**: Cards with stale pins or drifted claims carry compact `stale <n>` and/or `drift <n>` chips in their top-right corner and a warning-amber border (`#fbbf24`) when not selected.
   - Note: A connector card's `stale <n>` chip counts the number of stale pins on that connector, while `repin all (n)` in the `Details` tab counts the number of stale connectors.
 - **Custom Type Colors**: If a node's `type` has a color in `.deccy/settings.json`, the card body fills with that color and its text, glyph, and chips automatically switch to black or white for contrast.
 
@@ -64,11 +64,11 @@ Edges are cubic Bézier curves with filled arrowheads indicating direction:
 
 | Edge Condition | Color | Line Style |
 | --- | --- | --- |
-| **Normal** | Slate (`#526176`) | Solid |
-| **Unpinned** | Muted grey (`#8b98ab`) | Dashed |
-| **Stale** | Amber (`#f0b95c`) | Dashed |
-| **Dangling** | Red (`#ff7070`) | Dashed |
-| **Cycle** | Red (`#ff7070`) | Solid (or dashed if also stale/unpinned/dangling) |
+| **Normal** | Slate (`#64748b`) | Solid |
+| **Unpinned** | Muted grey (`#94a3b8`) | Dashed |
+| **Stale** | Amber (`#fbbf24`) | Dashed |
+| **Dangling** | Red (`#fb7185`) | Dashed |
+| **Cycle** | Red (`#fb7185`) | Solid (or dashed if also stale/unpinned/dangling) |
 
 When multiple conditions apply to the same edge, color priority from highest to lowest is: **Cycle / Dangling** (red) → **Stale** (amber) → **Unpinned** (muted) → **Normal**.
 
@@ -78,9 +78,9 @@ In diff mode the canvas paints the `to` side's graph — the working tree when `
 
 | Card / edge mark | Chip | Border, title and edges |
 | --- | --- | --- |
-| `+ added` (only on the `to` side) | `+ added` in green (`#61d39a`) | No extra border tint. |
-| `~ changed` | `~ changed` in blue (`#6fb6ff`) | Accent-blue card border. |
-| `− removed` (only on the `from` side) | `− removed` in red (`#ff7070`) | Red card border and red title; a dashed red outline surrounds the card, and the ghost of the same ID is dropped while the card is displayed. |
+| `+ added` (only on the `to` side) | `+ added` in green (`#34d399`) | No extra border tint. |
+| `~ changed` | `~ changed` in blue (`#38bdf8`) | Accent-blue card border. |
+| `− removed` (only on the `from` side) | `− removed` in red (`#fb7185`) | Red card border and red title; a dashed red outline surrounds the card, and the ghost of the same ID is dropped while the card is displayed. |
 | Edge touching a removed node | — | Dashed red, with its arrowhead kept, whatever its normal problem flags say. |
 
 Unmarked cards dim to `25%` under the overlay unless they are in the selected node's neighbourhood, and edges dim with them (15% alpha when neither endpoint is marked, 45% when exactly one is, full strength when both endpoints are marked or either is removed). A marked card hit by a generic cause (search/filter/neighbourhood) dims only to `55%`; ghosts follow the same two levels, their dashed stroke included. Removed cards can be selected and inspected just like working-tree cards. A revision basis disables the working-tree card commands `open claims in editor`, `open rationale in editor` and `validate store` (`copy id` and `centre on card` still work); see [Revision Basis](diff-view.md#revision-basis). Entering or leaving diff mode, choosing a side, or clicking `refresh`/`close` refits the viewport; a store reload recomputes while keeping the displayed basis without refitting. See [Diff View](diff-view.md#graph-overlay) for the full comparison UI.

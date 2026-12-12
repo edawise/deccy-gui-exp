@@ -14,7 +14,7 @@ Immediately below the tab bar — and visible on **all three** tabs — is the *
 
 | Badge | Color | Meaning |
 | --- | --- | --- |
-| `+ added`, `~ changed`, `− removed` | Green (`#61d39a`), blue (`#6fb6ff`), red (`#ff7070`) | With a live diff, the selected node's diff chip leads the strip, before its deccy warning badges. |
+| `+ added`, `~ changed`, `− removed` | Green (`#34d399`), blue (`#38bdf8`), red (`#fb7185`) | With a live diff, the selected node's diff chip leads the strip, before its deccy warning badges. |
 | `stale <n>` | Amber warning | Connector has `n` pins whose target digest no longer matches the pinned `at` digest. |
 | `drift <n>` | Amber warning | Node has `n` claimed files whose on-disk contents differ from the recorded claim digest. |
 | `unpinned <n>` | Amber warning | Connector has `n` pins with no recorded `at` digest. |
