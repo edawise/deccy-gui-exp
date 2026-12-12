@@ -69,6 +69,7 @@ Active while the drawer's `Terminal` tab is focused (click inside the terminal p
 | --- | --- | --- |
 | `Esc` | `Esc` | Release keyboard focus from the terminal back to the graph (or open editor) without closing the drawer. |
 | `⌘v` | `Ctrl+V` | Paste clipboard text into the shell (and jump to bottom of scrollback). |
+| `⌘c` (with a text selection) | `Ctrl+C` (with a text selection) | Copy the selected terminal text to the clipboard. With no selection, `Ctrl+C` interrupts the shell as usual. |
 | `⌘←` / `⌘→` | `Ctrl+A` / `Ctrl+E` | Move cursor to the start / end of the shell line (`0x01` / `0x05`). |
 | `⌘⌫` | `Ctrl+U` | Kill the current shell line (`0x15`). |
 | `⌥←` / `⌥→` | `Ctrl+←` / `Ctrl+→` or `Alt+←` / `Alt+→` | Move cursor backward / forward by one word (`ESC b` / `ESC f`). |
@@ -97,7 +98,7 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 | --- | --- | --- |
 | **Graph Card** | Left-click | Select the card (dims non-neighbours; leaves search input focus). |
 | **Graph Card** | Left-drag | Move the card to a custom position (reveals `reset` in the toolbar). |
-| **Graph Card** | Hover | Open the card's detail popover (kind/type, full title, digest prefix, findings). |
+| **Graph Card** | Hover | Open the card's detail popover (kind/type, full title, plain-text warnings and findings). |
 | **Graph Card** | Right-click | Open context menu (`copy id`, `open claims in editor`, `open rationale in editor`, `validate store`, `centre on card`). |
 | **Empty Graph Canvas** | Left-click | Deselect the current node and leave search input focus. |
 | **Empty Graph Canvas** | Left-drag | Pan the graph viewport. |
@@ -108,4 +109,5 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 | **Markdown Link (`Rationale` Tab)** | Left-click | Open the URL in the system web browser. |
 | **Right Rail / Drawer Divider** | Left-drag | Resize the right inspector rail or bottom drawer height. |
 | **Terminal Pane** | Left-click | Capture keyboard focus for the PTY shell. |
-| **Terminal Pane** | Scroll wheel / trackpad scroll | Scroll through the 1,000-line terminal scrollback buffer. |
+| **Terminal Pane** | Drag | Select text (highlighted while dragging); copy with `⌘c` / `Ctrl+C`. |
+| **Terminal Pane** | Scroll wheel / trackpad scroll | Scroll through the 1,000-line terminal scrollback buffer (wheel down goes back in history). |

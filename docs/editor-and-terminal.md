@@ -85,17 +85,16 @@ The first time the `Terminal` tab is displayed, `deccy-gui` spawns an interactiv
 - Opening the drawer on the `Terminal` tab (or clicking anywhere inside the terminal pane) focuses the terminal so typing, arrow keys, `Ctrl` sequences, and `Alt` sequences go straight to the shell.
 - **Releasing Focus**: Press **`Esc`** or click outside the terminal pane (such as the graph, toolbar, editor, or inspector rail) to return keyboard shortcuts to the viewer or open editor.
 - **Paste**: Press `⌘v` on macOS (`Ctrl+V` on Linux/Windows) while the terminal is focused to paste clipboard text into the shell.
+- **Text Selection**: Drag inside the terminal pane to select text — selected cells highlight as you drag. Press `⌘c` on macOS (`Ctrl+C` on Linux/Windows) with a selection to copy it; with no selection, `Ctrl+C` still interrupts the shell as usual (`⌘C` only copies). Clicking without dragging, or typing, clears the selection. Selection covers the visible screen only.
 - **Line & Word Editing**:
   - On **macOS**, `⌘←` / `⌘→` jump to the start/end of the line (`Ctrl-A` / `Ctrl-E`), `⌘⌫` kills the line (`Ctrl-U`), `⌥←` / `⌥→` move by word (`ESC b` / `ESC f`), and `⌥⌫` deletes the previous word (`Ctrl-W`).
   - On **Linux / Windows**, `Ctrl+←` / `Ctrl+→` and `Alt+←` / `Alt+→` move by word, and `Ctrl+Backspace` / `Alt+Backspace` delete the previous word.
 - **Global Shortcuts**: `⌃`` (toggle drawer) and `⌘q` / `Ctrl+Q` (quit) remain active even while the terminal is focused.
 
-*(Note: Mouse text selection inside the terminal grid is not implemented; copy output directly from shell commands or use the `Outputs` tab / inspector buttons.)*
-
 #### Scrollback
 
 - The terminal retains **1,000 lines** of scrollback history.
-- Scroll up with the mouse wheel or trackpad over the terminal pane to inspect earlier output; scroll down to return toward the live screen.
+- Scroll with the mouse wheel or trackpad over the terminal pane to move through scrollback: wheel **down** goes back to earlier output, wheel **up** comes forward toward the live screen (the direction is deliberately flipped from the graph's).
 - While scrolled back, a **`↓ bottom (<n>)`** button appears on the right side of the drawer's tab bar showing how many lines above the bottom you are. Click `↓ bottom (<n>)`, type any key, or paste into the terminal to jump straight back to the live prompt.
 
 ### `Outputs` Tab
