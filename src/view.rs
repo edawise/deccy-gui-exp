@@ -124,9 +124,7 @@ pub struct AppView {
     pub(crate) diff_text_queue: VecDeque<String>,
     /// Coalescing state for diff recomputes, mirroring `reload_state`.
     pub(crate) diff_reload: watch::ReloadState,
-    /// Single-line component input backing the revision picker's free-text field.
-    pub(crate) diff_revision_input: Entity<InputState>,
-    /// The in-flight revision listing behind an open picker.
+    /// The in-flight revision listing behind the history half.
     pub(crate) diff_revisions_task: Option<Task<()>>,
     /// The refusal text this diff state last wrote into `notice`, so a later successful
     /// recompute clears only the notice it wrote itself.
@@ -269,7 +267,6 @@ impl AppView {
         let shell = cx.new(|_| ResizableState::default());
         let diff_split = cx.new(|_| ResizableState::default());
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("search…"));
-        let diff_revision_input = cx.new(|cx| InputState::new(window, cx).placeholder("revision…"));
         window.focus(&focus, cx);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
@@ -347,7 +344,6 @@ impl AppView {
             diff_text_key: None,
             diff_text_queue: VecDeque::new(),
             diff_reload: watch::ReloadState::default(),
-            diff_revision_input,
             diff_revisions_task: None,
             diff_refusal: None,
             base_model: None,

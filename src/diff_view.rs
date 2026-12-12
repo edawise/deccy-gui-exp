@@ -7,7 +7,7 @@
 //! summary reads its four counts.
 //!
 //! The left pane reads one answered comparison and nothing else: a history half (working
-//! tree pinned above the revision graph, a target toggle and a free-text field) and a
+//! tree pinned above the revision graph, behind a From/To marker toggle) and a
 //! changelist half (impact rows, the three node sections in `added`, `removed`, `changed`
 //! order, and the selected node's facts pinned at its bottom). Every string it paints itself
 //! goes through a component [`Label`] or `StyledText`, since a bare `div().child("text")`
@@ -15,13 +15,12 @@
 
 use gpui::base::TestSupportExt as _;
 use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::input::Input as TextInput;
 use gpui::component::label::Label;
 use gpui::component::resizable::{resizable_panel, v_resizable};
 use gpui::component::scroll::ScrollableElement as _;
 use gpui::component::Sizable as _;
 use gpui::prelude::*;
-use gpui::{canvas, div, font, point, px, Hsla, KeyDownEvent, PathBuilder, Rgba, StyledText, TextRun};
+use gpui::{canvas, div, font, point, px, Hsla, PathBuilder, Rgba, StyledText, TextRun};
 
 use crate::diff_engine;
 use crate::theme;
@@ -889,19 +888,24 @@ pub(crate) fn render_diff_left_pane(
         .as_ref()
         .map(|diff| diff.history_target)
         .unwrap_or(None);
-    let (relocating_text, relocating_colour) = match target {
-        Some(DiffTarget::From) => (
-            "relocating from marker \u{2014} click a change",
-            *theme::ACCENT,
+    // The relocating indicator paints only while a marker is armed; with none armed
+    // there is no marker text at all.
+    let relocating_label: Option<gpui::AnyElement> = match target {
+        Some(DiffTarget::From) => Some(
+            Label::new("relocating from marker \u{2014} click a change")
+                .id("diff-relocating")
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::ACCENT)
+                .into_any_element(),
         ),
-        Some(DiffTarget::To) => (
-            "relocating to marker \u{2014} click a change",
-            *theme::PURPLE,
+        Some(DiffTarget::To) => Some(
+            Label::new("relocating to marker \u{2014} click a change")
+                .id("diff-relocating")
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::PURPLE)
+                .into_any_element(),
         ),
-        None => (
-            "no marker selected \u{2014} click a change to view it",
-            *theme::MUTED,
-        ),
+        None => None,
     };
     // From/To target toggle with the swap/refresh/close icon buttons beside it.
     let target_row = div()
@@ -1144,36 +1148,6 @@ pub(crate) fn render_diff_left_pane(
         }
     }
 
-    let field_view = cx.entity();
-    let input = view.diff_revision_input.clone();
-    let field = div()
-        .id("diff-revision-field")
-        .on_key_down(move |event: &KeyDownEvent, _, cx| {
-            if event.keystroke.key.as_str() != "enter" {
-                return;
-            }
-            cx.stop_propagation();
-            field_view.update(cx, |view, cx| {
-                let text = view.diff_revision_input.read(cx).value().to_string();
-                let target = view
-                    .diff
-                    .as_ref()
-                    .map(|diff| diff.history_target)
-                    .unwrap_or(None);
-                // With no marker armed there is no side for a typed revision to move.
-                if let Some(target) = target {
-                    view.set_diff_side(target, diff_engine::DiffSide::Revision(text), cx);
-                }
-            });
-        })
-        .child(
-            TextInput::new(&input)
-                .appearance(false)
-                .with_size(px(28.))
-                .w_full()
-                .text_size(px(theme::TEXT_SMALL)),
-        );
-
     let history_half = div()
         .flex_1()
         .min_h(px(0.))
@@ -1188,13 +1162,7 @@ pub(crate) fn render_diff_left_pane(
                 .text_color(*theme::MUTED),
         )
         .child(target_row)
-        .child(
-            Label::new(relocating_text)
-                .id("diff-relocating")
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(relocating_colour),
-        )
-        .child(field)
+        .children(relocating_label)
         .child(
             div()
                 .id("diff-history-scroll")
@@ -1882,34 +1850,6 @@ mod tests {
         git(store.path(), &["commit", "-m", "second subject"]);
         let head = git(store.path(), &["rev-parse", "HEAD"]).trim().to_string();
         (store, head)
-    }
-
-    /// Focus the revision picker's free-text field and press Enter inside it.
-    fn press_enter_in_revision_input(
-        view: &gpui::Entity<AppView>,
-        cx: &mut gpui::VisualTestContext,
-    ) {
-        use gpui::test::TestWindowExt as _;
-        use gpui::Focusable as _;
-        cx.update(|window, cx| {
-            let handle = view.read_with(cx, |view: &AppView, cx| {
-                view.diff_revision_input.read(cx).focus_handle(cx)
-            });
-            window.focus(&handle, cx);
-            window.press("enter", cx);
-        });
-    }
-
-    /// Type `text` into the revision picker's free-text field without touching any other state.
-    fn fill_revision_input(
-        view: &gpui::Entity<AppView>,
-        text: &str,
-        cx: &mut gpui::VisualTestContext,
-    ) {
-        cx.update(|window, cx| {
-            let input = view.read_with(cx, |view: &AppView, _| view.diff_revision_input.clone());
-            input.update(cx, |state, cx| state.set_value(text, window, cx));
-        });
     }
 
     // -----------------------------------------------------------------------------------------
@@ -10109,9 +10049,10 @@ mod tests {
             })
         });
         assert_eq!(target, None, "no marker is armed when the pane opens");
-        assert!(painted_id_present(&mut cx, "diff-relocating"), "the relocating indicator paints");
+        assert!(!painted_id_present(&mut cx, "diff-relocating"), "with no marker armed there is no relocating indicator");
         let relocating = diff_painted_texts(&mut cx);
-        assert!(relocating.iter().any(|t| t.contains("no marker selected")), "the indicator says no marker is selected: {relocating:?}");
+        assert!(!relocating.iter().any(|t| t.contains("no marker selected")), "no no-marker text paints: {relocating:?}");
+        assert!(!painted_id_present(&mut cx, "diff-revision-field"), "there is no free-text revision search field");
         let listed = listed.expect("entering diff must list revisions").expect("listing must succeed");
         assert_eq!(listed.first().map(String::as_str), Some(fixture.second.as_str()), "newest revision first: {listed:?}");
         assert!(listed.contains(&fixture.first), "the first revision is listed: {listed:?}");
@@ -10304,62 +10245,6 @@ mod tests {
         assert!(painted_id_present(&mut cx, "diff-history-scroll"), "the history half still paints");
         let texts = diff_painted_texts(&mut cx);
         assert!(texts.iter().any(|t| t.contains("jj log exploded")), "the listing error must show in the history half: {texts:?}");
-    }
-
-    #[gpui::test]
-    fn the_free_text_field_applies_to_the_target_side_and_refuses_empty(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        diff_init(cx);
-        let fixture = revision_fixture("left-pane-freetext");
-        let (view, mut cx) = left_pane_view(cx, &fixture.store);
-        let sides = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|_, app| {
-                view.read_with(app, |view: &AppView, _| {
-                    let diff = view.diff.as_ref().expect("diff on");
-                    (diff.request.clone(), diff.history_target)
-                })
-            })
-        };
-        // Empty is refused (and with no marker armed a typed revision moves nothing):
-        // nothing changes.
-        let before = sides(&mut cx);
-        fill_revision_input(&view, "", &mut cx);
-        press_enter_in_revision_input(&view, &mut cx);
-        cx.run_until_parked();
-        assert_eq!(sides(&mut cx), before, "an empty free-text revision must be refused");
-        fill_revision_input(&view, &fixture.first, &mut cx);
-        press_enter_in_revision_input(&view, &mut cx);
-        cx.run_until_parked();
-        assert_eq!(sides(&mut cx), before, "with no marker armed a typed revision applies nowhere");
-
-        // Arm From: an empty revision is still refused (marker stays armed), then a
-        // typed revision applies to From and disarms the marker.
-        click_element(&mut cx, "diff-target-from", gpui::MouseButton::Left);
-        diff_paint(&mut cx);
-        fill_revision_input(&view, "", &mut cx);
-        press_enter_in_revision_input(&view, &mut cx);
-        cx.run_until_parked();
-        let armed_empty = sides(&mut cx);
-        assert_eq!(armed_empty.0, before.0, "an empty free-text revision must be refused while armed");
-        assert_eq!(armed_empty.1, Some(DiffTarget::From), "refusing an empty revision keeps the marker armed");
-
-        fill_revision_input(&view, &fixture.first, &mut cx);
-        press_enter_in_revision_input(&view, &mut cx);
-        cx.run_until_parked();
-        let applied = sides(&mut cx);
-        assert_eq!(applied.0.from, DiffSide::Revision(fixture.first.clone()), "the typed revision applies to the armed From marker");
-        assert_eq!(applied.1, None, "applying by free text disarms the marker");
-
-        // Whitespace-only is refused too.
-        click_element(&mut cx, "diff-target-to", gpui::MouseButton::Left);
-        diff_paint(&mut cx);
-        fill_revision_input(&view, "   ", &mut cx);
-        press_enter_in_revision_input(&view, &mut cx);
-        cx.run_until_parked();
-        let whitespace = sides(&mut cx);
-        assert_eq!(whitespace.0, applied.0, "a whitespace-only revision must be refused");
-        assert_eq!(whitespace.1, Some(DiffTarget::To), "refusing whitespace keeps the marker armed");
     }
 
     #[gpui::test]
