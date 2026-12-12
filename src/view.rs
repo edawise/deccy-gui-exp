@@ -115,6 +115,8 @@ pub struct AppView {
     pub(crate) terminal_scroll: usize,
     pub(crate) terminal_scroll_rem: f32,
     pub(crate) terminal_size: Option<terminal::Size>,
+    pub(crate) terminal_selection: Option<terminal::TermSelection>,
+    pub(crate) terminal_pane_origin: (f32, f32),
     pub(crate) terminal_task: Option<Task<()>>,
     pub(crate) drawer_tab: DrawerTab,
     pub(crate) focus: FocusHandle,
@@ -345,6 +347,8 @@ impl AppView {
             terminal_scroll: 0,
             terminal_scroll_rem: 0.,
             terminal_size: None,
+            terminal_selection: None,
+            terminal_pane_origin: (0., 0.),
             terminal_task: None,
             drawer_tab: DrawerTab::default(),
             focus,
@@ -1618,6 +1622,19 @@ impl AppView {
                     cx.stop_propagation();
                     return;
                 }
+                "c" if (modifiers.platform
+                    || (cfg!(not(target_os = "macos")) && modifiers.control))
+                    && self.terminal_selection.is_some() =>
+                {
+                    if let (Some(sel), Some(session)) =
+                        (self.terminal_selection, self.terminal.as_ref())
+                    {
+                        let text = terminal::selected_text(session.screen(), &sel);
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 _ => {}
             }
             if let Some(terminal) = self.terminal.as_mut() {
@@ -1628,7 +1645,8 @@ impl AppView {
                     modifiers.alt,
                     modifiers.platform,
                 ) {
-                    self.terminal_scroll = 0;
+
+                    self.terminal_selection = None;                    self.terminal_scroll = 0;
                     self.terminal_scroll_rem = 0.;
                     terminal.scroll_to(0);
                     let _ = terminal.write(&bytes);
@@ -3528,6 +3546,115 @@ mod tests {
             offset = call_at + 1;
         }
         assert!(calls >= 1, "cursor rendering must still emit styled runs: {code:?}");
+    }
+
+    #[test]
+    fn stage_d_terminal_selection_state_is_initialized() {
+        let view = production_source("view.rs");
+        let compact_all: String = view.chars().filter(|ch| !ch.is_whitespace()).collect();
+        for needle in [
+            "terminal_selection:Option<terminal::TermSelection>",
+            "terminal_pane_origin:(f32,f32)",
+        ] {
+            assert!(
+                compact_all.contains(needle),
+                "AppView must own {needle:?} (terminal selection state): {view:?}"
+            );
+        }
+        let new = function_source(&view, "pub fn new(");
+        let compact_new: String = new.chars().filter(|ch| !ch.is_whitespace()).collect();
+        for needle in ["terminal_selection:None", "terminal_pane_origin:(0.,0.)"] {
+            assert!(
+                compact_new.contains(needle),
+                "AppView::new must initialise {needle:?}: {new:?}"
+            );
+        }
+    }
+
+    /// The terminal branch of on_key, whitespace-compacted, up to intent parsing.
+    fn stage_d_terminal_key_block(view: &str) -> String {
+        let on_key = function_source(view, "fn on_key(");
+        let compact: String = on_key.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let terminal_at = compact
+            .find("ifself.terminal_focused")
+            .expect("terminal branch in on_key");
+        let intent_at = compact
+            .find("intent(&modifiers")
+            .expect("intent parsing in on_key");
+        assert!(terminal_at < intent_at, "terminal routing must precede intent parsing");
+        compact[terminal_at..intent_at].to_string()
+    }
+
+    #[test]
+    fn stage_d_terminal_copy_arm_copies_selection_before_encode() {
+        let view = production_source("view.rs");
+        let block = stage_d_terminal_key_block(&view);
+
+        // The copy arm is the platform (Cmd) / non-macOS Ctrl "c" arm, mirroring
+        // the paste "v" arm's guard shape.
+        let copy_at = ["\"c\"if", "\"c\"&&", "key==\"c\""]
+            .iter()
+            .filter_map(|needle| block.find(needle))
+            .min()
+            .unwrap_or_else(|| panic!("terminal copy arm for \"c\" in on_key: {block:?}"));
+        let encode_at = block
+            .find("encode_key(")
+            .unwrap_or_else(|| panic!("encode fallthrough in terminal branch: {block:?}"));
+        assert!(
+            copy_at < encode_at,
+            "copying the selection must be intercepted before the encode fallthrough: {block:?}"
+        );
+        let copy_arm = &block[copy_at..encode_at];
+        for needle in [
+            "\"c\"",
+            "platform",
+            "cfg!(not(target_os=\"macos\"))",
+            "control",
+            "terminal_selection",
+            "selected_text(",
+            "screen()",
+            "write_to_clipboard",
+            "ClipboardItem::new_string",
+            "cx.stop_propagation()",
+        ] {
+            assert!(
+                copy_arm.contains(needle),
+                "terminal copy arm must contain {needle:?} before encode fallthrough: {copy_arm:?}"
+            );
+        }
+        let selected_at = copy_arm.find("selected_text(").expect("selected_text in copy arm");
+        let write_at = copy_arm
+            .find("write_to_clipboard")
+            .expect("write_to_clipboard in copy arm");
+        let clipboard_at = copy_arm
+            .find("ClipboardItem::new_string")
+            .expect("ClipboardItem::new_string in copy arm");
+        assert!(
+            selected_at < write_at,
+            "the selected text must be computed before it is written to the clipboard: {copy_arm:?}"
+        );
+        assert!(
+            write_at < clipboard_at,
+            "the clipboard must be written with ClipboardItem::new_string: {copy_arm:?}"
+        );
+    }
+
+    #[test]
+    fn stage_d_typing_to_terminal_clears_selection() {
+        let view = production_source("view.rs");
+        let block = stage_d_terminal_key_block(&view);
+        let encode_at = block
+            .find("encode_key(")
+            .unwrap_or_else(|| panic!("encode branch in terminal key handling: {block:?}"));
+        let write_rel = block[encode_at..]
+            .find(".write(")
+            .unwrap_or_else(|| panic!("terminal write in the bytes-sent branch: {block:?}"));
+        let sent = &block[encode_at..encode_at + write_rel];
+        assert!(
+            sent.contains("terminal_selection=None"),
+            "typing (the bytes-sent branch, between encode_key and write) must clear \
+             terminal_selection: {sent:?}"
+        );
     }
 
     #[test]
