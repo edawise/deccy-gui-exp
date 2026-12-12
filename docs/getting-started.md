@@ -66,7 +66,7 @@ Every candidate must be an existing executable file (directories and non-executa
 If no `deccy` binary is found:
 - The window still opens and renders the store normally.
 - All CLI action buttons in the `Details` tab are disabled.
-- Both the `Actions` section and the bottom feedback bar display:
+- Both the `actions` dropdown and the bottom feedback bar display:
   `deccy binary not found; set DECCY_BIN`
 
 ## Opening a Store

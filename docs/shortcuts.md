@@ -96,7 +96,7 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 | Target | Gesture | Action |
 | --- | --- | --- |
 | **Graph Card** | Left-click | Select the card (dims non-neighbours; leaves search input focus). |
-| **Graph Card** | Left-drag | Move the card to a custom position (reveals `reset layout` in the toolbar). |
+| **Graph Card** | Left-drag | Move the card to a custom position (reveals `reset` in the toolbar). |
 | **Graph Card** | Hover | Open the card's detail popover (kind/type, full title, digest prefix, findings). |
 | **Graph Card** | Right-click | Open context menu (`copy id`, `open claims in editor`, `open rationale in editor`, `validate store`, `centre on card`). |
 | **Empty Graph Canvas** | Left-click | Deselect the current node and leave search input focus. |

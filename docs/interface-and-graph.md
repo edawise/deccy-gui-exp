@@ -6,17 +6,17 @@
 
 | Region | Default Size | Resize Bounds | Notes |
 | --- | --- | --- | --- |
-| **Toolbar** | `44px` tall | Fixed | Displays the store label, search input, `filters` dropdown, `settings`, `reload`, and (when cards have been moved) `reset layout`. |
+| **Toolbar** | `44px` tall | Fixed | Displays the store name (folder only), search input, `filters` dropdown, `actions` dropdown (store actions + `diff`), settings and reload icon buttons, and (when cards have been moved) `reset`. |
 | **Center Pane** | Flexible | Minimum `320px` wide, `120px` tall | Renders the interactive graph canvas, or the built-in code editor when a file is open. |
-| **Right Rail** | `380px` wide | Minimum `240px` wide | Holds the `Details` and `Rationale` inspector tabs and the node warning strip. (In diff mode a separate left pane, 300px, carries the revision history and changelist.) |
+| **Right Rail** | `380px` wide | Minimum `240px` wide | Shown only while a node is selected. Holds the full-width `Details` and `Rationale` inspector tabs and the node warning strip. (In diff mode a separate left pane, 300px, carries the revision history and changelist.) |
 | **Bottom Drawer** | `240px` tall (hidden on launch) | `120px` to `60%` of window height | Holds the `Terminal` and `Outputs` tabs. Remembers its height across open/close toggles during a session. |
 | **Feedback Bar** | `26px` tall | Fixed | Left side has the `▴ open drawer` / `▾ close drawer` toggle; right side shows one line of status feedback. |
 
 ### Resizing Rules
 
-- Drag the vertical divider between the center pane and the right rail to adjust the inspector width.
+- Drag the vertical divider between the center pane and the right rail to adjust the inspector width. With no node selected the rail is hidden and the graph takes the full width.
 - When the drawer is open, drag its top border to adjust its height.
-- **Viewport Stability**: Dragging a pane divider or toggling the drawer never alters your graph zoom or pan. The graph viewport changes only when you explicitly fit (`f`), centre (`Enter`), reset moved cards (`reset layout`), toggle `hide connectors`, load the store for the first time, or enter/leave diff mode or change either diff side (see [Diff Overlay](#diff-overlay)).
+- **Viewport Stability**: Dragging a pane divider or toggling the drawer never alters your graph zoom or pan. The graph viewport changes only when you explicitly fit (`f`), centre (`Enter`), reset moved cards (`reset`), toggle `hide connectors`, load the store for the first time, or enter/leave diff mode or change either diff side (see [Diff Overlay](#diff-overlay)).
 - Both `f` (fit) and `Enter` (centre on selection) account for the current positions of the right rail and bottom drawer splitters.
 - Pane sizes are session-only and reset to their defaults on restart.
 

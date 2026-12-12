@@ -1,16 +1,17 @@
 # Inspector & CLI Actions
 
-The right-hand inspector rail (`380px` wide by default) lets you examine the selected node's metadata, claims, pins, warnings, and rationale prose, compare two sides of the store in the read-only diff left pane, and trigger `deccy` CLI maintenance actions.
+The right-hand inspector rail (`380px` wide by default) is shown **only while a node is selected** — with nothing selected the graph takes the full width. It lets you examine the selected node's metadata, claims, pins, warnings, and rationale prose. Store maintenance actions and the diff toggle live in the top bar's **`actions`** dropdown instead of the rail.
 
 ## Tab Bar & Warning Status Strip
 
-At the top of the right rail are three tabs:
+At the top of the right rail are two tabs spanning the rail's full width:
 
-- **`Details`** — Node ID, CLI actions (working-tree canvas only), claimed files, connector pins, and kind/type metadata.
+- **`Details`** — Node ID, claimed files, connector pins, and kind/type metadata.
 - **`Rationale`** — Rendered rationale prose and an `edit` button for opening the rationale file in the built-in editor (working-tree canvas only).
-- **`Diff`** — The read-only comparison view: sides, impact, changed nodes and line diffs; see [Diff View](diff-view.md). Structural actions are still only available under `Details` → `Actions` when the canvas shows the working tree.
 
-Immediately below the tab bar — and visible on **all three** tabs — is the **status strip** showing all warning and problem badges for the currently selected node:
+(There is no `Diff` tab here: entering diff mode replaces the left side with the diff left pane — see [Diff View](diff-view.md) — and the toggle itself is in the top bar's `actions` dropdown.)
+
+Immediately below the tab bar — and visible on **both** tabs — is the **status strip**: the selected node's warnings as plain coloured text joined by `·`, with no pill badges:
 
 | Badge | Color | Meaning |
 | --- | --- | --- |
@@ -29,34 +30,33 @@ Immediately below the tab bar — and visible on **all three** tabs — is the *
 
 ### With No Node Selected
 
-With a working-tree basis, when no card is selected on the graph, the `Details` tab shows:
-1. The **`Actions`** section containing store-wide commands (`validate`, `validate --merge`, and `repin all (n)` if `n` connectors in the store currently have stale pins).
-2. A muted `select a node` prompt.
-
-Under a revision basis there is no `Actions` section; the muted note described under [With a Revision Basis](#with-a-revision-basis) replaces the action buttons.
+The right rail is not shown at all. Store-wide actions (`validate`, `validate --merge`, and
+`repin all (n)` when connectors are stale) remain available from the top bar's `actions`
+dropdown.
 
 ### With a Node Selected
 
 Selecting a card populates the `Details` tab from top to bottom:
 
-1. **Title**: The node's full title in accent blue.
-2. **ID & Copy Button**: The full 32-character node ID in monospace alongside a `copy id` button (shortcut: `⌘c` on macOS, `Ctrl+C` on Linux/Windows). Copying places the full 32-character ID on the system clipboard and shows `copied <8-char-prefix>` in the bottom feedback bar for 2 seconds.
-3. **`Actions`** (working-tree basis only): Store-wide actions plus context-sensitive actions for the selected node (see [Running CLI Actions](#running-cli-actions) below).
-4. **`Claims <n>`**: Lists each file path claimed by the node:
+1. **Title**: The node's full title, large, with a muted `<kind> · <type>` line beneath it.
+2. **ID & Copy Button**: The full 32-character node ID in monospace alongside a small ghost `copy` button (shortcut: `⌘c` on macOS, `Ctrl+C` on Linux/Windows). Copying places the full 32-character ID on the system clipboard and shows `copied <8-char-prefix>` in the bottom feedback bar for 2 seconds.
+3. **`Claims <n>`**: Lists each file path claimed by the node:
    - Left-click any claim path to open that file in the built-in code editor (working-tree basis only).
    - Right-click a claim path to open a context menu with `open in editor` (working-tree basis only) and `copy claim path`.
-   - If a claimed file has changed on disk or cannot be read, a `drift` (amber) or `missing` (red) badge appears beneath its path.
-5. **`Head <n>` and `Tail <n>` (Connectors Only)**: When a connector is selected, these sections list the abbreviated ID of every pinned target node along with per-pin `stale`, `unpinned`, or `dangling` badges. Decision nodes omit the `Head` and `Tail` sections.
-6. **Kind & Type Footer**: Displayed at the bottom-right of the tab as `<kind> · <type>` (for example, `decision · text` or `connector · non-contradiction`). The second word (`<type>`) is the key used for custom card colors in `.deccy/settings.json`.
+   - If a claimed file has changed on disk or cannot be read, plain `drift` (amber) or `missing` (red) text appears beneath its path.
+4. **`Head <n>` and `Tail <n>` (Connectors Only)**: When a connector is selected, these sections list the abbreviated ID of every pinned target node along with per-pin `stale`, `unpinned`, or `dangling` badges. Decision nodes omit the `Head` and `Tail` sections.
+The `<kind> · <type>` line under the title (for example, `decision · text` or
+`connector · non-contradiction`) — its second word (`<type>`) is the key used for custom card
+colors in `.deccy/settings.json`. CLI actions for the selected node are in the top bar's
+`actions` dropdown (see [Running CLI Actions](#running-cli-actions)).
 
 ### With a Revision Basis
 
-When the answered `to` side of a diff is a revision, `Details` shows no `Actions` section and no
-action buttons. In their place it shows a muted note:
-`this diff shows a revision — actions need the working tree`. The node's ID, title, claims, pins and
-kind/type still appear, but claim rows are inert — a left click opens no editor — and a claim row's
-context menu offers only `copy claim path`. Leaving diff mode restores the working-tree model and
-its actions.
+When the answered `to` side of a diff is a revision, the top bar's `actions` dropdown shows no
+action rows, just the muted note `this diff shows a revision — actions need the working tree`.
+The node's ID, title, claims, pins and kind/type still appear in `Details`, but claim rows are
+inert — a left click opens no editor — and a claim row's context menu offers only
+`copy claim path`. Leaving diff mode restores the working-tree model and its actions.
 
 ---
 
@@ -106,9 +106,9 @@ Right-clicking elements in the graph or inspector opens quick-action context men
 
 ## Running CLI Actions
 
-All structural maintenance commands are executed by spawning the discovered `deccy` CLI binary as a subprocess with the store root as its working directory. The buttons below require a working-tree basis; a revision basis replaces them with the note described under [With a Revision Basis](#with-a-revision-basis).
+All structural maintenance commands are executed by spawning the discovered `deccy` CLI binary as a subprocess with the store root as its working directory. Actions live in the top bar's `actions` dropdown (the last row, `diff`, toggles diff mode). They require a working-tree basis; a revision basis replaces the action rows with the note described under [With a Revision Basis](#with-a-revision-basis).
 
-| Button Label | When Shown in `Details` → `Actions` | Keyboard Shortcut | Exact `deccy` CLI Arguments |
+| Button Label | When Shown in the `actions` dropdown | Keyboard Shortcut | Exact `deccy` CLI Arguments |
 | --- | --- | --- | --- |
 | `validate` | Always | `v` (in graph view) | `deccy validate` |
 | `validate --merge` | Always | — | `deccy validate --merge` |
@@ -118,6 +118,6 @@ All structural maintenance commands are executed by spawning the discovered `dec
 
 ### Execution Model & Output Logging
 
-- **Single Action Slot**: Only one CLI action (or `repin all` batch) can run at a time, preventing concurrent writes to `.deccy/`. While an action is running, all action buttons are disabled and the bottom feedback bar displays `running <label>`.
+- **Single Action Slot**: Only one CLI action (or `repin all` batch) can run at a time, preventing concurrent writes to `.deccy/`. While an action is running, the action rows are disabled and the bottom feedback bar displays `running <label>`.
 - **Automatic Reload**: As soon as the CLI command (or the final command in `repin all`) finishes, `deccy-gui` reloads the store in the background and updates all cards, edges, and badges.
 - **Inspecting Command Output**: Every command run is recorded in the drawer's **`Outputs`** tab with its exact `$ <argv>`, exit code (`exit 0` in green or non-zero in red), and captured `stdout` / `stderr`. See [Built-in Editor & Terminal Drawer](editor-and-terminal.md#outputs-tab) for details.

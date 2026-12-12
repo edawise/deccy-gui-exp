@@ -20,7 +20,7 @@ Visual settings for a store live in `<store>/.deccy/settings.json`:
 
 ### Opening the Settings Dialog & File
 
-- Click **`settings`** in the top toolbar or press **`⌘,`** (`Ctrl+,` on Linux/Windows) to open the Settings modal dialog.
+- Click the **settings gear icon** in the top toolbar or press **`⌘,`** (`Ctrl+,` on Linux/Windows) to open the Settings modal dialog.
 - Inside the dialog:
   - Toggle **`hide connectors`** to condense or expand connector cards in the graph.
   - Click **`open settings.json`** to create `.deccy/settings.json` (if it does not yet exist) and open it in the built-in JSON editor.

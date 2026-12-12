@@ -8,18 +8,18 @@
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────────────┐
-│ deccy-gui  parent/store [ search…  ]  [diff] [filters ▾] [settings] [reload] [reset] │ 44px
+│ store        [ search…  ]  [actions ▾] [filters ▾] [⚙] [↻] [reset]                       │ 44px
 ├────────────────────────────────────────────────────────┬─────────────────────────────┤
-│                                                        │ [Details] [Rationale] [Diff]│
-│                    ┌───────────┐                       │ [stale 1] [drift 1]         │
+│                                                        │ [Details]    [Rationale]    │
+│                    ┌───────────┐                       │ stale 1 · drift 1           │
 │                    │ ● lmlpxu… │                       │                             │
 │                    │ objective │                       │ E-decision-details          │
-│                    └─────┬─────┘                       │ yrokxxsm…     [copy]        │
-│                          │                             │                             │
-│                    ┌─────▽─────┐                       │ Actions                     │
-│                    │ ◇ yrokxx… │                       │ [validate]                  │
-│                    │ E-decisi… │                       │ [validate --merge]          │
-│                    └──┬─────┬──┘                       │ [repin]                     │
+│                    └─────┬─────┘                       │ decision · text             │
+│                          │                             │ yrokxxsm…          [copy]   │
+│                    ┌─────▽─────┐                       │                             │
+│                    │ ◇ yrokxx… │                       │ Claims 0                    │
+│                    │ E-decisi… │                       │ Head 2 / Tail 1             │
+│                    └──┬─────┬──┘                       │ connector · non-con         │
 │            ┌──────────▽┐   ┌▽───────────┐              │                             │
 │            │ ● lztszp… │   │ ● prlmzx…  │              │ Claims 0                    │
 │            │ decisions │   │ everything │              │ Head 2 / Tail 1             │

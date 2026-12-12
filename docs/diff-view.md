@@ -6,7 +6,7 @@ that exist only on the `from` side. A left pane — visible only in diff mode �
 from a graph of the repository's recent revisions (top half) and lists impact and
 added/removed/changed nodes (bottom half); a node's prose or claim text diff opens in the centre
 pane, replacing the graph until it is closed. No record is written and no structural action is added: the `deccy` CLI
-remains the only writer, and `Details` → `Actions` remains the place for `validate`, `repin` and
+remains the only writer, and the top bar's `actions` dropdown remains the place for `validate`, `repin` and
 `refresh claims` when the canvas shows the working tree.
 
 ---
@@ -178,16 +178,17 @@ problem findings.
 
 Working-tree-only affordances are disabled while the revision is shown:
 
-- `Details` has no `Actions` section and no action buttons; instead a muted note reads exactly
-  `this diff shows a revision — actions need the working tree`. Claim rows are inert (a left click
+- The top bar's `actions` dropdown has no action rows under a revision basis; instead a muted
+  note reads exactly `this diff shows a revision — actions need the working tree`. Claim rows are inert (a left click
   opens no editor), and their context menu offers only `copy claim path`.
 - `Rationale` has no `edit` button. Prose comes from the comparison's snapshot — the `to` side, or
   the `from` side for a removed card — rather than from disk.
 - A card's context menu disables `open claims in editor`, `open rationale in editor` and
   `validate store`; `copy id` and `centre on card` still work.
 
-The toolbar's `reload`, `settings` and `diff` buttons stay usable. Leaving diff mode with `d`, the
-toolbar `diff` button or the pane's `✕` restores the working-tree model and every affordance.
+The toolbar's reload and settings icons and the `actions` dropdown's `diff` row stay usable.
+Leaving diff mode with `d`, the `actions` dropdown's `diff` row or the pane's `✕` restores the
+working-tree model and every affordance.
 
 Entering or leaving diff mode, choosing a side, clicking `↻` and clicking `✕`
 all refit the viewport to the displayed graph. A store reload recomputes the live comparison
