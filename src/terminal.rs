@@ -254,6 +254,24 @@ pub(crate) fn scroll_delta(remainder: f32, delta_y: f32, line_height: f32) -> (i
     (steps as i32, accum - steps * line_height)
 }
 
+/// Map a live-grid cursor row to its row in the displayed (possibly
+/// scrolled-back) viewport: `Some(scrollback_offset + cursor_row)` while
+/// that is `< rows`, else `None` (paint no cursor). Saturating so a huge
+/// scrollback offset yields `None` rather than overflowing; zero `rows`
+/// always yields `None`.
+pub(crate) fn cursor_display_row(
+    cursor_row: u16,
+    scrollback_offset: usize,
+    rows: u16,
+) -> Option<usize> {
+    let displayed = scrollback_offset.saturating_add(usize::from(cursor_row));
+    if displayed < usize::from(rows) {
+        Some(displayed)
+    } else {
+        None
+    }
+}
+
 /// Collapse a row of cells into styled runs, skipping wide-character continuation cells.
 pub(crate) fn row_runs(screen: &Screen, row: u16) -> Vec<RunSpec> {
     let (_, cols) = screen.size();
@@ -1259,6 +1277,175 @@ mod tests {
             "vt100 must keep the viewport on the same lines and advance its offset; got {offset}"
         );
         session.kill();
+    }
+
+    fn parser_with_prompt(park_on_row_5: bool) -> Parser {
+        let mut parser = Parser::new(24, 80, 1000);
+        let mut input = String::new();
+        for i in 0..60 {
+            input.push_str(&format!("line{i}\r\n"));
+        }
+        if park_on_row_5 {
+            input.push_str("\x1b[6;1HPROMPT$");
+        } else {
+            input.push_str("PROMPT$");
+        }
+        parser.process(input.as_bytes());
+        parser
+    }
+
+    fn displayed_prompt_row(parser: &Parser) -> Option<usize> {
+        parser
+            .screen()
+            .rows(0, 80)
+            .position(|line| line.trim() == "PROMPT$")
+    }
+
+    /// Probe pin (vt100 0.15 semantics, verified empirically):
+    /// `screen.cursor_position()` is the raw live-grid cell and does NOT move
+    /// when `set_scrollback(k)` shifts the visible rows, while
+    /// `screen.cell(..)` / `screen.rows(..)` (what `row_runs` reads) index the
+    /// scrolled viewport. So a displayed row `r` is live row `r - k`, and the
+    /// cursor cell (live row `c`) sits at displayed row `k + c` -- or nowhere
+    /// when `k + c >= rows`. Rendering must apply that mapping itself;
+    /// comparing the displayed row index to the raw cursor row paints the
+    /// ACCENT highlight over unrelated text whenever k > 0.
+    #[test]
+    fn vt100_cursor_position_is_in_live_grid_not_displayed_rows() {
+        // Scenario A: prompt left at the bottom after 60 lines. Live cursor
+        // (23, 7); it is on displayed row 23 only at offset 0.
+        let mut parser = parser_with_prompt(false);
+        for (offset, prompt_row) in [
+            (0usize, Some(23usize)),
+            (1, None),
+            (3, None),
+            (10, None),
+            (24, None),
+        ] {
+            parser.set_scrollback(offset);
+            let screen = parser.screen();
+            assert_eq!(screen.scrollback(), offset, "offset {offset} must apply");
+            assert_eq!(
+                screen.cursor_position(),
+                (23, 7),
+                "cursor_position must stay at the live cell (23,7) at offset {offset}"
+            );
+            assert_eq!(
+                displayed_prompt_row(&parser),
+                prompt_row,
+                "prompt displayed row at scrollback offset {offset}"
+            );
+        }
+
+        // Scenario B: cursor parked on live row 5. Scrolling by k moves the
+        // prompt cell to displayed row 5+k; the raw cursor row 5 then holds
+        // unrelated text (line41 at k=1, line39 at k=3, line32 at k=10).
+        let mut parser = parser_with_prompt(true);
+        for (offset, prompt_row) in [
+            (0usize, Some(5usize)),
+            (1, Some(6)),
+            (3, Some(8)),
+            (10, Some(15)),
+        ] {
+            parser.set_scrollback(offset);
+            let screen = parser.screen();
+            assert_eq!(screen.scrollback(), offset, "offset {offset} must apply");
+            assert_eq!(
+                screen.cursor_position(),
+                (5, 7),
+                "cursor_position must stay at the live cell (5,7) at offset {offset}"
+            );
+            assert_eq!(
+                displayed_prompt_row(&parser),
+                prompt_row,
+                "prompt displayed row at scrollback offset {offset}"
+            );
+            if offset > 0 {
+                let raw_row_text = screen.rows(0, 80).nth(5).expect("displayed row 5");
+                assert_ne!(
+                    raw_row_text.trim(),
+                    "PROMPT$",
+                    "at offset {offset} displayed row 5 (the raw cursor row) must hold other text, got {raw_row_text:?}"
+                );
+            }
+        }
+    }
+
+    /// RED contract for the scrollback cursor bug: the pure helper the drawer
+    /// must use to place the ACCENT cursor cell.
+    ///
+    /// `cursor_display_row(cursor_row, scrollback_offset, rows)` maps the
+    /// vt100 live-grid cursor row to the row it occupies in the displayed
+    /// (possibly scrolled-back) viewport: `Some(scrollback_offset +
+    /// cursor_row)` while that is `< rows`, else `None` (paint no cursor).
+    /// Signature pin: `fn(u16, usize, u16) -> Option<usize>`.
+    #[test]
+    fn cursor_display_row_moves_with_text_and_hides_off_viewport() {
+        use super::cursor_display_row;
+
+        // Offset 0 (cursor at the bottom): identity -- existing behaviour.
+        assert_eq!(cursor_display_row(23, 0, 24), Some(23), "bottom prompt at offset 0");
+        assert_eq!(cursor_display_row(5, 0, 24), Some(5));
+        assert_eq!(cursor_display_row(0, 0, 24), Some(0));
+
+        // Scrolled back: the highlight moves down with its line by the offset
+        // (scenario B probe numbers: live row 5 -> displayed 6/8/15).
+        assert_eq!(cursor_display_row(5, 1, 24), Some(6));
+        assert_eq!(cursor_display_row(5, 3, 24), Some(8));
+        assert_eq!(cursor_display_row(5, 10, 24), Some(15));
+
+        // Last visible displayed row is an inclusive boundary.
+        assert_eq!(cursor_display_row(0, 23, 24), Some(23));
+        assert_eq!(cursor_display_row(5, 18, 24), Some(23));
+
+        // Scrolled off the viewport: no cursor is painted anywhere
+        // (scenario A probe numbers: live row 23 leaves at offset 1).
+        assert_eq!(cursor_display_row(23, 1, 24), None);
+        assert_eq!(cursor_display_row(23, 10, 24), None);
+        assert_eq!(cursor_display_row(5, 19, 24), None);
+        assert_eq!(cursor_display_row(0, 24, 24), None);
+
+        // Degenerate inputs yield None rather than a bogus row.
+        assert_eq!(cursor_display_row(0, 0, 0), None, "zero rows");
+        assert_eq!(cursor_display_row(24, 0, 24), None, "cursor row at/past the last row");
+        assert_eq!(cursor_display_row(0, 100, 24), None, "offset past the viewport must saturate");
+        // Judge addition: a wrapping add would turn MAX+5 into a small bogus
+        // row; saturating_add must keep the result past every viewport.
+        assert_eq!(
+            cursor_display_row(5, usize::MAX, 24),
+            None,
+            "usize::MAX offset must saturate to None, not wrap"
+        );
+        assert_eq!(
+            cursor_display_row(u16::MAX, usize::MAX, u16::MAX),
+            None,
+            "max cursor row + max offset must saturate to None"
+        );
+    }
+
+    /// The helper, fed vt100's raw cursor row and applied scrollback offset,
+    /// must name exactly the displayed row holding the prompt cell in the
+    /// real vt100 visible rows -- Some(row) when it is in view, None when
+    /// the prompt has scrolled off. This is the user-visible behaviour:
+    /// the ACCENT highlight sits on the prompt line, or nowhere.
+    #[test]
+    fn cursor_display_row_matches_the_vt100_visible_prompt_row() {
+        use super::cursor_display_row;
+
+        for park_on_row_5 in [false, true] {
+            let mut parser = parser_with_prompt(park_on_row_5);
+            for offset in [0usize, 1, 3, 10, 18, 19, 24] {
+                parser.set_scrollback(offset);
+                let screen = parser.screen();
+                let (cursor_row, _cursor_col) = screen.cursor_position();
+                let (rows, _cols) = screen.size();
+                assert_eq!(
+                    cursor_display_row(cursor_row, screen.scrollback(), rows),
+                    displayed_prompt_row(&parser),
+                    "park_on_row_5={park_on_row_5} offset={offset}: helper must name the displayed prompt row (or None when scrolled off)"
+                );
+            }
+        }
     }
 
     #[test]
