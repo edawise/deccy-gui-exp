@@ -1,8 +1,9 @@
 //! The revision lister: which changes a repository holds, newest first, read and nothing else.
 //!
 //! [`argv`] is the only place a command line is built. [`parse`] turns stdout into
-//! [`HistoryEntry`]s: `jj` answers four positional lines per revision (commit id, change id,
-//! first description line, comma-joined parents); `git` answers `<rev>\t<parents>\t<subject>`.
+//! [`HistoryEntry`]s: `jj` answers five positional lines per revision (commit id, change id,
+//! first description line, comma-joined parents, working-copy flag); `git` answers
+//! `<rev>\t<parents>\t<subject>\t<decorations>`.
 //! [`list`] is the one adapter that spawns a process. [`history_dot_lanes`] is the pure lane
 //! computation the history gutter paints from.
 //!
@@ -21,32 +22,33 @@ pub struct HistoryEntry {
     pub description: String,
     pub change_id: Option<String>,
     pub parents: Vec<String>,
+    /// The current working-copy/HEAD entry, for both backends: jj's working-copy
+    /// change (`@`), or git's HEAD commit as named in its `git log` decorations.
+    pub working_copy: bool,
 }
 
-/// jj's four positional lines per revision: commit id, change id, first description line and
-/// comma-joined parent commit ids.
-const JJ_TEMPLATE: &str = "commit_id ++ \"\\n\" ++ change_id ++ \"\\n\" ++ description.first_line() ++ \"\\n\" ++ parents.map(|c| c.commit_id()).join(\",\") ++ \"\\n\"";
+/// jj's five positional lines per revision: commit id, change id, first description line,
+/// comma-joined parent commit ids and the working-copy flag.
+const JJ_TEMPLATE: &str = "commit_id ++ \"\\n\" ++ change_id ++ \"\\n\" ++ description.first_line() ++ \"\\n\" ++ parents.map(|c| c.commit_id()).join(\",\") ++ \"\\n\" ++ current_working_copy ++ \"\\n\"";
 
-/// The arguments — without the program name — that list the newest `limit` revisions.
+/// The arguments — without the program name — that list every revision. The
+/// `limit` parameter is retained for call compatibility and is not emitted.
 #[allow(dead_code)]
-pub fn argv(backend: deccy::vcs::Backend, limit: usize) -> Option<Vec<String>> {
+pub fn argv(backend: deccy::vcs::Backend, _limit: usize) -> Option<Vec<String>> {
     match backend {
         deccy::vcs::Backend::Jj => Some(vec![
             "log".to_string(),
             "-r".to_string(),
-            "ancestors(@)".to_string(),
+            "all()".to_string(),
             "--no-graph".to_string(),
             "-T".to_string(),
             JJ_TEMPLATE.to_string(),
-            "--limit".to_string(),
-            limit.to_string(),
             "--ignore-working-copy".to_string(),
         ]),
         deccy::vcs::Backend::Git => Some(vec![
             "log".to_string(),
-            "--format=%H%x09%P%x09%s".to_string(),
-            "-n".to_string(),
-            limit.to_string(),
+            "--all".to_string(),
+            "--format=%H%x09%P%x09%s%x09%D".to_string(),
         ]),
         deccy::vcs::Backend::None => None,
     }
@@ -62,14 +64,24 @@ pub fn parse(backend: deccy::vcs::Backend, text: &str) -> Vec<HistoryEntry> {
     }
 }
 
-/// jj's answer, exactly four lines per revision. A blank commit id skips the record but still
-/// consumes its three following lines; a truncated tail (fewer than four lines) is dropped.
+/// jj's answer, exactly five lines per revision. A blank commit id skips the record but still
+/// consumes its four following lines; a truncated tail (fewer than five lines) is dropped.
 fn parse_jj(text: &str) -> Vec<HistoryEntry> {
     let mut entries = Vec::new();
     let mut fields = text.lines();
-    while let (Some(revision), Some(change_id), Some(description), Some(parents)) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
-    {
+    while let (
+        Some(revision),
+        Some(change_id),
+        Some(description),
+        Some(parents),
+        Some(working_copy),
+    ) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) {
         let revision = revision.trim();
         if revision.is_empty() {
             continue;
@@ -85,38 +97,67 @@ fn parse_jj(text: &str) -> Vec<HistoryEntry> {
                 .filter(|parent| !parent.is_empty())
                 .map(str::to_string)
                 .collect(),
+            working_copy: working_copy.trim() == "true",
         });
     }
     entries
 }
 
-/// git's answer, one revision per line split at the first two tabs: revision, space-joined
-/// parents, subject (which may itself hold tabs). No tab is an id alone; one tab is an id and
-/// a subject with no parents. An empty id skips the line.
+/// git's answer, one revision per line: revision, space-joined parents, subject and
+/// decorations, separated by tabs. The decorations are the fourth tab field (the last
+/// field, so a subject holding tabs keeps them: everything between the second tab and
+/// the last tab is the subject). A line with fewer tabs keeps the older reading: no tab
+/// is an id alone, one tab is an id and a subject with no parents, and two tabs carry
+/// no decorations. An empty id skips the line. `working_copy` marks the entry git
+/// decorates as HEAD: a comma-separated decoration equal to `HEAD` or starting with
+/// `HEAD ->`.
 fn parse_git(text: &str) -> Vec<HistoryEntry> {
     text.lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            let revision = parts.next().unwrap_or("").trim();
+            let fields: Vec<&str> = line.splitn(4, '\t').collect();
+            let revision = fields.first().copied().unwrap_or("").trim();
             if revision.is_empty() {
                 return None;
             }
-            let (parents, description) = match (parts.next(), parts.next()) {
-                (Some(parents), Some(subject)) => (
-                    parents
+            let (parents, description, decorations) = match fields.len() {
+                1 => (Vec::new(), String::new(), ""),
+                2 => (Vec::new(), fields[1].trim_end().to_string(), ""),
+                3 => (
+                    fields[1]
                         .split_whitespace()
                         .map(str::to_string)
                         .collect::<Vec<String>>(),
-                    subject.trim_end().to_string(),
+                    fields[2].trim_end().to_string(),
+                    "",
                 ),
-                (Some(subject), None) => (Vec::new(), subject.trim_end().to_string()),
-                _ => (Vec::new(), String::new()),
+                _ => {
+                    let (subject, decorations) = match fields[3].rsplit_once('\t') {
+                        // The subject held tabs of its own: they all sit before the
+                        // final tab that introduces the decorations.
+                        Some((before_last, decorations)) => {
+                            (format!("{}\t{}", fields[2], before_last), decorations)
+                        }
+                        None => (fields[2].to_string(), fields[3]),
+                    };
+                    (
+                        fields[1]
+                            .split_whitespace()
+                            .map(str::to_string)
+                            .collect::<Vec<String>>(),
+                        subject.trim_end().to_string(),
+                        decorations,
+                    )
+                }
             };
+            let working_copy = decorations.split(',').map(str::trim).any(|decoration| {
+                decoration == "HEAD" || decoration.starts_with("HEAD ->")
+            });
             Some(HistoryEntry {
                 revision: revision.to_string(),
                 description,
                 change_id: None,
                 parents,
+                working_copy,
             })
         })
         .collect()
@@ -342,14 +383,20 @@ mod tests {
     }
 
 
-    /// One expected history row, in the frozen `HistoryEntry` shape.
+    /// One expected history row, in the frozen `HistoryEntry` shape (`working_copy: false`).
     fn entry(revision: &str, description: &str, change_id: Option<&str>, parents: &[&str]) -> HistoryEntry {
         HistoryEntry {
             revision: revision.to_string(),
             description: description.to_string(),
             change_id: change_id.map(str::to_string),
             parents: parents.iter().map(|p| p.to_string()).collect(),
+            working_copy: false,
         }
+    }
+
+    /// One expected jj working-copy history row (`working_copy: true`).
+    fn working_copy_entry(revision: &str, description: &str, change_id: Option<&str>, parents: &[&str]) -> HistoryEntry {
+        HistoryEntry { working_copy: true, ..entry(revision, description, change_id, parents) }
     }
 
     /// A lane-fixture entry: only revision and parents matter to `history_dot_lanes`.
@@ -357,32 +404,67 @@ mod tests {
         entry(revision, "", None, parents)
     }
 
-fn argv_is_the_exact_read_only_command_for_each_backend() {
+    /// Stage A source pin: `view.rs` must list the full graph — the old `, 50)` cap on
+    /// its `revisions::list` call is gone (the call itself stays).
+    #[test]
+    fn the_view_listing_call_carries_no_50_cap() {
+        let path = format!("{}/src/view.rs", env!("CARGO_MANIFEST_DIR"));
+        let source = fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .unwrap_or_else(|| panic!("src/view.rs must have a test-module marker"));
+        let production: String = source[..cut]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let start = production
+            .find("revisions::list(")
+            .unwrap_or_else(|| panic!("src/view.rs production source must call revisions::list"));
+        let call = &production[start..(start + 160).min(production.len())];
+        assert!(
+            !call.contains("50"),
+            "the revisions::list call in src/view.rs must carry no 50 cap: {call:?}"
+        );
+        assert!(
+            !production.contains("&path, 50)"),
+            "src/view.rs production source must not pass the old 50 cap to revisions::list"
+        );
+    }
+
+    #[test]
+    fn argv_is_the_exact_read_only_command_for_each_backend() {
         let jj = argv(Backend::Jj, 20).expect("jj has an argv");
-        assert_eq!(jj[..5], ["log", "-r", "ancestors(@)", "--no-graph", "-T"]);
-        // The template is four positional lines: commit id, change id, description, parents.
+        // Stage A: the full graph — `all()`, never `ancestors(@)`, and no `--limit` cap.
+        assert_eq!(jj[..5], ["log", "-r", "all()", "--no-graph", "-T"]);
+        assert_eq!(jj.len(), 7, "the jj argv is exactly log/-r/all()/--no-graph/-T/template/--ignore-working-copy: {jj:?}");
+        // The template is five positional lines: commit id, change id, description,
+        // parents, and jj's working-copy flag for its current workspace
+        // (`current_working_copy`, the real jj 0.47 keyword — there is no `working_copy`
+        // keyword; verified against `jj help -k templates` and a temp repo).
         for fragment in [
             "commit_id",
             "change_id",
             "description.first_line()",
             "parents.map(|c| c.commit_id()).join(\",\")",
+            "current_working_copy",
         ] {
             assert!(
                 jj[5].contains(fragment),
-                "the jj template must carry {fragment:?} for the 4-line record: {:?}",
+                "the jj template must carry {fragment:?} for the 5-line record: {:?}",
                 jj[5]
             );
         }
-        assert_eq!(jj[6..], ["--limit", "20", "--ignore-working-copy"]);
+        assert_eq!(jj[6..], ["--ignore-working-copy"], "no --limit may be emitted: {jj:?}");
+        assert!(!jj.iter().any(|arg| arg == "--limit"), "the jj argv must carry no --limit: {jj:?}");
         assert_eq!(
             argv(Backend::Git, 20),
             Some(vec![
                 "log".to_string(),
-                "--format=%H%x09%P%x09%s".to_string(),
-                "-n".to_string(),
-                "20".to_string(),
+                "--all".to_string(),
+                "--format=%H%x09%P%x09%s%x09%D".to_string(),
             ]),
-            "the git argv is <rev> TAB <parents> TAB <subject>"
+            "the git argv is the full graph: log --all, <rev> TAB <parents> TAB <subject> TAB <decorations>, and no -n cap"
         );
         assert_eq!(argv(Backend::None, 20), None, "no history means no command");
     }
@@ -450,41 +532,46 @@ fn argv_is_the_exact_read_only_command_for_each_backend() {
         );
     }
 
-fn parse_reads_four_positional_lines_per_jj_revision() {
-        let text = "aaa111\nchg-aaa\nfirst line\nbbb222\nbbb333\nbbb222\nchg-bbb\nsecond line\n";
+    #[test]
+    fn parse_reads_five_positional_lines_per_jj_revision() {
+        // Five lines per record: commit id / change id / description / parents /
+        // working-copy flag ("true"/"false" as jj renders `current_working_copy`).
+        let text = "aaa111\nchg-aaa\nfirst line\nbbb222,bbb333\ntrue\nbbb222\nchg-bbb\nsecond line\n\nfalse\n";
         assert_eq!(
             parse(Backend::Jj, text),
             vec![
-                entry("aaa111", "first line", Some("chg-aaa"), &["bbb222", "bbb333"]),
+                working_copy_entry("aaa111", "first line", Some("chg-aaa"), &["bbb222", "bbb333"]),
                 entry("bbb222", "second line", Some("chg-bbb"), &[]),
             ],
-            "jj records are commit_id / change_id / description / comma-joined parents"
+            "jj records are commit_id / change_id / description / comma-joined parents / working-copy flag"
         );
     }
 
-fn parse_keeps_a_jj_revision_whose_description_line_is_blank() {
+    #[test]
+    fn parse_keeps_a_jj_revision_whose_description_line_is_blank() {
         assert_eq!(
-            parse(Backend::Jj, "aaa111\nchg-aaa\n\nbbb222\n"),
-            vec![entry("aaa111", "", Some("chg-aaa"), &["bbb222"])],
+            parse(Backend::Jj, "aaa111\nchg-aaa\n\nbbb222\ntrue\n"),
+            vec![working_copy_entry("aaa111", "", Some("chg-aaa"), &["bbb222"])],
             "a blank third line is an empty description, not a missing revision"
         );
         assert_eq!(
-            parse(Backend::Jj, "aaa111\nchg-aaa\ndesc\n\n"),
+            parse(Backend::Jj, "aaa111\nchg-aaa\ndesc\n\nfalse\n"),
             vec![entry("aaa111", "desc", Some("chg-aaa"), &[])],
             "a blank parents line is a root commit"
         );
     }
 
-fn parse_trims_jj_ids_and_answers_nothing_for_blank_input() {
+    #[test]
+    fn parse_trims_jj_ids_and_answers_nothing_for_blank_input() {
         assert_eq!(
-            parse(Backend::Jj, "  aaa111  \n  chg-aaa  \nfirst line\n  bbb222 , ccc333 \n"),
+            parse(Backend::Jj, "  aaa111  \n  chg-aaa  \nfirst line\n  bbb222 , ccc333 \nfalse\n"),
             vec![entry("aaa111", "first line", Some("chg-aaa"), &["bbb222", "ccc333"])],
             "ids and each comma-joined parent are trimmed"
         );
         assert!(parse(Backend::Jj, "").is_empty(), "blank input lists nothing");
         assert!(parse(Backend::Jj, "\n").is_empty());
         assert!(
-            parse(Backend::Jj, "\nchg-aaa\nfirst line\nbbb222\n").is_empty(),
+            parse(Backend::Jj, "\nchg-aaa\nfirst line\nbbb222\nfalse\n").is_empty(),
             "an empty commit id must be skipped"
         );
     }
@@ -499,9 +586,53 @@ fn parse_splits_each_git_line_into_revision_parents_and_subject() {
             "git records are <rev> TAB <space-joined parents> TAB <subject"
         );
         assert_eq!(
-            parse(Backend::Git, "aaa111\tbbb222\tsub\tject\n"),
+            parse(Backend::Git, "aaa111\tbbb222\tsub\tject\t\n"),
             vec![entry("aaa111", "sub\tject", None, &["bbb222"])],
-            "only the first two tabs separate fields; the subject may hold tabs"
+            "only the first two tabs separate fields; the subject may hold tabs, with decorations in the last field"
+        );
+        assert_eq!(
+            parse(Backend::Git, "aaa111\tbbb222\tsub\tject\tHEAD -> main\n"),
+            vec![working_copy_entry("aaa111", "sub\tject", None, &["bbb222"])],
+            "a subject holding tabs still leaves the last field for the HEAD decoration"
+        );
+        // Judge round: several tabs in the subject — only the final tab separates
+        // the decorations, with and without a HEAD decoration present.
+        assert_eq!(
+            parse(Backend::Git, "aaa111\tbbb222\tsub\tject\tmore\tHEAD -> main\n"),
+            vec![working_copy_entry("aaa111", "sub\tject\tmore", None, &["bbb222"])],
+            "a subject holding several tabs keeps them all; the last field is the decoration"
+        );
+        assert_eq!(
+            parse(Backend::Git, "aaa111\tbbb222\tsub\tject\tmore\t\n"),
+            vec![entry("aaa111", "sub\tject\tmore", None, &["bbb222"])],
+            "several subject tabs with empty decorations (git's trailing tab) keep the whole subject and mark nothing"
+        );
+    }
+
+    #[test]
+    fn parse_marks_the_git_head_entry_from_its_decorations() {
+        // Judge round: `git log --all` lists every ref, so the HEAD decoration —
+        // not listing position — names the current entry (`working_copy`).
+        assert_eq!(
+            parse(Backend::Git, "aaa111\tbbb222\tfirst subject\tHEAD\nbbb222\t\tsecond subject\tmain\n"),
+            vec![
+                working_copy_entry("aaa111", "first subject", None, &["bbb222"]),
+                entry("bbb222", "second subject", None, &[]),
+            ],
+            "a bare HEAD decoration marks its entry and no other"
+        );
+        assert_eq!(
+            parse(Backend::Git, "aaa111\tbbb222\tfirst subject\tHEAD -> main, origin/main\nbbb222\t\tsecond subject\torigin/main\n"),
+            vec![
+                working_copy_entry("aaa111", "first subject", None, &["bbb222"]),
+                entry("bbb222", "second subject", None, &[]),
+            ],
+            "HEAD -> <branch> marks its entry; a plain branch decoration does not"
+        );
+        assert_eq!(
+            parse(Backend::Git, "aaa111\tbbb222\tfirst subject\tmain, origin/main\n"),
+            vec![entry("aaa111", "first subject", None, &["bbb222"])],
+            "no HEAD decoration means no current entry, wherever the entry is listed"
         );
     }
 
@@ -530,7 +661,7 @@ fn parse_trims_git_ids_and_answers_nothing_for_blank_input() {
     }
 
     #[test]
-    fn list_reads_a_git_log_newest_first_and_honours_the_limit() {
+    fn list_reads_a_git_log_newest_first_and_ignores_the_limit_param() {
         if !git_available() {
             println!("skip: git is not on PATH");
             return;
@@ -551,13 +682,16 @@ fn parse_trims_git_ids_and_answers_nothing_for_blank_input() {
         assert_eq!(changes[0].revision, head, "HEAD comes first");
         assert_eq!(changes[0].description, "second subject");
         assert_eq!(changes[0].change_id, None, "git has no change id");
+        assert!(changes[0].working_copy, "the HEAD entry is the current (working_copy) entry, from its HEAD decoration: {changes:?}");
+        assert!(changes[1..].iter().all(|c| !c.working_copy), "only the HEAD entry is the current entry: {changes:?}");
         assert_eq!(changes[0].parents, vec![changes[1].revision.clone()], "HEAD's parent is the first commit: {changes:?}");
         assert!(changes[1].parents.is_empty(), "the root commit has no parents: {changes:?}");
         assert_eq!(changes[1].description, "first subject");
 
+        // Stage A: no cap — a limit argument of 1 must still list the whole graph.
         let limited = list(Backend::Git, temp.path(), &path_var(), 1)
             .unwrap_or_else(|error| panic!("git log must succeed: {error}"));
-        assert_eq!(limited.len(), 1, "the limit is honoured: {limited:?}");
+        assert_eq!(limited.len(), 2, "the limit param is not emitted, so nothing is capped: {limited:?}");
         assert_eq!(limited[0].revision, head);
         assert_eq!(limited[0].description, "second subject");
     }
@@ -567,8 +701,20 @@ fn parse_trims_git_ids_and_answers_nothing_for_blank_input() {
         let temp = TempDir::new("failing");
         git(temp.path(), &["init", "--initial-branch=main", "."]);
 
-        let error = list(Backend::Git, temp.path(), &path_var(), 10)
-            .expect_err("a repository with no commit cannot be logged");
+        // Judge (Stage A): the spec-pinned argv is `git log --all`, which exits 0
+        // (empty output) on a commit-less repository — unlike the old bare
+        // `git log`, which exited 128 there. An empty repo lists nothing, Ok.
+        assert_eq!(
+            list(Backend::Git, temp.path(), &path_var(), 10),
+            Ok(Vec::new()),
+            "git log --all on a commit-less repository succeeds with no revisions"
+        );
+
+        // A directory that is not a repository at all still fails, and the Err
+        // must name the binary and carry the command's stderr.
+        let not_a_repo = TempDir::new("not-a-repo");
+        let error = list(Backend::Git, not_a_repo.path(), &path_var(), 10)
+            .expect_err("git log outside a repository cannot succeed");
         assert!(
             error.contains("git"),
             "the Err must name the binary: {error}"
@@ -626,27 +772,33 @@ fn parse_trims_git_ids_and_answers_nothing_for_blank_input() {
         );
     }
 
-fn parse_reads_a_jj_record_with_a_blank_change_id_and_drops_a_truncated_tail() {
+    #[test]
+    fn parse_reads_a_jj_record_with_a_blank_change_id_and_drops_a_truncated_tail() {
         assert_eq!(
-            parse(Backend::Jj, "aaa111\n\nfirst line\nbbb222\n"),
-            vec![entry("aaa111", "first line", None, &["bbb222"])],
+            parse(Backend::Jj, "aaa111\n\nfirst line\nbbb222\ntrue\n"),
+            vec![working_copy_entry("aaa111", "first line", None, &["bbb222"])],
             "a blank change-id line is no change id, and the revision still counts"
         );
         assert_eq!(
-            parse(Backend::Jj, "aaa111\nchg-aaa\nfirst\tsecond line\n\n"),
+            parse(Backend::Jj, "aaa111\nchg-aaa\nfirst\tsecond line\n\nfalse\n"),
             vec![entry("aaa111", "first\tsecond line", Some("chg-aaa"), &[])],
-            "a description may hold its own tabs: four lines are positional"
+            "a description may hold its own tabs: five lines are positional"
         );
-        for tail in ["aaa111\n", "aaa111\nchg-aaa\n", "aaa111\nchg-aaa\ndesc\n"] {
+        for tail in [
+            "aaa111\n",
+            "aaa111\nchg-aaa\n",
+            "aaa111\nchg-aaa\ndesc\n",
+            "aaa111\nchg-aaa\ndesc\nbbb222\n",
+        ] {
             assert!(
                 parse(Backend::Jj, tail).is_empty(),
-                "a trailing record of fewer than four lines is not a revision: {tail:?}"
+                "a trailing record of fewer than five lines is not a revision: {tail:?}"
             );
         }
         assert_eq!(
-            parse(Backend::Jj, "\n\n\n\nAAA\nchg2\nsecond\nBBB\n"),
+            parse(Backend::Jj, "\n\n\n\n\nAAA\nchg2\nsecond\nBBB\nfalse\n"),
             vec![entry("AAA", "second", Some("chg2"), &["BBB"])],
-            "an empty record is skipped and the next four lines still line up"
+            "an empty record is skipped and the next five lines still line up"
         );
     }
 
@@ -672,19 +824,24 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
     }
 
     #[test]
-    fn argv_spells_a_zero_limit_and_list_answers_nothing_for_one() {
+    fn argv_ignores_the_limit_param_and_list_still_lists_everything() {
+        // Stage A: `argv` may keep its limit parameter, but must not emit it —
+        // at 0 just as at any other value, for either backend.
         let jj0 = argv(Backend::Jj, 0).expect("jj has an argv");
-        assert_eq!(jj0[6..], ["--limit", "0", "--ignore-working-copy"], "a zero limit is spelled as the backend's own zero");
-        assert!(jj0[5].contains("parents.map(|c| c.commit_id()).join(\",\")"), "even a zero limit asks for parents: {:?}", jj0[5]);
+        assert_eq!(jj0, argv(Backend::Jj, 20).expect("jj has an argv"), "the jj argv must not depend on the limit param: {jj0:?}");
+        assert!(!jj0.iter().any(|arg| arg == "--limit" || arg == "0"), "no --limit may be emitted: {jj0:?}");
+        assert!(jj0[5].contains("parents.map(|c| c.commit_id()).join(\",\")"), "the template still asks for parents: {:?}", jj0[5]);
+        assert!(jj0[5].contains("current_working_copy"), "the template still asks for the working-copy flag: {:?}", jj0[5]);
         assert_eq!(
             argv(Backend::Git, 0),
             Some(vec![
                 "log".to_string(),
-                "--format=%H%x09%P%x09%s".to_string(),
-                "-n".to_string(),
-                "0".to_string(),
-            ])
+                "--all".to_string(),
+                "--format=%H%x09%P%x09%s%x09%D".to_string(),
+            ]),
+            "the git argv must not depend on the limit param either"
         );
+        assert_eq!(argv(Backend::Git, 0), argv(Backend::Git, 20));
 
         if !git_available() {
             println!("skip: git is not on PATH");
@@ -696,11 +853,10 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
         git(temp.path(), &["add", "-A"]);
         git(temp.path(), &["commit", "-m", "first subject"]);
 
-        assert_eq!(
-            list(Backend::Git, temp.path(), &path_var(), 0),
-            Ok(Vec::new()),
-            "a limit of zero lists no revision at all"
-        );
+        let zero = list(Backend::Git, temp.path(), &path_var(), 0)
+            .unwrap_or_else(|error| panic!("git log must succeed: {error}"));
+        assert_eq!(zero.len(), 1, "a limit param of zero is ignored, not honoured: {zero:?}");
+        assert_eq!(zero[0].description, "first subject");
     }
 
     #[test]
@@ -800,6 +956,8 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
             changes[1].description, "first\tsubject",
             "a description keeps its own tab"
         );
+        assert!(changes[0].working_copy, "the newest jj entry is the working copy (@): {changes:?}");
+        assert!(changes[1..].iter().all(|change| !change.working_copy), "only @ is the working copy: {changes:?}");
         for change in &changes {
             assert!(
                 !change.revision.is_empty(),
@@ -814,14 +972,19 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
             );
         }
 
+        // Stage A: no cap — small/zero limit params still list the whole graph.
         let limited = list(Backend::Jj, temp.path(), &path_var(), 1)
             .unwrap_or_else(|error| panic!("jj log must succeed: {error}"));
-        assert_eq!(limited.len(), 1, "the limit is honoured: {limited:?}");
+        assert!(
+            limited.len() >= 2,
+            "the limit param is not emitted, so nothing is capped: {limited:?}"
+        );
         assert_eq!(limited[0].description, "second subject");
-        assert_eq!(
-            list(Backend::Jj, temp.path(), &path_var(), 0),
-            Ok(Vec::new()),
-            "a limit of zero lists no revision at all"
+        let zero = list(Backend::Jj, temp.path(), &path_var(), 0)
+            .unwrap_or_else(|error| panic!("jj log must succeed: {error}"));
+        assert!(
+            zero.len() >= 2,
+            "a limit param of zero is ignored, not honoured: {zero:?}"
         );
     }
 

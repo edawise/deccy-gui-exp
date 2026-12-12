@@ -931,7 +931,7 @@ impl AppView {
             let listed = cx
                 .background_executor()
                 .spawn(async move {
-                    revisions::list(deccy::vcs::detect(&root, &path), &root, &path, 50)
+                    revisions::list(deccy::vcs::detect(&root, &path), &root, &path, 0)
                 })
                 .await;
             this.update(cx, |view, cx| {

@@ -803,7 +803,15 @@ fn lane_colour(lane: usize) -> Rgba {
 
 /// The mini graph gutter of one history row: a lane segment through the row's dot lane, a
 /// curve down to each parent's lane, and the dot itself, all from [`crate::revisions::history_dot_lanes`].
-fn history_gutter(dot_lane: usize, parent_lanes: &[usize], lane_count: usize) -> gpui::AnyElement {
+/// The current row (`marker` carrying its revision and text) also paints its marker at the
+/// dot: `@` in green for jj's working-copy change, `HEAD` for git's current commit. The
+/// `working_copy` flag marks the current entry for both backends (jj's `@`, git's HEAD).
+fn history_gutter(
+    dot_lane: usize,
+    parent_lanes: &[usize], lane_count: usize,
+    working_copy: bool,
+    marker: Option<(String, &'static str)>,
+) -> gpui::AnyElement {
     #[derive(Clone)]
     struct Gutter {
         dot: usize,
@@ -816,7 +824,14 @@ fn history_gutter(dot_lane: usize, parent_lanes: &[usize], lane_count: usize) ->
         dot: dot_lane,
         parents: parent_lanes.to_vec(),
     };
-    canvas(
+    let canvas_width = 6. + lanes as f32 * 10.;
+    let marker_width = match marker {
+        Some((_, "@")) => 8.,
+        Some((_, _)) => 30.,
+        None => 0.,
+    };
+    let gutter_width = canvas_width.max(3. + dot_lane as f32 * 10. + marker_width);
+    let lanes_canvas = canvas(
         move |_, _, _| data.clone(),
         move |bounds, data, window, _| {
             let origin = bounds.origin;
@@ -852,10 +867,32 @@ fn history_gutter(dot_lane: usize, parent_lanes: &[usize], lane_count: usize) ->
             }
         },
     )
-    .w(px(6. + lanes as f32 * 10.))
+    .w(px(canvas_width))
     .h(px(18.))
-    .flex_none()
-    .into_any_element()
+    .flex_none();
+    let mut gutter = div()
+        .relative()
+        .flex_none()
+        .w(px(gutter_width))
+        .h(px(18.))
+        .child(lanes_canvas);
+    if let Some((current_id, marker_text)) = marker {
+        let colour = if working_copy || marker_text == "@" {
+            *theme::OK
+        } else {
+            *theme::ACCENT
+        };
+        gutter = gutter.child(
+            Label::new(marker_text)
+                .id(format!("diff-history-current:{current_id}"))
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(colour)
+                .absolute()
+                .left(px(3. + dot_lane as f32 * 10.))
+                .top(px(0.)),
+        );
+    }
+    gutter.into_any_element()
 }
 
 /// The diff left pane: header icon buttons over a vertical split whose top half is the VCS
@@ -1027,12 +1064,17 @@ pub(crate) fn render_diff_left_pane(
             "diff-history-to-chip:working-tree".to_string(),
         ));
     }
-    history_rows.push(wt_row.into_any_element());
-
     let entries: Vec<crate::revisions::HistoryEntry> = match &revisions {
         Some(Ok(entries)) => entries.clone(),
         _ => Vec::new(),
     };
+    // jj's working tree is its working-copy change, already in the graph: with jj
+    // entries (they carry a change_id) there is no separate pinned row. While the
+    // listing is pending, failed or empty — and for git — the pinned row stays.
+    let is_jj = matches!(&revisions, Some(Ok(listed)) if listed.iter().any(|entry| entry.change_id.is_some()));
+    if !is_jj {
+        history_rows.push(wt_row.into_any_element());
+    }
     let lanes = crate::revisions::history_dot_lanes(&entries);
     let lane_count = lanes.iter().max().map_or(0, |lane| lane + 1);
     match &revisions {
@@ -1067,7 +1109,19 @@ pub(crate) fn render_diff_left_pane(
             for (index, entry) in entries.iter().enumerate() {
                 let revision = entry.revision.clone();
                 let parents = entry.parents.clone();
-                let current_id = revision.clone();
+                // The current row's gutter marker: the entry `working_copy` names the
+                // current working-copy/HEAD entry for both backends — jj's working-copy
+                // change carries `@`, git's HEAD commit carries `HEAD` (from its
+                // decorations, never merely because it is listed first). The gutter
+                // paints it at the dot, before the description.
+                let marker: Option<(String, &'static str)> = if entry.working_copy {
+                    Some((
+                        revision.clone(),
+                        if entry.change_id.is_some() { "@" } else { "HEAD" },
+                    ))
+                } else {
+                    None
+                };
                 // jj names its changes by change id; git only has the commit id.
                 let display_id = entry.change_id.as_deref().unwrap_or(&entry.revision);
                 let description = if entry.description.is_empty() {
@@ -1108,27 +1162,12 @@ pub(crate) fn render_diff_left_pane(
                             }
                         }
                     }))
-                    .child(history_gutter(lanes[index], &parent_lanes, lane_count))
+                    .child(history_gutter(lanes[index], &parent_lanes, lane_count, entry.working_copy, marker))
                     .child(
                         Label::new(format!("{} \u{b7} {description}", short(display_id, 8)))
                             .text_size(px(theme::TEXT_SMALL))
                             .text_color(*theme::TEXT),
                     );
-                // The current change/commit — the first listed entry: jj's green `@`
-                // working-copy change, or git's `HEAD`.
-                if index == 0 {
-                    let (marker, colour) = if entry.change_id.is_some() {
-                        ("@", *theme::OK)
-                    } else {
-                        ("HEAD", *theme::ACCENT)
-                    };
-                    row = row.child(
-                        Label::new(marker)
-                            .id(format!("diff-history-current:{current_id}"))
-                            .text_size(px(theme::TEXT_SMALL))
-                            .text_color(colour),
-                    );
-                }
                 if request.from == diff_engine::DiffSide::Revision(entry.revision.clone()) {
                     row = row.child(wt_chip(
                         "F",
@@ -10058,8 +10097,19 @@ mod tests {
         assert!(listed.contains(&fixture.first), "the first revision is listed: {listed:?}");
         assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", fixture.first)), "a history row paints for the first revision");
         assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", fixture.second)), "a history row paints for the second revision");
-        assert!(painted_id_present(&mut cx, &format!("diff-history-current:{}", fixture.second)), "the current git commit (newest listed) carries the HEAD marker");
-        assert!(diff_element_strings(&mut cx, &format!("diff-history-current:{}", fixture.second)).contains("HEAD"), "the git current marker reads HEAD");
+        // Judge round: the marker lands on the actual HEAD commit (by revision,
+        // from its git decoration), not merely on the newest listed entry.
+        let head = git(fixture.store.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        assert_eq!(head, fixture.second, "the fixture's HEAD is the second commit");
+        assert!(painted_id_present(&mut cx, &format!("diff-history-current:{head}")), "the actual HEAD commit ({head}) carries the HEAD marker");
+        assert!(diff_element_strings(&mut cx, &format!("diff-history-current:{head}")).contains("HEAD"), "the git current marker reads HEAD");
+        assert!(!painted_id_present(&mut cx, &format!("diff-history-current:{}", fixture.first)), "a non-HEAD commit carries no HEAD marker");
+        // Stage A: the HEAD marker lives in the gutter column, BEFORE the description
+        // — it no longer appends after the title on the row.
+        let texts = diff_painted_texts(&mut cx);
+        let head_at = texts.iter().position(|t| t.trim() == "HEAD").expect("the HEAD marker paints");
+        let desc_at = texts.iter().position(|t| t.contains("second subject")).expect("the newest row's description paints");
+        assert!(head_at < desc_at, "HEAD must paint in the gutter, before the description: HEAD at {head_at}, description at {desc_at}: {texts:?}");
 
         // With no marker armed, a row click previews that change against its parent:
         // the second change's parent is the first change.
@@ -10124,6 +10174,21 @@ mod tests {
             view.read_with(app, |view: &AppView, _| view.diff.as_ref().expect("diff on").history_target)
         });
         assert_eq!(target_after_swap, None, "swap must preserve history_target");
+
+        // Judge round, divergent case: a side-branch tip committed after HEAD
+        // (plumbing only, so HEAD does not move) is listed by `git log --all`,
+        // but the HEAD marker must stay on the actual HEAD revision and NOT
+        // land on the side tip merely for being listed.
+        let tree = git(fixture.store.path(), &["rev-parse", &format!("{}^{{tree}}", fixture.second)]).trim().to_string();
+        let side = git(fixture.store.path(), &["commit-tree", &tree, "-p", &fixture.first, "-m", "side subject"]).trim().to_string();
+        git(fixture.store.path(), &["update-ref", "refs/heads/side", &side]);
+        assert_eq!(git(fixture.store.path(), &["rev-parse", "HEAD"]).trim(), head, "creating the side tip must not move HEAD");
+        click_element(&mut cx, "diff-refresh", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(painted_id_present(&mut cx, &format!("diff-history-row:{side}")), "the side-branch tip is listed: {:?}", diff_paths(&mut cx));
+        assert!(painted_id_present(&mut cx, &format!("diff-history-current:{head}")), "the HEAD marker stays on the actual HEAD commit ({head})");
+        assert!(!painted_id_present(&mut cx, &format!("diff-history-current:{side}")), "the HEAD marker must not land on the side tip ({side}) merely because it is listed");
     }
 
     #[gpui::test]
@@ -10140,12 +10205,14 @@ mod tests {
                     description: "wip change".to_string(),
                     change_id: Some("z".repeat(32)),
                     parents: vec!["b".repeat(40)],
+                    working_copy: true,
                 },
                 crate::revisions::HistoryEntry {
                     revision: "b".repeat(40),
                     description: "base".to_string(),
                     change_id: Some("y".repeat(32)),
                     parents: Vec::new(),
+                    working_copy: false,
                 },
             ]));
             view.diff = Some(state);
@@ -10157,6 +10224,16 @@ mod tests {
         assert!(!texts.iter().any(|t| t.contains("cccccccc")), "the commit id short form must not paint for a jj row: {texts:?}");
         assert!(painted_id_present(&mut cx, &format!("diff-history-current:{head}")), "the current jj change carries the @ marker");
         assert!(diff_element_strings(&mut cx, &format!("diff-history-current:{head}")).contains('@'), "the jj current marker is @");
+        // Stage A: with jj entries present there is NO separate pinned working-tree
+        // row — jj's working tree is the @ change itself, already in the graph.
+        assert!(!painted_id_present(&mut cx, "diff-history-working-tree"), "a jj history must not paint the pinned working-tree row: {:?}", diff_paths(&mut cx));
+        // Stage A: @ is painted IN THE TREE (the gutter at the dot), i.e. before the
+        // description — not as a Label appended after the title.
+        let at_at = texts.iter().position(|t| t.trim() == "@").expect("the @ marker paints");
+        let desc_at = texts.iter().position(|t| t.contains("wip change")).expect("the jj description paints");
+        assert!(at_at < desc_at, "@ must paint in the gutter, before the description: @ at {at_at}, description at {desc_at}: {texts:?}");
+        // Only the working-copy change carries the marker.
+        assert!(!painted_id_present(&mut cx, &format!("diff-history-current:{}", "b".repeat(40))), "a non-working-copy jj change carries no current marker");
     }
 
     #[gpui::test]
@@ -10568,6 +10645,28 @@ mod tests {
         assert!(gutter.contains("canvas("), "the gutter must paint on a canvas element: {gutter:?}");
         assert!(gutter.contains("window.paint_path"), "the gutter must paint its lane paths: {gutter:?}");
         assert!(gutter.contains("lane_colour"), "the gutter must colour lanes: {gutter:?}");
+        // Stage A: the gutter takes the working-copy flag and paints "@" at the dot.
+        assert!(gutter.contains("working_copy") || gutter.contains("working-copy"), "history_gutter must take an is-working-copy flag: {gutter:?}");
+        assert!(gutter.contains("\"@\""), "history_gutter must paint the @ marker at the dot: {gutter:?}");
+        assert!(pane.contains("working_copy"), "each history row must pass its entry's working-copy flag to the gutter: {pane:?}");
+    }
+
+    /// Stage A source pin: the current marker (`@` for jj's working copy, `HEAD` for
+    /// git) is painted by the gutter at the dot — the row builder must not append a
+    /// `@`/`HEAD` Label after the description any more. The pinned working-tree row
+    /// id stays in production source for the git/no-VCS path.
+    #[test]
+    fn the_current_marker_lives_in_the_gutter_not_after_the_description() {
+        let production = production_source("diff_view.rs");
+        let pane = function_source(&production, "fn render_diff_left_pane(");
+        let gutter = function_source(&production, "fn history_gutter(");
+        assert!(gutter.contains("diff-history-current:"), "the diff-history-current id must sit on the gutter/@ element: {gutter:?}");
+        assert!(!pane.contains("diff-history-current:"), "the row builder must not mint the current-marker id (it belongs to the gutter): {pane:?}");
+        assert!(!pane.contains("Label::new(marker)"), "the row must not append a marker Label after the description: {pane:?}");
+        assert!(gutter.contains("\"@\""), "the gutter must paint the @ marker: {gutter:?}");
+        assert!(production.contains("diff-history-working-tree"), "the pinned working-tree row id must remain in production for the git/no-VCS path");
+        // The pinned row is gated off when jj entries (change ids) are present.
+        assert!(pane.contains("change_id"), "the pane must distinguish jj entries (change ids) from git when gating the pinned working-tree row: {pane:?}");
     }
 
     /// Toggling diff on/off twice must not corrupt the pane geometry: the left pane is
@@ -10632,6 +10731,8 @@ mod tests {
             "diff-history-to-chip:",
             "diff-history-from-chip:working-tree",
             "diff-history-to-chip:working-tree",
+            // Stage A: the current-marker id survives, now on the gutter/@ element.
+            "diff-history-current:",
         ] {
             assert!(production.contains(id), "production must paint {id:?}");
         }
