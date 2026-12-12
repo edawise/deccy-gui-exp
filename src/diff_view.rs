@@ -3069,6 +3069,100 @@ mod tests {
         assert!(!diff_snapshot(&view, cx).0, "an open editor must keep d");
     }
 
+    /// RED probe (user report: "editor is broken when diff is open"): the DEFAULT diff
+    /// (`from=parent revision`, `to=WorkingTree`) must let a claim-path click in Details
+    /// open the working-tree file, and the painted centre must actually be the editor
+    /// (`editor-body`) while the diff left pane stays mounted -- not merely `editor.is_some()`.
+    #[gpui::test]
+    fn probe_default_diff_claim_click_opens_and_paints_the_editor(cx: &mut gpui::TestAppContext) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let store = Store::new("probe-default-diff-editor");
+        let node_id = id('k');
+        fs::write(store.path().join("claim.md"), b"claim\n").expect("claim fixture");
+        let digest = deccy::canonical::blob_digest(b"claim\n");
+        store.write(&revision_node(
+            &node_id,
+            "Before",
+            "rationale/edited.md",
+            b"before prose\n",
+            Some(("claim.md", &digest)),
+        ));
+        git(store.path(), &["init", "--initial-branch=main", "."]);
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "first subject"]);
+        let first = git(store.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        store.write(&revision_node(
+            &node_id,
+            "After",
+            "rationale/edited.md",
+            b"after prose\n",
+            Some(("claim.md", &digest)),
+        ));
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "second subject"]);
+
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let default_state = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.diff.as_ref().map(|diff| diff.request.clone()),
+                    view.basis(),
+                    view.shows_working_tree(),
+                )
+            })
+        });
+        assert_eq!(
+            default_state.0,
+            Some(DiffRequest {
+                from: DiffSide::Revision(first),
+                to: DiffSide::WorkingTree,
+            }),
+            "probe premise: the default diff is from=parent, to=WorkingTree: {default_state:?}"
+        );
+        assert_eq!(default_state.1, Basis::WorkingTree, "default diff basis: {default_state:?}");
+        assert!(default_state.2, "default diff shows the working tree: {default_state:?}");
+
+        view.update(cx, |view, cx| view.select(node_id.clone(), cx));
+        diff_paint(&mut cx);
+        let at = claim_row_click_point(&view, &mut cx, &node_id);
+        cx.simulate_mouse_down(at, gpui::MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(at, gpui::MouseButton::Left, Default::default());
+        diff_paint(&mut cx);
+
+        let opened = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.editor.as_ref().map(|s| s.path().to_path_buf()),
+                    view.diff.is_some(),
+                    view.toast.clone(),
+                )
+            })
+        });
+        assert_eq!(
+            opened.0.as_deref(),
+            Some(store.path().join("claim.md").as_path()),
+            "default diff: a claim click must open the working-tree claim file: {opened:?}"
+        );
+        assert!(opened.1, "diff mode must stay open behind the editor: {opened:?}");
+        let paths = diff_paths(&mut cx);
+        assert!(
+            paths.iter().any(|p| p.contains("editor-body")),
+            "default diff: the painted editor-body must appear while the diff left pane is mounted: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.contains("diff-changelist-scroll")),
+            "default diff: the diff left pane must still paint beside the editor: {paths:?}"
+        );
+    }
+
     #[gpui::test]
     fn toggling_diff_while_the_editor_is_open_keeps_the_editor(cx: &mut gpui::TestAppContext) {
         use gpui::test::TestWindowExt as _;
@@ -8631,7 +8725,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn revision_basis_freezes_details_actions_claims_and_their_menu(cx: &mut gpui::TestAppContext) {
+    fn revision_basis_guards_actions_but_its_claim_editor_still_opens(cx: &mut gpui::TestAppContext) {
         use gpui::test::TestWindowExt as _;
         if !git_available() {
             println!("skip: git is not on PATH");
@@ -8672,29 +8766,48 @@ mod tests {
         });
         diff_paint(&mut cx);
 
-        // A left click on a claim row is inert: no editor and no editing toast.
+        // RED (user report): a claim row click must open the editor even under a
+        // revision basis. The editor opens the working-tree file on disk (the claim
+        // path resolved from the model root), not the revision's bytes.
         let at = claim_row_click_point(&view, &mut cx, &fixture.edited);
         cx.simulate_mouse_down(at, gpui::MouseButton::Left, Default::default());
         cx.simulate_mouse_up(at, gpui::MouseButton::Left, Default::default());
         diff_paint(&mut cx);
         let opened = cx.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
-                (view.editor.is_some(), view.toast.clone())
+                (
+                    view.editor.as_ref().map(|s| s.path().to_path_buf()),
+                    view.toast.clone(),
+                    view.diff.is_some(),
+                )
             })
         });
-        assert!(
-            !opened.0,
-            "a claim row under a revision must not open the working-tree editor"
+        assert_eq!(
+            opened.0.as_deref(),
+            Some(fixture.store.path().join("claim.md").as_path()),
+            "a claim row under a revision must open its working-tree claim file: {opened:?}"
         );
         assert!(
-            !opened
+            opened
                 .1
                 .as_deref()
                 .is_some_and(|toast| toast.contains("editing ")),
-            "an inert claim click must not toast an editor: {opened:?}"
+            "opening the claim under a revision must toast an editor: {opened:?}"
+        );
+        assert!(opened.2, "diff mode must stay open behind the editor: {opened:?}");
+        // The centre choice must actually paint the editor body while the diff left
+        // pane is mounted, not merely leave `editor.is_some()` true.
+        let paths = diff_paths(&mut cx);
+        assert!(
+            paths.iter().any(|p| p.contains("editor-body")),
+            "under a revision the painted editor-body must appear beside the diff left pane: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.contains("diff-changelist-scroll")),
+            "under a revision the diff left pane must still paint beside the editor: {paths:?}"
         );
 
-        // The row's menu may still copy the claim path, but not open it in an editor.
+        // The row's menu keeps its copy command and must offer open-in-editor too.
         cx.simulate_mouse_down(at, gpui::MouseButton::Right, Default::default());
         cx.simulate_mouse_up(at, gpui::MouseButton::Right, Default::default());
         cx.run_until_parked();
@@ -8702,16 +8815,17 @@ mod tests {
         let menu_texts = diff_painted_texts(&mut cx);
         assert!(
             menu_texts.iter().any(|text| text == "copy claim path"),
-            "the inert claim row keeps its copy command: {menu_texts:?}"
+            "the claim row keeps its copy command under a revision: {menu_texts:?}"
         );
         assert!(
-            !menu_texts.iter().any(|text| text == "open in editor"),
-            "the revision claim menu must not offer open in editor: {menu_texts:?}"
+            menu_texts.iter().any(|text| text == "open in editor"),
+            "the revision claim menu must offer open in editor: {menu_texts:?}"
         );
     }
 
     #[gpui::test]
     fn revision_basis_reads_prose_from_the_result_snapshots(cx: &mut gpui::TestAppContext) {
+        use gpui::test::TestWindowExt as _;
         if !git_available() {
             println!("skip: git is not on PATH");
             return;
@@ -8737,9 +8851,41 @@ mod tests {
             "no working-tree prose may leak into a revision: {texts:?}"
         );
         assert!(
-            diff_element(&mut cx, "edit-rationale").is_none(),
-            "a revision has no rationale file to edit"
+            diff_element(&mut cx, "edit-rationale").is_some(),
+            "the Rationale tab must keep its edit button under a revision basis: {texts:?}"
         );
+        // RED (user report): that button must open the editor on the working-tree
+        // rationale file on disk (resolved from the model root), while the tab
+        // itself keeps showing the revision snapshot's prose above.
+        cx.update(|window, cx| window.click("edit-rationale", cx));
+        diff_paint(&mut cx);
+        let opened = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.editor.as_ref().map(|s| s.path().to_path_buf())
+            })
+        });
+        assert_eq!(
+            opened.as_deref(),
+            Some(
+                fixture
+                    .store
+                    .path()
+                    .join(".deccy/rationale/edited.md")
+                    .as_path()
+            ),
+            "edit-rationale under a revision must open the working-tree rationale file: {opened:?}"
+        );
+        let paths = diff_paths(&mut cx);
+        assert!(
+            paths.iter().any(|p| p.contains("editor-body")),
+            "edit-rationale under a revision must paint the editor body: {paths:?}"
+        );
+        view.update(cx, |view, cx| {
+            view.editor = None;
+            view.editor_sub = None;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
 
         // A card only on the from side takes its prose from that side; remove the disk
         // copy so a disk read could not answer this by accident.
@@ -8764,7 +8910,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn revision_basis_keeps_copy_and_centre_but_disables_the_card_commands(
+    fn revision_basis_keeps_copy_centre_and_editor_but_disables_validate_on_the_card_menu(
         cx: &mut gpui::TestAppContext,
     ) {
         if !git_available() {
@@ -8793,9 +8939,9 @@ mod tests {
         diff_paint(&mut cx);
 
         // gpui-component does not expose a menu item's disabled flag to the probes, but a
-        // genuinely disabled item cannot be keyboard-selected. Only copy id and centre on
-        // card may ever be selected under a revision; the three working-tree commands are
-        // skipped, whatever number of `down` presses it takes to walk past them.
+        // genuinely disabled item cannot be keyboard-selected. Under a revision the editor
+        // items stay selectable (they open working-tree files on disk); only the structural
+        // `validate store` command is skipped, whatever number of `down` presses it takes.
         let mut selectable = Vec::new();
         for downs in 1..=8 {
             if let Some((Some(label), _)) =
@@ -8808,8 +8954,13 @@ mod tests {
         selectable.dedup();
         assert_eq!(
             selectable,
-            vec!["centre on card", "copy id"],
-            "only copy id and centre on card may be selectable under a revision: {selectable:?}"
+            vec![
+                "centre on card",
+                "copy id",
+                "open claims in editor",
+                "open rationale in editor",
+            ],
+            "copy, centre and both editor items must be selectable under a revision, validate must not: {selectable:?}"
         );
 
         // Which `down` count reaches centre is an implementation detail of the menu: search
@@ -8846,7 +8997,11 @@ mod tests {
             "exactly one reachable item may move the viewport under a revision: {movers:?}"
         );
 
-        // No `down`-then-Enter sequence may open an editor, append a run or start one.
+        // RED (user report): the editor items must act under a revision -- opening the
+        // working-tree claim / rationale files on disk -- while `validate store` stays
+        // guarded: no `down`-then-Enter sequence may append a run or start one,
+        // whatever it opens.
+        let mut editor_paths_opened = std::collections::BTreeSet::new();
         for downs in 1..=8 {
             view.update(cx, |view, cx| {
                 view.editor = None;
@@ -8864,16 +9019,42 @@ mod tests {
             );
             let state = cx.update(|_, app| {
                 view.read_with(app, |v: &AppView, _| {
-                    (v.editor.is_some(), v.runs.len(), v.running.clone())
+                    (
+                        v.editor.as_ref().map(|s| s.path().to_path_buf()),
+                        v.runs.len(),
+                        v.running.clone(),
+                    )
                 })
             });
             assert!(
-                !state.0 && state.1 == 0 && state.2.is_none(),
-                "no card menu item may act on the working tree under a revision ({downs} down): {state:?}"
+                state.1 == 0 && state.2.is_none(),
+                "validate store must stay guarded under a revision ({downs} down): {state:?}"
             );
+            if let Some(path) = &state.0 {
+                assert!(
+                    path == &fixture.store.path().join("claim.md")
+                        || path == &fixture.store.path().join(".deccy/rationale/edited.md"),
+                    "a card editor item under a revision must open a working-tree file on disk ({downs} down): {state:?}"
+                );
+                editor_paths_opened.insert(path.clone());
+                let paths = diff_paths(&mut cx);
+                assert!(
+                    paths.iter().any(|p| p.contains("editor-body")),
+                    "an editor opened from the card menu under a revision must paint its body ({downs} down): {paths:?}"
+                );
+            }
             cx.simulate_keystrokes("escape");
             diff_paint(&mut cx);
         }
+        assert!(
+            editor_paths_opened.contains(&fixture.store.path().join("claim.md")),
+            "open claims in editor must be reachable and act under a revision: {editor_paths_opened:?}"
+        );
+        assert!(
+            editor_paths_opened
+                .contains(&fixture.store.path().join(".deccy/rationale/edited.md")),
+            "open rationale in editor must be reachable and act under a revision: {editor_paths_opened:?}"
+        );
 
         // Companion: after leaving diff mode the same menu is fully navigable and its
         // working-tree commands act again.
@@ -9924,10 +10105,31 @@ mod tests {
             cx.notify();
         });
         diff_paint(&mut cx);
+        // The structural guard still holds for a removed card (no action rows above),
+        // but its rationale edit button is an editor entrypoint: it stays under a
+        // revision and opens the working-tree file resolved from the model root.
         assert!(
-            diff_element(&mut cx, "edit-rationale").is_none(),
-            "a removed card has no rationale file to edit"
+            diff_element(&mut cx, "edit-rationale").is_some(),
+            "a removed card keeps its rationale edit button under a revision"
         );
+        cx.update(|window, cx| window.click("edit-rationale", cx));
+        diff_paint(&mut cx);
+        let opened = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.editor.as_ref().map(|s| s.path().to_path_buf())
+            })
+        });
+        assert_eq!(
+            opened.as_deref(),
+            Some(fixture.store.path().join(".deccy/rationale/gone.md").as_path()),
+            "a removed card's edit button must open its working-tree rationale file: {opened:?}"
+        );
+        view.update(cx, |view, cx| {
+            view.editor = None;
+            view.editor_sub = None;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
         assert_eq!(
             cx.update(|_, app| view.read_with(app, |v: &AppView, _| v.prose.clone()))
                 .as_deref(),
@@ -10205,6 +10407,217 @@ mod tests {
             left,
             (true, Basis::WorkingTree),
             "d must close diff mode once the editor is closed: {left:?}"
+        );
+    }
+
+    /// JUDGE (test-only) lifecycle gap: under a revision basis, opening the editor via the
+    /// claim row's context menu must work, replacing a dirty buffer must still refuse, and
+    /// save (which reloads + recomputes the diff) then close must leave the revision diff
+    /// intact with the editor-body painted only while the editor is open.
+    #[gpui::test]
+    fn judge_revision_editor_lifecycle_save_reload_close_keeps_diff(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt as _;
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("judge-revision-editor-lifecycle");
+        let claim_disk = fixture.store.path().join("claim.md");
+        let rationale_disk = fixture
+            .store
+            .path()
+            .join(".deccy/rationale/edited.md");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        inject_revision_state(&view, cx, &fixture, Some(&fixture.edited));
+        diff_paint(&mut cx);
+        let premise = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (view.basis(), view.shows_working_tree(), view.diff.is_some())
+            })
+        });
+        assert_eq!(
+            premise,
+            (Basis::Revision(fixture.second.clone()), false, true),
+            "fixture premise: a live revision basis: {premise:?}"
+        );
+
+        // Claim context-menu activation (not just the painted label): some
+        // down-count + Enter must open the working-tree claim file.
+        let at = claim_row_click_point(&view, &mut cx, &fixture.edited);
+        let mut menu_opened = false;
+        for downs in 1..=4 {
+            view.update(cx, |view, cx| {
+                view.editor = None;
+                view.editor_sub = None;
+                cx.notify();
+            });
+            diff_paint(&mut cx);
+            cx.simulate_mouse_down(at, gpui::MouseButton::Right, Default::default());
+            cx.simulate_mouse_up(at, gpui::MouseButton::Right, Default::default());
+            cx.run_until_parked();
+            diff_paint(&mut cx);
+            cx.simulate_keystrokes(&format!("{}enter", "down ".repeat(downs)));
+            cx.run_until_parked();
+            diff_paint(&mut cx);
+            let opened = cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| {
+                    view.editor.as_ref().map(|s| s.path().to_path_buf())
+                })
+            });
+            if opened.as_deref() == Some(claim_disk.as_path()) {
+                menu_opened = true;
+                break;
+            }
+            cx.simulate_keystrokes("escape");
+            diff_paint(&mut cx);
+        }
+        assert!(
+            menu_opened,
+            "the claim context menu must open the working-tree claim file under a revision"
+        );
+        let paths = diff_paths(&mut cx);
+        assert!(
+            paths.iter().any(|p| p.contains("editor-body")),
+            "claim-menu editor must paint editor-body under a revision: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.contains("diff-changelist-scroll")),
+            "diff left pane must paint beside the claim-menu editor: {paths:?}"
+        );
+
+        // Dirty the buffer, then a replacement open (the funnel every entrypoint
+        // uses) must refuse and keep the dirty claim buffer + revision diff.
+        cx.simulate_keystrokes("!");
+        diff_paint(&mut cx);
+        let dirty = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.editor.as_ref().is_some_and(|s| s.is_dirty())
+            })
+        });
+        assert!(dirty, "fixture: typing must dirty the editor");
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.open_editor(rationale_disk.clone(), window, cx)
+            });
+        });
+        diff_paint(&mut cx);
+        let refused = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.editor.as_ref().map(|s| s.path().to_path_buf()),
+                    view.editor.as_ref().is_some_and(|s| s.is_dirty()),
+                    view.notice.clone(),
+                    view.basis(),
+                    view.diff.is_some(),
+                )
+            })
+        });
+        assert_eq!(
+            refused.0.as_deref(),
+            Some(claim_disk.as_path()),
+            "a dirty editor must refuse replacement under a revision: {refused:?}"
+        );
+        assert!(refused.1, "the refused replacement keeps the dirty buffer: {refused:?}");
+        assert_eq!(
+            refused.2.as_deref(),
+            Some("unsaved changes: save or close the editor first"),
+            "the refusal notice is open_editor's existing one: {refused:?}"
+        );
+        assert_eq!(
+            (refused.3.clone(), refused.4),
+            (Basis::Revision(fixture.second.clone()), true),
+            "the revision diff survives the refused replacement: {refused:?}"
+        );
+
+        // Save: writes the working-tree file, reloads the store and recomputes the
+        // live revision diff; the (now clean) editor stays open over the diff.
+        view.update(cx, |view, cx| view.save_editor(cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let on_disk = fs::read_to_string(&claim_disk).expect("saved claim file");
+        assert!(
+            on_disk.contains('!'),
+            "save under a revision must write the working-tree claim file: {on_disk:?}"
+        );
+        let after_save = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.editor.as_ref().map(|s| s.path().to_path_buf()),
+                    view.editor.as_ref().is_some_and(|s| s.is_dirty()),
+                    view.basis(),
+                    view.shows_working_tree(),
+                    view.diff
+                        .as_ref()
+                        .and_then(|diff| diff.result.clone())
+                        .is_some(),
+                    view.model
+                        .as_ref()
+                        .and_then(|model| model.nodes.get(&fixture.edited))
+                        .map(|node| node.title.clone()),
+                    view.toast.clone(),
+                )
+            })
+        });
+        assert_eq!(
+            after_save.0.as_deref(),
+            Some(claim_disk.as_path()),
+            "save must keep the editor open on the claim file: {after_save:?}"
+        );
+        assert!(!after_save.1, "the saved buffer is clean: {after_save:?}");
+        assert_eq!(
+            after_save.2,
+            Basis::Revision(fixture.second.clone()),
+            "the reload after save must not move the revision basis: {after_save:?}"
+        );
+        assert!(!after_save.3, "still not the working tree after save: {after_save:?}");
+        assert!(after_save.4, "the recomputed revision diff must have landed: {after_save:?}");
+        assert_eq!(
+            after_save.5.as_deref(),
+            Some("After"),
+            "the canvas still shows the to-revision record after save+reload: {after_save:?}"
+        );
+        assert!(
+            after_save
+                .6
+                .as_deref()
+                .is_some_and(|toast| toast.contains("saved ")),
+            "save must toast saved: {after_save:?}"
+        );
+        let paths = diff_paths(&mut cx);
+        assert!(
+            paths.iter().any(|p| p.contains("editor-body")),
+            "editor-body must still paint after save+reload: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.contains("diff-changelist-scroll")),
+            "diff left pane must still paint after save+reload: {paths:?}"
+        );
+
+        // Clean close: editor goes, revision diff + left pane stay, editor-body goes.
+        view.update(cx, |view, cx| view.request_close_editor(cx));
+        diff_paint(&mut cx);
+        let after_close = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (view.editor.is_some(), view.basis(), view.diff.is_some())
+            })
+        });
+        assert_eq!(
+            after_close,
+            (false, Basis::Revision(fixture.second.clone()), true),
+            "closing the editor must leave the revision diff intact: {after_close:?}"
+        );
+        let paths = diff_paths(&mut cx);
+        assert!(
+            !paths.iter().any(|p| p.contains("editor-body")),
+            "editor-body must leave with the closed editor: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.contains("diff-changelist-scroll")),
+            "diff left pane must remain after the editor closes: {paths:?}"
         );
     }
 

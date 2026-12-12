@@ -41,8 +41,8 @@ Selecting a card populates the `Details` tab from top to bottom:
 1. **Title**: The node's full title, large, with a muted `<kind> · <type>` line beneath it.
 2. **ID & Copy Button**: The full 32-character node ID in monospace alongside a small ghost `copy` button (shortcut: `⌘c` on macOS, `Ctrl+C` on Linux/Windows). Copying places the full 32-character ID on the system clipboard and shows `copied <8-char-prefix>` in the bottom feedback bar for 2 seconds.
 3. **`Claims <n>`**: Lists each file path claimed by the node:
-   - Left-click any claim path to open that file in the built-in code editor (working-tree basis only).
-   - Right-click a claim path to open a context menu with `open in editor` (working-tree basis only) and `copy claim path`.
+   - Left-click any claim path to open that file in the built-in code editor (on either basis; the path resolves against the store root).
+   - Right-click a claim path to open a context menu with `open in editor` and `copy claim path`.
    - If a claimed file has changed on disk or cannot be read, plain `drift` (amber) or `missing` (red) text appears beneath its path.
 4. **`Head <n>` and `Tail <n>` (Connectors Only)**: When a connector is selected, these sections list the abbreviated ID of every pinned target node along with per-pin `stale`, `unpinned`, or `dangling` badges. Decision nodes omit the `Head` and `Tail` sections.
 The `<kind> · <type>` line under the title (for example, `decision · text` or
@@ -54,17 +54,18 @@ colors in `.deccy/settings.json`. CLI actions for the selected node are in the t
 
 When the answered `to` side of a diff is a revision, the top bar's `actions` dropdown shows no
 action rows, just the muted note `this diff shows a revision — actions need the working tree`.
-The node's ID, title, claims, pins and kind/type still appear in `Details`, but claim rows are
-inert — a left click opens no editor — and a claim row's context menu offers only
-`copy claim path`. Leaving diff mode restores the working-tree model and its actions.
+The node's ID, title, claims, pins and kind/type still appear in `Details`. Claim rows stay
+live on a revision basis: a left click (or the context menu's `open in editor`) opens the
+working-tree file the path resolves to — or shows a `could not read …` notice if the revision
+renamed it away. Leaving diff mode restores the working-tree model and its actions.
 
 ---
 
 ## `Rationale` Tab
 
-When the answered `to` side of a diff is a revision, there is no `edit` button and prose comes from
-the comparison's snapshot — the `to` side, or the `from` side for a removed card — rather than from
-disk.
+When the answered `to` side of a diff is a revision, prose comes from the comparison's
+snapshot — the `to` side, or the `from` side for a removed card — rather than from disk. The
+`edit` button is still shown and opens the working-tree rationale file.
 
 With a working-tree basis, the `Rationale` tab displays the prose file referenced by the selected node's rationale pointer (resolved relative to `.deccy/`):
 
@@ -90,8 +91,8 @@ Right-clicking elements in the graph or inspector opens quick-action context men
 | Menu Item | Action |
 | --- | --- |
 | `copy id` | Copy the card's full 32-character node ID to the clipboard. |
-| `open claims in editor` | Open the node's first claimed file in the built-in code editor (disabled if the node has no claims or the canvas shows a revision). |
-| `open rationale in editor` | Open the node's rationale file in the built-in code editor (disabled if the node has no rationale pointer or the canvas shows a revision). |
+| `open claims in editor` | Open the node's first claimed file in the built-in code editor (disabled only if the node has no claims). |
+| `open rationale in editor` | Open the node's rationale file in the built-in code editor (disabled only if the node has no rationale pointer). |
 | `validate store` | Run `deccy validate` on the store (disabled when the canvas shows a revision). |
 | `centre on card` | Pan the graph viewport so this card is centered in the pane. |
 
@@ -99,7 +100,7 @@ Right-clicking elements in the graph or inspector opens quick-action context men
 
 | Menu Item | Action |
 | --- | --- |
-| `open in editor` | Open the claimed file in the built-in code editor (working-tree basis only). |
+| `open in editor` | Open the claimed file in the built-in code editor. |
 | `copy claim path` | Copy the resolved filesystem path of the claimed file to the clipboard. |
 
 ---

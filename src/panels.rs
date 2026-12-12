@@ -988,9 +988,7 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .cursor(CursorStyle::PointingHand)
                 .hover(|s| s.text_color(*theme::ACCENT).underline())
                 .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
-                    if view.shows_working_tree() {
-                        view.open_editor(click_claim_path.clone(), window, cx);
-                    }
+                    view.open_editor(click_claim_path.clone(), window, cx);
                 }))
                 .child(claim.path.clone()),
         );
@@ -1002,21 +1000,15 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
         let row_element = row
             .id(format!("claim-menu:{}", claim.path))
             .context_menu(move |menu, _window, _cx| {
-                // Under a revision the row is inert: only the clipboard command still applies.
-                let working_tree =
-                    menu_owner.read_with(_cx, |view: &AppView, _| view.shows_working_tree());
-                let mut menu = menu;
-                if working_tree {
-                    let owner = menu_owner.clone();
-                    let claim_path = open_claim_path.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new("open in editor").on_click(move |_, window, cx| {
-                            owner.update(cx, |view, cx| {
-                                view.open_editor(claim_path.clone(), window, cx)
-                            });
-                        }),
-                    );
-                }
+                let owner = menu_owner.clone();
+                let claim_path = open_claim_path.clone();
+                let menu = menu.item(
+                    PopupMenuItem::new("open in editor").on_click(move |_, window, cx| {
+                        owner.update(cx, |view, cx| {
+                            view.open_editor(claim_path.clone(), window, cx)
+                        });
+                    }),
+                );
                 let owner = menu_owner.clone();
                 let claim_path = copy_claim_path.clone();
                 menu.item(
@@ -1082,27 +1074,24 @@ fn render_prose(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .map(|pointer| model.root.join(".deccy").join(pointer))
         });
         if let Some(path) = rationale_path {
-            // A revision's prose comes from a snapshot; no file here may be edited.
-            if view.shows_working_tree() {
-                let edit_path = path.clone();
-                body = body.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_end()
-                        .child(
-                            Button::new("edit-rationale")
-                                .label("edit")
-                                .tooltip("Edit the rationale in the editor")
-                                .secondary()
-                                .outline()
-                                .small()
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.open_editor(edit_path.clone(), window, cx);
-                                })),
-                        ),
-                );
-            }
+            let edit_path = path.clone();
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        Button::new("edit-rationale")
+                            .label("edit")
+                            .tooltip("Edit the rationale in the editor")
+                            .secondary()
+                            .outline()
+                            .small()
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.open_editor(edit_path.clone(), window, cx);
+                            })),
+                    ),
+            );
         }
         let text = view.prose.as_ref().or(view.prose_error.as_ref());
         if let Some(text) = text.filter(|_| markdown.is_none()) {
@@ -6217,7 +6206,7 @@ fn later() {}
     }
 
     #[test]
-    fn revision_basis_guards_claim_rows_and_the_edit_button() {
+    fn revision_basis_guards_only_the_actions_editor_entrypoints_stay_open() {
         let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
             .expect("read panels source");
         let cut = source
@@ -6235,10 +6224,17 @@ fn later() {}
             .next()
             .expect("render_prose source");
         // Stage C: actions (and their revision note) left render_details for
-        // the top-bar actions popover; the claim-row editor guard stays.
+        // the top-bar actions popover. RED (user report): the claim-row editor
+        // affordances are NOT basis-guarded -- a claim click and the row menu's
+        // open-in-editor open the working-tree file even under a revision basis.
         assert!(
-            details.contains("shows_working_tree("),
-            "render_details must guard its claim-row editor affordance: {details:?}"
+            !details.contains("shows_working_tree("),
+            "render_details must not guard its claim-row editor affordances on the basis: {details:?}"
+        );
+        assert!(
+            details.contains("open_editor(")
+                && details.contains("PopupMenuItem::new(\"open in editor\")"),
+            "render_details must keep the claim click and menu item that open the editor: {details:?}"
         );
         assert!(
             !details.contains("available_actions") && !details.contains("actions need the working tree"),
@@ -6258,11 +6254,12 @@ fn later() {}
         );
         assert!(
             details.contains("PopupMenuItem::new(\"copy claim path\")"),
-            "the inert claim row may still copy its path: {details:?}"
+            "the claim row may still copy its path: {details:?}"
         );
         assert!(
-            prose.contains("shows_working_tree("),
-            "render_prose must hide the edit button under a revision: {prose:?}"
+            !prose.contains("shows_working_tree(")
+                && prose.contains("Button::new(\"edit-rationale\")"),
+            "render_prose must not hide the edit button under a revision: {prose:?}"
         );
         assert!(
             production.contains("fn read_rationale("),

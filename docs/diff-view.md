@@ -165,8 +165,9 @@ deccy's graph diff and are carried by the rail's status strip and the card face 
 
 A selection or search ring wins over the diff tint. Removed cards can be selected from the canvas
 or their changelist row and inspected in `Details`; their claim and rationale paths can be missing on the
-displayed side, which produces a notice rather than an editor. With a working-tree basis their
-`Actions` list contains only the store-wide commands; a revision basis has its own rules below.
+displayed side. Their claim and rationale paths resolve against the store root, so opening one
+opens the working-tree file when it exists and shows a `could not read …` notice when it does not.
+On a revision basis only the store actions are withheld (see below); the editor still opens.
 
 ### Revision Basis
 
@@ -179,12 +180,15 @@ problem findings.
 Working-tree-only affordances are disabled while the revision is shown:
 
 - The top bar's `actions` dropdown has no action rows under a revision basis; instead a muted
-  note reads exactly `this diff shows a revision — actions need the working tree`. Claim rows are inert (a left click
-  opens no editor), and their context menu offers only `copy claim path`.
-- `Rationale` has no `edit` button. Prose comes from the comparison's snapshot — the `to` side, or
-  the `from` side for a removed card — rather than from disk.
-- A card's context menu disables `open claims in editor`, `open rationale in editor` and
-  `validate store`; `copy id` and `centre on card` still work.
+  note reads exactly `this diff shows a revision — actions need the working tree`.
+- The editor still opens on a revision basis: claim rows, their `open in editor` menu item, the
+  `Rationale` tab's `edit` button and a card's `open claims/rationale in editor` items are all
+  live, resolving paths against the store root (a file the revision renamed may instead produce
+  a `could not read …` notice). Saving writes the working-tree file and reloads/recomputes the
+  diff; it never alters the revision. Displayed prose still comes from the comparison's
+  snapshot — the `to` side, or the `from` side for a removed card — rather than from disk.
+- A card's context menu disables only `validate store` under a revision basis; `copy id`,
+  `centre on card` and the two editor items still work.
 
 The toolbar's reload and settings icons and the `actions` dropdown's `diff` row stay usable.
 Leaving diff mode with `d`, the `actions` dropdown's `diff` row or the pane's `✕` restores the
@@ -211,11 +215,14 @@ Navigation](interface-and-graph.md#diff-overlay).
 
 ## Limits
 
-- Diff mode only reads. There is no merge UI, no general VCS log browsing beyond the history
-  half's full revision graph, and no side-by-side text diff view.
+- Diff mode itself only reads: it writes no record and runs no structural action (the editor,
+  when opened from a claim or rationale path, edits the working-tree file on disk as usual).
+  There is no merge UI, no general VCS log browsing beyond the history half's full revision
+  graph, and no side-by-side text diff view.
 - Without a repository neither side can read a revision: `from` falls back to the working tree, so
   the first comparison compares the store with itself.
-- A revision basis is read-only: working-tree-only actions and editor commands are disabled (see
+- A revision basis withholds the working-tree-only actions (`validate`, `repin`, `refresh
+  claims`); editor entrypoints stay live and open working-tree files (see
   [Revision Basis](#revision-basis)).
 - A revision side with no `.deccy/nodes`, or a working tree with a stray file in `.deccy/nodes`, is
   refused with the loader's own refusal — the GUI does not invent an explanation.

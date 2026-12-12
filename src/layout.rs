@@ -1670,4 +1670,59 @@ mod tests {
             }
         }
     }
+    /// Guard for the rendered-height bug report ("nodes grow taller when anything is
+    /// dragged/clicked"): inserting and repeatedly updating manual drag positions must
+    /// never change any card's size. Pure layout heights are constants, so this passes
+    /// today and pins that the growth cannot come from here.
+    #[test]
+    fn repeated_drag_position_updates_never_change_card_sizes() {
+        let decision = id('z');
+        let connector = id('y');
+        let conclusion = id('x');
+        let ghost_id = id('w');
+        let input = model(
+            vec![
+                decision_card(&decision),
+                connector_card(&connector, &[&decision], &[]),
+                decision_card(&conclusion),
+            ],
+            vec![edge(&decision, &connector), edge(&connector, &conclusion), edge(&ghost_id, &decision)],
+            vec![Ghost {
+                id: ghost_id.clone(),
+                short: ghost_id[..8].to_string(),
+                pinned_by: vec![decision.clone()],
+            }],
+        );
+        let plain = layout_visible(&input, &BTreeMap::new(), false);
+        let plain_sizes: BTreeMap<String, (f32, f32)> = plain
+            .cards
+            .iter()
+            .map(|card| (card.id.clone(), (card.rect.w, card.rect.h)))
+            .collect();
+        assert_eq!(plain_sizes[&decision], (DECISION_W, DECISION_H));
+        assert_eq!(plain_sizes[&connector], (CONNECTOR_W, CONNECTOR_H));
+        assert_eq!(plain_sizes[&ghost_id], (GHOST_W, GHOST_H));
+
+        let mut positions: BTreeMap<String, (f32, f32)> = BTreeMap::new();
+        for step in 0..25 {
+            // Simulate successive drag moves of every card, as mouse-move handlers do.
+            for card_id in [&decision, &connector, &conclusion, &ghost_id] {
+                positions.insert(
+                    card_id.clone(),
+                    (300. + step as f32 * 7., 200. + step as f32 * 3.),
+                );
+            }
+            let moved = layout_visible(&input, &positions, false);
+            for card in &moved.cards {
+                assert_eq!(
+                    (card.rect.w, card.rect.h),
+                    plain_sizes[&card.id],
+                    "drag step {step} resized {}: {:?}",
+                    card.id,
+                    card.rect
+                );
+            }
+        }
+    }
+
 }
