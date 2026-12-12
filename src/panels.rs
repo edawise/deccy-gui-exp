@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use gpui::base::TestSupportExt as _;
-use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::button::{Button, ButtonVariants as _}; use gpui::component::IconName;
 use gpui::component::checkbox::Checkbox;
 use gpui::component::dialog::Dialog;
 // gpui-component 0.11 calls its single-line component `Input`; the app's name for
@@ -416,7 +416,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
     let view_entity = cx.entity();
     let settings_view = view_entity.clone();
     let settings_button = Button::new("settings-button")
-        .label("settings")
+        .icon(IconName::Settings)
         .tooltip("Open settings (⌘, — graph view)")
         .ghost()
         .outline()
@@ -432,29 +432,18 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         });
     let reload_view = view_entity.clone();
     let reset_view = view_entity.clone();
-    let diff_view = view_entity.clone();
-    let diff_button = Button::new("diff-toggle")
-        .label("diff")
-        .tooltip("Toggle diff mode (d — graph view)")
-        .ghost()
-        .outline()
-        .small()
-        .selected(view.diff.is_some())
-        .on_click(move |_, _, cx| {
-            diff_view.update(cx, |view, cx| view.toggle_diff(cx));
-        });
 
     let mut actions = div()
         .flex()
         .items_center()
         .gap_3()
         .child(field)
-        .child(diff_button)
+        .child(render_actions_menu(view, cx))
         .child(render_filters_menu(view, cx))
         .child(settings_button)
         .child(
             Button::new("reload")
-                .label("reload")
+                .icon(IconName::RotateCw)
                 .tooltip("Reload the store (r) — graph view")
                 .ghost()
                 .outline()
@@ -466,7 +455,7 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
     if !view.positions.is_empty() {
         actions = actions.child(
             Button::new("reset-layout")
-                .label("reset layout")
+                .label("reset")
                 .tooltip("Reset the moved card positions")
                 .ghost()
                 .outline()
@@ -495,13 +484,6 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
                 .child(
                     div()
                         .text_size(px(theme::TEXT_LARGE))
-                        .child("deccy-gui"),
-                )
-                .child(
-                    div()
-                        .font_family("Menlo")
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::MUTED)
                         .child(view.store_label()),
                 ),
         )
@@ -553,6 +535,7 @@ pub(crate) fn render_filters_menu(
             popover_view
                 .update(cx, move |view, cx| {
                     view.filters_open = open;
+                    view.actions_open = false;
                     view.search.active = false;
                     view.terminal_focused = false;
                     cx.notify();
@@ -589,6 +572,124 @@ pub(crate) fn render_filters_menu(
                 );
             }
             menu
+        })
+        .into_any_element()
+}
+
+/// Controlled component popover holding the node actions and the diff toggle. The
+/// button is its trigger, so the popover owns opening and outside dismissal;
+/// `view.actions_open` remains the state the rest of the app reads.
+pub(crate) fn render_actions_menu(
+    view: &mut AppView,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let view_entity = cx.entity();
+    let actions_button = Button::new("actions-menu")
+        .label("actions")
+        .tooltip("Actions for the selected node")
+        .ghost()
+        .outline()
+        .small()
+        .dropdown_caret(true)
+        .selected(view.actions_open)
+        .open(view.actions_open)
+        .toggled(view.actions_open)
+        .aria_expanded(view.actions_open)
+        .text_color(*theme::TEXT);
+    let popover_view = view_entity.clone();
+    Popover::new("actions-popover")
+        .anchor(Anchor::TopRight)
+        .offset(px(4.))
+        .open(view.actions_open)
+        .trigger(actions_button)
+        .on_open_change(move |open, _, cx| {
+            let open = *open;
+            popover_view.update(cx, move |view, cx| {
+                view.actions_open = open;
+                view.filters_open = false;
+                view.search.active = false;
+                view.terminal_focused = false;
+                cx.notify();
+            });
+        })
+        .content(move |_, _, cx| {
+            let (model, selected, deccy_bin, action_task, diff, working_tree) =
+                view_entity.read_with(cx, |view, _| {
+                    let deccy_bin = view.deccy_bin.clone();
+                    let action_task = view.action_task.as_ref().map(|_| ());
+                    let diff = view.diff.as_ref().map(|_| ());
+                    (
+                        view.model.clone(),
+                        view.selected.clone(),
+                        deccy_bin,
+                        action_task,
+                        diff,
+                        view.shows_working_tree(),
+                    )
+                });
+            let mut menu = div().w(px(200.)).flex().flex_col().gap(px(4.));
+            if model.is_none() {
+                menu = menu.child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::MUTED)
+                        .child("no store loaded"),
+                );
+            } else if !working_tree {
+                menu = menu.child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::MUTED)
+                        .child("this diff shows a revision — actions need the working tree"),
+                );
+            } else if let Some(model) = &model {
+                let actions = crate::actions::available_actions(model, selected.as_deref());
+                for (index, action) in actions.iter().enumerate() {
+                    let click_action = action.clone();
+                    let row_view = view_entity.clone();
+                    menu = menu.child(
+                        Button::new(("action", index))
+                            .label(action.label())
+                            .tooltip(action.label())
+                            .ghost()
+                            .outline()
+                            .small()
+                            .disabled(deccy_bin.is_none() || action_task.is_some())
+                            .on_click(move |_, _, cx| {
+                                let click_action = click_action.clone();
+                                row_view.update(cx, move |view, cx| {
+                                    view.start_actions(vec![click_action.clone()], cx);
+                                    view.actions_open = false;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                if deccy_bin.is_none() {
+                    menu = menu.child(
+                        div()
+                            .text_size(px(theme::TEXT_SMALL))
+                            .text_color(*theme::MUTED)
+                            .child("deccy binary not found; set DECCY_BIN"),
+                    );
+                }
+            }
+            let diff_view = view_entity.clone();
+            let diff_button = Button::new("diff-toggle")
+                .label("diff")
+                .tooltip("Toggle diff mode (d — graph view)")
+                .ghost()
+                .outline()
+                .small()
+                .selected(diff.is_some())
+                .on_click(move |_, _, cx| {
+                    diff_view.update(cx, |view, cx| {
+                        view.toggle_diff(cx);
+                        view.actions_open = false;
+                        cx.notify();
+                    });
+                });
+            menu.child(diff_button)
         })
         .into_any_element()
 }
@@ -819,59 +920,8 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
         return empty();
     };
 
-    // Build the action row before the no-selection return: `available_actions(model, None)`
-    // supplies the global validate buttons and `repin all (n)` when connectors are stale.
-    // A revision canvas has no working tree to act on, so it gets an explanation instead.
-    let working_tree = view.shows_working_tree();
-    let actions = if working_tree {
-        crate::actions::available_actions(model, view.selected.as_deref())
-    } else {
-        Vec::new()
-    };
-    let actions_enabled = view.deccy_bin.is_some() && view.action_task.is_none();
-    let mut action_buttons = div().flex().flex_col().gap_2().pb_1();
-    for (index, action) in actions.iter().enumerate() {
-        let click_action = action.clone();
-        action_buttons = action_buttons.child(
-            Button::new(("action", index))
-                .label(action.label())
-                .tooltip(action.label())
-                .secondary()
-                .outline()
-                .small()
-                .disabled(!actions_enabled)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.start_actions(vec![click_action.clone()], cx);
-                })),
-        );
-    }
-    if !working_tree {
-        action_buttons = action_buttons.child(
-            div()
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::MUTED)
-                .child(
-                    Label::new("this diff shows a revision — actions need the working tree")
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::MUTED),
-                ),
-        );
-    } else if view.deccy_bin.is_none() {
-        action_buttons = action_buttons.child(
-            div()
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::MUTED)
-                .child("deccy binary not found; set DECCY_BIN"),
-        );
-    }
-    let action_buttons = action_buttons.into_any_element();
-
     let Some(id) = view.selected.as_deref() else {
-        if working_tree {
-            body = body.child(section("Actions"));
-        }
         return body
-            .child(action_buttons)
             .child(
                 div()
                     .text_size(px(theme::TEXT_SMALL))
@@ -889,8 +939,13 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
         .child(
             div()
                 .text_size(px(theme::TEXT_LARGE))
-                .text_color(*theme::ACCENT)
                 .child(node.title.clone()),
+        )
+        .child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::MUTED)
+                .child(format!("{} · {}", kind_label(node.kind), node.kind_type)),
         )
         .child(
             div()
@@ -909,22 +964,15 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 )
                 .child(
                     Button::new("copy-id")
-                        .label("copy id")
+                        .label("copy")
                         .tooltip("Copy the selected id (⌘c — graph view)")
-                        .secondary()
-                        .outline()
+                        .ghost()
                         .small()
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.copy_id(&copy_target, cx);
                         })),
                 ),
         );
-
-    // With a selection, reuse the same row so actions are rendered exactly once.
-    if working_tree {
-        body = body.child(section("Actions"));
-    }
-    body = body.child(action_buttons);
 
     body = body.child(section(&format!("Claims {}", node.claims.len())));
     for claim in &node.claims {
@@ -987,10 +1035,10 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .text_size(px(theme::TEXT_MONO))
                 .text_color(*theme::MUTED);
             if claim.drift.is_some() {
-                meta = meta.child(badge("drift", *theme::WARN));
+                meta = meta.child(div().text_color(*theme::WARN).child("drift"));
             }
             if claim.missing.is_some() {
-                meta = meta.child(badge("missing", *theme::DANGER));
+                meta = meta.child(div().text_color(*theme::DANGER).child("missing"));
             }
             body = body.child(row_element.child(meta));
         } else {
@@ -1010,19 +1058,6 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
             }
         }
     }
-    body = body.child(
-        div()
-            .w_full()
-            .flex()
-            .justify_end()
-            .pt_2()
-            .child(
-                div()
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(*theme::MUTED)
-                    .child(format!("{} · {}", kind_label(node.kind), node.kind_type)),
-            ),
-    );
     body.into_any_element()
 }
 
@@ -1657,11 +1692,11 @@ pub(crate) fn render_right_rail(
     _window: &mut Window,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
-    let bar = div().flex().items_center().gap_3().pb_1().child(
+    let bar = div().w_full().flex().items_center().gap_3().pb_1().child(
         TabBar::new("rail-tabs")
             .underline()
             .small()
-            .flex_none()
+            .w_full()
             .children([
                 Tab::new()
                     .label("Details")
@@ -1700,10 +1735,23 @@ pub(crate) fn render_right_rail(
             })
         })
         .unwrap_or_default();
-    let strip = strip_badges.into_iter().fold(
-        div().flex().flex_wrap().items_center().gap_1().pb_1(),
-        |strip, (label, color)| strip.child(badge(label, color)),
-    );
+    let mut strip = div().flex().flex_wrap().items_center().gap_1().pb_1();
+    for (ix, (label, color)) in strip_badges.iter().enumerate() {
+        if ix > 0 {
+            strip = strip.child(
+                div()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::MUTED)
+                    .child("·"),
+            );
+        }
+        strip = strip.child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*color)
+                .child(label.clone()),
+        );
+    }
     let body = match view.detail_tab {
         DetailTab::Details => render_details(view, cx),
         DetailTab::Prose => render_prose(view, cx),
@@ -2235,30 +2283,22 @@ mod tests {
         );
     }
 
-    /// PLAN §7 lists five buttons, including `repin all (n)` from `available_actions(model,
-    /// None)`. The details pane must render actions before its no-selection early return.
+    /// Stage C: the right-pane Actions section is gone entirely; actions live in
+    /// the top-bar actions popover (see `stage_c_actions_menu_*` below).
     #[test]
-    fn details_pane_reaches_repin_all_actions_without_a_selection() {
-        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
-            .expect("read panels source");
-        let details = source
-            .split("fn render_details(")
-            .nth(1)
-            .expect("render_details function")
-            .split("\nfn ")
-            .next()
-            .expect("end of render_details");
-        let no_selection = details
-            .find("let Some(id) = view.selected.as_deref() else")
-            .expect("no-selection early return");
-        let before = &details[..no_selection];
-        assert!(
-            before.contains("available_actions")
-                || before.contains("RepinAll")
-                || before.contains("repin all"),
-            "details pane returns \"select a node\" before rendering any actions: \
-             available_actions(model, None)'s RepinAll (src/actions.rs:100-114) is unreachable"
-        );
+    fn details_pane_has_no_actions_section() {
+        let details = render_details_source();
+        for forbidden in [
+            "section(\"Actions\")",
+            "available_actions",
+            "action_buttons",
+            "start_actions",
+        ] {
+            assert!(
+                !details.contains(forbidden),
+                "render_details must not contain {forbidden:?} after Stage C removed the right-pane Actions section: {details:?}"
+            );
+        }
     }
 
     fn render_details_source() -> String {
@@ -2305,8 +2345,8 @@ mod tests {
              (e.g. .child(node.id.clone()))"
         );
         assert!(
-            details.contains("copy id"),
-            "render_details must keep the copy id button"
+            details.contains("\"copy-id\"") && details.contains(".label(\"copy\")"),
+            "render_details must keep the copy-id button, now labelled \"copy\""
         );
     }
 
@@ -2361,9 +2401,9 @@ mod tests {
         );
     }
 
-    /// Claim metadata keeps drift/missing badges but drops the recorded hash prefix.
+    /// Claim metadata shows drift/missing as plain coloured text (no Tag pills), Stage C.
     #[test]
-    fn claim_rows_keep_badges_but_drop_recorded_hashes() {
+    fn claim_rows_show_plain_drift_and_missing_text_but_drop_recorded_hashes() {
         let details = render_details_source();
         let start = details
             .find("for claim in &node.claims")
@@ -2380,12 +2420,16 @@ mod tests {
         .expect("end of claim-row renderer in render_details");
         let claims = &details[start..start + end];
         assert!(
-            claims.contains("badge(\"drift\""),
-            "claim rows must keep the drift badge"
+            !claims.contains("badge(\"drift\"") && !claims.contains("badge(\"missing\""),
+            "claim rows must not render drift/missing as badge() pills: {claims:?}"
         );
         assert!(
-            claims.contains("badge(\"missing\""),
-            "claim rows must keep the missing badge"
+            claims.contains("\"drift\"") && claims.contains("\"missing\""),
+            "claim rows must keep plain drift/missing text: {claims:?}"
+        );
+        assert!(
+            claims.contains("theme::WARN") && claims.contains("theme::DANGER"),
+            "plain drift/missing text must keep its WARN/DANGER colours: {claims:?}"
         );
         assert!(
             !claims.contains("\"recorded \""),
@@ -2393,38 +2437,41 @@ mod tests {
         );
     }
 
-    /// Chips keep the deccy tint but get their shape and text style from `Tag`.
+    /// If `badge()` survives Stage C it must still be a tinted Tag; if Stage C
+    /// removes it, no production code may call it. Pinning its existence would
+    /// over-constrain which of those the implementation chooses.
     #[test]
-    fn badges_render_as_tinted_tags() {
+    fn badges_render_as_tinted_tags_if_the_helper_remains() {
         let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
             .expect("read panels source");
         let production = source
             .split("\n#[cfg(test)]\nmod tests {")
             .next()
             .expect("start of the panels test module");
-        let badge = production
-            .split("fn badge(")
-            .nth(1)
-            .expect("badge helper")
-            .split("\n}")
-            .next()
-            .expect("end of badge helper");
-        for needle in [
-            "Tag::new()",
-            "TagVariant::Custom",
-            "background.a = 0.18",
-            "foreground: color.into()",
-            ".child(text.into())",
-        ] {
+        if let Some(rest) = production.split("fn badge(").nth(1) {
+            let badge = rest.split("\n}").next().expect("end of badge helper");
+            for needle in [
+                "Tag::new()",
+                "TagVariant::Custom",
+                "background.a = 0.18",
+                "foreground: color.into()",
+                ".child(text.into())",
+            ] {
+                assert!(
+                    badge.contains(needle),
+                    "badge() must render a tinted Tag ({needle:?}): {badge:?}"
+                );
+            }
             assert!(
-                badge.contains(needle),
-                "badge() must render a tinted Tag ({needle:?}): {badge:?}"
+                !badge.contains("div()"),
+                "badge() must not hand-draw its chip: {badge:?}"
+            );
+        } else {
+            assert!(
+                !production.contains("badge("),
+                "badge() was removed, so no production code may still call it"
             );
         }
-        assert!(
-            !badge.contains("div()"),
-            "badge() must not hand-draw its chip: {badge:?}"
-        );
     }
 
     /// The drawer now lives in the footer; the toolbar only keeps search, filters and reload.
@@ -2507,60 +2554,65 @@ mod tests {
             !details.contains("header_buttons"),
             "render_details must not build a separate `header_buttons` row below the id"
         );
-        let id = details
-            .find("node.id.clone()")
-            .expect("id child in render_details");
-        let copy = details.find("\"copy id\"").expect("copy id button");
-        let actions = copy
-            + details[copy..]
-                .find("section(\"Actions\")")
-                .expect("Actions section after the copy button");
+        let id = details.find("node.id.clone()").expect("id child in render_details");
+        let copy = details.find("\"copy-id\"").expect("copy-id button");
+        let claims = details[copy..].find("Claims").expect("Claims section after the copy button") + copy;
         assert!(
-            id < copy && copy < actions,
-            "`copy id` at {copy} must follow the id at {id} and precede Actions at {actions}"
+            id < copy && copy < claims,
+            "`copy-id` at {copy} must follow the id at {id} and precede Claims at {claims}"
         );
-        let row_start = details[..id]
-            .rfind("section(\"Actions\")")
-            .map(|pos| pos + "section(\"Actions\")".len())
-            .unwrap_or(0);
-        let row = &details[row_start..copy];
-        assert!(
-            row.contains(".flex()"),
-            "the id/copy row must be a `.flex()` row: {row:?}"
-        );
+        let title = details[..id].find("node.title.clone()").expect("title in render_details");
+        let row = &details[title..copy];
+        assert!(row.contains(".flex()"), "the id/copy row must be a `.flex()` row: {row:?}");
         assert!(
             row.contains(".items_center()"),
             "the id/copy row must use `.items_center()`: {row:?}"
         );
+        let button = &details[copy..claims];
+        assert!(
+            button.contains(".label(\"copy\")") && !button.contains(".label(\"copy id\")"),
+            "the copy button label must be exactly \"copy\": {button:?}"
+        );
+        assert!(
+            button.contains(".ghost()") && button.contains(".small()"),
+            "the copy button must be ghost + small: {button:?}"
+        );
+        assert!(
+            button.contains("Copy") && button.contains("⌘c"),
+            "the copy button tooltip must be retained naming copy id / ⌘c: {button:?}"
+        );
     }
 
-    /// The kind/type line is the last element, right-aligned instead of under the title.
+    /// Stage C: kind·type is a muted line under the title (the bottom-right
+    /// footer duplicate is gone), and the title itself is plain (no accent).
     #[test]
-    fn kind_line_is_flushed_bottom_right() {
+    fn kind_line_is_a_muted_line_under_the_title() {
         let details = render_details_source();
         let occurrences = details.matches("kind_label(node.kind)").count();
         assert_eq!(
             occurrences, 1,
-            "render_details must render the kind line exactly once, at the bottom"
+            "render_details must render the kind line exactly once: {details:?}"
         );
-        let kind = details
-            .find("kind_label(node.kind)")
-            .expect("kind line in render_details");
+        let kind = details.find("kind_label(node.kind)").expect("kind line in render_details");
+        let title = details.find("node.title.clone()").expect("title in render_details");
         let claims = details.find("Claims").expect("Claims section");
         assert!(
-            claims < kind,
-            "the kind line at {kind} must come after the Claims section at {claims}"
+            title < kind && kind < claims,
+            "the kind line at {kind} must sit under the title at {title} and before Claims at {claims}"
         );
-        let justify = details[..kind]
-            .rfind("justify_end")
-            .expect("justify_end wrapper for the bottom kind line");
+        let title_chain = &details[title.saturating_sub(300)..title];
         assert!(
-            claims < justify,
-            "the kind line's justify_end at {justify} must come after Claims at {claims}"
+            !title_chain.contains("ACCENT"),
+            "the title must be plain, not accent-coloured: {title_chain:?}"
+        );
+        let kind_window = &details[kind.saturating_sub(400)..(kind + 120).min(details.len())];
+        assert!(
+            kind_window.contains("MUTED"),
+            "the kind line under the title must be muted: {kind_window:?}"
         );
         assert!(
-            !details[justify..kind].contains("section("),
-            "the kind line's justify_end block must be its own bottom row"
+            kind_window.contains("·"),
+            "the kind line must read kind · type: {kind_window:?}"
         );
     }
 
@@ -2641,13 +2693,19 @@ mod tests {
             .split("\nfn ")
             .next()
             .expect("end of render_toolbar");
-        for needle in ["\"reset-layout\"", "view.positions.is_empty()", "view.reset_positions("] {
+        for needle in ["\"reset-layout\"", "view.positions.is_empty()", "view.reset_positions(", ".label(\"reset\")"] {
             assert!(
                 toolbar.contains(needle),
                 "render_toolbar must contain {needle:?} for the reset-layout control: {toolbar:?}"
             );
         }
+        assert!(
+            !toolbar.contains(".label(\"reset layout\")"),
+            "the reset button label must be exactly \"reset\", not \"reset layout\": {toolbar:?}"
+        );
     }
+
+    // (label pin for reset lives in reset_layout_button_clears_manual_positions above)
 
     /// The filter controls live inside a controlled component Popover, not inline chips.
     #[test]
@@ -2696,6 +2754,7 @@ mod tests {
             ("Button::new(\"settings-button\")", "settings must be a component button"),
             ("Button::new(\"reload\")", "reload must be a component button"),
             ("Button::new(\"reset-layout\")", "reset layout must be a component button"),
+            ("render_actions_menu(view, cx)", "the toolbar must mount the actions popover (Stage C)"),
         ] {
             assert!(
                 toolbar.contains(needle),
@@ -2705,6 +2764,7 @@ mod tests {
         for (needle, why) in [
             ("\"filter-stale\"", "inline filter chips must be removed from the toolbar"),
             ("FilterKey::toggle", "toggling now happens inside the dropdown"),
+            ("\"diff-toggle\"", "the diff toggle must live in the actions popover, not the toolbar (Stage C)"),
         ] {
             assert!(
                 !toolbar.contains(needle),
@@ -2730,6 +2790,7 @@ mod tests {
             ("Checkbox::new(id)", "rows must be component Checkboxes"),
             ("FilterKey::toggle", "each row must toggle its filter axis"),
             ("stop_propagation", "a row press must not close the menu"),
+            ("actions_open = false", "opening filters must close the actions menu (Stage C mutual exclusion)"),
         ] {
             assert!(
                 menu.contains(needle),
@@ -2756,6 +2817,10 @@ mod tests {
         assert!(
             render.contains("filters_open = false"),
             "the root mouse-down must still close the filter menu: {render:?}"
+        );
+        assert!(
+            render.contains("actions_open = false"),
+            "the root mouse-down must also close the actions menu (Stage C): {render:?}"
         );
     }
 
@@ -2842,6 +2907,7 @@ mod tests {
         let open_handler = &menu[change..content];
         for needle in [
             "view.filters_open = open",
+            "actions_open = false",
             "view.search.active = false",
             "view.terminal_focused = false",
             "cx.notify()",
@@ -2991,8 +3057,16 @@ mod tests {
         );
         let strip_code = &rail[strip..body];
         assert!(
-            strip_code.contains("badge("),
-            "the status strip must render its labels with badge(: {strip_code:?}"
+            !strip_code.contains("badge("),
+            "the status strip must render plain coloured text, not badge() Tag pills (Stage C): {strip_code:?}"
+        );
+        assert!(
+            strip_code.contains("·"),
+            "the status strip must separate its plain labels with muted · separators: {strip_code:?}"
+        );
+        assert!(
+            strip_code.contains("text_color") && strip_code.contains("color"),
+            "the status strip labels must be coloured text runs: {strip_code:?}"
         );
     }
 
@@ -3136,6 +3210,18 @@ mod tests {
             button.contains("stop_propagation"),
             "the settings button press must not reach the root handler: {button:?}"
         );
+        assert!(
+            button.contains(".icon("),
+            "the settings button must be an icon button (Stage C): {button:?}"
+        );
+        assert!(
+            !button.contains(".label(\"settings\")"),
+            "the settings button must not carry a \"settings\" text label (Stage C): {button:?}"
+        );
+        assert!(
+            button.contains("Open settings"),
+            "the settings button tooltip must be retained: {button:?}"
+        );
 
         let view = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs"))
             .expect("read view source");
@@ -3155,6 +3241,7 @@ mod tests {
         for needle in [
             "settings_open = true",
             "filters_open = false",
+            "actions_open = false",
             "search.active = false",
             "terminal_focused = false",
             "window.open_dialog(cx,",
@@ -3636,6 +3723,7 @@ mod tests {
         let drawer = hover_function_source(&panels, "fn render_drawer(");
         let editor = hover_function_source(&panels, "fn render_editor(");
         let rail = hover_function_source(&panels, "fn render_right_rail(");
+        let actions_menu = hover_function_source(&panels, "fn render_actions_menu(");
 
         // Toolbar and dialog controls are library components now: they get their pointer
         // cursor and hover fill from gpui-component instead of HoverChrome.
@@ -3652,6 +3740,19 @@ mod tests {
         assert!(
             filters.contains("Button::new(\"filters-menu\")"),
             "the filters popover must anchor to a component Button: {filters:?}"
+        );
+        for (needle, why) in [
+            ("Button::new(\"actions-menu\")", "actions trigger"),
+            ("Button::new(\"diff-toggle\")", "diff row inside the actions popover"),
+        ] {
+            assert!(
+                actions_menu.contains(needle),
+                "render_actions_menu must render the component {why}: {actions_menu:?}"
+            );
+        }
+        assert!(
+            !actions_menu.contains(".hover_chrome()"),
+            "component actions-menu controls must not use HoverChrome: {actions_menu:?}"
         );
         assert!(
             !toolbar.contains(".hover_chrome()") && !filters.contains(".hover_chrome()"),
@@ -3675,7 +3776,6 @@ mod tests {
         // These controls use the component library's own hover/press states.
         for (needle, scope, label) in [
             ("Button::new(\"copy-id\")", details, "copy id"),
-            ("Button::new((\"action\", index))", details, "action buttons"),
             ("Button::new(\"edit-rationale\")", prose, "edit rationale"),
             ("TabBar::new(\"drawer-tabs\")", drawer, "drawer tabs"),
             ("Tab::new()", drawer, "drawer tabs"),
@@ -4277,6 +4377,7 @@ fn later() {}
         let prose = hover_function_source(&panels, "fn render_prose(");
         let drawer = hover_function_source(&panels, "fn render_drawer(");
         let editor = hover_function_source(&panels, "fn render_editor(");
+        let actions_menu = hover_function_source(&panels, "fn render_actions_menu(");
 
         for (id, scope, label, expected) in [
             ("\"settings-button\"", toolbar, "settings button", "settings"),
@@ -4285,8 +4386,9 @@ fn later() {}
             ("\"filters-menu\"", filters, "filters trigger", "filter"),
             ("\"open-settings-file\"", settings, "open settings file", "settings.json"),
             ("\"settings-close\"", settings, "settings close", "close"),
-            ("(\"action\", index)", details, "details action buttons", "action.label()"),
             ("\"copy-id\"", details, "copy id", "copy"),
+            ("\"actions-menu\"", actions_menu, "actions trigger", "action"),
+            ("\"diff-toggle\"", actions_menu, "diff row", "diff"),
             ("\"edit-rationale\"", prose, "edit rationale", "rationale"),
             ("\"terminal-scroll-bottom\"", drawer, "scroll to bottom", "bottom"),
             ("\"editor-save\"", editor, "editor save", "save"),
@@ -4337,20 +4439,23 @@ fn later() {}
             hover_function_source(&panels, "fn render_prose("),
             hover_function_source(&panels, "fn render_drawer("),
             hover_function_source(&panels, "fn render_editor("),
+            hover_function_source(&panels, "fn render_actions_menu("),
         ];
+        // Stage C: settings/reload are icon buttons with no visible label, and
+        // the details action buttons moved to the actions popover; those are
+        // pinned by stage_c_toolbar_icon_buttons below instead of here.
         let ids = [
-            "\"settings-button\"",
-            "\"reload\"",
             "\"reset-layout\"",
             "\"filters-menu\"",
             "\"open-settings-file\"",
             "\"settings-close\"",
-            "(\"action\", index)",
             "\"copy-id\"",
             "\"edit-rationale\"",
             "\"terminal-scroll-bottom\"",
             "\"editor-save\"",
             "\"editor-close\"",
+            "\"actions-menu\"",
+            "\"diff-toggle\"",
         ];
         for id in ids {
             let button = scopes
@@ -4410,7 +4515,7 @@ fn later() {}
         for (id, scope, keys, label) in [
             ("\"settings-button\"", toolbar, &["⌘,", "cmd-,", "cmd+,"][..], "settings"),
             ("\"reload\"", toolbar, &["(r)", "`r`", "press r"][..], "reload"),
-            ("\"copy-id\"", details, &["⌘c", "cmd-c", "cmd+c"][..], "copy id"),
+            ("\"copy-id\"", details, &["⌘c", "cmd-c", "cmd+c"][..], "copy"),
         ] {
             let button = stage3_button_source(scope, id);
             let tooltip = stage3_single_tooltip(button, label);
@@ -6009,7 +6114,7 @@ fn later() {}
     }
 
     #[test]
-    fn revision_basis_guards_actions_claim_rows_and_the_edit_button() {
+    fn revision_basis_guards_claim_rows_and_the_edit_button() {
         let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/panels.rs"))
             .expect("read panels source");
         let cut = source
@@ -6026,15 +6131,28 @@ fn later() {}
             .split("\nfn rgba_bytes(")
             .next()
             .expect("render_prose source");
-        for needle in [
-            "shows_working_tree(",
-            "this diff shows a revision — actions need the working tree",
-        ] {
-            assert!(
-                details.contains(needle),
-                "render_details must guard its working-tree affordances ({needle}): {details:?}"
-            );
-        }
+        // Stage C: actions (and their revision note) left render_details for
+        // the top-bar actions popover; the claim-row editor guard stays.
+        assert!(
+            details.contains("shows_working_tree("),
+            "render_details must guard its claim-row editor affordance: {details:?}"
+        );
+        assert!(
+            !details.contains("available_actions") && !details.contains("actions need the working tree"),
+            "render_details must no longer carry actions or their revision note: {details:?}"
+        );
+        let actions_menu = &production[production
+            .find("fn render_actions_menu(")
+            .expect("render_actions_menu")..];
+        let actions_menu = actions_menu
+            .split("\npub(crate) fn ")
+            .next()
+            .unwrap_or(actions_menu);
+        assert!(
+            actions_menu.contains("shows_working_tree(")
+                && actions_menu.contains("actions need the working tree"),
+            "the actions menu must carry the revision note: {actions_menu:?}"
+        );
         assert!(
             details.contains("PopupMenuItem::new(\"copy claim path\")"),
             "the inert claim row may still copy its path: {details:?}"
@@ -6349,4 +6467,264 @@ fn later() {}
         );
     }
 
+
+    // ---------------------------------------------------------------------------------------
+    // Stage C: hidden right rail, full-width tabs, cleaner details, top-bar
+    // actions popover, icon toolbar buttons and the shortened title.
+
+    fn stage_c_production(file: &str) -> String {
+        let source = fs::read_to_string(format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or_else(|error| panic!("read src/{file}: {error}"));
+        let cut = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .unwrap_or_else(|| panic!("src/{file} must have a test-module marker"));
+        source[..cut].to_string()
+    }
+
+    fn stage_c_fn<'a>(production: &'a str, signature: &str) -> &'a str {
+        let start = production
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing function {signature}"));
+        let rest = &production[start..];
+        let end = [
+            "\nfn ",
+            "\npub fn ",
+            "\npub(crate) fn ",
+            "\n    fn ",
+            "\n    pub fn ",
+            "\n    pub(crate) fn ",
+        ]
+        .iter()
+        .filter_map(|marker| rest[1..].find(marker).map(|offset| offset + 1))
+        .min()
+        .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn stage_c_rail_tab_bar_stretches_full_width() {
+        let panels = stage_c_production("panels.rs");
+        let rail = stage_c_fn(&panels, "fn render_right_rail(");
+        let bar_at = rail.find("let bar").expect("tab bar container in render_right_rail");
+        let tab_at = rail.find("TabBar::new(\"rail-tabs\")").expect("rail TabBar");
+        let bar = &rail[bar_at..tab_at];
+        assert!(
+            bar.contains(".w_full()"),
+            "the rail tab bar container must be w_full: {bar:?}"
+        );
+        let sel_at = rail[tab_at..].find(".selected_index(").map(|o| tab_at + o).expect("TabBar selected_index");
+        let tabbar = &rail[tab_at..sel_at];
+        assert!(
+            tabbar.contains(".w_full()"),
+            "the rail TabBar must stretch with .w_full(): {tabbar:?}"
+        );
+        assert!(
+            !tabbar.contains(".flex_none()"),
+            "the rail TabBar must not keep .flex_none(): {tabbar:?}"
+        );
+    }
+
+    #[test]
+    fn stage_c_actions_menu_structure() {
+        let panels = stage_c_production("panels.rs");
+        let menu = stage_c_fn(&panels, "fn render_actions_menu(");
+        for (needle, why) in [
+            ("view: &mut AppView", "the renderer must receive the mutable view"),
+            ("cx: &mut Context<AppView>", "the renderer must receive the context"),
+            ("Popover::new(\"actions-popover\")", "the popover id must be actions-popover"),
+            ("Button::new(\"actions-menu\")", "the trigger id must be actions-menu"),
+            (".label(\"actions\")", "the trigger label must be actions"),
+            (".dropdown_caret(true)", "the trigger must show a dropdown caret"),
+            (".open(view.actions_open)", "the popover/trigger must follow actions_open"),
+            (".toggled(view.actions_open)", "the trigger toggled state must follow actions_open"),
+            (".aria_expanded(view.actions_open)", "the trigger aria-expanded must follow actions_open"),
+        ] {
+            assert!(menu.contains(needle), "render_actions_menu must contain {needle:?}: {why}; got {menu:?}");
+        }
+        let sel_at = menu.find(".selected(").expect("trigger selected in render_actions_menu");
+        assert!(
+            menu[sel_at..(sel_at + 80).min(menu.len())].contains("actions_open"),
+            "the trigger selected state must be bound to actions_open: {:?}",
+            &menu[sel_at..(sel_at + 80).min(menu.len())]
+        );
+        let trigger_at = menu.find("Button::new(\"actions-menu\")").expect("actions trigger");
+        let popover_at = menu[trigger_at..].find("Popover::new(").map(|o| trigger_at + o).unwrap_or(menu.len());
+        let trigger = &menu[trigger_at..popover_at];
+        assert!(
+            trigger.contains(".tooltip(") && trigger.to_lowercase().contains("action"),
+            "the actions trigger tooltip must mention actions: {trigger:?}"
+        );
+        let open_at = menu.find(".on_open_change(").expect("actions on_open_change");
+        let content_at = menu[open_at..].find(".content(").map(|o| open_at + o).expect("actions popover content after on_open_change");
+        let handler = &menu[open_at..content_at];
+        assert!(
+            handler.contains("actions_open = open") || handler.contains("actions_open = *open"),
+            "the actions on_open_change must write actions_open: {handler:?}"
+        );
+        assert!(
+            handler.contains("filters_open = false"),
+            "opening actions must close filters (mutual exclusion): {handler:?}"
+        );
+    }
+
+    #[test]
+    fn stage_c_actions_menu_content_rows_and_notes() {
+        let panels = stage_c_production("panels.rs");
+        let menu = stage_c_fn(&panels, "fn render_actions_menu(");
+        let content_at = menu.find(".content(").expect("actions popover content");
+        let content = &menu[content_at..];
+        assert!(
+            content.contains("available_actions(model,") ,
+            "action rows must come from available_actions(model, selected): {content:?}"
+        );
+        let avail_at = content.find("available_actions(model,").expect("available_actions call");
+        assert!(
+            content[avail_at..(avail_at + 80).min(content.len())].contains("selected"),
+            "available_actions must be called with the selection: {:?}",
+            &content[avail_at..(avail_at + 80).min(content.len())]
+        );
+        assert!(
+            content.contains("shows_working_tree()"),
+            "action rows must only appear on the working tree: {content:?}"
+        );
+        assert!(
+            content.contains("no store loaded"),
+            "with no model the menu must say \"no store loaded\": {content:?}"
+        );
+        assert!(
+            content.contains("actions need the working tree"),
+            "on a revision basis the menu must note that actions need the working tree: {content:?}"
+        );
+        assert!(
+            content.contains("deccy binary not found; set DECCY_BIN"),
+            "with no binary the menu must say deccy binary not found; set DECCY_BIN: {content:?}"
+        );
+        assert!(
+            content.contains(".label(action.label())"),
+            "each action row label must be action.label(): {content:?}"
+        );
+        let disabled_at = content.find(".disabled(").expect("action row disabled state");
+        let disabled = &content[disabled_at..(disabled_at + 160).min(content.len())];
+        assert!(
+            disabled.contains("deccy_bin.is_none()") && disabled.contains("action_task.is_some()"),
+            "action rows must be disabled when deccy_bin.is_none() || action_task.is_some(): {disabled:?}"
+        );
+        let row_at = content.find(".label(action.label())").expect("action row");
+        let row = &content[row_at..(row_at + 700).min(content.len())];
+        assert!(
+            row.contains("start_actions(vec!["),
+            "an action row click must start_actions(vec![action]): {row:?}"
+        );
+        assert!(
+            row.contains("actions_open = false"),
+            "an action row click must close the menu: {row:?}"
+        );
+        let diff_at = content.find("Button::new(\"diff-toggle\")").expect("diff row in actions popover");
+        let diff = &content[diff_at..(diff_at + 700).min(content.len())];
+        assert!(diff.contains(".label(\"diff\")"), "the diff row label must be diff: {diff:?}");
+        let diff_sel = diff.find(".selected(").expect("diff row selected");
+        assert!(
+            diff[diff_sel..(diff_sel + 80).min(diff.len())].contains("diff.is_some()"),
+            "the diff row selected state must follow diff.is_some(): {diff:?}"
+        );
+        assert!(
+            diff.contains("Toggle diff"),
+            "the diff row tooltip must say Toggle diff: {diff:?}"
+        );
+        assert!(
+            diff.contains("toggle_diff") && diff.contains("actions_open = false"),
+            "the diff row click must toggle_diff and close the menu: {diff:?}"
+        );
+    }
+
+    #[test]
+    fn stage_c_toolbar_mounts_actions_menu_instead_of_diff_button() {
+        let panels = stage_c_production("panels.rs");
+        let toolbar = stage_c_fn(&panels, "fn render_toolbar(");
+        assert!(
+            toolbar.contains("render_actions_menu(view, cx)"),
+            "render_toolbar must mount render_actions_menu(view, cx): {toolbar:?}"
+        );
+        assert!(
+            !toolbar.contains("diff-toggle"),
+            "render_toolbar must no longer contain the diff-toggle button (it lives in the actions popover): {toolbar:?}"
+        );
+    }
+
+    #[test]
+    fn stage_c_toolbar_icon_buttons_and_short_title() {
+        let panels = stage_c_production("panels.rs");
+        let toolbar = stage_c_fn(&panels, "fn render_toolbar(");
+
+        let settings = stage3_button_source(toolbar, "\"settings-button\"");
+        assert!(settings.contains(".icon("), "settings must be an icon button: {settings:?}");
+        assert!(
+            !settings.contains(".label(\"settings\")"),
+            "settings must not carry a \"settings\" label: {settings:?}"
+        );
+        assert!(
+            settings.contains("Open settings"),
+            "the settings tooltip must be retained: {settings:?}"
+        );
+
+        let reload = stage3_button_source(toolbar, "\"reload\"");
+        assert!(reload.contains(".icon("), "reload must be an icon button: {reload:?}");
+        assert!(
+            !reload.contains(".label(\"reload\")"),
+            "reload must not carry a \"reload\" label: {reload:?}"
+        );
+        assert!(
+            reload.contains("Reload"),
+            "the reload tooltip must be retained: {reload:?}"
+        );
+
+        let reset = stage3_button_source(toolbar, "\"reset-layout\"");
+        assert!(
+            reset.contains(".label(\"reset\")") && !reset.contains(".label(\"reset layout\")"),
+            "the reset label must be exactly \"reset\": {reset:?}"
+        );
+
+        assert!(
+            !toolbar.contains("\"deccy-gui\""),
+            "the toolbar must not show a deccy-gui title div: {toolbar:?}"
+        );
+        assert!(
+            !toolbar.contains(".child(\"deccy-gui\")"),
+            "render_toolbar must not contain a deccy-gui child: {toolbar:?}"
+        );
+        let label_at = toolbar.find("view.store_label()").expect("toolbar title must show store_label()");
+        let before = &toolbar[label_at.saturating_sub(350)..label_at];
+        assert!(
+            before.contains("TEXT_LARGE"),
+            "the toolbar title (store_label only) must use TEXT_LARGE: {before:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn stage_c_right_rail_hidden_without_selection_and_shown_with_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        stage5_init(cx);
+        let (root, node) = stage5_fixture("rail-hidden", 2, 4, "long.txt");
+        let (view, mut cx) = stage5_mount!(cx, root);
+        // No selection (AppView::new starts unselected): the rail tabs must not paint.
+        // (The TabBar's own "rail-tabs" id is the painted marker; the zero-size
+        // tab-details/tab-prose child divs never surface as elements.)
+        stage5_paint(&mut cx);
+        let paths = stage5_paths(&mut cx);
+        assert!(
+            !paths.iter().any(|path| path.contains("rail-tabs")),
+            "with no selection the rail tabs must not paint: {paths:?}"
+        );
+        view.update(cx, |view, cx| {
+            view.select(node, cx);
+            cx.notify();
+        });
+        stage5_paint(&mut cx);
+        let paths = stage5_paths(&mut cx);
+        assert!(
+            paths.iter().any(|path| path.contains("rail-tabs")),
+            "with a selection the rail tabs must paint: {paths:?}"
+        );
+    }
 }

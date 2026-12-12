@@ -1796,6 +1796,31 @@ mod tests {
         })
     }
 
+    /// Stage C: the revision note is a plain div inside the actions popover's popup
+    /// layer, which the headless text probe does not record (popup buttons register
+    /// labels, raw popup text does not), so its presence cannot be read from painted
+    /// texts. Pin the note in the popover's production source instead; callers prove
+    /// the painted premise separately (under a revision the popover paints its diff
+    /// row but no working-tree action row, which only the `!working_tree` branch yields).
+    fn assert_actions_popover_source_carries_revision_note() {
+        let panels = production_source("panels.rs");
+        let menu = function_source(&panels, "fn render_actions_menu(");
+        let note_at = menu
+            .find(REVISION_NOTE)
+            .unwrap_or_else(|| panic!("render_actions_menu must carry the revision note: {menu:?}"));
+        assert!(
+            menu[..note_at].contains("!working_tree"),
+            "the revision note must be gated on !working_tree: {menu:?}"
+        );
+        let actions_at = menu
+            .find("available_actions(model,")
+            .unwrap_or_else(|| panic!("render_actions_menu must build rows from available_actions: {menu:?}"));
+        assert!(
+            note_at < actions_at,
+            "the revision note branch must precede the working-tree action rows: {menu:?}"
+        );
+    }
+
     /// A one-node store with no repository: a working tree compares with itself.
     fn self_store(name: &str) -> Store {
         let store = Store::new(name);
@@ -2224,6 +2249,8 @@ mod tests {
         let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
         diff_paint(&mut cx);
 
+        cx.update(|window, cx| window.click("actions-menu", cx));
+        diff_paint(&mut cx);
         cx.update(|window, cx| window.click("diff-toggle", cx));
         let on = cx.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
@@ -2238,6 +2265,8 @@ mod tests {
         );
 
         cx.run_until_parked();
+        cx.update(|window, cx| window.click("actions-menu", cx));
+        diff_paint(&mut cx);
         cx.update(|window, cx| window.click("diff-toggle", cx));
         let off = cx.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
@@ -2249,6 +2278,53 @@ mod tests {
             off.1,
             DetailTab::Details,
             "leaving diff mode returns to Details"
+        );
+    }
+
+    /// Stage C gap (painted, not just source-pinned): opening one top-bar popover
+    /// through its real trigger must close the other, in both directions.
+    #[gpui::test]
+    fn the_actions_and_filters_popovers_close_each_other_when_opened(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt as _;
+        diff_init(cx);
+        let store = self_store("popover-mutual-exclusion");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        let open = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| (view.actions_open, view.filters_open))
+            })
+        };
+        assert_eq!(open(&mut cx), (false, false), "both popovers start closed");
+
+        cx.update(|window, cx| window.click("actions-menu", cx));
+        diff_paint(&mut cx);
+        assert_eq!(
+            open(&mut cx),
+            (true, false),
+            "opening actions must leave filters closed"
+        );
+        assert!(
+            diff_element(&mut cx, "diff-toggle").is_some(),
+            "the open actions popover must paint its diff row"
+        );
+
+        cx.update(|window, cx| window.click("filters-menu", cx));
+        diff_paint(&mut cx);
+        assert_eq!(
+            open(&mut cx),
+            (false, true),
+            "opening filters must close actions"
+        );
+
+        cx.update(|window, cx| window.click("actions-menu", cx));
+        diff_paint(&mut cx);
+        assert_eq!(
+            open(&mut cx),
+            (true, false),
+            "reopening actions must close filters"
         );
     }
 
@@ -2394,22 +2470,33 @@ mod tests {
 
     #[test]
     fn the_toolbar_mounts_the_diff_toggle_before_the_filters_menu() {
+        // Stage C: the diff toggle moved out of the toolbar row into the top-bar
+        // actions popover, which the toolbar now mounts (before the filters menu)
+        // in its place.
         let panels = production_source("panels.rs");
         let toolbar = function_source(&panels, "fn render_toolbar(");
 
-        let toggle_at = toolbar
-            .find("Button::new(\"diff-toggle\")")
-            .unwrap_or_else(|| panic!("render_toolbar must render the diff toggle: {toolbar:?}"));
+        let actions_at = toolbar
+            .find("render_actions_menu(view, cx)")
+            .unwrap_or_else(|| panic!("render_toolbar must mount the actions menu: {toolbar:?}"));
         let filters_at = toolbar
             .find("render_filters_menu(view, cx)")
             .unwrap_or_else(|| panic!("render_toolbar must mount the filters menu: {toolbar:?}"));
         assert!(
-            toggle_at < filters_at,
-            "the diff toggle must sit before the filters menu in the actions row: \
-             toggle at {toggle_at}, filters at {filters_at}"
+            actions_at < filters_at,
+            "the actions menu (holding the diff toggle) must sit before the filters menu in the actions row: \
+             actions at {actions_at}, filters at {filters_at}"
+        );
+        assert!(
+            !toolbar.contains("Button::new(\"diff-toggle\")"),
+            "render_toolbar must no longer render the diff toggle directly (Stage C): {toolbar:?}"
         );
 
-        let rest = &toolbar[toggle_at..];
+        let menu = function_source(&panels, "fn render_actions_menu(");
+        let toggle_at = menu
+            .find("Button::new(\"diff-toggle\")")
+            .unwrap_or_else(|| panic!("render_actions_menu must render the diff toggle: {menu:?}"));
+        let rest = &menu[toggle_at..];
         let end = rest["Button::new(".len()..]
             .find("Button::new(")
             .into_iter()
@@ -2424,7 +2511,7 @@ mod tests {
             ".ghost()",
             ".outline()",
             ".small()",
-            ".selected(view.diff.is_some())",
+            ".selected(diff.is_some())",
         ] {
             assert!(
                 compact.contains(needle),
@@ -2997,12 +3084,15 @@ mod tests {
         });
         diff_paint(cx);
 
+        // Stage C: the toggle lives in the (closed) actions popover; open it first.
+        cx.update(|window, cx| window.click("actions-menu", cx));
+        diff_paint(cx);
         cx.update(|window, cx| window.click("diff-toggle", cx));
         cx.run_until_parked();
         let state = diff_snapshot(&view, cx);
         assert!(
             state.0,
-            "the toolbar toggle must work while the editor is open"
+            "the actions-popover diff toggle must work while the editor is open"
         );
         assert_eq!(state.9, DetailTab::Details, "entering diff mode leaves the rail tab alone");
         assert_eq!(state.3, None, "a clean store must not refuse");
@@ -6004,6 +6094,7 @@ mod tests {
 
     #[gpui::test]
     fn close_diff_drops_a_selection_that_left_the_displayed_model(cx: &mut gpui::TestAppContext) {
+        use gpui::test::TestWindowExt as _;
         diff_init(cx);
         let (store, kept, gone) = judged_store("judge-close-select");
         let result = judged_result(&store, &gone, None);
@@ -6051,11 +6142,25 @@ mod tests {
             "a selection naming no node must not dim every card on the canvas"
         );
 
+        // Stage C: with the selection dropped the rail is hidden and the store-wide
+        // actions live in the closed actions popover, so nothing is painted yet;
+        // opening the popover must still offer them.
+        diff_paint(&mut cx);
+        let closed = diff_painted_texts(&mut cx);
+        assert!(
+            !closed.iter().any(|text| text == "validate"),
+            "a dropped selection must not leave store actions painted outside the closed popover: {closed:?}"
+        );
+        cx.update(|window, cx| window.click("actions-menu", cx));
         diff_paint(&mut cx);
         let texts = diff_painted_texts(&mut cx);
         assert!(
             texts.iter().any(|text| text == "validate"),
-            "a dropped selection must leave the store-wide actions painted: {texts:?}"
+            "a dropped selection must leave the store-wide actions in the actions popover: {texts:?}"
+        );
+        assert!(
+            diff_element(&mut cx, "diff-toggle").is_some(),
+            "the actions popover must also paint the diff toggle after close_diff"
         );
     }
 
@@ -8527,6 +8632,7 @@ mod tests {
 
     #[gpui::test]
     fn revision_basis_freezes_details_actions_claims_and_their_menu(cx: &mut gpui::TestAppContext) {
+        use gpui::test::TestWindowExt as _;
         if !git_available() {
             println!("skip: git is not on PATH");
             return;
@@ -8538,10 +8644,20 @@ mod tests {
         inject_revision_state(&view, cx, &fixture, Some(&fixture.edited));
         diff_paint(&mut cx);
 
-        let texts = diff_painted_texts(&mut cx);
+        // Stage C: the explanation moved from the details pane into the actions
+        // popover. Closed, the popover paints neither the note nor any action row.
+        let closed = diff_painted_texts(&mut cx);
         assert!(
-            texts.iter().any(|text| text == REVISION_NOTE),
-            "the details pane must explain why actions are gone: {texts:?}"
+            !closed.iter().any(|text| text == REVISION_NOTE),
+            "the closed actions popover must not paint the revision note: {closed:?}"
+        );
+        cx.update(|window, cx| window.click("actions-menu", cx));
+        diff_paint(&mut cx);
+        let texts = diff_painted_texts(&mut cx);
+        assert_actions_popover_source_carries_revision_note();
+        assert!(
+            diff_element(&mut cx, "diff-toggle").is_some(),
+            "the open actions popover must paint its diff row under a revision (and no action rows): {texts:?}"
         );
         for label in ["validate", "validate --merge"] {
             assert!(
@@ -8549,6 +8665,12 @@ mod tests {
                 "no {label:?} action button may be painted under a revision: {texts:?}"
             );
         }
+        // Close the popover again so its overlay cannot cover the claim row below.
+        view.update(cx, |view, cx| {
+            view.actions_open = false;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
 
         // A left click on a claim row is inert: no editor and no editing toast.
         let at = claim_row_click_point(&view, &mut cx, &fixture.edited);
@@ -8973,6 +9095,7 @@ mod tests {
     fn leaving_a_revision_diff_restores_every_working_tree_affordance(
         cx: &mut gpui::TestAppContext,
     ) {
+        use gpui::test::TestWindowExt as _;
         if !git_available() {
             println!("skip: git is not on PATH");
             return;
@@ -8983,12 +9106,22 @@ mod tests {
         diff_paint(&mut cx);
         inject_revision_state(&view, cx, &fixture, Some(&fixture.edited));
         diff_paint(&mut cx);
+        // Stage C: the note lives in the actions popover; open it so it stays open
+        // across close_diff and the restoration can be read in the same popover.
+        cx.update(|window, cx| window.click("actions-menu", cx));
+        diff_paint(&mut cx);
+        let frozen = diff_painted_texts(&mut cx);
+        assert_actions_popover_source_carries_revision_note();
         assert!(
-            diff_painted_texts(&mut cx)
-                .iter()
-                .any(|text| text == REVISION_NOTE),
-            "the revision basis must paint the note before it is left"
+            diff_element(&mut cx, "diff-toggle").is_some(),
+            "the open actions popover must paint its diff row under a revision before it is left: {frozen:?}"
         );
+        for label in ["validate", "validate --merge"] {
+            assert!(
+                !frozen.iter().any(|text| text == label),
+                "no {label:?} action may be painted under a revision before it is left: {frozen:?}"
+            );
+        }
         let working = cx
             .update(|_, app| view.read_with(app, |view: &AppView, _| view.working_model().cloned()))
             .expect("the working tree");
@@ -9016,14 +9149,20 @@ mod tests {
         let texts = diff_painted_texts(&mut cx);
         assert!(
             !texts.iter().any(|text| text == REVISION_NOTE),
-            "the revision note must be gone: {texts:?}"
+            "the revision note must be gone from the actions popover once the working tree is back: {texts:?}"
         );
         for label in ["validate", "validate --merge"] {
             assert!(
                 texts.iter().any(|text| text == label),
-                "{label:?} must be painted again: {texts:?}"
+                "{label:?} must be painted again in the actions popover: {texts:?}"
             );
         }
+        // Close the popover so its overlay cannot cover the claim row probed below.
+        view.update(cx, |view, cx| {
+            view.actions_open = false;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
 
         // close_diff drops a selection that named an overlay-only card; reselect the card
         // that survives in the working tree before probing its claim row.
@@ -9403,6 +9542,7 @@ mod tests {
     fn an_empty_revision_to_side_shows_only_the_from_sides_removed_cards(
         cx: &mut gpui::TestAppContext,
     ) {
+        use gpui::test::TestWindowExt as _;
         diff_init(cx);
         let store = Store::new("revision-empty-to");
         let working = id('z');
@@ -9461,11 +9601,27 @@ mod tests {
         assert_eq!(state.1.as_deref(), Some(&[removed.clone()][..]));
         assert_eq!(state.2.as_deref(), Some(&[working.clone()][..]));
         assert!(state.3, "the working tree is still stashed");
-        let texts = diff_painted_texts(&mut cx);
+        // Stage C: the guard note lives in the actions popover, not the (here
+        // unselected, hidden-rail) details pane; closed it paints nothing.
+        let closed = diff_painted_texts(&mut cx);
         assert!(
-            texts.iter().any(|text| text == REVISION_NOTE),
-            "an empty revision still guards the details pane: {texts:?}"
+            !closed.iter().any(|text| text == REVISION_NOTE),
+            "the closed actions popover must not paint the revision note: {closed:?}"
         );
+        cx.update(|window, cx| window.click("actions-menu", cx));
+        diff_paint(&mut cx);
+        let texts = diff_painted_texts(&mut cx);
+        assert_actions_popover_source_carries_revision_note();
+        assert!(
+            diff_element(&mut cx, "diff-toggle").is_some(),
+            "an empty revision still guards the actions popover (diff row paints, action rows do not): {texts:?}"
+        );
+        for label in ["validate", "validate --merge"] {
+            assert!(
+                !texts.iter().any(|text| text == label),
+                "no {label:?} action may be painted for an empty revision: {texts:?}"
+            );
+        }
     }
 
     /// Once an answer holds both snapshots, painting its to side must never consult the node
@@ -9740,8 +9896,22 @@ mod tests {
         inject_revision_state(&view, cx, &fixture, Some(&fixture.gone));
         diff_paint(&mut cx);
 
+        // Stage C: the guard note lives in the actions popover, not the details
+        // pane. Closed it paints nothing; opened it must explain and offer no
+        // working-tree action for the removed card.
+        let closed = diff_painted_texts(&mut cx);
+        assert!(
+            !closed.iter().any(|text| text == REVISION_NOTE),
+            "the closed actions popover must not paint the revision note: {closed:?}"
+        );
+        cx.update(|window, cx| window.click("actions-menu", cx));
+        diff_paint(&mut cx);
         let texts = diff_painted_texts(&mut cx);
-        assert!(texts.iter().any(|text| text == REVISION_NOTE));
+        assert_actions_popover_source_carries_revision_note();
+        assert!(
+            diff_element(&mut cx, "diff-toggle").is_some(),
+            "the actions popover must paint its diff row (not action rows) for a removed card: {texts:?}"
+        );
         for label in ["validate", "validate --merge", "Actions"] {
             assert!(
                 !texts.iter().any(|text| text == label),
@@ -9749,6 +9919,7 @@ mod tests {
             );
         }
         view.update(cx, |view, cx| {
+            view.actions_open = false;
             view.detail_tab = DetailTab::Prose;
             cx.notify();
         });
@@ -9771,10 +9942,14 @@ mod tests {
             cx.notify();
         });
         diff_paint(&mut cx);
+        // Stage C: with no selection the rail (and its old details note) is hidden,
+        // but the actions popover still carries the explanation when opened.
+        cx.update(|window, cx| window.click("actions-menu", cx));
+        diff_paint(&mut cx);
         let texts = diff_painted_texts(&mut cx);
         assert!(
-            texts.iter().any(|text| text == REVISION_NOTE),
-            "the explanation is not tied to a selection: {texts:?}"
+            diff_element(&mut cx, "diff-toggle").is_some(),
+            "the popover guard is not tied to a selection (diff row paints, action rows do not): {texts:?}"
         );
         for label in ["validate", "validate --merge", "Actions"] {
             assert!(
@@ -9783,7 +9958,8 @@ mod tests {
             );
         }
 
-        // The guards are local to the canvas: the toolbar is still live.
+        // The guards are local to the canvas: the toolbar is still live. The
+        // diff-toggle is checked here while its popover is still open.
         for id in ["reload", "settings-button", "diff-toggle"] {
             let button = diff_element(&mut cx, id)
                 .unwrap_or_else(|| panic!("no toolbar button {id}: {:?}", diff_paths(&mut cx)));
@@ -10679,6 +10855,10 @@ mod tests {
         let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
         diff_paint(&mut cx);
         assert!(!painted_id_present(&mut cx, "diff-left-pane"), "no left pane before entering diff: {:?}", diff_paths(&mut cx));
+        // Stage C: the rail only paints (and only takes its RIGHT_W slot) while a
+        // node is selected, so select the fixture node for the width checks below.
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        diff_paint(&mut cx);
         let probe = |cx: &mut gpui::VisualTestContext| {
             cx.update(|window, app| {
                 let sizes: Vec<f32> = view.read_with(app, |v: &AppView, _| {
@@ -10711,6 +10891,53 @@ mod tests {
             assert!(size.0 >= crate::theme::MIN_GRAPH_W - 1., "cycle {cycle}: centre keeps its minimum width: {size:?}");
             assert!((sizes.iter().sum::<f32>() - viewport_w).abs() <= 2., "cycle {cycle}: pane widths fill the window after close: {sizes:?} vs {viewport_w:?}");
         }
+    }
+
+    /// Hidden-rail + diff: with no selection, `pane_size` must subtract the
+    /// *measured* (dragged) diff left-pane width from the viewport, not the
+    /// initial LEFT_W constant.
+    #[gpui::test]
+    fn pane_size_in_diff_without_selection_reads_the_measured_left_pane(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = self_store("judge-pane-size-diff-hidden-rail");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            assert!(view.selected.is_none(), "this case is the hidden-rail branch");
+            view.toggle_diff(cx);
+        });
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(painted_id_present(&mut cx, "diff-left-pane"), "left pane paints in diff mode");
+        // Drag the diff left pane wider than LEFT_W through the group's own state.
+        let target = crate::theme::LEFT_W + 120.;
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.panes.update(cx, |state, cx| {
+                    state.resize_panel(0, gpui::px(target), window, cx);
+                });
+                cx.notify();
+            });
+        });
+        diff_paint(&mut cx);
+        let (sizes, size, viewport_w) = cx.update(|window, app| {
+            let sizes: Vec<f32> = view.read_with(app, |v: &AppView, _| {
+                v.panes.read(app).sizes().iter().map(|s| f32::from(*s)).collect()
+            });
+            let size = view.read_with(app, |v: &AppView, _| v.pane_size(window, app));
+            let viewport_w = f32::from(window.viewport_size().width);
+            (sizes, size, viewport_w)
+        });
+        assert!(view.read_with(cx, |v: &AppView, _| v.selected.is_none()), "still no selection");
+        assert!(!sizes.is_empty() && (sizes[0] - target).abs() <= 2., "left pane measured at the dragged width: {sizes:?} vs {target}");
+        assert!(
+            (size.0 - (viewport_w - sizes[0])).abs() <= 2.,
+            "pane_size without selection in diff must subtract the measured left pane: {size:?} vs viewport {viewport_w} - sizes {sizes:?}"
+        );
+        assert!(
+            (size.0 - (viewport_w - crate::theme::LEFT_W)).abs() > 20.,
+            "pane_size must not fall back to LEFT_W once the pane has been dragged: {size:?}"
+        );
     }
 
     #[test]

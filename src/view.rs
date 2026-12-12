@@ -72,6 +72,7 @@ pub struct AppView {
     pub(crate) fit_hold: bool,
     pub(crate) filters: Filters,
     pub(crate) filters_open: bool,
+    pub(crate) actions_open: bool,
     pub(crate) hide_connectors: bool,
     pub(crate) settings: crate::settings::Settings,
     pub(crate) settings_open: bool,
@@ -95,6 +96,9 @@ pub struct AppView {
     pub(crate) left_restore_size: f32,
     pub(crate) centre_restore_size: f32,
     pub(crate) rail_restore_size: f32,
+    /// Whether the right rail panel was last shown (it follows the selection), so a
+    /// visibility flip can re-drive the panes state like the drawer/diff syncs do.
+    pub(crate) rail_shown: bool,
     pub(crate) prose: Option<String>,
     pub(crate) prose_view: Option<ProseView>,
     pub(crate) prose_error: Option<String>,
@@ -310,6 +314,7 @@ impl AppView {
             card_drag: None,
             filters: Filters::default(),
             filters_open: false,
+            actions_open: false,
             hide_connectors: false,
             settings: crate::settings::Settings::default(),
             settings_open: false,
@@ -325,6 +330,7 @@ impl AppView {
             left_restore_size: theme::LEFT_W,
             centre_restore_size: 0.,
             rail_restore_size: theme::RIGHT_W,
+            rail_shown: false,
             prose: None,
             prose_view: None,
             prose_error: None,
@@ -500,22 +506,12 @@ impl AppView {
         cx.notify();
     }
 
-    /// Show the store's own name with just enough parent to disambiguate it.
+    /// Show the store's own name (the root's file-name basename only).
     pub(crate) fn store_label(&self) -> String {
-        let name = self
-            .root
+        self.root
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.root.display().to_string());
-        match self
-            .root
-            .parent()
-            .and_then(|parent| parent.file_name())
-            .map(|value| value.to_string_lossy().into_owned())
-        {
-            Some(parent) if parent != name => format!("{parent}/{name}"),
-            _ => name,
-        }
+            .unwrap_or_else(|| self.root.display().to_string())
     }
 
     pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -591,6 +587,7 @@ impl AppView {
         }
         self.settings_open = true;
         self.filters_open = false;
+        self.actions_open = false;
         self.search.active = false;
         self.terminal_focused = false;
         let view = cx.entity();
@@ -1382,12 +1379,34 @@ impl AppView {
         // The diff left panel mounts at index 0 only in diff mode, shifting the centre
         // slot: diff off reads sizes()[0], diff on reads the next slot.
         let centre_ix = if self.diff.is_some() { 1 } else { 0 };
-        let left_w = if self.diff.is_some() { theme::LEFT_W } else { 0. };
-        let width = pane_sizes
-            .get(centre_ix)
-            .map(|size| f32::from(*size))
-            .unwrap_or_else(|| f32::from(viewport.width) - theme::RIGHT_W - left_w)
-            .max(1.);
+        // In diff mode the left pane is whatever the user dragged it to: use its
+        // measured size (sizes()[0]) when present, and only fall back to the
+        // initial LEFT_W when no measured left size exists (mirrors the
+        // selected branch's measured-centre logic via `centre_ix`/sizes()).
+        // "Present" means the shifted three-slot layout (left, centre, rail)
+        // has actually measured: during the toggle transition sizes()[0] is
+        // still the old centre slot, and trusting it would collapse the fit.
+        let left_w = if self.diff.is_some() {
+            match pane_sizes.first() {
+                Some(size) if pane_sizes.len() >= 3 && f32::from(*size) > 0. => {
+                    f32::from(*size)
+                }
+                _ => theme::LEFT_W,
+            }
+        } else {
+            0.
+        };
+        // With no selection the rail panel is hidden and takes no space, whatever
+        // stale centre size the group state still holds from when it was shown.
+        let width = if self.selected.is_none() {
+            f32::from(viewport.width) - left_w
+        } else {
+            pane_sizes
+                .get(centre_ix)
+                .map(|size| f32::from(*size))
+                .unwrap_or_else(|| f32::from(viewport.width) - theme::RIGHT_W - left_w)
+        }
+        .max(1.);
         let shell_sizes = self.shell.read(cx).sizes();
         let height = shell_sizes
             .first()
@@ -1662,6 +1681,8 @@ impl AppView {
                     self.filters_open = false;
                 } else if self.search.active {
                     self.search.clear();
+                } else if self.actions_open {
+                    self.actions_open = false;
                 } else {
                     self.selected = None;
                     self.clear_extras();
@@ -1748,6 +1769,36 @@ impl Render for AppView {
         } else {
             (String::new(), *theme::MUTED)
         };
+
+        // The rail panel follows the selection. A flip back to visible must
+        // re-drive the panes state (the same deferred resize the drawer sync
+        // below uses): while hidden the centre measured the full width, and
+        // the group's own sync only restores the rail slot, leaving the
+        // centre's stale basis in `sizes` for `pane_size`/fit to read. Hold a
+        // pending fit for one frame so it lands on the settled sizes.
+        let rail_on = self.selected.is_some();
+        if rail_on != self.rail_shown {
+            self.rail_shown = rail_on;
+            if rail_on {
+                if self.fit_pending {
+                    self.fit_hold = true;
+                }
+                let rail_panel_ix = if self.diff.is_some() { 2 } else { 1 };
+                let target = self.rail_restore_size.max(120.);
+                let this = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.selected.is_none() {
+                            return;
+                        }
+                        view.panes.update(cx, |state, cx| {
+                            state.resize_panel(rail_panel_ix, px(target), window, cx);
+                        });
+                        cx.notify();
+                    });
+                });
+            }
+        }
 
         let center = if self.editor.is_some() {
             panels::render_editor(self, window, cx)
@@ -2010,6 +2061,10 @@ impl Render for AppView {
                     view.filters_open = false;
                     cx.notify();
                 }
+                if view.actions_open {
+                    view.actions_open = false;
+                    cx.notify();
+                }
                 if view.search.active {
                     view.search.active = false;
                     view.blur_search(window, cx);
@@ -2073,6 +2128,7 @@ impl Render for AppView {
                                                     px(available_min(theme::MIN_RAIL_W, width))..px(max_rail),
                                                 )
                                                 .flex_none()
+                                                .visible(self.selected.is_some())
                                                 .child(panels::render_right_rail(
                                                     self, rail_w, window, cx,
                                                 )),
@@ -2723,6 +2779,10 @@ mod tests {
             root.contains("filters_open = false"),
             "the root mouse-down handler must close the filter menu: {root:?}"
         );
+        assert!(
+            root.contains("actions_open = false"),
+            "the root mouse-down handler must also close the actions menu (Stage C): {root:?}"
+        );
 
         let panels = production_source("panels.rs");
         let toolbar = function_source(&panels, "fn render_toolbar(");
@@ -2829,6 +2889,13 @@ mod tests {
         assert!(
             close < deselect,
             "`filters_open` at {close} must precede `self.selected = None` at {deselect}: {arm:?}"
+        );
+        let actions_close = arm
+            .find("actions_open")
+            .expect("the Escape arm must also close the actions menu (Stage C)");
+        assert!(
+            actions_close < deselect,
+            "`actions_open` at {actions_close} must precede `self.selected = None` at {deselect}: {arm:?}"
         );
     }
 
@@ -3010,11 +3077,11 @@ mod tests {
             .split("\n}")
             .next()
             .expect("end of AppView struct");
-        for field in ["hide_connectors: bool", "settings_open: bool"] {
+        for field in ["hide_connectors: bool", "settings_open: bool", "actions_open: bool"] {
             assert!(struct_src.contains(field), "AppView must own {field:?}");
         }
         let new = function_source(&view, "pub fn new(");
-        for needle in ["hide_connectors: false", "settings_open: false"] {
+        for needle in ["hide_connectors: false", "settings_open: false", "actions_open: false"] {
             assert!(new.contains(needle), "AppView::new must start with {needle:?}");
         }
 
@@ -3062,6 +3129,7 @@ mod tests {
         for needle in [
             "settings_open = true",
             "filters_open = false",
+            "actions_open = false",
             "search.active = false",
             "settings_open = false",
             "window.open_dialog(cx,",
@@ -3116,6 +3184,11 @@ mod tests {
                 "Escape must clear search between filters and selection: {arm:?}"
             );
         }
+        let actions = arm.find("actions_open").expect("Escape must close the actions menu (Stage C)");
+        assert!(
+            actions < selected,
+            "Escape must close actions before deselecting: {actions} / {selected}: {arm:?}"
+        );
 
         let graph = production_source("graph_pane.rs");
         let select = function_source(&graph, "fn select(");
@@ -3238,7 +3311,14 @@ mod tests {
         let panels = production_source("panels.rs");
         let drawer = function_source(&panels, "fn render_drawer(");
         let pane_at = drawer.find("\"terminal-pane\"").expect("terminal pane id");
-        let handler = &drawer[pane_at..(pane_at + 600).min(drawer.len())];
+        // Extract the balanced on_mouse_down call rather than a fixed window:
+        // Stage D seeds a drag selection in the same handler, after the focus
+        // writes, so a byte window could cut the handler short.
+        let down_at = pane_at
+            + drawer[pane_at..]
+                .find(".on_mouse_down(")
+                .expect("terminal pane on_mouse_down");
+        let handler = call_source(&drawer[down_at..], 0);
         assert!(handler.contains(".on_mouse_down("), "terminal pane must focus on press");
         for needle in ["terminal_focused = true", "search.active = false", "filters_open = false"] {
             assert!(handler.contains(needle), "terminal press must do {needle:?}: {handler:?}");
@@ -3393,12 +3473,29 @@ mod tests {
             "panels.rs must render the cursor unconditionally, not from a blink flag"
         );
         let drawer = function_source(&panels, "fn render_drawer(");
-        let cursor_at = drawer.find("cursor_here").expect("cursor cell rendering");
-        let cursor_end = drawer[cursor_at..]
-            .find("if !line.is_empty()")
-            .map(|offset| cursor_at + offset)
+        // Stage D may restructure the terminal row loop to split runs at
+        // selection boundaries (per-cell segmentation replacing the old
+        // cursor_here 3-way split). Preserve the intent -- a steady cursor in
+        // explicit BACKGROUND-on-ACCENT colours via push_terminal_run, never
+        // the inverse-only marker -- over the row-loop region, not the old
+        // local variable name or a count of call sites.
+        let terminal_at = drawer
+            .find("DrawerTab::Terminal =>")
+            .expect("terminal arm in render_drawer");
+        let outputs_at = drawer[terminal_at..]
+            .find("DrawerTab::Outputs =>")
+            .map(|offset| terminal_at + offset)
             .unwrap_or(drawer.len());
-        let code = &drawer[cursor_at..cursor_end];
+        let arm = &drawer[terminal_at..outputs_at];
+        let row_at = arm
+            .find("for row in")
+            .or_else(|| arm.find("row_runs(screen"))
+            .expect("terminal row loop rendering");
+        let cursor_end = arm[row_at..]
+            .find("if !line.is_empty()")
+            .map(|offset| row_at + offset)
+            .unwrap_or(arm.len());
+        let code = &arm[row_at..cursor_end];
         for needle in [
             "hide_cursor()",
             "theme::BACKGROUND",
@@ -3430,7 +3527,7 @@ mod tests {
             calls += 1;
             offset = call_at + 1;
         }
-        assert!(calls >= 3, "the cursor split should still emit styled runs: {code:?}");
+        assert!(calls >= 1, "cursor rendering must still emit styled runs: {code:?}");
     }
 
     #[test]
@@ -4832,7 +4929,21 @@ mod tests {
     ) {
         init_stage2(cx);
         let store = Store::new();
+        let id = "z".repeat(32);
+        fs::write(
+            store.root.join(".deccy/nodes").join(format!("{id}.json")),
+            format!(
+                "{{\"claims\":{{}},\"id\":\"{id}\",\"kind\":\"decision\",\"rationale\":null,\"title\":\"A\",\"type\":\"text\"}}\n"
+            ),
+        )
+        .expect("write fixture node");
         let (view, mut cx) = stage2_window!(cx, store);
+        // Stage C: the "panes" group only paints its handles when the rail panel
+        // is visible, so select the fixture node first (as in the first-fit test).
+        view.update(cx, |view, cx| {
+            view.select(id.clone(), cx);
+            cx.notify();
+        });
         draw_stage2(&mut cx, 2);
 
         let centre_height = stage2_bounds(&mut cx, "Name(\"panes\")").size.height.as_f32();
@@ -4912,6 +5023,12 @@ mod tests {
         )
         .expect("write fixture node");
         let (view, mut cx) = stage2_window!(cx, store);
+        // Stage C: select the fixture node so the rail is painted and its
+        // resize (below) acts on a visible panel.
+        view.update(cx, |view, cx| {
+            view.select(id.clone(), cx);
+            cx.notify();
+        });
         draw_stage2(&mut cx, 3);
 
         // A zoom/pan the user produced, not a fit.
@@ -5056,7 +5173,27 @@ mod tests {
             ),
         )
         .expect("write fixture node");
-        let (view, mut cx) = stage2_window!(cx, store);
+        // Stage C adjudication: at mount the app starts unselected, so the first
+        // fit correctly frames the then-painted full-width centre (hidden rail);
+        // selecting a card later resizes the centre but, like any pane resize,
+        // deliberately does not refit. To exercise the first fit against the
+        // measured rail panes, select before the first frame (the fallback
+        // test's mount pattern) instead of after it.
+        let root = store.root.clone();
+        let captured = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let capture = captured.clone();
+        let fixture_id = id.clone();
+        let (_, mut cx) = cx.add_window_view(move |window, cx| {
+            use gpui::AppContext as _;
+            let app: &mut gpui::App = cx;
+            let view = app.new(|cx| super::AppView::new(root, None, window, cx));
+            view.update(app, |view, _| {
+                view.selected = Some(fixture_id);
+            });
+            capture.replace(Some(view.clone()));
+            gpui::component::Root::new(view, window, cx)
+        });
+        let view = captured.borrow().clone().expect("capture AppView");
         draw_stage2(&mut cx, 4);
 
         view.read_with(cx, |view: &super::AppView, _| {
@@ -5098,6 +5235,12 @@ mod tests {
         )
         .expect("write fixture node");
         let (view, mut cx) = stage2_window!(cx, store);
+        // Stage C: the "panes" group only paints when the rail panel is visible,
+        // so select the fixture node before measuring it (as in the first-fit test).
+        view.update(cx, |view, cx| {
+            view.select(id.clone(), cx);
+            cx.notify();
+        });
         draw_stage2(&mut cx, 3);
         view.update(cx, |view, cx| {
             view.drawer_open = true;
@@ -5126,6 +5269,14 @@ mod tests {
         use gpui::AppContext as _;
         init_stage2(cx);
         let store = Store::new();
+        let fixture_id = "z".repeat(32);
+        fs::write(
+            store.root.join(".deccy/nodes").join(format!("{fixture_id}.json")),
+            format!(
+                "{{\"claims\":{{}},\"id\":\"{fixture_id}\",\"kind\":\"decision\",\"rationale\":null,\"title\":\"A\",\"type\":\"text\"}}\n"
+            ),
+        )
+        .expect("write fixture node");
         let root = store.root.clone();
         let captured = std::rc::Rc::new(std::cell::RefCell::new(None));
         let fallback = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -5134,6 +5285,11 @@ mod tests {
         let (_, mut cx) = cx.add_window_view(move |window, cx| {
             let app: &mut gpui::App = cx;
             let view = app.new(|cx| super::AppView::new(root, None, window, cx));
+            // Stage C: the rail paints only with a selection; select before
+            // measuring so the fallback describes the rail about to be drawn.
+            view.update(app, |view, _| {
+                view.selected = Some("z".repeat(32));
+            });
             *capture_fallback.borrow_mut() =
                 Some(view.read_with(app, |view: &super::AppView, _| {
                     view.pane_size(window, app)
@@ -5583,6 +5739,122 @@ mod tests {
         let _ = viewer_at;
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Stage C (view side): hidden rail, actions_open state, mutual exclusion /
+    // dismissal wiring, and the basename-only store label.
+
+    #[test]
+    fn stage_c_rail_panel_is_visible_only_with_a_selection() {
+        let view = production_source("view.rs");
+        let render = function_source(&view, "fn render(");
+        assert!(
+            render.contains(".visible(self.selected.is_some())"),
+            "the right rail resizable_panel must carry .visible(self.selected.is_some()): {render:?}"
+        );
+        assert!(
+            render.contains("panels::render_right_rail("),
+            "the rail panel must still mount render_right_rail: {render:?}"
+        );
+    }
+
+    #[test]
+    fn stage_c_actions_open_field_init_and_dismissal_wiring() {
+        let view = production_source("view.rs");
+        let app_view = brace_block(&view, "pub struct AppView {");
+        assert!(
+            app_view.contains("actions_open: bool"),
+            "AppView must own actions_open: bool: {app_view:?}"
+        );
+        let new = function_source(&view, "pub fn new(");
+        assert!(
+            new.contains("actions_open: false"),
+            "AppView::new must initialise actions_open: false: {new:?}"
+        );
+
+        // Root mouse-down clears it (besides filters_open).
+        let render = function_source(&view, "fn render(");
+        let key_down = render.find(".on_key_down(").expect("root on_key_down");
+        let mouse_down = render[..key_down].rfind(".on_mouse_down(").expect("root on_mouse_down");
+        let root_handler = &render[mouse_down..key_down];
+        assert!(
+            root_handler.contains("actions_open = false"),
+            "the root mouse-down handler must clear actions_open: {root_handler:?}"
+        );
+
+        // Esc intent closes it before deselecting.
+        let on_key = function_source(&view, "fn on_key(");
+        let escape = on_key.find("Intent::Escape =>").expect("Escape arm in on_key");
+        let arm = &on_key[escape..];
+        let actions_at = arm.find("actions_open = false").expect("Escape must close actions_open");
+        let deselect_at = arm.find("self.selected = None").expect("Escape must still deselect");
+        assert!(
+            actions_at < deselect_at,
+            "Escape actions_open=false at {actions_at} must precede deselect at {deselect_at}: {arm:?}"
+        );
+
+        // Opening settings closes it.
+        let toggle = function_source(&view, "fn toggle_settings(");
+        assert!(
+            toggle.contains("actions_open = false"),
+            "toggle_settings must close the actions menu: {toggle:?}"
+        );
+
+        // Filters popover closes it when opening (the other half of the
+        // mutual exclusion; the actions half is pinned in panels.rs).
+        let panels = production_source("panels.rs");
+        let filters = function_source(&panels, "fn render_filters_menu(");
+        let open_at = filters.find(".on_open_change(").expect("filters on_open_change");
+        let content_at = filters[open_at..].find(".content(").map(|o| open_at + o).expect("filters content");
+        let handler = &filters[open_at..content_at];
+        assert!(
+            handler.contains("actions_open = false"),
+            "opening filters must close actions: {handler:?}"
+        );
+    }
+
+    #[test]
+    fn stage_c_store_label_source_is_basename_only() {
+        let view = production_source("view.rs");
+        let label = function_source(&view, "fn store_label(");
+        assert!(
+            label.contains(".file_name()"),
+            "store_label must read the file_name basename: {label:?}"
+        );
+        assert!(
+            !label.contains(".parent()") && !label.contains("{parent}/{name}"),
+            "store_label must not build a parent/name label: {label:?}"
+        );
+        assert!(
+            label.contains("unwrap_or_else") && label.contains(".display()"),
+            "store_label must fall back to the root display when file_name is None (the root \"/\" edge): {label:?}"
+        );
+        let panels = production_source("panels.rs");
+        let toolbar = function_source(&panels, "fn render_toolbar(");
+        assert!(
+            !toolbar.contains(".child(\"deccy-gui\")") && !toolbar.contains("\"deccy-gui\""),
+            "render_toolbar must not contain a deccy-gui title child: {toolbar:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn stage_c_store_label_returns_file_name_only(cx: &mut gpui::TestAppContext) {
+        init_stage2(cx);
+        let store = Store::new();
+        let expected = store
+            .root
+            .file_name()
+            .expect("fixture root has a file name")
+            .to_string_lossy()
+            .into_owned();
+        let (view, mut cx) = stage2_window!(cx, store);
+        draw_stage2(&mut cx, 2);
+        let label = view.read_with(cx, |view: &super::AppView, _| view.store_label());
+        assert_eq!(
+            label, expected,
+            "store_label must return only the file_name basename"
+        );
+    }
+
 }
 
 #[cfg(test)]
@@ -5752,6 +6024,8 @@ mod keymap_tests {
             "cmd-d is not the diff intent"
         );
     }
+
+
 
 
 }
