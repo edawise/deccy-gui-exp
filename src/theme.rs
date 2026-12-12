@@ -226,6 +226,19 @@ mod tests {
         assert!(DIFF_EDGE_ONE_MARKED_ALPHA < 1.0);
     }
 
+    /// Stage B guard: selected-outside dimming reuses the frozen diff strengths
+    /// (0.25 opacity / 0.15 edge alpha), strictly stronger than the generic
+    /// no-selection dim (0.55 opacity / 0.5 edge alpha), and the hover title size
+    /// is the frozen TEXT_LARGE.
+    #[test]
+    fn stage_b_strong_dim_strengths_stay_frozen_and_beat_generic_dim() {
+        assert_eq!(DIFF_DIM_OPACITY, 0.25);
+        assert_eq!(DIFF_EDGE_DIM_ALPHA, 0.15);
+        assert!(DIFF_DIM_OPACITY < 0.55, "strong card/ghost opacity must beat generic 0.55");
+        assert!(DIFF_EDGE_DIM_ALPHA < 0.5, "strong edge alpha must beat generic 0.5");
+        assert_eq!(TEXT_LARGE, 16.);
+    }
+
     /// Stage A: the palette is Tailwind slate (plus sky/amber/rose/emerald/violet-400
     /// accents), pinned to the exact hex values; SELECTION is translucent ACCENT.
     #[test]
