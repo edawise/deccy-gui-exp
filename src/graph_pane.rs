@@ -751,6 +751,12 @@ pub(crate) fn render_pane(
         let Some(node) = model.nodes.get(&card.id) else {
             continue;
         };
+        // Pin the real card to its layout height. The HoverCard wrapper pins
+        // width/height on its outer container, but the inner trigger is
+        // auto-height, so the card's full-size height would otherwise resolve
+        // to its content height and shrink between idle and pressed/dragging.
+        // (Ghosts already pin their height in their own branch above.)
+        element = element.h(height);
         // Copy the popover data while `node` is borrowed: the content builder is 'static.
         // Capture the geometry before the card's own `top` row shadows that name.
         let hover_left = left;
@@ -938,7 +944,7 @@ pub(crate) fn render_pane(
             let claims_path = claims_path.clone();
             let menu = menu.item(
                 PopupMenuItem::new("open claims in editor")
-                    .disabled(no_claims || !working_tree)
+                    .disabled(no_claims)
                     .on_click(move |_, window, cx| {
                         if let Some(claim_path) = claims_path.clone() {
                             owner.update(cx, |view, cx| view.open_editor(claim_path, window, cx));
@@ -949,7 +955,7 @@ pub(crate) fn render_pane(
             let rationale_path = rationale_path.clone();
             let menu = menu.item(
                 PopupMenuItem::new("open rationale in editor")
-                    .disabled(no_rationale || !working_tree)
+                    .disabled(no_rationale)
                     .on_click(move |_, window, cx| {
                         if let Some(rationale_path) = rationale_path.clone() {
                             owner.update(cx, |view, cx| {
@@ -2928,6 +2934,7 @@ mod tests {
                     .trigger(
                         div()
                             .size_full()
+                            .h(px(90.))
                             .p(px(6.))
                             .rounded(px(4.))
                             .bg(gpui::rgb(0x222222))
@@ -2995,8 +3002,8 @@ mod tests {
             (card_x - 180.).abs() <= 1.
                 && (card_y - 140.).abs() <= 1.
                 && (card_w - 240.).abs() <= 1.
-                && card_h > 0.,
-            "trigger_style must place the card at (180,140) with the wrapper's width: \
+                && (card_h - 90.).abs() <= 1.,
+            "trigger_style must place the card at (180,140) at 240x90 (the w/h pinned there): \
              ({card_x},{card_y}) {card_w}x{card_h}"
         );
         assert!(
@@ -3018,6 +3025,387 @@ mod tests {
             "the popover must sit beside the card, not over it or at the origin: \
              popover ({pop_x},{pop_y}) {pop_w}x{pop_h}, card ({card_x},{card_y}) {card_w}x{card_h}"
         );
+    }
+
+    /// Faithful branch-switch harness: same structure `render_pane` builds per card
+    /// (HoverCard + `trigger_style` absolute geometry + `size_full` card with two text
+    /// rows, versus the plain absolute card rendered while any drag is active), at a
+    /// fixed 240x90 geometry whose content is shorter than 90px. The painted card must
+    /// keep the pinned height in every branch: idle, hover-open, pressed, mid-drag, and
+    /// after release, across repeated drags (no accumulation).
+    struct CardBranchHarness {
+        dragging: bool,
+        left: f32,
+        top: f32,
+    }
+
+    impl Render for CardBranchHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (left, top) = (px(self.left), px(self.top));
+            let card = |cx: &mut Context<Self>| {
+                div()
+                    .size_full()
+                    .h(px(90.))
+                    .p(px(6.))
+                    .rounded(px(4.))
+                    .bg(gpui::rgb(0x222222))
+                    .border_1()
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
+                            this.dragging = true;
+                            cx.notify();
+                        }),
+                    )
+                    .debug_selector(|| "branch-card".into())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child("short")
+                            .child("badge"),
+                    )
+                    .child(div().child("full card title"))
+            };
+            let surface = div().relative().size_full();
+            let surface = if self.dragging {
+                surface.child(
+                    card(cx)
+                        .absolute()
+                        .left(left)
+                        .top(top)
+                        .w(px(240.))
+                        .h(px(90.)),
+                )
+            } else {
+                surface.child(
+                    HoverCard::new("branch-hover-card")
+                        .appearance(false)
+                        .open_delay(std::time::Duration::ZERO)
+                        .anchor(Anchor::BottomCenter)
+                        .trigger_style(
+                            StyleRefinement::default()
+                                .absolute()
+                                .left(left)
+                                .top(top)
+                                .w(px(240.))
+                                .h(px(90.)),
+                        )
+                        .trigger(card(cx))
+                        .content(move |_, _, _| {
+                            div()
+                                .w(px(160.))
+                                .h(px(60.))
+                                .debug_selector(|| "branch-popover".into())
+                        }),
+                )
+            };
+            surface
+                .on_mouse_move(cx.listener(
+                    |this, event: &MouseMoveEvent, _window, cx| {
+                        if this.dragging {
+                            this.left = f32::from(event.position.x) - 120.;
+                            this.top = f32::from(event.position.y) - 45.;
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
+                        this.dragging = false;
+                        cx.notify();
+                    }),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn card_height_stays_at_the_pinned_geometry_across_hover_click_and_drags(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            gpui::component::init(cx);
+            crate::theme::install(cx);
+        });
+        let (_, mut view) = cx.add_window_view(|_, _| CardBranchHarness {
+            dragging: false,
+            left: 180.,
+            top: 140.,
+        });
+        fn paint(view: &mut gpui::VisualTestContext) {
+            for _ in 0..3 {
+                view.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                });
+            }
+        }
+        fn card_bounds(view: &mut gpui::VisualTestContext) -> (f32, f32, f32, f32) {
+            let b = view
+                .debug_bounds("branch-card")
+                .expect("the harness card must be laid out");
+            (
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+            )
+        }
+        fn centre(view: &mut gpui::VisualTestContext) -> gpui::Point<gpui::Pixels> {
+            let (x, y, w, h) = card_bounds(view);
+            point(px(x + w * 0.5), px(y + h * 0.5))
+        }
+
+        let mut phases: Vec<(&str, f32, f32, f32)> = Vec::new();
+        paint(&mut view);
+        let idle = card_bounds(&mut view);
+        phases.push(("idle (HoverCard)", idle.2, idle.3, 90.));
+
+        let hover_at = centre(&mut view);
+        view.simulate_mouse_move(hover_at, None, Default::default());
+        view.run_until_parked();
+        paint(&mut view);
+        assert!(
+            view.debug_bounds("branch-popover").is_some(),
+            "premise: hovering the harness card must open its popover"
+        );
+        let hovered = card_bounds(&mut view);
+        phases.push(("hover popover open", hovered.2, hovered.3, 90.));
+
+        for cycle in 1..=3 {
+            let at = centre(&mut view);
+            view.simulate_mouse_down(at, MouseButton::Left, Default::default());
+            paint(&mut view);
+            let pressed = card_bounds(&mut view);
+            phases.push((if cycle == 1 { "pressed (click-select)" } else { "re-pressed" }, pressed.2, pressed.3, 90.));
+            let moved = point(px(f32::from(at.x) + 30.), px(f32::from(at.y) + 20.));
+            view.simulate_mouse_move(moved, Some(MouseButton::Left), Default::default());
+            paint(&mut view);
+            let dragged = card_bounds(&mut view);
+            phases.push(("mid-drag", dragged.2, dragged.3, 90.));
+            view.simulate_mouse_up(moved, MouseButton::Left, Default::default());
+            paint(&mut view);
+            let released = card_bounds(&mut view);
+            phases.push(("released", released.2, released.3, 90.));
+        }
+
+        let report = phases
+            .iter()
+            .map(|(label, w, h, want)| format!("{label}: {w:.1}x{h:.1} (want h={want})"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        for (label, _w, h, want) in &phases {
+            assert!(
+                (h - want).abs() <= 1.,
+                "card height must stay pinned at {want}px in phase {label:?}: {report}"
+            );
+        }
+        // No accumulation: release heights across repeated drags must be identical.
+        let releases: Vec<f32> = phases
+            .iter()
+            .filter(|(label, _, _, _)| *label == "released")
+            .map(|(_, _, h, _)| *h)
+            .collect();
+        assert!(
+            releases.windows(2).all(|pair| (pair[0] - pair[1]).abs() <= 1.),
+            "repeated drags must not accumulate height: {report}"
+        );
+    }
+
+    /// Real `AppView` painted-bounds probe. The plain card div carries no
+    /// accessibility/debug registration, so `elements()`/`debug_bounds` cannot see it
+    /// (verified: the painted tree exposes only the a11y-registered chrome). Its laid-out
+    /// hitbox is therefore measured behaviourally: at the card's centre-x, binary-search
+    /// the lowest y whose left-press still hits the card (selects it and starts a card
+    /// drag), repainting between probes so each press tests the branch under measure.
+    /// That bottom edge is the rendered card bottom. It must sit at the layout rect's
+    /// bottom (`rect.h * zoom`, tolerance for the 1-2px border) in every phase: idle,
+    /// hover popover open, click-selected, mid-drag, after drag release, and across
+    /// repeated drags without accumulation. Zoom is pinned to 1.
+    #[gpui::test]
+    fn real_card_rendered_height_matches_layout_across_hover_click_and_drags(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        fn paint(visual: &mut gpui::VisualTestContext) {
+            for _ in 0..3 {
+                visual.update(|window, app| {
+                    window.draw(app).clear(app);
+                });
+            }
+        }
+        fn geo(
+            visual: &mut gpui::VisualTestContext,
+            view: &gpui::Entity<AppView>,
+            a: &str,
+        ) -> (f32, f32, f32) {
+            // (centre x, top y, layout height px) in window coordinates.
+            visual.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| {
+                    let pane = view.graph_pane_bounds.expect("pane bounds measured");
+                    let card = view
+                        .layout
+                        .as_ref()
+                        .and_then(|layout| layout.cards.iter().find(|card| card.id == a))
+                        .expect("card a laid out");
+                    let rect = screen_rect(&card.rect, &view.viewport);
+                    (
+                        f32::from(pane.origin.x) + rect.x + rect.w * 0.5,
+                        f32::from(pane.origin.y) + rect.y,
+                        rect.h,
+                    )
+                })
+            })
+        }
+        fn press_hits_card(
+            visual: &mut gpui::VisualTestContext,
+            view: &gpui::Entity<AppView>,
+            a: &str,
+            at: gpui::Point<gpui::Pixels>,
+        ) -> bool {
+            visual.simulate_mouse_down(at, MouseButton::Left, Default::default());
+            let hit = visual.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| {
+                    view.card_drag.as_ref().is_some_and(|drag| drag.id == a)
+                })
+            });
+            visual.simulate_mouse_up(at, MouseButton::Left, Default::default());
+            paint(visual);
+            hit
+        }
+        fn rendered_height(
+            visual: &mut gpui::VisualTestContext,
+            view: &gpui::Entity<AppView>,
+            a: &str,
+            reprepare: &dyn Fn(&mut gpui::VisualTestContext, f32, f32),
+        ) -> (f32, f32) {
+            let (cx_x, top_y, layout_h) = geo(visual, view, a);
+            let mut lo = top_y; // hits (premise-checked by callers at top+10)
+            let mut hi = top_y + layout_h + 30.; // misses
+            for _ in 0..12 {
+                let mid = (lo + hi) * 0.5;
+                reprepare(visual, cx_x, top_y);
+                if press_hits_card(visual, view, a, point(px(cx_x), px(mid))) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            (lo - top_y, layout_h)
+        }
+
+        let (root, view, visual) = stage4_two_card_store(cx);
+        let a = "z".repeat(32);
+        paint(visual);
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.viewport.zoom = 1.;
+                view.viewport.pan = (40., 10.);
+                view.fit_pending = false;
+                cx.notify();
+            });
+        });
+        paint(visual);
+        // Premise: a press 10px below the layout top hits the card.
+        let (cx_x, top_y, layout_h) = geo(visual, &view, &a);
+        assert!(
+            press_hits_card(visual, &view, &a, point(px(cx_x), px(top_y + 10.))),
+            "premise: pressing near the card top must select/start its drag"
+        );
+        assert!(
+            (layout_h - 64.).abs() <= 0.01,
+            "premise: decision card layout height at zoom 1 is 64px, got {layout_h}"
+        );
+
+        let idle_reprepare = |visual: &mut gpui::VisualTestContext, _x: f32, _top: f32| {
+            paint(visual);
+        };
+        let hover_reprepare = |visual: &mut gpui::VisualTestContext, x: f32, top: f32| {
+            visual.simulate_mouse_move(point(px(x), px(top + 10.)), None, Default::default());
+            visual.executor().advance_clock(std::time::Duration::from_secs(2));
+            visual.run_until_parked();
+            paint(visual);
+        };
+        let drag_reprepare = |visual: &mut gpui::VisualTestContext, x: f32, top: f32| {
+            visual.simulate_mouse_down(
+                point(px(x), px(top + 10.)),
+                MouseButton::Left,
+                Default::default(),
+            );
+            paint(visual);
+        };
+
+        let mut phases: Vec<(String, f32, f32)> = Vec::new();
+        let (h, want) = rendered_height(visual, &view, &a, &idle_reprepare);
+        phases.push(("idle".into(), h, want));
+        let (h, want) = rendered_height(visual, &view, &a, &hover_reprepare);
+        phases.push(("hover popover open".into(), h, want));
+
+        // Click-select (press + release at the centre), then measure idle again.
+        let (cx_x, top_y, _) = geo(visual, &view, &a);
+        let centre_pt = point(px(cx_x), px(top_y + 10.));
+        visual.simulate_mouse_down(centre_pt, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(centre_pt, MouseButton::Left, Default::default());
+        paint(visual);
+        let selected = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.selected.clone())
+        });
+        assert_eq!(
+            selected.as_deref(),
+            Some(a.as_str()),
+            "premise: clicking the card centre must select it"
+        );
+        let (h, want) = rendered_height(visual, &view, &a, &idle_reprepare);
+        phases.push(("after click-select".into(), h, want));
+
+        let mut release_heights: Vec<f32> = Vec::new();
+        for cycle in 1..=3 {
+            let (cx_x, top_y, _) = geo(visual, &view, &a);
+            let start = point(px(cx_x), px(top_y + 10.));
+            visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+            let m1 = point(px(f32::from(start.x) + 12.), px(f32::from(start.y) + 8.));
+            visual.simulate_mouse_move(m1, Some(MouseButton::Left), Default::default());
+            paint(visual);
+            if cycle == 1 {
+                let (h, want) = rendered_height(visual, &view, &a, &drag_reprepare);
+                phases.push(("mid-drag".into(), h, want));
+                // rendered_height probes end with mouse-up; re-press to finish the drag.
+                let (cx_x, top_y, _) = geo(visual, &view, &a);
+                let start = point(px(cx_x), px(top_y + 10.));
+                visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+                let m2 = point(px(f32::from(start.x) + 12.), px(f32::from(start.y) + 8.));
+                visual.simulate_mouse_move(m2, Some(MouseButton::Left), Default::default());
+                paint(visual);
+                visual.simulate_mouse_up(m2, MouseButton::Left, Default::default());
+            } else {
+                visual.simulate_mouse_up(m1, MouseButton::Left, Default::default());
+            }
+            paint(visual);
+            let (h, want) = rendered_height(visual, &view, &a, &idle_reprepare);
+            release_heights.push(h);
+            phases.push((format!("after drag {cycle} release"), h, want));
+        }
+
+        let report = phases
+            .iter()
+            .map(|(label, h, want)| format!("{label}: rendered {h:.2}px vs layout {want:.2}px"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        for (label, h, want) in &phases {
+            assert!(
+                (h - want).abs() <= 3.,
+                "real card rendered height must match layout height in phase {label:?}: {report}"
+            );
+        }
+        assert!(
+            release_heights
+                .windows(2)
+                .all(|pair| (pair[0] - pair[1]).abs() <= 1.),
+            "repeated drags must not accumulate card height: {report}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The wrapper must not eat the card's pointer. Drive a real `AppView` window with
@@ -3815,10 +4203,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Under a revision basis the three working-tree commands on a card must be
-    /// disabled while `copy id` and `centre on card` keep working.
+    /// Under a revision basis only the structural `validate store` command on a card
+    /// must be disabled. RED (user report): the editor items stay enabled (disabled
+    /// only when the card has no claims / rationale at all), as do `copy id` and
+    /// `centre on card`.
     #[test]
-    fn revision_basis_disables_the_working_tree_card_menu_items() {
+    fn revision_basis_disables_only_validate_on_the_card_menu() {
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/graph_pane.rs"))
                 .expect("read graph_pane source");
@@ -3836,20 +4226,30 @@ mod tests {
         let menu = &pane[menu_at..];
         assert!(
             menu.contains("shows_working_tree("),
-            "the card menu must read the display basis: {menu:?}"
+            "the card menu must still read the display basis for its structural commands: {menu:?}"
         );
-        for label in [
-            "open claims in editor",
-            "open rationale in editor",
-            "validate store",
+        for (label, disabled) in [
+            ("open claims in editor", ".disabled(no_claims"),
+            ("open rationale in editor", ".disabled(no_rationale"),
         ] {
             let item_at = menu
                 .find(label)
                 .unwrap_or_else(|| panic!("the card menu must still name {label:?}"));
-            let item = &menu[item_at.saturating_sub(160)..item_at + label.len() + 120];
+            let item = &menu[item_at..(item_at + label.len() + 160).min(menu.len())];
             assert!(
-                item.contains(".disabled("),
-                "{label:?} must be disabled under a revision basis: {item:?}"
+                item.contains(disabled) && !item.contains("!working_tree"),
+                "{label:?} must be enabled under a revision basis (disabled only for a missing file): {item:?}"
+            );
+        }
+        {
+            let label = "validate store";
+            let item_at = menu
+                .find(label)
+                .unwrap_or_else(|| panic!("the card menu must still name {label:?}"));
+            let item = &menu[item_at..(item_at + label.len() + 160).min(menu.len())];
+            assert!(
+                item.contains(".disabled(!working_tree)"),
+                "{label:?} must stay disabled under a revision basis: {item:?}"
             );
         }
         for label in ["copy id", "centre on card"] {
@@ -3858,6 +4258,137 @@ mod tests {
                 "{label:?} must stay available under a revision basis"
             );
         }
+    }
+
+    /// RED behavioural companion (stage4 rig): under a revision basis the card menu's
+    /// editor items must be enabled and open the working-tree files on disk, while
+    /// `validate store` stays guarded -- no keyboard walk may start a run.
+    #[gpui::test]
+    fn revision_basis_card_menu_editor_items_open_working_tree_files(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        fn revision_centre(
+            visual: &mut gpui::VisualTestContext,
+            view: &gpui::Entity<AppView>,
+            id: &str,
+        ) -> gpui::Point<gpui::Pixels> {
+            visual.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| {
+                    let card = view
+                        .layout
+                        .as_ref()
+                        .and_then(|layout| layout.cards.iter().find(|card| card.id == id))
+                        .unwrap_or_else(|| panic!("card {id:?} not laid out"));
+                    let (x, y) = view.viewport.screen((card.rect.x, card.rect.y));
+                    // Painted bounds are in window coordinates: the centre pane starts
+                    // below the toolbar and (in diff mode) right of the left pane.
+                    let left = if view.diff.is_some() { crate::theme::LEFT_W } else { 0. };
+                    point(
+                        px(left + x + card.rect.w * view.viewport.zoom / 2.),
+                        px(crate::theme::TOOLBAR_H + y + card.rect.h * view.viewport.zoom / 2.),
+                    )
+                })
+            })
+        }
+        fn paint(visual: &mut gpui::VisualTestContext) {
+            visual.update(|window, app| {
+                window.draw(app).clear(app);
+                window.draw(app).clear(app);
+            });
+        }
+
+        let (root, view, visual) = stage4_two_card_store(cx);
+        let a = "z".repeat(32);
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.diff = Some(crate::diff_view::DiffState {
+                    request: crate::diff_engine::DiffRequest {
+                        from: crate::diff_engine::DiffSide::WorkingTree,
+                        to: crate::diff_engine::DiffSide::Revision(
+                            "revision-under-test".to_string(),
+                        ),
+                    },
+                    result: Some(std::rc::Rc::new(crate::diff_engine::DiffResult {
+                        from: crate::diff_engine::DiffSide::WorkingTree,
+                        to: crate::diff_engine::DiffSide::Revision(
+                            "revision-under-test".to_string(),
+                        ),
+                        graph: deccy::diff::diff(
+                            &deccy::diff::Snapshot::new(),
+                            &deccy::diff::Snapshot::new(),
+                        ),
+                        from_snapshot: deccy::diff::Snapshot::new(),
+                        to_snapshot: deccy::diff::Snapshot::new(),
+                        marks: std::collections::BTreeMap::new(),
+                    })),
+                    error: None,
+                    running: false,
+                    generation: 0,
+                    overlay: true,
+                    history_target: None,
+                    revisions: None,
+                    resolve_default: false,
+                    text: Default::default(),
+                });
+                cx.notify();
+            });
+        });
+        paint(visual);
+        visual.run_until_parked();
+        paint(visual);
+        let basis = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.shows_working_tree())
+        });
+        assert!(!basis, "fixture premise: the injected diff is a revision basis");
+
+        let mut opened_paths = std::collections::BTreeSet::new();
+        for downs in 1..=6 {
+            visual.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.editor = None;
+                    view.editor_sub = None;
+                    view.runs.clear();
+                    view.running = None;
+                    cx.notify();
+                });
+            });
+            paint(visual);
+            let at = revision_centre(visual, &view, &a);
+            stage4_open_menu_item(visual, at, &format!("{}enter", "down ".repeat(downs)));
+            paint(visual);
+            let state = visual.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| {
+                    (
+                        view.editor.as_ref().map(|s| s.path().to_path_buf()),
+                        view.runs.len(),
+                        view.running.clone(),
+                    )
+                })
+            });
+            assert!(
+                state.1 == 0 && state.2.is_none(),
+                "validate store must stay guarded under a revision ({downs} down): {state:?}"
+            );
+            if let Some(path) = &state.0 {
+                assert!(
+                    path == &root.join("claim.md")
+                        || path == &root.join(".deccy/rationale/a.md"),
+                    "a card editor item under a revision must open a working-tree file on disk ({downs} down): {state:?}"
+                );
+                opened_paths.insert(path.clone());
+            }
+            visual.simulate_keystrokes("escape");
+            paint(visual);
+        }
+        assert!(
+            opened_paths.contains(&root.join("claim.md")),
+            "open claims in editor must act under a revision basis: {opened_paths:?}"
+        );
+        assert!(
+            opened_paths.contains(&root.join(".deccy/rationale/a.md")),
+            "open rationale in editor must act under a revision basis: {opened_paths:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
