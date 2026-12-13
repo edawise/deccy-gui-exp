@@ -1460,6 +1460,8 @@ pub(crate) fn render_drawer(
                 let screen = session.screen();
                 let (rows, _) = screen.size();
                 let (cursor_row, cursor_col) = screen.cursor_position();
+                let displayed_cursor_row =
+                    terminal::cursor_display_row(cursor_row, screen.scrollback(), rows);
                 let show_cursor = !screen.hide_cursor();
                 let selection = view.terminal_selection;
                 for row in 0..rows {
@@ -1480,7 +1482,7 @@ pub(crate) fn render_drawer(
                         )> = None;
                         for ch in spec.text.chars() {
                             let cursor_under = show_cursor
-                                && row == cursor_row
+                                && displayed_cursor_row == Some(usize::from(row))
                                 && column == usize::from(cursor_col);
                             let selected = selection.is_some_and(|sel| {
                                 terminal::selection_contains(&sel, column, row as usize)
@@ -1528,7 +1530,10 @@ pub(crate) fn render_drawer(
                         }
                     }
                     let cursor_visible = show_cursor && !screen.hide_cursor();
-                    if cursor_visible && row == cursor_row && usize::from(cursor_col) >= column {
+                    if cursor_visible
+                        && displayed_cursor_row == Some(usize::from(row))
+                        && usize::from(cursor_col) >= column
+                    {
                         let cursor_fg = rgba_bytes(*theme::BACKGROUND);
                         let cursor_bg = rgba_bytes(*theme::ACCENT);
                         push_terminal_run(
@@ -1791,10 +1796,12 @@ pub(crate) fn render_right_rail(
             .w_full()
             .children([
                 Tab::new()
+                    .flex_1()
                     .label("Details")
                     .child(div().id("tab-details").w_0().h_0())
                     .small(),
                 Tab::new()
+                    .flex_1()
                     .label("Rationale")
                     .child(div().id("tab-prose").w_0().h_0())
                     .small(),
@@ -6603,6 +6610,18 @@ fn later() {}
 
     #[test]
     fn stage_c_rail_tab_bar_stretches_full_width() {
+        // RED (user fix): container + TabBar stretching with .w_full() only
+        // stretches the bar/underline; the tabs still hug their labels.
+        // gpui-component's TabBar sizes each tab wrapper from the tab's own
+        // flex_grow/flex_basis (vendored tab_bar.rs ~L561: "a tab's own
+        // flex_grow / flex_basis (e.g. flex_1()) must size it"), so each
+        // rail Tab must carry .flex_1() to take an equal share of the full
+        // width. No painted-bounds pin: the tab-details/tab-prose markers
+        // are zero-size child divs that never surface as elements (see
+        // stage_c_right_rail_hidden_without_selection_and_shown_with_selection)
+        // and the TabBar tab wrappers are anonymous, so per-tab widths
+        // cannot be measured via stage5_bounds without production ids;
+        // this source pin asserts the contract the vendored TabBar honours.
         let panels = stage_c_production("panels.rs");
         let rail = stage_c_fn(&panels, "fn render_right_rail(");
         let bar_at = rail.find("let bar").expect("tab bar container in render_right_rail");
@@ -6620,8 +6639,283 @@ fn later() {}
         );
         assert!(
             !tabbar.contains(".flex_none()"),
-            "the rail TabBar must not keep .flex_none(): {tabbar:?}"
+            "the rail TabBar must not keep .flex_none() (width must come from the tabs growing, not the bar hugging/shrinking): {tabbar:?}"
         );
+        // Both tabs (Details, then Rationale, in declaration order) must
+        // individually carry .flex_1() so each takes an equal share.
+        let tab_starts: Vec<usize> = tabbar.match_indices("Tab::new()").map(|(at, _)| at).collect();
+        assert_eq!(
+            tab_starts.len(),
+            2,
+            "render_right_rail must declare exactly two tabs (Details/Rationale): {tabbar:?}"
+        );
+        for (ix, (start, label)) in tab_starts.iter().zip(["Details", "Rationale"]).enumerate() {
+            let end = tab_starts.get(ix + 1).copied().unwrap_or(tabbar.len());
+            let tab = &tabbar[*start..end];
+            assert!(
+                tab.contains(&format!(".label(\"{label}\")")),
+                "rail tab #{ix} must be the {label:?} tab: {tab:?}"
+            );
+            assert!(
+                tab.contains(".flex_1()"),
+                "rail {label} tab must carry .flex_1() so it takes an equal share of the full rail width (TabBar sizes the wrapper from the tab's own flex_grow/flex_basis; .w_full() on the bar alone leaves tabs hugging content): {tab:?}"
+            );
+            assert!(
+                !tab.contains(".flex_none()"),
+                "rail {label} tab must not carry .flex_none(): {tab:?}"
+            );
+        }
+    }
+
+    // JUDGE (test-only): behavioural checks for the hover-tooltip and rail-tab
+    // fixes on the REAL mounted AppView (not a replicated harness).
+    //
+    // Tabs: gpui-component Tab elements DO register in `window.elements()`
+    // with their labels and laid-out bounds, so equal full width is measured
+    // directly from the painted Tab bounds (centres at ~1/4 and ~3/4 of the
+    // span, equal widths), plus click switching both ways.
+    //
+    // Hover tooltip: the popover body is plain divs, which register neither
+    // in `window.elements()` nor in the text-component probe
+    // (`test_support::texts` only records gpui-base text components; verified
+    // empirically — after a hover dwell both probes are byte-identical to
+    // idle, and graph_pane's own real-card probe documents the same). Painted
+    // popover text order therefore cannot be read without production debug
+    // ids. What is asserted here behaviourally: the card is found at its
+    // laid-out geometry, a press there hits/starts its drag (premise), the
+    // model attaches findings to the node (premise for the WARN lines), and
+    // behaviourally: after a hover dwell the open popover intercepts a press
+    // on the card point, and once it closes the same press starts the card
+    // drag — the branch that drops the HoverCard (drag suppression). The
+    // builder order/content
+    // itself (title TEXT_LARGE first, kind·type muted second, no count
+    // header, findings WARN, more-line muted/gated) is pinned by
+    // `stage_b_hover_title_first_warn_findings_no_count_header` in
+    // graph_pane.rs, run in the same suite.
+    fn judge_tab_bounds(
+        cx: &mut gpui::VisualTestContext,
+    ) -> Vec<(String, gpui::Bounds<gpui::Pixels>)> {
+        use gpui::test::TestQueryExt as _;
+        cx.update(|window, _| {
+            window
+                .elements()
+                .iter()
+                .filter(|e| format!("{:?}", e.path()).contains("gpui_component::tab::tab::Tab"))
+                .filter_map(|e| e.label().map(|l| (l.to_string(), e.bounds())))
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn judge_hover_card_press_and_drag_after_hover_dwell(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        // One decision node, title HoverJudgeTitle, rationale:null so the model
+        // attaches findings (no-rationale, plus orphan) to it.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as usize);
+        let root = std::env::temp_dir()
+            .join(format!("deccy-judge-hover-{}-{unique}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".deccy/nodes")).expect("nodes dir");
+        fs::create_dir_all(root.join(".deccy/rationale")).expect("rationale dir");
+        let node_id = "z".repeat(32);
+        fs::write(
+            root.join(".deccy/nodes").join(format!("{node_id}.json")),
+            format!(
+                "{{\"claims\":{{}},\"id\":\"{node_id}\",\"kind\":\"decision\",\
+                 \"rationale\":null,\"title\":\"HoverJudgeTitle\",\"type\":\"text\"}}\n"
+            ),
+        )
+        .expect("write node");
+        let (view, mut cx) = stage5_mount!(cx, root);
+        view.update(cx, |view, cx| {
+            view.viewport.zoom = 1.;
+            view.viewport.pan = (40., 10.);
+            view.fit_pending = false;
+            cx.notify();
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+            stage5_paint(&mut cx);
+        }
+        // Premise: the model attached findings to the hovered node, so the
+        // popover has WARN lines to render (count > 0; construction dedupes
+        // and takes the first three — pinned by the stage_b source test).
+        let n_findings = view.read_with(cx, |view, _| {
+            view.model
+                .as_ref()
+                .and_then(|m| m.nodes.get(&node_id))
+                .map_or(0, |n| n.findings.len())
+        });
+        assert!(
+            n_findings >= 1,
+            "premise: hovered node must carry findings, got {n_findings}"
+        );
+        // Card geometry from the laid-out layout + measured pane bounds
+        // (same probe as graph_pane's real-card test): centre-x, near-top y.
+        let card_pt: gpui::Point<gpui::Pixels> = view.read_with(cx, |view, _| {
+            let pane = view.graph_pane_bounds.expect("pane bounds measured");
+            let card = view
+                .layout
+                .as_ref()
+                .and_then(|l| l.cards.iter().find(|c| c.id == node_id))
+                .expect("card laid out");
+            let (sx, sy) = view.viewport.screen((card.rect.x, card.rect.y));
+            gpui::point(
+                gpui::px(f32::from(pane.origin.x) + sx + card.rect.w * view.viewport.zoom * 0.5),
+                gpui::px(f32::from(pane.origin.y) + sy + 10.),
+            )
+        });
+        // Premise: a press near the card top hits the card (starts its drag).
+        cx.simulate_mouse_down(card_pt, MouseButton::Left, Default::default());
+        let hit = view.read_with(cx, |view, _| {
+            view.card_drag.as_ref().is_some_and(|d| d.id == node_id)
+        });
+        cx.simulate_mouse_up(card_pt, MouseButton::Left, Default::default());
+        stage5_paint(&mut cx);
+        assert!(hit, "premise: pressing the card must start its drag");
+        // Hover dwell past the 0.6s HoverCard open delay. The popover is the
+        // only new layer over the card, and it intercepts the press at the
+        // card point (no card drag starts) — the observable that it opened,
+        // since its plain-div text registers in neither probe (see above).
+        cx.simulate_mouse_move(card_pt, None, Default::default());
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        stage5_paint(&mut cx);
+        cx.simulate_mouse_down(card_pt, MouseButton::Left, Default::default());
+        let blocked = view.read_with(cx, |view, _| {
+            view.card_drag.as_ref().is_some_and(|d| d.id == node_id)
+        });
+        cx.simulate_mouse_up(card_pt, MouseButton::Left, Default::default());
+        stage5_paint(&mut cx);
+        assert!(
+            !blocked,
+            "with the hover popover open, a press on the card point must be intercepted by the popover layer (no card drag)"
+        );
+        // Move away past the hover-close delay: the popover closes, and the
+        // same press engages the card drag again — the branch that drops
+        // the HoverCard entirely while dragging (drag suppression).
+        cx.simulate_mouse_move(
+            gpui::point(gpui::px(10.), gpui::px(10.)),
+            None,
+            Default::default(),
+        );
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        stage5_paint(&mut cx);
+        cx.simulate_mouse_down(card_pt, MouseButton::Left, Default::default());
+        let dragging = view.read_with(cx, |view, _| {
+            view.card_drag.as_ref().is_some_and(|d| d.id == node_id)
+        });
+        assert!(
+            dragging,
+            "once the hover popover has closed, pressing the card must start its drag"
+        );
+        cx.simulate_mouse_up(card_pt, MouseButton::Left, Default::default());
+        stage5_paint(&mut cx);
+        let released = view.read_with(cx, |view, _| view.card_drag.is_none());
+        assert!(released, "card drag must release cleanly after mouse-up");
+        let _ = fs::remove_dir_all(&view.read_with(cx, |v, _| v.root.clone()));
+    }
+
+    #[gpui::test]
+    fn judge_rail_tabs_painted_equal_full_width_and_switching(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        stage5_init(cx);
+        let (root, node) = stage5_fixture("judge-tabs", 2, 4, "long.txt");
+        let (view, mut cx) = stage5_mount!(cx, root.clone());
+        view.update(cx, |view, cx| {
+            view.select(node, cx);
+            view.detail_tab = DetailTab::Details;
+            cx.notify();
+        });
+        stage5_paint(&mut cx);
+        let tabs = judge_tab_bounds(&mut cx);
+        let tab = |label: &str| {
+            tabs.iter()
+                .find(|(l, _)| l == label)
+                .map(|(_, b)| *b)
+                .unwrap_or_else(|| panic!("{label:?} Tab element must paint: {tabs:?}"))
+        };
+        let details = tab("Details");
+        let rationale = tab("Rationale");
+        let dw = f32::from(details.size.width);
+        let rw = f32::from(rationale.size.width);
+        let d_left = f32::from(details.origin.x);
+        let span_left = d_left;
+        let span_right = f32::from(rationale.origin.x) + rw;
+        let span_w = span_right - span_left;
+        let d_cx = d_left + dw * 0.5;
+        let r_cx = f32::from(rationale.origin.x) + rw * 0.5;
+        assert!(
+            span_w > 200.,
+            "premise: the two painted tabs must span a wide rail to discriminate flexing from hugging: span {span_w}"
+        );
+        assert!(
+            (dw - rw).abs() <= 1.,
+            "flex_1 tabs must paint equal widths: Details {dw}, Rationale {rw}"
+        );
+        assert!(
+            dw > 120.,
+            "each flex_1 tab must take ~half the rail, not hug its label: width {dw}"
+        );
+        assert!(
+            (d_cx - (span_left + span_w * 0.25)).abs() <= 8.,
+            "Details centre {d_cx} must sit at ~1/4 of the tab span ({span_left}..{span_right})"
+        );
+        assert!(
+            (r_cx - (span_left + span_w * 0.75)).abs() <= 8.,
+            "Rationale centre {r_cx} must sit at ~3/4 of the tab span ({span_left}..{span_right})"
+        );
+        assert!(
+            ((d_cx + r_cx) * 0.5 - (span_left + span_w * 0.5)).abs() <= 8.,
+            "tab centres must be symmetric about the span centre: details {d_cx}, rationale {r_cx}, span {span_left}..{span_right}"
+        );
+        // Switching by clicking the (flexed) Rationale tab still works.
+        cx.simulate_mouse_down(rationale.center(), MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(rationale.center(), MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        stage5_paint(&mut cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.detail_tab),
+            DetailTab::Prose,
+            "clicking the Rationale tab must switch detail_tab to Prose"
+        );
+        let paths = stage5_paths(&mut cx);
+        assert!(
+            paths.iter().any(|p| p.contains("prose-scroll")),
+            "prose pane must paint after switching: {paths:?}"
+        );
+        // Tab geometry is stable across the switch (the underline indicator
+        // slides to measured wrapper bounds; it does not move the tabs).
+        let tabs2 = judge_tab_bounds(&mut cx);
+        let details2 = tabs2
+            .iter()
+            .find(|(l, _)| l == "Details")
+            .map(|(_, b)| *b)
+            .expect("Details tab must still paint after switching");
+        let d_cx2 = f32::from(details2.origin.x) + f32::from(details2.size.width) * 0.5;
+        assert!(
+            (d_cx2 - d_cx).abs() <= 2.,
+            "Details centre must not move on switch: {d_cx} -> {d_cx2}"
+        );
+        cx.simulate_mouse_down(details2.center(), MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(details2.center(), MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        stage5_paint(&mut cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.detail_tab),
+            DetailTab::Details,
+            "clicking back to Details must switch detail_tab to Details"
+        );
+        let paths = stage5_paths(&mut cx);
+        assert!(
+            paths.iter().any(|p| p.contains("details-scroll")),
+            "details pane must paint after switching back: {paths:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -7110,6 +7404,55 @@ fn later() {}
         assert!(
             selected_branch.contains("rgba_bytes(*theme::SELECTION)"),
             "selected branch must use the SELECTION bg: {selected_branch:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_cursor_paint_follows_the_scrolled_display_row() {
+        // Bug: "when scrolling terminal, cursor is not scrolling with rest of
+        // text". vt100's cursor_position() is in live-grid coordinates and
+        // does not move with set_scrollback (pinned in terminal.rs:
+        // vt100_cursor_position_is_in_live_grid_not_displayed_rows), while
+        // row_runs/screen.cell index the displayed (scrolled) rows. The
+        // drawer must therefore map the cursor through
+        // terminal::cursor_display_row(cursor_row, scrollback_offset, rows)
+        // and paint only when that displayed row is Some(...): at offset 0
+        // the mapping is the identity (cursor stays on its prompt row), at
+        // offset k > 0 the highlight moves down k rows with its line, and
+        // when k + cursor_row >= rows no ACCENT cursor is painted at all.
+        let panels = stage_d_production("panels.rs");
+        let drawer = stage_d_fn(&panels, "fn render_drawer(");
+        let arm = stage_d_terminal_arm(drawer);
+        let compact = stage_d_compact(arm);
+
+        assert!(
+            compact.contains("terminal::cursor_display_row("),
+            "the terminal arm must map the cursor through terminal::cursor_display_row: {arm:?}"
+        );
+        let call = stage_d_call(arm, "cursor_display_row(");
+        let call_compact = stage_d_compact(call);
+        assert!(
+            call_compact.contains("cursor_display_row(cursor_row,"),
+            "the displayed cursor row must be computed from the raw cursor_row: {call:?}"
+        );
+        assert!(
+            call_compact.contains("scrollback()"),
+            "the displayed cursor row must be computed from the applied scrollback offset (screen.scrollback()): {call:?}"
+        );
+        assert!(
+            !compact.contains("row==cursor_row"),
+            "rendering must not compare the displayed row index directly to the raw live-grid cursor_row (that pins the highlight to a fixed row over unrelated text while scrolled back): {arm:?}"
+        );
+        // Judge addition: BOTH cursor paint sites (the in-cell highlight and
+        // the trailing past-EOL cell) must gate on the mapped displayed row.
+        // Dropping the gate at either site would not reintroduce
+        // `row==cursor_row`, so the raw-comparison check above cannot catch it.
+        assert_eq!(
+            compact
+                .matches("displayed_cursor_row==Some(usize::from(row))")
+                .count(),
+            2,
+            "both cursor paint sites must gate on displayed_cursor_row: {arm:?}"
         );
     }
 

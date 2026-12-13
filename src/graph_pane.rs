@@ -1022,27 +1022,22 @@ pub(crate) fn render_pane(
                         .text_size(px(theme::TEXT_SMALL))
                         .child(
                             div()
-                                .text_color(*theme::MUTED)
-                                .child(kind_label),
-                        )
-                        .child(
-                            div()
                                 .text_size(px(theme::TEXT_LARGE))
                                 .text_color(*theme::TEXT)
                                 .child(node.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_color(*theme::MUTED)
+                                .child(kind_label),
                         );
                     if !node.findings.is_empty() {
-                        body = body.child(
-                            div()
-                                .text_color(*theme::WARN)
-                                .child(if node.finding_total == 1 {
-                                    "1 finding".to_string()
-                                } else {
-                                    format!("{} findings", node.finding_total)
-                                }),
-                        );
                         for line in &node.findings {
-                            body = body.child(div().child(line.clone()));
+                            body = body.child(
+                                div()
+                                    .text_color(*theme::WARN)
+                                    .child(line.clone()),
+                            );
                         }
                         if !node.more_findings.is_empty() {
                             body = body.child(
@@ -4773,6 +4768,145 @@ mod tests {
         assert!(
             badges_region.contains(".text_color("),
             "hover badges must render as plain coloured text, not pills: {badges_region:?}"
+        );
+    }
+
+    /// RED (user fix): hover tooltip puts the title at the top, drops the
+    /// "N findings"/"1 finding" count header entirely, and renders the
+    /// finding lines themselves in theme::WARN. The "N more findings"
+    /// overflow line stays muted, plain text, only when `more_findings` is
+    /// non-empty (construction keeps the >3 distinct-findings threshold).
+    /// `finding_total` may remain in CardHoverDetails/construction for that
+    /// more-line computation, but the content builder must not render a
+    /// count header from it.
+    #[test]
+    fn stage_b_hover_title_first_warn_findings_no_count_header() {
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
+        let hover_at = real.find("HoverCard::new(").expect("HoverCard construction");
+        let hover_end = real[hover_at..]
+            .find("surface = surface.child(")
+            .map(|offset| hover_at + offset)
+            .unwrap_or(real.len());
+        let hover = &real[hover_at..hover_end];
+        let content = stage3_call_source(hover, ".content(").expect("hover content builder");
+        let compact = stage_b_compact(content);
+        let mut violations: Vec<String> = Vec::new();
+
+        // (1) Title first: in rendered child order inside the body builder,
+        // the title element (TEXT_LARGE + node.title) precedes the kind/type
+        // line. Search from `let mut body` so a hoisted `let kind_label`
+        // above the builder does not count as the rendered kind line; the
+        // kind line is its first rendered use after the body starts.
+        let body_at = content
+            .find("let mut body")
+            .or_else(|| content.find("let body"));
+        match body_at {
+            Some(body_at) => {
+                let after_body = &content[body_at..];
+                let title_at = after_body.find("node.title");
+                let kind_at = after_body
+                    .find("kind_label")
+                    .or_else(|| after_body.find("node.kind"));
+                match (title_at, kind_at) {
+                    (Some(title_at), Some(kind_at)) if title_at < kind_at => {}
+                    (Some(_), Some(_)) => violations.push(format!(
+                        "title must precede the kind/type line in the content builder (title at {title_at:?}, kind at {kind_at:?}): {content:?}"
+                    )),
+                    _ => violations.push(format!(
+                        "content builder must render both node.title and the kind/type line: {content:?}"
+                    )),
+                }
+                if let Some(title_at) = title_at {
+                    let ctx = &after_body[title_at.saturating_sub(200)..title_at];
+                    if !ctx.contains("theme::TEXT_LARGE") {
+                        violations.push(format!(
+                            "the (first) title element must be TEXT_LARGE: {ctx:?} in {content:?}"
+                        ));
+                    }
+                }
+            }
+            None => violations.push(format!(
+                "content builder must build a body div: {content:?}"
+            )),
+        }
+
+        // (2) No count header in the content builder: no "{} findings" /
+        // "1 finding" construction, and no finding_total reference at all
+        // in content (it may remain in the struct/construction).
+        for banned in ["\"{} findings\"", "\"1 finding\"", "\"{} finding\""] {
+            if content.contains(banned) {
+                violations.push(format!(
+                    "hover content must not render a findings count header ({banned}): {content:?}"
+                ));
+            }
+        }
+        if content.contains("finding_total") {
+            violations.push(format!(
+                "hover content must not reference finding_total (no count header; finding_total may remain only in CardHoverDetails/construction): {content:?}"
+            ));
+        }
+
+        // (3) Finding lines themselves in WARN: the `for line in &node.findings`
+        // loop divs (not a header above them) get .text_color(*theme::WARN).
+        let loop_at = content
+            .find("for line in &node.findings")
+            .or_else(|| content.find("for line in"));
+        match loop_at {
+            Some(loop_at) => {
+                let rest = &content[loop_at..];
+                let end = rest
+                    .find("more_findings")
+                    .unwrap_or_else(|| rest.len().min(400));
+                let loop_region = &rest[..end];
+                let loop_compact = stage_b_compact(loop_region);
+                if !loop_compact.contains(".text_color(*theme::WARN)") {
+                    violations.push(format!(
+                        "findings loop divs must get .text_color(*theme::WARN): {loop_region:?}"
+                    ));
+                }
+                if !loop_compact.contains("line.clone()") {
+                    violations.push(format!(
+                        "findings loop must still render each line: {loop_region:?}"
+                    ));
+                }
+            }
+            None => violations.push(format!(
+                "content builder must keep a findings loop over node.findings: {content:?}"
+            )),
+        }
+
+        // Guards (already true, must stay true): the more-line is muted plain
+        // text and only rendered when more_findings is non-empty; construction
+        // keeps the >3 threshold and the more-findings wording.
+        if !compact.contains("if!node.more_findings.is_empty()") {
+            violations.push(format!(
+                "more-line must be gated on !node.more_findings.is_empty(): {content:?}"
+            ));
+        } else if let Some(more_at) = content.find("more_findings.is_empty()") {
+            let region_end = (more_at + 300).min(content.len());
+            let region = stage_b_compact(&content[more_at..region_end]);
+            if !region.contains(".text_color(*theme::MUTED)") || !region.contains("more_findings") {
+                violations.push(format!(
+                    "more-line must stay muted plain text (theme::MUTED + more_findings): {region:?}"
+                ));
+            }
+        }
+        let construction = stage_b_compact(&real[..hover_at]);
+        if !construction.contains("finding_total>3")
+            || !real[..hover_at].contains("\"1 more finding\"")
+            || !real[..hover_at].contains("\"{} more findings\"")
+        {
+            violations.push(format!(
+                "construction must keep the >3 more-findings threshold/wording (finding_total>3, \"1 more finding\", \"{{}} more findings\"): {:?}",
+                &real[..hover_at]
+            ));
+        }
+
+        assert!(
+            violations.is_empty(),
+            "hover tooltip user fixes not implemented yet (RED): {}",
+            violations.join("; ")
         );
     }
 
