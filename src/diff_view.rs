@@ -11723,6 +11723,513 @@ mod tests {
         assert!((sizes.iter().sum::<f32>() - viewport_w).abs() <= 2., "widths fill window: {sizes:?} vs {viewport_w}");
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Painted left-pane widths across rail hide/show (RED follow-up to klozxlzr).
+    //
+    // klozxlzr pinned `ResizableState::sizes()` stability and those widths are
+    // indeed stable. But `sizes()` is only the flex *basis* vector: the
+    // resizable panels keep `flex_grow: 1` (only the rail has `.flex_none()`),
+    // so whenever the visible bases do not sum to the container, flex paints
+    // something else. Hiding the rail is exactly that case: `sync_panel_visibility`
+    // zeroes the rail slot and leaves the other bases untouched
+    // ([420, 1120, 0] at 1920px), the freed 380px is split by flex-grow between
+    // the left and centre panels, and the left pane PAINTS at 610px while
+    // `sizes()` still says 420 — indefinitely, no deferred correction runs on
+    // the hide path. Showing the rail again restores the basis sum (and the
+    // klozxlzr deferred resize), so the pane visibly jumps back to 420. That
+    // painted jump is the user-visible bug. The tests below measure the
+    // painted bounds of the `diff-left-pane` element and the `panes` resize
+    // handles, and pin painted == sizes == user width in both rail states.
+
+    /// Painted widths of the three `panes` slots (left, centre, rail). The
+    /// panel wrappers and the graph pane are plain divs that never register
+    /// in `window.elements()` (verified empirically from the snapshot paths),
+    /// so the slots are read from what does register: `diff-left-pane`
+    /// (test_support, fills the left panel) for the left slot, and the
+    /// resize handles' painted origins for the slot boundaries — the handle
+    /// under panel 1 sits on the left/centre boundary, the handle under
+    /// panel 2 on the centre/rail boundary (absent while the rail is hidden,
+    /// when the centre runs to the viewport edge).
+    fn painted_panes_panel_widths(cx: &mut gpui::VisualTestContext) -> [f32; 3] {
+        use gpui::test::TestQueryExt as _;
+        let left = painted_diff_left_width(cx);
+        let viewport_w = cx.update(|window, _| window.viewport_size().width.as_f32());
+        let boundary_x = |cx: &mut gpui::VisualTestContext, panel_ix: usize, handle_ix: usize| -> Option<f32> {
+            let mut found = None;
+            cx.update(|window, _| {
+                for element in window.elements() {
+                    let path = format!("{:?}", element.path());
+                    if path.contains("Name(\"panes\")")
+                        && !path.contains("Name(\"diff-split\")")
+                        && path.contains(&format!("NamedInteger(\"resizable-panel\", {panel_ix})"))
+                        && path.contains(&format!("NamedInteger(\"resizable-handle\", {handle_ix})"))
+                    {
+                        // The handle straddles the boundary (absolute -4px),
+                        // so its centre x is the painted slot edge.
+                        found = Some(element.bounds().center().x.as_f32());
+                    }
+                }
+            });
+            found
+        };
+        let centre_right = boundary_x(cx, 2, 1).unwrap_or(viewport_w);
+        [left, centre_right - left, viewport_w - centre_right]
+    }
+
+    /// The painted width of the `diff-left-pane` element itself — what the user sees.
+    fn painted_diff_left_width(cx: &mut gpui::VisualTestContext) -> f32 {
+        diff_element(cx, "diff-left-pane")
+            .unwrap_or_else(|| panic!("diff-left-pane must paint: {:?}", diff_paths(cx)))
+            .bounds()
+            .size
+            .width
+            .as_f32()
+    }
+
+    /// Pin the painted geometry at `phase`: the left pane paints at the
+    /// user-set `target`, its panel wrapper agrees, `sizes()[0]` agrees with
+    /// both (painted must not diverge from state), the centre panel paints the
+    /// remainder of the window, and the rail paints RIGHT_W when shown and
+    /// nothing when hidden.
+    fn assert_painted_diff_left_width(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+        target: f32,
+        phase: &str,
+    ) {
+        let (sizes, _centre, viewport_w) = diff_pane_snapshot(view, cx);
+        let painted = painted_panes_panel_widths(cx);
+        let left_inner = painted_diff_left_width(cx);
+        let selected = view.read_with(cx, |v: &AppView, _| v.selected.is_some());
+        let got = format!(
+            "{phase}: painted left(inner)={left_inner:.0} panels={painted:?} sizes={sizes:?} viewport={viewport_w:.0} selected={selected}"
+        );
+        assert_eq!(sizes.len(), 3, "{got}");
+        assert!(
+            (left_inner - target).abs() <= 2.,
+            "{got}: diff-left-pane must PAINT at the user-set width {target}"
+        );
+        assert!(
+            (painted[0] - left_inner).abs() <= 2.,
+            "{got}: left slot must agree with the diff-left-pane element"
+        );
+        assert!(
+            (sizes[0] - target).abs() <= 2.,
+            "{got}: sizes()[0] must stay at {target} (state/painted consistency)"
+        );
+        let expected_centre = if selected {
+            viewport_w - target - crate::theme::RIGHT_W
+        } else {
+            viewport_w - target
+        };
+        assert!(
+            (painted[1] - expected_centre).abs() <= 2.,
+            "{got}: centre panel must paint the remainder {expected_centre:.0} beside left+rail"
+        );
+        if selected {
+            assert!(
+                (painted[2] - crate::theme::RIGHT_W).abs() <= 2.,
+                "{got}: rail must paint at RIGHT_W while shown"
+            );
+        } else {
+            assert!(painted[2].abs() <= 2., "{got}: hidden rail must paint nothing");
+        }
+    }
+
+    /// Drag the diff left divider with real mouse events (down on the painted
+    /// handle, moves, up — all in one update, as a real drag delivers them),
+    /// landing the handle at absolute window x = `target_x`.
+    fn mouse_drag_diff_left_divider(cx: &mut gpui::VisualTestContext, target_x: f32) {
+        let left = diff_element(cx, "diff-left-pane")
+            .expect("left pane paints before a divider drag")
+            .bounds();
+        let start_x = left.origin.x.as_f32() + left.size.width.as_f32();
+        let mid_y = left.origin.y.as_f32() + 200.;
+        cx.update(|window, cx| {
+            use gpui::InputEvent as _;
+            window.dispatch_event(
+                gpui::MouseDownEvent {
+                    position: gpui::point(gpui::px(start_x - 2.), gpui::px(mid_y)),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            for x in [start_x + 40., target_x] {
+                window.dispatch_event(
+                    gpui::MouseMoveEvent {
+                        position: gpui::point(gpui::px(x), gpui::px(mid_y)),
+                        pressed_button: Some(gpui::MouseButton::Left),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+            window.dispatch_event(
+                gpui::MouseUpEvent {
+                    position: gpui::point(gpui::px(target_x), gpui::px(mid_y)),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        settle_diff_panes(cx);
+    }
+
+    /// RED: with a custom left width and the rail open, hiding the rail (Esc,
+    /// then an empty-canvas click) must not change the PAINTED left width —
+    /// measured on the `diff-left-pane` element, not just `sizes()`. On
+    /// klozxlzr this paints 610px (420 + 380/2 of flex-grow) while `sizes()`
+    /// still reads [420, 1120, 0].
+    #[gpui::test]
+    fn painted_left_width_keeps_user_width_when_the_rail_hides_in_diff_mode(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let fixture = revision_fixture("painted-left-hide-esc-canvas");
+        let (view, mut cx) = diff_mount!(cx, fixture.store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(&mut cx);
+        assert!(painted_id_present(&mut cx, "diff-left-pane"), "left pane paints in diff mode");
+
+        let target = crate::theme::LEFT_W + 120.;
+        drag_diff_left_pane(&view, &mut cx, target);
+        assert_painted_diff_left_width(&view, &mut cx, target, "rail open + dragged");
+
+        // Esc deselects -> rail hides. Painted left must not move.
+        cx.simulate_keystrokes("escape");
+        diff_paint(&mut cx);
+        assert!(
+            view.read_with(cx, |v: &AppView, _| v.selected.is_none()),
+            "fixture: Esc must hide the rail"
+        );
+        settle_diff_panes(&mut cx);
+        assert_painted_diff_left_width(&view, &mut cx, target, "rail hidden via Esc");
+
+        // j selects again -> rail shows at the same left width.
+        cx.simulate_keystrokes("j");
+        settle_diff_panes(&mut cx);
+        assert!(
+            view.read_with(cx, |v: &AppView, _| v.selected.is_some()),
+            "fixture: j must show the rail again"
+        );
+        assert_painted_diff_left_width(&view, &mut cx, target, "rail reshown via j");
+
+        // Clicking empty graph canvas deselects -> rail hides again, same width.
+        let at = gpui::point(gpui::px(1500.), gpui::px(120.));
+        cx.simulate_mouse_down(at, gpui::MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(at, gpui::MouseButton::Left, Default::default());
+        diff_paint(&mut cx);
+        assert!(
+            view.read_with(cx, |v: &AppView, _| v.selected.is_none()),
+            "fixture: empty-canvas click must hide the rail"
+        );
+        settle_diff_panes(&mut cx);
+        assert_painted_diff_left_width(&view, &mut cx, target, "rail hidden via canvas click");
+    }
+
+    /// RED: real mouse divider drags in both rail states, across repeated
+    /// hide/show flips. The handle's painted x is the left pane's right edge;
+    /// after a rail hide it must still sit at the user-set width, and a drag
+    /// made while hidden must set the width both painted states keep.
+    #[gpui::test]
+    fn painted_left_width_stable_across_repeated_flips_after_real_mouse_drags(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("painted-left-mouse-flips");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(&mut cx);
+
+        mouse_drag_diff_left_divider(&mut cx, 420.);
+        assert_painted_diff_left_width(&view, &mut cx, 420., "mouse-dragged open to 420");
+
+        view.update(cx, |view, cx| {
+            view.selected = None;
+            cx.notify();
+        });
+        settle_diff_panes(&mut cx);
+        assert_painted_diff_left_width(&view, &mut cx, 420., "hidden after mouse drag (flip 1)");
+
+        // Dragging while hidden starts from the painted handle wherever it
+        // sits and sets the width the show must keep.
+        mouse_drag_diff_left_divider(&mut cx, 500.);
+        assert_painted_diff_left_width(&view, &mut cx, 500., "mouse-dragged hidden to 500");
+
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        assert_painted_diff_left_width(&view, &mut cx, 500., "reshown after hidden drag (flip 2)");
+
+        view.update(cx, |view, cx| {
+            view.selected = None;
+            cx.notify();
+        });
+        settle_diff_panes(&mut cx);
+        assert_painted_diff_left_width(&view, &mut cx, 500., "hidden again (flip 3)");
+
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        assert_painted_diff_left_width(&view, &mut cx, 500., "reshown again (flip 3)");
+    }
+
+    /// RED: the same painted stability with the centre text-diff viewer open —
+    /// opening/closing the viewer does not flip the rail, but deselecting
+    /// while it is open must still not move the painted left pane.
+    #[gpui::test]
+    fn painted_left_width_stable_when_rail_hides_with_text_viewer_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let node = id('k');
+        let (store, result) = judge2_prose_changes("painted-left-viewer", &[(&node, b"a\n", b"b\n")]);
+        let (view, mut cx) = judge2_answered_view(cx, &store, result, node.clone());
+        diff_paint(&mut cx);
+        settle_diff_panes(&mut cx);
+
+        let target = crate::theme::LEFT_W + 120.;
+        drag_diff_left_pane(&view, &mut cx, target);
+        assert_painted_diff_left_width(&view, &mut cx, target, "rail open + dragged");
+
+        view.update(cx, |view, cx| view.open_text_diff(prose_key(&node), cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(painted_id_present(&mut cx, "diff-text-pane"), "fixture: viewer is open");
+        assert_painted_diff_left_width(&view, &mut cx, target, "viewer open, rail shown");
+
+        view.update(cx, |view, cx| {
+            view.selected = None;
+            cx.notify();
+        });
+        settle_diff_panes(&mut cx);
+        assert_painted_diff_left_width(&view, &mut cx, target, "rail hidden, viewer open");
+
+        click_element(&mut cx, "diff-text-close", gpui::MouseButton::Left);
+        settle_diff_panes(&mut cx);
+        assert!(!painted_id_present(&mut cx, "diff-text-pane"), "fixture: viewer closed");
+        assert_painted_diff_left_width(&view, &mut cx, target, "viewer closed, rail hidden");
+    }
+
+    // JUDGE probes (test-only): painted == sizes()[0] in the overflow and
+    // resize sequences the tests above only pin at the `sizes()` level.
+    // Proportional rescaling on window resize is group behaviour, so these
+    // assert painted == sizes after settle, not a fixed user width.
+    fn assert_painted_left_equals_sizes(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+        phase: &str,
+    ) -> (Vec<f32>, [f32; 3], f32) {
+        let (sizes, _centre, viewport_w) = diff_pane_snapshot(view, cx);
+        let painted = painted_panes_panel_widths(cx);
+        let got = format!("{phase}: painted={painted:?} sizes={sizes:?} viewport={viewport_w:.0}");
+        assert_eq!(sizes.len(), 3, "{got}");
+        assert!(
+            (painted[0] - sizes[0]).abs() <= 2.,
+            "{got}: PAINTED left must equal sizes()[0] after settle"
+        );
+        assert!(
+            (painted.iter().sum::<f32>() - viewport_w).abs() <= 2.,
+            "{got}: painted panels must fill the viewport"
+        );
+        (sizes, painted, viewport_w)
+    }
+
+    fn assert_left_pane_flex_grow_0_source() {
+        let view_src = production_source("view.rs");
+        let left_at = view_src
+            .find(".size(px(theme::LEFT_W))")
+            .expect("diff left panel builder");
+        let left_chain = &view_src[left_at..(left_at + 400).min(view_src.len())];
+        assert!(left_chain.contains(".flex_grow_0()"), "diff left panel must carry .flex_grow_0(): {left_chain:?}");
+        assert!(!left_chain.contains(".flex_none()"), "diff left panel must NOT carry .flex_none() (shrink must be preserved): {left_chain:?}");
+        let centre_at = left_at + left_chain.find("resizable_panel()").map(|_| 0).unwrap_or(0);
+        let _ = centre_at;
+        let after_left = &view_src[left_at + 400..];
+        let centre_chain = &after_left[..400.min(after_left.len())];
+        assert!(!centre_chain.contains(".flex_grow_0()") && !centre_chain.contains(".flex_none()"), "centre panel must keep default flex_grow_1 (sole grower absorbing freed rail space): {centre_chain:?}");
+    }
+
+    /// Centre-at-minimum overflow: left dragged to 1300 with rail hidden, then
+    /// rail shown (1300 + 320 + 380 > 1920), hidden, reshown. Painted left
+    /// must equal sizes()[0] (== 1300) after every settle.
+    #[gpui::test]
+    fn judge_painted_left_equals_sizes_at_centre_minimum_rail_show(cx: &mut gpui::TestAppContext) {
+        assert_left_pane_flex_grow_0_source();
+        diff_init(cx);
+        let store = self_store("judge-painted-centre-min");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(&mut cx);
+        mouse_drag_diff_left_divider(&mut cx, 1300.);
+        let (sizes, _, _) = assert_painted_left_equals_sizes(&view, &mut cx, "hidden wide mouse drag");
+        assert!((sizes[0] - 1300.).abs() <= 2., "hidden wide drag sizes: {sizes:?}");
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        let (sizes, painted, vw) = assert_painted_left_equals_sizes(&view, &mut cx, "shown centre-at-minimum");
+        assert!((sizes[0] - 1300.).abs() <= 2., "shown sizes left: {sizes:?} painted={painted:?}");
+        assert!(sizes[1] >= crate::theme::MIN_GRAPH_W - 2., "centre min: {sizes:?}");
+        assert!(sizes[2] >= crate::theme::MIN_RAIL_W - 2., "rail min: {sizes:?}");
+        assert!((sizes.iter().sum::<f32>() - vw).abs() <= 2., "sizes fill: {sizes:?} vs {vw}");
+        view.update(cx, |view, cx| { view.selected = None; cx.notify(); });
+        settle_diff_panes(&mut cx);
+        let (sizes, _, _) = assert_painted_left_equals_sizes(&view, &mut cx, "hidden again");
+        assert!((sizes[0] - 1300.).abs() <= 2., "hidden again sizes: {sizes:?}");
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        let (sizes, painted, vw) = assert_painted_left_equals_sizes(&view, &mut cx, "reshown centre-at-minimum");
+        assert!((sizes[0] - 1300.).abs() <= 2., "reshown sizes left: {sizes:?} painted={painted:?}");
+        assert!((sizes.iter().sum::<f32>() - vw).abs() <= 2., "reshown sizes fill: {sizes:?} vs {vw}");
+    }
+
+    /// Diff-exit / re-enter with a wide captured left width: the re-enter
+    /// remap inherits overflowing bases; painted must settle to sizes().
+    #[gpui::test]
+    fn judge_painted_left_equals_sizes_on_diff_reenter_with_wide_left(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = self_store("judge-painted-diff-reenter");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(&mut cx);
+        view.update(cx, |view, cx| { view.selected = None; cx.notify(); });
+        settle_diff_panes(&mut cx);
+        drag_diff_left_pane(&view, &mut cx, 1300.);
+        let (sizes, _, _) = assert_painted_left_equals_sizes(&view, &mut cx, "hidden wide");
+        assert!((sizes[0] - 1300.).abs() <= 2., "hidden wide: {sizes:?}");
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        assert_painted_left_equals_sizes(&view, &mut cx, "shown overflow");
+        // Exit diff (2 panes), then re-enter: group state is truncated and
+        // re-extended, left_restore carries the wide width into the remap.
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(&mut cx);
+        assert!(!painted_id_present(&mut cx, "diff-left-pane"), "left gone outside diff");
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(&mut cx);
+        assert!(painted_id_present(&mut cx, "diff-left-pane"), "left back after re-enter");
+        let (sizes, painted, vw) = assert_painted_left_equals_sizes(&view, &mut cx, "re-entered diff");
+        assert!((sizes.iter().sum::<f32>() - vw).abs() <= 2., "re-entered sizes fill: {sizes:?} vs {vw} painted={painted:?}");
+        // One more hide/show on the re-entered geometry.
+        view.update(cx, |view, cx| { view.selected = None; cx.notify(); });
+        settle_diff_panes(&mut cx);
+        assert_painted_left_equals_sizes(&view, &mut cx, "re-entered hidden");
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        assert_painted_left_equals_sizes(&view, &mut cx, "re-entered reshown");
+    }
+
+    /// Window resize: the group rescales proportionally; after settle the
+    /// painted left must equal the (rescaled) sizes()[0] in both rail states.
+    #[gpui::test]
+    fn judge_painted_left_equals_sizes_after_window_resize(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = self_store("judge-painted-window-resize");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(&mut cx);
+        drag_diff_left_pane(&view, &mut cx, 420.);
+        assert_painted_diff_left_width(&view, &mut cx, 420., "before resize shown");
+        view.update(cx, |view, cx| { view.selected = None; cx.notify(); });
+        settle_diff_panes(&mut cx);
+        assert_painted_diff_left_width(&view, &mut cx, 420., "before resize hidden");
+        for (w, phase) in [(1400., "shrunk hidden 1400"), (1920., "restored hidden 1920"), (1100., "shrunk hidden 1100")] {
+            cx.simulate_resize(gpui::size(gpui::px(w), gpui::px(900.)));
+            settle_diff_panes(&mut cx);
+            let (sizes, painted, vw) = assert_painted_left_equals_sizes(&view, &mut cx, phase);
+            assert!((vw - w).abs() <= 2., "{phase}: viewport {vw} vs {w}");
+            assert!((sizes.iter().sum::<f32>() - vw).abs() <= 2., "{phase}: sizes fill: {sizes:?} painted={painted:?}");
+        }
+        // Grow back, show the rail, resize again with all three visible.
+        cx.simulate_resize(gpui::size(gpui::px(1920.), gpui::px(900.)));
+        settle_diff_panes(&mut cx);
+        assert_painted_left_equals_sizes(&view, &mut cx, "restored 1920 hidden");
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        assert_painted_left_equals_sizes(&view, &mut cx, "shown 1920");
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        settle_diff_panes(&mut cx);
+        let (sizes, painted, vw) = assert_painted_left_equals_sizes(&view, &mut cx, "shown shrunk 1200");
+        assert!((sizes.iter().sum::<f32>() - vw).abs() <= 2., "shown 1200 sizes fill: {sizes:?} painted={painted:?}");
+        cx.simulate_resize(gpui::size(gpui::px(1920.), gpui::px(900.)));
+        settle_diff_panes(&mut cx);
+        assert_painted_left_equals_sizes(&view, &mut cx, "shown restored 1920");
+        // Real mouse drag after the resizes, then a hide flip.
+        mouse_drag_diff_left_divider(&mut cx, 500.);
+        let (sizes, _, _) = assert_painted_left_equals_sizes(&view, &mut cx, "mouse drag after resizes");
+        assert!((sizes[0] - 500.).abs() <= 2., "mouse drag sizes: {sizes:?}");
+        view.update(cx, |view, cx| { view.selected = None; cx.notify(); });
+        settle_diff_panes(&mut cx);
+        assert_painted_diff_left_width(&view, &mut cx, 500., "hidden after resize+drag");
+    }
+
+    // NOTE (judge residual, not pinned): at a 700px window painted left is
+    // 180 (the max_left/min clamp on flex_basis in vendored panel.rs) while
+    // sizes()[0] is ~191 — basis clamping diverges painted from sizes below
+    // the sum of panel minimums, independent of flex_grow. See verdict.
+
+    /// Narrow window (1000px): painted left equals sizes()[0] through the
+    /// wide-hidden-drag + rail-show overflow.
+    #[gpui::test]
+    fn judge_painted_left_equals_sizes_in_narrow_window_rail_show(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = self_store("judge-painted-narrow");
+        let root = store.path().to_path_buf();
+        let captured = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let capture = captured.clone();
+        let handle = cx.open_window(
+            gpui::size(gpui::px(1000.), gpui::px(900.)),
+            move |window, app| {
+                use gpui::AppContext as _;
+                let view = app.new(|cx| AppView::new(root.clone(), None, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                gpui::component::Root::new(view, window, app)
+            },
+        );
+        let view = captured.borrow().clone().expect("capture AppView");
+        let mut cx_owned = gpui::VisualTestContext::from_window(*std::ops::Deref::deref(&handle), cx);
+        let cx = &mut cx_owned;
+        diff_paint(cx);
+        settle_diff_panes(cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(cx);
+        drag_diff_left_pane(&view, cx, 420.);
+        let (sizes, _, _) = assert_painted_left_equals_sizes(&view, cx, "narrow hidden drag");
+        assert!((sizes[0] - 420.).abs() <= 2., "narrow hidden: {sizes:?}");
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(cx);
+        let (sizes, painted, vw) = assert_painted_left_equals_sizes(&view, cx, "narrow shown (overflow)");
+        assert!((sizes[0] - 420.).abs() <= 2., "narrow shown: {sizes:?} painted={painted:?}");
+        assert!(sizes[1] >= crate::theme::MIN_GRAPH_W - 2., "centre min: {sizes:?}");
+        assert!(sizes[2] >= crate::theme::MIN_RAIL_W - 2., "rail min: {sizes:?}");
+        assert!((sizes.iter().sum::<f32>() - vw).abs() <= 2., "narrow fill: {sizes:?} vs {vw}");
+        view.update(cx, |view, cx| { view.selected = None; cx.notify(); });
+        settle_diff_panes(cx);
+        let (sizes, painted, _) = assert_painted_left_equals_sizes(&view, cx, "narrow hidden again");
+        assert!((sizes[0] - 420.).abs() <= 2., "narrow hidden again: {sizes:?} painted={painted:?}");
+    }
+
     #[test]
     fn the_left_pane_and_viewer_ids_exist_in_production_source() {
         let production = production_source("diff_view.rs");

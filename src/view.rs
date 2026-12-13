@@ -2160,6 +2160,7 @@ impl Render for AppView {
                                                 resizable_panel()
                                                     .size(px(theme::LEFT_W))
                                                     .size_range(px(left_min)..px(max_left))
+                                                    .flex_grow_0()
                                                     .visible(self.diff.is_some())
                                                     .child(left_pane),
                                             )
