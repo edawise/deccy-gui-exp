@@ -4,8 +4,10 @@
 //! [`HistoryEntry`]s: `jj` answers five positional lines per revision (commit id, change id,
 //! first description line, comma-joined parents, working-copy flag); `git` answers
 //! `<rev>\t<parents>\t<subject>\t<decorations>`.
-//! [`list`] is the one adapter that spawns a process. [`history_dot_lanes`] is the pure lane
-//! computation the history gutter paints from.
+//! [`list`] is the one adapter that spawns a process. [`history_graph`] is the pure
+//! lane computation the history gutter paints from: one continuous graph over every
+//! row (through lanes, lanes converging into a dot, lanes branching out of it), so
+//! [`history_dot_lanes`] is just its per-row dot projection.
 //!
 //! Nothing here writes: no `jj` command may snapshot the working copy, and no `git`
 //! subcommand other than `log` is ever built.
@@ -163,24 +165,84 @@ fn parse_git(text: &str) -> Vec<HistoryEntry> {
         .collect()
 }
 
-/// The lane each entry's dot occupies, walking newest first.
+/// One history row's share of the revision graph: where its dot sits, which lanes
+/// arrive into the dot from above, which lanes leave the dot toward its parents
+/// below, and which lanes pass straight through the row untouched. Painting every
+/// row from this row (and only this row) still tiles into one continuous graph:
+/// the lanes crossing a row's bottom edge are exactly the lanes crossing the next
+/// row's top edge, because both are the lanes expecting a revision further down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRowGraph {
+    /// The lane the row's dot occupies.
+    pub dot_lane: usize,
+    /// Lanes that were expecting this revision from above, lowest first; contains
+    /// `dot_lane` exactly when some change above points at this revision. Lanes
+    /// other than the dot converge into it.
+    pub incoming_lanes: Vec<usize>,
+    /// The lane assigned to each parent, in parent order (duplicates removed): the
+    /// lane the edge to that parent leaves the dot in and travels down. A parent a
+    /// lane already expects keeps that lane, so the edge curves over to it.
+    pub outgoing_lanes: Vec<usize>,
+    /// Lanes expecting some revision below that pass straight through this row,
+    /// neither converging into its dot nor branching from it. May overlap
+    /// `outgoing_lanes` when a parent is already expected in that lane: the lane
+    /// runs straight through and this row's edge curves into it at the bottom.
+    pub through_lanes: Vec<usize>,
+}
+
+impl HistoryRowGraph {
+    #[allow(dead_code)] // part of the pure graph contract, exercised by tests
+    /// The lanes crossing this row's top edge: everything arriving into the dot
+    /// plus everything passing straight through.
+    pub fn top_lanes(&self) -> Vec<usize> {
+        let mut lanes = self.incoming_lanes.clone();
+        lanes.extend(self.through_lanes.iter().copied());
+        lanes.sort_unstable();
+        lanes.dedup();
+        lanes
+    }
+
+    #[allow(dead_code)] // part of the pure graph contract, exercised by tests
+    /// The lanes crossing this row's bottom edge: everything branching out of the
+    /// dot plus everything passing straight through.
+    pub fn bottom_lanes(&self) -> Vec<usize> {
+        let mut lanes = self.outgoing_lanes.clone();
+        lanes.extend(self.through_lanes.iter().copied());
+        lanes.sort_unstable();
+        lanes.dedup();
+        lanes
+    }
+}
+
+/// The whole revision graph as per-row segments, newest first, plus the number of
+/// lanes it ever occupies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryGraph {
+    pub rows: Vec<HistoryRowGraph>,
+    pub lane_count: usize,
+}
+
+/// Compute [`HistoryGraph`] walking newest first.
 ///
 /// `lanes` holds the revision each lane is currently expecting. An entry's dot lane is the
 /// lowest lane expecting it, else the lowest free lane, else a fresh lane; other lanes
-/// expecting it collapse free. Its first parent then inherits the dot lane unless another
-/// lane already expects that parent (the dot lane frees and the curve bends there); extra
-/// parents take the lowest free lane (never the dot lane) or a fresh lane when no lane
-/// expects them yet. A root frees its dot lane.
-pub fn history_dot_lanes(entries: &[HistoryEntry]) -> Vec<usize> {
+/// expecting it collapse free (they are this row's converging `incoming_lanes`). Its
+/// first parent then inherits the dot lane unless another lane already expects that
+/// parent (the dot lane frees and the edge curves over to the expecting lane); extra
+/// parents take an expecting lane when there is one, else the lowest free lane, else a
+/// fresh lane. A root frees its dot lane. Lanes expecting a revision further down
+/// than this row are its `through_lanes`, so a branch lane is painted vertically
+/// through every intervening row instead of vanishing between the rows that name it.
+pub fn history_graph(entries: &[HistoryEntry]) -> HistoryGraph {
     let mut lanes: Vec<Option<String>> = Vec::new();
-    let mut result = Vec::with_capacity(entries.len());
+    let mut rows = Vec::with_capacity(entries.len());
     for entry in entries {
-        let mine: Vec<usize> = lanes
+        let incoming: Vec<usize> = lanes
             .iter()
             .enumerate()
             .filter_map(|(ix, lane)| (lane.as_deref() == Some(entry.revision.as_str())).then_some(ix))
             .collect();
-        let dot = match mine.first() {
+        let dot = match incoming.first() {
             Some(&first) => first,
             None => match lanes.iter().position(|lane| lane.is_none()) {
                 Some(free) => free,
@@ -190,39 +252,98 @@ pub fn history_dot_lanes(entries: &[HistoryEntry]) -> Vec<usize> {
                 }
             },
         };
-        result.push(dot);
-        for &lane in &mine {
+        for &lane in &incoming {
             if lane != dot {
                 lanes[lane] = None;
             }
         }
+        // Lanes still expecting a (different, later) revision pass straight through.
+        let through: Vec<usize> = lanes
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, lane)| {
+                (lane.is_some() && !incoming.contains(&ix)).then_some(ix)
+            })
+            .collect();
+        let mut outgoing: Vec<usize> = Vec::new();
         if entry.parents.is_empty() {
             lanes[dot] = None;
-            continue;
-        }
-        let first_parent = &entry.parents[0];
-        if lanes
-            .iter()
-            .any(|lane| lane.as_deref() == Some(first_parent.as_str()))
-        {
-            lanes[dot] = None;
         } else {
-            lanes[dot] = Some(first_parent.clone());
-        }
-        for parent in &entry.parents[1..] {
-            if lanes
+            let first_parent = &entry.parents[0];
+            let first_lane = match lanes
                 .iter()
-                .any(|lane| lane.as_deref() == Some(parent.as_str()))
+                .position(|lane| lane.as_deref() == Some(first_parent.as_str()))
             {
-                continue;
-            }
-            match lanes.iter().position(|lane| lane.is_none()) {
-                Some(free) => lanes[free] = Some(parent.clone()),
-                None => lanes.push(Some(parent.clone())),
+                Some(expecting) => {
+                    lanes[dot] = None;
+                    expecting
+                }
+                None => {
+                    lanes[dot] = Some(first_parent.clone());
+                    dot
+                }
+            };
+            outgoing.push(first_lane);
+            for parent in &entry.parents[1..] {
+                let lane = match lanes
+                    .iter()
+                    .position(|lane| lane.as_deref() == Some(parent.as_str()))
+                {
+                    Some(expecting) => expecting,
+                    None => match lanes.iter().position(|lane| lane.is_none()) {
+                        Some(free) => {
+                            lanes[free] = Some(parent.clone());
+                            free
+                        }
+                        None => {
+                            lanes.push(Some(parent.clone()));
+                            lanes.len() - 1
+                        }
+                    },
+                };
+                outgoing.push(lane);
             }
         }
+        outgoing.dedup();
+        rows.push(HistoryRowGraph {
+            dot_lane: dot,
+            incoming_lanes: incoming,
+            outgoing_lanes: outgoing,
+            through_lanes: through,
+        });
     }
-    result
+    let lane_count = rows
+        .iter()
+        .flat_map(|row| {
+            std::iter::once(row.dot_lane)
+                .chain(row.incoming_lanes.iter().copied())
+                .chain(row.outgoing_lanes.iter().copied())
+                .chain(row.through_lanes.iter().copied())
+        })
+        .max()
+        .map_or(0, |lane| lane + 1);
+    HistoryGraph { rows, lane_count }
+}
+
+/// The lane each entry's dot occupies, walking newest first: the dot projection of
+/// [`history_graph`].
+#[allow(dead_code)] // kept as the dot-lane projection of the graph; exercised by tests
+pub fn history_dot_lanes(entries: &[HistoryEntry]) -> Vec<usize> {
+    history_graph(entries)
+        .rows
+        .into_iter()
+        .map(|row| row.dot_lane)
+        .collect()
+}
+
+/// The two control points of the cubic bezier that branches from `from` to `to`
+/// with a vertical tangent at both ends: the first control sits level with `to`
+/// under `from`, the second level with `from` over `to`. In lane/row coordinates
+/// `(lane_x, y)` the branch therefore leaves and lands travelling straight up/
+/// down its lane and bends sideways only in between — a smooth S, never a
+/// diagonal chord and never a kink where it meets the lane at either end.
+pub fn branch_curve_controls(from: (f32, f32), to: (f32, f32)) -> ((f32, f32), (f32, f32)) {
+    ((from.0, to.1), (to.0, from.1))
 }
 
 /// Run the backend's `log` in `root` with `path` as its `PATH` and parse the answer.
@@ -288,7 +409,10 @@ mod tests {
     use deccy::vcs::Backend;
 
     // Targeted imports: a source gate below must not be satisfied by a test-only helper.
-    use super::{argv, default_from, history_dot_lanes, list, parse, HistoryEntry};
+    use super::{
+        argv, branch_curve_controls, default_from, history_dot_lanes, history_graph, list, parse,
+        HistoryEntry,
+    };
     use crate::diff_engine::DiffSide;
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -1534,6 +1658,106 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
     #[test]
     fn history_dot_lanes_empty_input_is_empty() {
         assert_eq!(history_dot_lanes(&[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn history_graph_is_one_continuous_graph_with_no_gaps_between_rows() {
+        // A merge diamond over two branches that recombine, plus a second tip
+        // branching straight to the shared ancestor and a trailing root chain:
+        // every lane crossing one row's bottom edge must cross the next row's
+        // top edge in the same lane, or the painted graph has a gap.
+        let entries = vec![
+            lane_entry("M", &["B", "C"]),
+            lane_entry("B", &["A"]),
+            lane_entry("X", &["A"]),
+            lane_entry("C", &["A"]),
+            lane_entry("A", &["R"]),
+            lane_entry("R", &[]),
+        ];
+        let graph = history_graph(&entries);
+        assert_eq!(graph.rows.len(), entries.len());
+        for pair in graph.rows.windows(2) {
+            assert_eq!(
+                pair[0].bottom_lanes(),
+                pair[1].top_lanes(),
+                "lanes must cross the seam between rows unchanged: {pair:?}"
+            );
+        }
+        // The branch lane awaiting C runs straight through B's and X's rows
+        // (this is the segment the old per-row gutter never painted).
+        let c_lane = graph.rows[3].dot_lane;
+        assert_ne!(c_lane, graph.rows[1].dot_lane, "C is on its own branch lane: {graph:?}");
+        assert!(
+            graph.rows[1].through_lanes.contains(&c_lane),
+            "C's lane must pass through B's row: {:?}",
+            graph.rows[1]
+        );
+        assert!(
+            graph.rows[2].through_lanes.contains(&c_lane),
+            "C's lane must pass through X's row: {:?}",
+            graph.rows[2]
+        );
+    }
+
+    #[test]
+    fn history_graph_branches_and_merges_in_the_row_that_names_them() {
+        // The merge diamond: M branches to B in its own lane and to C in a new
+        // lane; C's edge to the already-expected A curves back to A's lane in
+        // C's own row, while A's lane passes straight through C's row.
+        let entries = vec![
+            lane_entry("M", &["B", "C"]),
+            lane_entry("B", &["A"]),
+            lane_entry("C", &["A"]),
+            lane_entry("A", &[]),
+        ];
+        let graph = history_graph(&entries);
+        let (m, b, c, a) = (&graph.rows[0], &graph.rows[1], &graph.rows[2], &graph.rows[3]);
+        assert_eq!(m.incoming_lanes, Vec::<usize>::new(), "a tip has nothing above it: {m:?}");
+        assert_eq!(m.outgoing_lanes, vec![0, 1], "the merge branches into two lanes: {m:?}");
+        assert_eq!(b.incoming_lanes, vec![b.dot_lane], "B is expected from M: {b:?}");
+        assert_eq!(b.outgoing_lanes, vec![0], "B's parent inherits B's lane: {b:?}");
+        assert_eq!(b.through_lanes, vec![1], "C's lane passes through B's row: {b:?}");
+        assert_eq!(c.dot_lane, 1);
+        assert_eq!(c.incoming_lanes, vec![1], "C is expected from M: {c:?}");
+        assert_eq!(c.outgoing_lanes, vec![0], "C curves back to the lane already expecting A: {c:?}");
+        assert_eq!(c.through_lanes, vec![0], "A's lane passes through C's row: {c:?}");
+        assert_eq!(a.incoming_lanes, vec![0], "A is expected from B (and C, merged): {a:?}");
+        assert_eq!(a.outgoing_lanes, Vec::<usize>::new(), "a root branches nowhere: {a:?}");
+        assert_eq!(graph.lane_count, 2);
+    }
+
+    #[test]
+    fn history_graph_roots_and_unlisted_parents_do_not_dangle() {
+        // A root ends its lane at its dot: no outgoing lane keeps painting
+        // below it. A parent beyond the list keeps its lane to the list's end.
+        let roots = history_graph(&[lane_entry("R", &[])]);
+        assert_eq!(roots.rows[0].dot_lane, 0);
+        assert_eq!(roots.rows[0].incoming_lanes, Vec::<usize>::new());
+        assert_eq!(roots.rows[0].outgoing_lanes, Vec::<usize>::new());
+        assert_eq!(roots.rows[0].bottom_lanes(), Vec::<usize>::new(), "nothing crosses below a root");
+
+        let open = history_graph(&[lane_entry("C", &["B"]), lane_entry("B", &["gone"])]);
+        assert_eq!(open.rows[1].outgoing_lanes, vec![0], "the unlisted parent still owns its lane: {open:?}");
+        assert_eq!(open.rows[1].bottom_lanes(), vec![0]);
+        assert_eq!(history_graph(&[]).lane_count, 0);
+        assert!(history_graph(&[]).rows.is_empty());
+    }
+
+    #[test]
+    fn branch_curve_controls_bend_sideways_with_vertical_tangents() {
+        // Downward branch: leave the dot travelling down its lane, land in the
+        // parent lane travelling down. The controls sit under the start and
+        // over the end, so the bezier is a real S-curve, not the chord.
+        let (c1, c2) = branch_curve_controls((6., 9.), (16., 18.));
+        assert_eq!(c1, (6., 18.), "first control: below the start, in the start lane");
+        assert_eq!(c2, (16., 9.), "second control: above the end, in the end lane");
+        assert_ne!(c1, c2);
+        // Upward convergence is the same curve read backwards.
+        let (c1, c2) = branch_curve_controls((16., 0.), (6., 9.));
+        assert_eq!((c1, c2), ((16., 9.), (6., 0.)));
+        // Same lane: controls collapse onto the vertical, i.e. a straight lane.
+        let (c1, c2) = branch_curve_controls((6., 9.), (6., 18.));
+        assert_eq!((c1, c2), ((6., 18.), (6., 9.)));
     }
 
     #[test]

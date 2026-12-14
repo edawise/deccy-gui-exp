@@ -801,69 +801,119 @@ fn lane_colour(lane: usize) -> Rgba {
     }
 }
 
-/// The mini graph gutter of one history row: a lane segment through the row's dot lane, a
-/// curve down to each parent's lane, and the dot itself, all from [`crate::revisions::history_dot_lanes`].
-/// The current row (`marker` carrying its revision and text) also paints its marker at the
-/// dot: `@` in green for jj's working-copy change, `HEAD` for git's current commit. The
-/// `working_copy` flag marks the current entry for both backends (jj's `@`, git's HEAD).
+/// The graph gutter of one history row, painted from the row's
+/// [`crate::revisions::HistoryRowGraph`] slice of the whole revision graph: lanes
+/// passing straight through, lanes converging into the dot from above, lanes
+/// branching out of the dot toward the parents below, and the dot itself. Every
+/// segment meets a row edge at the lane the neighbouring row expects there, so
+/// rows tile into one continuous graph with no gaps and no per-row layering — a
+/// lane is drawn in every row it crosses, not only in the rows that name it.
+/// Lane changes are cubic beziers with a vertical tangent at each end (see
+/// [`crate::revisions::branch_curve_controls`]): the branch leaves its lane
+/// travelling down it and lands in the next lane travelling down that one.
+/// The current row (`marker` carrying its revision and text) also paints its
+/// marker at the dot: `@` in green for jj's working-copy change, `HEAD` for
+/// git's current commit. The `working_copy` flag marks the current entry for
+/// both backends (jj's `@`, git's HEAD). The `@` is centred exactly on the dot
+/// — both axes — and replaces the diamond there, the way jj's own graph draws
+/// it as the node glyph; `HEAD` sits just right of the diamond. Both are
+/// vertically centred on the row, never top-anchored over the dot.
 fn history_gutter(
-    dot_lane: usize,
-    parent_lanes: &[usize], lane_count: usize,
+    row: &crate::revisions::HistoryRowGraph, lane_count: usize,
     working_copy: bool,
     marker: Option<(String, &'static str)>,
 ) -> gpui::AnyElement {
     #[derive(Clone)]
-    struct Gutter {
-        dot: usize,
-        parents: Vec<usize>,
+    struct GutterData {
+        row: crate::revisions::HistoryRowGraph,
+        paint_dot: bool,
     }
-    let lanes = lane_count
-        .max(dot_lane + 1)
-        .max(parent_lanes.iter().max().map_or(0, |lane| lane + 1));
-    let data = Gutter {
-        dot: dot_lane,
-        parents: parent_lanes.to_vec(),
+    let dot_lane = row.dot_lane;
+    let lanes = lane_count.max(dot_lane + 1);
+    let at_marker = matches!(marker, Some((_, "@")));
+    let data = GutterData {
+        row: row.clone(),
+        paint_dot: !at_marker,
     };
     let canvas_width = 6. + lanes as f32 * 10.;
-    let marker_width = match marker {
-        Some((_, "@")) => 8.,
-        Some((_, _)) => 30.,
-        None => 0.,
+    let dot_x = 6. + dot_lane as f32 * 10.;
+    let (marker_left, marker_width) = match marker {
+        // Centred on the dot: a 12px box whose centre is the dot centre.
+        Some((_, "@")) => ((dot_x - 6.).max(0.), 12.),
+        // Just right of the diamond (which ends 3px right of the centre).
+        Some((_, _)) => (dot_x + 5., 30.),
+        None => (0., 0.),
     };
-    let gutter_width = canvas_width.max(3. + dot_lane as f32 * 10. + marker_width);
+    let gutter_width = canvas_width.max(marker_left + marker_width);
     let lanes_canvas = canvas(
         move |_, _, _| data.clone(),
         move |bounds, data, window, _| {
             let origin = bounds.origin;
-            let lane_x = |lane: usize| origin + point(px(6. + lane as f32 * 10.), px(0.));
-            let top = origin;
-            let bottom = origin + point(px(0.), bounds.size.height);
-            let mid = origin + point(px(0.), bounds.size.height / 2.);
-            let dot_at = |lane: usize, y: gpui::Pixels| lane_x(lane) + point(px(0.), y - origin.y);
-            let mut main = PathBuilder::stroke(px(2.));
-            main.move_to(lane_x(data.dot) + point(px(0.), top.y - origin.y));
-            main.line_to(lane_x(data.dot) + point(px(0.), bottom.y - origin.y));
-            if let Ok(path) = main.build() {
-                window.paint_path(path, lane_colour(data.dot));
-            }
-            for &parent in &data.parents {
-                let mut curve = PathBuilder::stroke(px(2.));
-                curve.move_to(dot_at(data.dot, mid.y));
-                curve.curve_to(dot_at(parent, bottom.y), dot_at(data.dot, bottom.y));
-                curve.line_to(dot_at(parent, bottom.y));
-                if let Ok(path) = curve.build() {
-                    window.paint_path(path, lane_colour(parent));
+            let height = f32::from(bounds.size.height);
+            let mid = height / 2.;
+            let at = |lane: usize, y: f32| {
+                point(origin.x + px(6. + lane as f32 * 10.), origin.y + px(y))
+            };
+            let at_xy = |p: (f32, f32)| point(origin.x + px(p.0), origin.y + px(p.1));
+            // Lanes expecting a revision further down run straight through.
+            for &lane in &data.row.through_lanes {
+                let mut path = PathBuilder::stroke(px(2.));
+                path.move_to(at(lane, 0.));
+                path.line_to(at(lane, height));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, lane_colour(lane));
                 }
             }
-            let centre = dot_at(data.dot, mid.y);
-            let mut dot = PathBuilder::fill();
-            dot.move_to(centre + point(px(0.), px(-3.)));
-            dot.line_to(centre + point(px(3.), px(0.)));
-            dot.line_to(centre + point(px(0.), px(3.)));
-            dot.line_to(centre + point(px(-3.), px(0.)));
-            dot.close();
-            if let Ok(path) = dot.build() {
-                window.paint_path(path, lane_colour(data.dot));
+            // Lanes expecting this revision arrive at the top edge: the dot lane
+            // straight, every converging lane as a curve into the dot.
+            for &lane in &data.row.incoming_lanes {
+                let mut path = PathBuilder::stroke(px(2.));
+                path.move_to(at(lane, 0.));
+                if lane == data.row.dot_lane {
+                    path.line_to(at(lane, mid));
+                } else {
+                    let (c1, c2) = crate::revisions::branch_curve_controls(
+                        (6. + lane as f32 * 10., 0.),
+                        (6. + data.row.dot_lane as f32 * 10., mid),
+                    );
+                    path.cubic_bezier_to(at(data.row.dot_lane, mid), at_xy(c1), at_xy(c2));
+                }
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, lane_colour(lane));
+                }
+            }
+            // Edges to the parents leave the dot at its centre: the inheriting
+            // lane straight, every branching lane as a curve that lands
+            // travelling down the lane it has claimed at the bottom edge.
+            for &lane in &data.row.outgoing_lanes {
+                let mut path = PathBuilder::stroke(px(2.));
+                path.move_to(at(data.row.dot_lane, mid));
+                if lane == data.row.dot_lane {
+                    path.line_to(at(lane, height));
+                } else {
+                    let (c1, c2) = crate::revisions::branch_curve_controls(
+                        (6. + data.row.dot_lane as f32 * 10., mid),
+                        (6. + lane as f32 * 10., height),
+                    );
+                    path.cubic_bezier_to(at(lane, height), at_xy(c1), at_xy(c2));
+                }
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, lane_colour(lane));
+                }
+            }
+            // The `@` marker is centred on this centre and takes the diamond's
+            // place, so only paint the diamond when no `@` will cover it.
+            if data.paint_dot {
+                let centre = at(data.row.dot_lane, mid);
+                let mut dot = PathBuilder::fill();
+                dot.move_to(centre + point(px(0.), px(-3.)));
+                dot.line_to(centre + point(px(3.), px(0.)));
+                dot.line_to(centre + point(px(0.), px(3.)));
+                dot.line_to(centre + point(px(-3.), px(0.)));
+                dot.close();
+                if let Ok(path) = dot.build() {
+                    window.paint_path(path, lane_colour(data.row.dot_lane));
+                }
             }
         },
     )
@@ -882,14 +932,27 @@ fn history_gutter(
         } else {
             *theme::ACCENT
         };
+        // A full-height box vertically centred on the row (the dot's centre
+        // row); `@` is also horizontally centred in its box, whose centre is
+        // the dot centre, while `HEAD` starts flush at the box's left edge.
+        let mut marker_box = div()
+            .flex()
+            .items_center()
+            .absolute()
+            .left(px(marker_left))
+            .top(px(0.))
+            .w(px(marker_width))
+            .h(px(18.));
+        if at_marker {
+            marker_box = marker_box.justify_center();
+        }
         gutter = gutter.child(
-            Label::new(marker_text)
-                .id(format!("diff-history-current:{current_id}"))
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(colour)
-                .absolute()
-                .left(px(3. + dot_lane as f32 * 10.))
-                .top(px(0.)),
+            marker_box.child(
+                Label::new(marker_text)
+                    .id(format!("diff-history-current:{current_id}"))
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(colour),
+            ),
         );
     }
     gutter.into_any_element()
@@ -1031,6 +1094,7 @@ pub(crate) fn render_diff_left_pane(
         .test_support()
         .flex()
         .items_center()
+        .pb_1()
         .gap_1()
         .on_click(cx.listener(|view, _, _, cx| {
             let target = view
@@ -1075,8 +1139,11 @@ pub(crate) fn render_diff_left_pane(
     if !is_jj {
         history_rows.push(wt_row.into_any_element());
     }
-    let lanes = crate::revisions::history_dot_lanes(&entries);
-    let lane_count = lanes.iter().max().map_or(0, |lane| lane + 1);
+    // One continuous graph over every row: each row's gutter paints the lanes
+    // crossing it (through, converging and branching), so the rows tile edge to
+    // edge with no gaps between them.
+    let graph = crate::revisions::history_graph(&entries);
+    let lane_count = graph.lane_count;
     match &revisions {
         None => {
             history_rows.push(
@@ -1129,21 +1196,12 @@ pub(crate) fn render_diff_left_pane(
                 } else {
                     entry.description.clone()
                 };
-                let parent_lanes: Vec<usize> = entry
-                    .parents
-                    .iter()
-                    .filter_map(|parent| {
-                        entries
-                            .iter()
-                            .position(|candidate| &candidate.revision == parent)
-                            .map(|pos| lanes[pos])
-                    })
-                    .collect();
                 let mut row = div()
                     .id(format!("diff-history-row:{revision}"))
                     .test_support()
                     .flex()
                     .items_center()
+                    .h(px(18.))
                     .gap_1()
                     .on_click(cx.listener(move |view, _, _, cx| {
                         let target = view
@@ -1162,7 +1220,7 @@ pub(crate) fn render_diff_left_pane(
                             }
                         }
                     }))
-                    .child(history_gutter(lanes[index], &parent_lanes, lane_count, entry.working_copy, marker))
+                    .child(history_gutter(&graph.rows[index], lane_count, entry.working_copy, marker))
                     .child(
                         Label::new(format!("{} \u{b7} {description}", short(display_id, 8)))
                             .text_size(px(theme::TEXT_SMALL))
@@ -1219,7 +1277,10 @@ pub(crate) fn render_diff_left_pane(
                         .id("diff-history-scroll")
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        // No gap: revision rows stack edge to edge so their
+                        // graph lanes meet at the shared border. Anything that
+                        // is not a revision row (the working-tree row) carries
+                        // its own bottom padding instead.
                         .children(history_rows),
                 ),
         )
@@ -10692,6 +10753,27 @@ mod tests {
         assert_eq!(head, fixture.second, "the fixture's HEAD is the second commit");
         assert!(painted_id_present(&mut cx, &format!("diff-history-current:{head}")), "the actual HEAD commit ({head}) carries the HEAD marker");
         assert!(diff_element_strings(&mut cx, &format!("diff-history-current:{head}")).contains("HEAD"), "the git current marker reads HEAD");
+        // HEAD is vertically centred on the row and starts clear of the diamond
+        // (lane 0's dot centre is 6px in, the diamond ends at 9px) — not slapped
+        // across the dot.
+        let head_row = diff_element(&mut cx, &format!("diff-history-row:{head}"))
+            .unwrap_or_else(|| panic!("the HEAD row must paint: {:?}", diff_paths(&mut cx)));
+        let head_marker = diff_element(&mut cx, &format!("diff-history-current:{head}"))
+            .unwrap_or_else(|| panic!("the HEAD marker must paint: {:?}", diff_paths(&mut cx)));
+        let head_dy = head_marker.bounds().center().y.as_f32() - head_row.bounds().center().y.as_f32();
+        assert!(
+            head_dy.abs() <= 1.5,
+            "HEAD centre must sit on the row's centre line: dy={head_dy} row={:?} marker={:?}",
+            head_row.bounds(),
+            head_marker.bounds()
+        );
+        let head_dx = head_marker.bounds().origin.x.as_f32() - head_row.bounds().origin.x.as_f32();
+        assert!(
+            head_dx >= 9.,
+            "HEAD must start clear of lane 0's diamond (ends at 9px): dx={head_dx} row={:?} marker={:?}",
+            head_row.bounds(),
+            head_marker.bounds()
+        );
         assert!(!painted_id_present(&mut cx, &format!("diff-history-current:{}", fixture.first)), "a non-HEAD commit carries no HEAD marker");
         // Stage A: the HEAD marker lives in the gutter column, BEFORE the description
         // — it no longer appends after the title on the row.
@@ -10813,6 +10895,27 @@ mod tests {
         assert!(!texts.iter().any(|t| t.contains("cccccccc")), "the commit id short form must not paint for a jj row: {texts:?}");
         assert!(painted_id_present(&mut cx, &format!("diff-history-current:{head}")), "the current jj change carries the @ marker");
         assert!(diff_element_strings(&mut cx, &format!("diff-history-current:{head}")).contains('@'), "the jj current marker is @");
+        // The @ is centred on the dot, not slapped over it: lane 0's dot centre
+        // is 6px from the row's left edge (the gutter is the row's first child)
+        // and on the row's centre line.
+        let row = diff_element(&mut cx, &format!("diff-history-row:{head}"))
+            .unwrap_or_else(|| panic!("the @ row must paint: {:?}", diff_paths(&mut cx)));
+        let at = diff_element(&mut cx, &format!("diff-history-current:{head}"))
+            .unwrap_or_else(|| panic!("the @ marker must paint: {:?}", diff_paths(&mut cx)));
+        let dx = at.bounds().center().x.as_f32() - row.bounds().origin.x.as_f32();
+        assert!(
+            (dx - 6.).abs() <= 1.5,
+            "@ centre must sit on lane 0's dot (6px from the row's left edge): dx={dx} row={:?} at={:?}",
+            row.bounds(),
+            at.bounds()
+        );
+        let dy = at.bounds().center().y.as_f32() - row.bounds().center().y.as_f32();
+        assert!(
+            dy.abs() <= 1.5,
+            "@ centre must sit on the row's centre line: dy={dy} row={:?} at={:?}",
+            row.bounds(),
+            at.bounds()
+        );
         // Stage A: with jj entries present there is NO separate pinned working-tree
         // row — jj's working tree is the @ change itself, already in the graph.
         assert!(!painted_id_present(&mut cx, "diff-history-working-tree"), "a jj history must not paint the pinned working-tree row: {:?}", diff_paths(&mut cx));
@@ -11222,18 +11325,28 @@ mod tests {
     }
 
     /// Canvas paint is not headless-visible, so the gutter's emission is probed at the
-    /// source: every history row must build its gutter from `history_dot_lanes` output,
-    /// and the gutter painter must actually paint paths/dot on a canvas.
+    /// source: every history row must build its gutter from the continuous
+    /// `history_graph` (not just its own dot/parent lanes), branch and converge
+    /// with real cubic curves, and the gutter painter must actually paint
+    /// paths/dot on a canvas.
     #[test]
-    fn every_history_row_emits_a_lane_gutter_from_history_dot_lanes() {
+    fn every_history_row_emits_a_lane_gutter_from_history_graph() {
         let production = production_source("diff_view.rs");
         let pane = function_source(&production, "fn render_diff_left_pane(");
-        assert!(pane.contains("crate::revisions::history_dot_lanes(&entries)"), "the pane must compute lanes via history_dot_lanes: {pane:?}");
-        assert!(pane.contains("history_gutter(lanes[index]"), "each history row must emit a gutter at its dot lane: {pane:?}");
+        assert!(pane.contains("crate::revisions::history_graph(&entries)"), "the pane must compute the whole graph via history_graph: {pane:?}");
+        assert!(pane.contains("history_gutter(&graph.rows[index]"), "each history row must emit a gutter from its graph row: {pane:?}");
+        assert!(!pane.contains("parent_lanes"), "rows must not re-derive parent lanes from dot lanes: {pane:?}");
         let gutter = function_source(&production, "fn history_gutter(");
         assert!(gutter.contains("canvas("), "the gutter must paint on a canvas element: {gutter:?}");
         assert!(gutter.contains("window.paint_path"), "the gutter must paint its lane paths: {gutter:?}");
         assert!(gutter.contains("lane_colour"), "the gutter must colour lanes: {gutter:?}");
+        assert!(gutter.contains("through_lanes"), "the gutter must paint lanes passing straight through the row: {gutter:?}");
+        assert!(gutter.contains("incoming_lanes"), "the gutter must paint lanes converging into the dot: {gutter:?}");
+        assert!(gutter.contains("outgoing_lanes"), "the gutter must paint lanes branching out of the dot: {gutter:?}");
+        assert!(gutter.contains("cubic_bezier_to"), "branches must be real cubic curves, not chords: {gutter:?}");
+        assert!(gutter.contains("branch_curve_controls"), "branches must use the vertical-tangent curve: {gutter:?}");
+        assert!(gutter.contains("justify_center()"), "the @ marker must centre on the dot, not slap over it: {gutter:?}");
+        assert!(gutter.contains("paint_dot"), "the @ marker must replace the diamond at the dot: {gutter:?}");
         // Stage A: the gutter takes the working-copy flag and paints "@" at the dot.
         assert!(gutter.contains("working_copy") || gutter.contains("working-copy"), "history_gutter must take an is-working-copy flag: {gutter:?}");
         assert!(gutter.contains("\"@\""), "history_gutter must paint the @ marker at the dot: {gutter:?}");

@@ -43,8 +43,12 @@ marker armed; clicking the armed toggle again disarms it. Rows are:
 
 - The pinned **`working tree`** row at the top, above the revision graph — except under jj,
   where the working tree is the active change itself, so there is no separate row for it.
-- One row per listed revision, newest first, showing a mini graph gutter (one lane per commit,
-  coloured from the accent/ok/warn/purple cycle), the 8-character id — the jj **change id** when
+- One row per listed revision, newest first, showing the revision graph as a single continuous
+  drawing behind the rows (one lane per branch, coloured from the accent/ok/warn/purple cycle):
+  a lane runs unbroken through every row it crosses, a branch leaves its dot on a cubic curve
+  that lands travelling down the lane it claims, and converging branches curve into their
+  shared dot the same way — the rows stack edge to edge, so there are no gaps or per-row
+  breaks in the lines. The 8-character id — the jj **change id** when
   jj supplied one, otherwise the commit id — and its first description line (`(no description)`
   when blank). The current change/commit carries its marker **in the graph gutter at the dot**,
   not beside the title: a green `@` on jj's working-copy change, `HEAD` on git's HEAD commit
