@@ -29,7 +29,7 @@ use gpui::prelude::*;
 use gpui::{
     div, font, px, rgb, relative, Anchor, AnyElement, App, Context, CursorStyle, Entity, Hsla,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Rgba, ScrollDelta,
-    ScrollWheelEvent, StyledText, TextRun, Window,
+    ScrollEvent, StyledText, TextRun, Window,
 };
 
 use crate::graph_pane::neighbours;
@@ -1387,7 +1387,7 @@ pub(crate) fn render_drawer(
                         }
                     }),
                 )
-                .on_scroll_wheel(cx.listener(move |view, event: &ScrollWheelEvent, _, cx| {
+                .on_scroll(cx.listener(move |view, event: &ScrollEvent, _, cx| {
                     let dy = match event.delta {
                         ScrollDelta::Pixels(delta) => f32::from(delta.y),
                         ScrollDelta::Lines(delta) => delta.y * cell_height,
@@ -5021,7 +5021,7 @@ fn later() {}
             .unwrap_or_else(|| panic!("terminal branch missing from render_drawer: {drawer:?}"));
         let terminal = stage4_brace_block(&drawer[at..], "DrawerTab::Terminal =>");
         assert!(
-            terminal.contains(".on_scroll_wheel("),
+            terminal.contains(".on_scroll("),
             "the terminal still scrolls the PTY screen itself: {terminal:?}"
         );
         assert!(
@@ -7357,7 +7357,7 @@ fn later() {}
         let panels = stage_d_production("panels.rs");
         let drawer = stage_d_fn(&panels, "fn render_drawer(");
         let arm = stage_d_terminal_arm(drawer);
-        let wheel = stage_d_call(arm, ".on_scroll_wheel(");
+        let wheel = stage_d_call(arm, ".on_scroll(");
         let compact = stage_d_compact(wheel);
         for needle in [
             "f32::from(delta.y)",

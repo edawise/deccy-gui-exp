@@ -235,7 +235,10 @@ mod tests {
         let manifest = root_file("Cargo.toml");
         for token in [
             "gpui = { package = \"gpui-kit\"",
-            "version = \"0.11\"",
+            "version = \"1.0\"",
+            // The 1.0 facade's default engine is official GPUI 0.3.0 from
+            // the zed-industries/gpui repo, not the gpui-pre-* snapshots.
+            "https://github.com/zed-industries/gpui",
             "tree-sitter-markdown",
         ] {
             assert!(manifest.contains(token), "Cargo.toml must contain {token:?}");

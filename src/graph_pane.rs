@@ -11,7 +11,7 @@ use gpui::component::{label::Label, tag::Tag, ElementExt as _};
 use gpui::prelude::*;
 use gpui::{
     canvas, div, point, px, Anchor, AnyElement, Bounds, Context, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Rgba, ScrollDelta, ScrollEvent,
     StyleRefinement, Styled, Window,
 };
 
@@ -401,7 +401,7 @@ impl AppView {
     }
 
     /// Plain scroll zooms at the cursor; `shift` or horizontal-only scroll pans.
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         const LINE_PX: f32 = 12.0;
         let (dx, dy) = match event.delta {
             ScrollDelta::Pixels(delta) => (fx(delta.x), fy(delta.y)),
@@ -1148,7 +1148,7 @@ pub(crate) fn render_pane(
                 cx.notify();
             }),
         )
-        .on_scroll_wheel(cx.listener(AppView::on_scroll))
+        .on_scroll(cx.listener(AppView::on_scroll))
         .into_any_element()
 }
 
@@ -1933,7 +1933,7 @@ mod tests {
         let move_start = pane.find(".on_mouse_move(").expect("surface on_mouse_move");
         let move_end = [
             pane.find(".on_mouse_up("),
-            pane.find(".on_scroll_wheel("),
+            pane.find(".on_scroll("),
         ]
         .into_iter()
         .flatten()
@@ -1943,7 +1943,7 @@ mod tests {
         let move_handler = &pane[move_start..move_end];
         let up_start = pane.find(".on_mouse_up(").expect("surface on_mouse_up");
         let up_end = pane[up_start..]
-            .find(".on_scroll_wheel(")
+            .find(".on_scroll(")
             .map(|index| up_start + index)
             .unwrap_or(pane.len());
         let up_handler = &pane[up_start..up_end];
@@ -2193,7 +2193,7 @@ mod tests {
         let move_start = pane.find(".on_mouse_move(").expect("surface on_mouse_move");
         let move_end = [
             pane.find(".on_mouse_up("),
-            pane.find(".on_scroll_wheel("),
+            pane.find(".on_scroll("),
         ]
         .into_iter()
         .flatten()
@@ -2237,7 +2237,7 @@ mod tests {
 
         let up_start = pane.find(".on_mouse_up(").expect("surface on_mouse_up");
         let up_end = pane[up_start..]
-            .find(".on_scroll_wheel(")
+            .find(".on_scroll(")
             .map(|index| up_start + index)
             .unwrap_or(pane.len());
         let up_handler = &pane[up_start..up_end];

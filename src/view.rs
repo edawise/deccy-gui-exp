@@ -99,6 +99,10 @@ pub struct AppView {
     /// Whether the right rail panel was last shown (it follows the selection), so a
     /// visibility flip can re-drive the panes state like the drawer/diff syncs do.
     pub(crate) rail_shown: bool,
+    /// Diff mode only: the left width to re-drive on the frame after the
+    /// rail's deferred resize has painted (see the rail-flip block in
+    /// `render`). Set when the rail opens, consumed by the next render.
+    pub(crate) left_resize_after_rail: Option<f32>,
     pub(crate) prose: Option<String>,
     pub(crate) prose_view: Option<ProseView>,
     pub(crate) prose_error: Option<String>,
@@ -333,6 +337,7 @@ impl AppView {
             centre_restore_size: 0.,
             rail_restore_size: theme::RIGHT_W,
             rail_shown: false,
+            left_resize_after_rail: None,
             prose: None,
             prose_view: None,
             prose_error: None,
@@ -1795,26 +1800,41 @@ impl Render for AppView {
         // centre's stale basis in `sizes` for `pane_size`/fit to read. Hold a
         // pending fit for one frame so it lands on the settled sizes.
         //
-        // In diff mode the group's sync restores the rail slot by shrinking
-        // the left and centre panels proportionally, which would move the
-        // left pane the user sized (and the steady-state capture below would
-        // then memorise the shrunk width). So when diff is on, re-drive the
-        // left panel to its captured width in the same deferred block: by
-        // defer time the newly shown rail has painted at its restored size
-        // (it is `flex_none`, so flex never shrinks it), and `resize_panel(0)`
-        // transfers the left pane's delta to the following panels in order
-        // — centre first, then the rail only if the centre is already at its
-        // minimum, which cannot happen while the implied centre
-        // (viewport - left - rail) is at or above that minimum — so the
-        // centre absorbs the whole delta and settles on the remainder, and
-        // the rail keeps its restored width. A single call is essential:
-        // `resize_panel_at_handle` rebuilds its size vector from the last
-        // painted panel bounds on every call, so further calls in the same
-        // deferred block (centre, then rail) would rebuild from the same
-        // shrunk bounds and clobber the left pane back to them; only one
-        // call per painted frame moves the handles. The left width is
-        // captured here, before this frame's group sync and steady-state
-        // capture can overwrite `left_restore_size` with shrunk sizes.
+        // In diff mode gpui-base 1.0's reveal sync does not restore either
+        // slot: the revealed rail lands at a proportional share (below its
+        // minimum, then clamped by flex) and the left pane keeps a stretched
+        // share, which the steady-state capture below would memorise. So
+        // when diff is on, re-drive both widths, in two stages a painted
+        // frame apart: this block captures both targets (before the capture
+        // can overwrite them), its defer sizes the rail, and
+        // `left_resize_after_rail` makes the next render size the left pane
+        // from the bounds painted from the rail resize. Two calls in one
+        // deferred block cannot work: `resize_panel_at_handle` rebuilds
+        // its size vector from the last painted bounds on every call, so a
+        // second call would clobber the first back to them. Each stage
+        // transfers its delta to the centre first, so the centre settles
+        // on the remainder and neither side pane moves.
+        // Stage 2 of the diff rail-open resize (see the flag set in the
+        // rail-flip block below):
+        // this render is the first painted from the rail's deferred resize,
+        // so a defer scheduled now reads those bounds, not the reveal
+        // frame's. Consumed exactly once; it disarms itself if the rail or
+        // diff mode went away in between.
+        if let Some(left_target) = self.left_resize_after_rail.take() {
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    if view.selected.is_none() || view.diff.is_none() {
+                        return;
+                    }
+                    view.panes.update(cx, |state, cx| {
+                        state.resize_panel(0, px(left_target), window, cx);
+                    });
+                    cx.notify();
+                });
+            });
+        }
+
         let rail_on = self.selected.is_some();
         if rail_on != self.rail_shown {
             self.rail_shown = rail_on;
@@ -1826,6 +1846,18 @@ impl Render for AppView {
                 let target = self.rail_restore_size.max(120.);
                 let diff_on = self.diff.is_some();
                 let left_target = self.left_restore_size.max(120.);
+                if diff_on {
+                    // gpui-base 1.0's reveal sync no longer restores the rail
+                    // slot (it lands at a proportional share below its
+                    // minimum), and `resize_panel_at_handle` rebuilds its
+                    // size vector from the last painted bounds on every call,
+                    // so in diff mode the rail and the left pane each need
+                    // their own painted frame: this defer sizes the rail,
+                    // and the flag below makes the next render stage the
+                    // left pane's resize on the frame painted from it. The
+                    // centre absorbs both deltas.
+                    self.left_resize_after_rail = Some(left_target);
+                }
                 let this = cx.entity();
                 window.defer(cx, move |window, cx| {
                     let _ = this.update(cx, |view, cx| {
@@ -1836,11 +1868,7 @@ impl Render for AppView {
                             return;
                         }
                         view.panes.update(cx, |state, cx| {
-                            if diff_on {
-                                state.resize_panel(0, px(left_target), window, cx);
-                            } else {
-                                state.resize_panel(rail_panel_ix, px(target), window, cx);
-                            }
+                            state.resize_panel(rail_panel_ix, px(target), window, cx);
                         });
                         cx.notify();
                     });
@@ -3473,7 +3501,7 @@ mod tests {
         let panels = production_source("panels.rs");
         let drawer = function_source(&panels, "fn render_drawer(");
         let pane_at = drawer.find("\"terminal-pane\"").expect("terminal pane id");
-        let wheel_at = drawer.find(".on_scroll_wheel(").expect("terminal wheel handler");
+        let wheel_at = drawer.find(".on_scroll(").expect("terminal wheel handler");
         assert!(wheel_at > pane_at, "wheel handling must be attached to the terminal pane");
         let wheel = &drawer[wheel_at..(wheel_at + 900).min(drawer.len())];
         for needle in [

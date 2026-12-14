@@ -91,7 +91,9 @@ fn main() {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| {
+                // Official GPUI requires a `'static` builder, so move the
+                // owned paths in instead of borrowing the `run` closure's.
+                move |window, cx| {
                     let view =
                         cx.new(|cx| AppView::new(root.clone(), deccy_bin_flag.clone(), window, cx));
                     // The component Root renders dialogs, notifications and popovers above the
@@ -99,7 +101,10 @@ fn main() {
                     cx.new(|cx| gpui::component::Root::new(view, window, cx))
                 },
             )
-            .expect("open window");
+            // Official GPUI's `open_window` is async: it returns a `Task`
+            // instead of the snapshot crates' `Result`. Log instead of
+            // panicking, matching the gpui-component examples.
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
 }
