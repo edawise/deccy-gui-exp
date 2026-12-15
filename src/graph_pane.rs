@@ -4,6 +4,7 @@
 //! over a canvas of edges. The tests below are the contract for the helpers.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use gpui::component::hover_card::HoverCard;
 use gpui::component::menu::{ContextMenuExt, PopupMenuItem};
@@ -18,7 +19,7 @@ use gpui::{
 use crate::layout::{Card, EdgeFlags, Rect, ZoomToFit};
 use crate::model::Model;
 use crate::panels::{
-    card_badges, card_chips, diff_edge_alpha, diff_edge_mark, diff_mark, dim_level,
+    card_badges, card_chips, diff_edge_alpha, diff_edge_mark, diff_mark, dim_level, Filters,
     node_dimmed, search_ring, visible_neighbours, DimLevel,
 };
 use crate::settings;
@@ -206,10 +207,31 @@ pub fn arrowhead(end: (f32, f32), control: (f32, f32), size: f32) -> [(f32, f32)
 
 // Everything the canvas needs is owned by the closures; no view or model borrow survives render.
 #[derive(Clone, Debug)]
-struct CanvasDraws {
+pub(crate) struct CanvasDraws {
     edges: Vec<EdgeDraw>,
     ghosts: Vec<GhostDraw>,
     zoom: f32,
+}
+
+/// Every input the `CanvasDraws` computation in `render_pane` reads, captured so a
+/// redraw with unchanged inputs reuses the cached draws instead of recomputing them:
+/// `layout_rev` covers the layout/model (every model mutation funnels through
+/// `rebuild_layout`), the viewport covers screen-space geometry and zoom-scaled widths,
+/// selection/`hide_connectors` cover the highlighted neighbourhood, the search query and
+/// the full filter set cover generic dimming, and the diff fields cover the overlay
+/// marks, edge alpha and removed-edge/ghost strokes. `card_drag` only affects card paint
+/// order, so it is deliberately not an input.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CanvasCacheKey {
+    layout_rev: u64,
+    viewport: Viewport,
+    selected: Option<String>,
+    hide_connectors: bool,
+    search_query: String,
+    filters: Filters,
+    diff_overlay: bool,
+    diff_generation: u64,
+    diff_result_ptr: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -402,6 +424,7 @@ impl AppView {
 
     /// Plain scroll zooms at the cursor; `shift` or horizontal-only scroll pans.
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.viewport;
         const LINE_PX: f32 = 12.0;
         let (dx, dy) = match event.delta {
             ScrollDelta::Pixels(delta) => (fx(delta.x), fy(delta.y)),
@@ -433,14 +456,16 @@ impl AppView {
                 self.viewport.zoom_at(anchor, zoom_factor(dy));
             }
         }
-        cx.notify();
+        if self.viewport != before {
+            cx.notify();
+        }
     }
 }
 
-fn paint_canvas(bounds: Bounds<Pixels>, draws: CanvasDraws, window: &mut Window) {
+fn paint_canvas(bounds: Bounds<Pixels>, draws: Arc<CanvasDraws>, window: &mut Window) {
     let origin = bounds.origin;
     let dash = [px(theme::scale(6., draws.zoom)), px(theme::scale(4., draws.zoom))];
-    for edge in draws.edges {
+    for edge in &draws.edges {
         let mut builder = PathBuilder::stroke(px(edge.width));
         if edge.dashed {
             builder = builder.dash_array(&dash);
@@ -465,7 +490,7 @@ fn paint_canvas(bounds: Bounds<Pixels>, draws: CanvasDraws, window: &mut Window)
             }
         }
     }
-    for ghost in draws.ghosts {
+    for ghost in &draws.ghosts {
         let rect = ghost.rect;
         let radius = theme::scale(4., draws.zoom);
         let left = rect.x;
@@ -584,92 +609,119 @@ pub(crate) fn render_pane(
 
     let viewport = view.viewport;
     let zoom = viewport.zoom;
-    let highlighted = view
-        .selected
+    let cache_key = CanvasCacheKey {
+        layout_rev: view.layout_rev,
+        viewport,
+        selected: view.selected.clone(),
+        hide_connectors: view.hide_connectors,
+        search_query: view.search.query.clone(),
+        filters: view.filters,
+        diff_overlay: view.diff.as_ref().is_some_and(|diff| diff.overlay),
+        diff_generation: view.diff.as_ref().map_or(0, |diff| diff.generation),
+        diff_result_ptr: view
+            .diff
+            .as_ref()
+            .and_then(|diff| diff.result.as_ref())
+            .map_or(0, |result| std::rc::Rc::as_ptr(result) as usize),
+    };
+    let cached_hit = view
+        .canvas_draws_cache
         .as_ref()
-        .map(|id| visible_neighbours(model, id, view.hide_connectors));
-    let arrow_size = theme::scale(9., zoom);
-    let edge_width = theme::scale(1.4, zoom);
-    let ghost_width = theme::scale(1., zoom);
-    let mut edges = Vec::new();
-    for geometry in &layout.edges {
-        let flags = geometry.flags;
-        let dim = highlighted.as_ref().map_or(false, |set| {
-            !set.contains(&geometry.from) && !set.contains(&geometry.to)
-        });
-        // An edge with a removed endpoint is what the overlay is pointing at: it is drawn
-        // dashed in the removal colour, whatever its own derived flags say.
-        let removed = diff_edge_mark(view, &geometry.from, &geometry.to).is_some();
-        let edge_alpha = diff_edge_alpha(view, &geometry.from, &geometry.to);
-        debug_assert!(
-            edge_alpha == 1.0
-                || edge_alpha == theme::DIFF_EDGE_DIM_ALPHA
-                || edge_alpha == theme::DIFF_EDGE_ONE_MARKED_ALPHA
-        );
-        let selected_outside_edge = !removed
-            && view.selected.is_some()
-            && (dim_level(view, model, &geometry.from) == DimLevel::DiffDim
-                || dim_level(view, model, &geometry.to) == DimLevel::DiffDim);
-        let mut edge_color = if removed {
-            *theme::DANGER
-        } else {
-            edge_color_flags(flags, dim && !selected_outside_edge)
-        };
-        edge_color.a *= if selected_outside_edge {
-            theme::DIFF_EDGE_DIM_ALPHA.min(edge_alpha)
-        } else {
-            edge_alpha
-        };
-        edges.push(EdgeDraw {
-            start: viewport.screen(geometry.start),
-            c1: viewport.screen(geometry.c1),
-            c2: viewport.screen(geometry.c2),
-            end: viewport.screen(geometry.end),
-            color: edge_color,
-            width: edge_width,
-            dashed: flags.unpinned || flags.dangling || flags.stale || removed,
-            // Every edge gets a head, including back edges: the c2 -> end tangent is
-            // the local travel direction even where a loop bends backwards.
-            arrow: Some(arrowhead(
-                viewport.screen(geometry.end),
-                viewport.screen(geometry.c2),
-                arrow_size,
-            )),
-        });
-    }
+        .filter(|(key, _arc)| *key == cache_key)
+        .map(|(_key, arc)| arc.clone());
+    let draws: Arc<CanvasDraws> = if let Some(cached) = cached_hit {
+        cached
+    } else {
+        let highlighted = view
+            .selected
+            .as_ref()
+            .map(|id| visible_neighbours(model, id, view.hide_connectors));
+        let arrow_size = theme::scale(9., zoom);
+        let edge_width = theme::scale(1.4, zoom);
+        let ghost_width = theme::scale(1., zoom);
+        let mut edges = Vec::new();
+        for geometry in &layout.edges {
+            let flags = geometry.flags;
+            let dim = highlighted.as_ref().map_or(false, |set| {
+                !set.contains(&geometry.from) && !set.contains(&geometry.to)
+            });
+            // An edge with a removed endpoint is what the overlay is pointing at: it is drawn
+            // dashed in the removal colour, whatever its own derived flags say.
+            let removed = diff_edge_mark(view, &geometry.from, &geometry.to).is_some();
+            let edge_alpha = diff_edge_alpha(view, &geometry.from, &geometry.to);
+            debug_assert!(
+                edge_alpha == 1.0
+                    || edge_alpha == theme::DIFF_EDGE_DIM_ALPHA
+                    || edge_alpha == theme::DIFF_EDGE_ONE_MARKED_ALPHA
+            );
+            let selected_outside_edge = !removed
+                && view.selected.is_some()
+                && (dim_level(view, model, &geometry.from) == DimLevel::DiffDim
+                    || dim_level(view, model, &geometry.to) == DimLevel::DiffDim);
+            let mut edge_color = if removed {
+                *theme::DANGER
+            } else {
+                edge_color_flags(flags, dim && !selected_outside_edge)
+            };
+            edge_color.a *= if selected_outside_edge {
+                theme::DIFF_EDGE_DIM_ALPHA.min(edge_alpha)
+            } else {
+                edge_alpha
+            };
+            edges.push(EdgeDraw {
+                start: viewport.screen(geometry.start),
+                c1: viewport.screen(geometry.c1),
+                c2: viewport.screen(geometry.c2),
+                end: viewport.screen(geometry.end),
+                color: edge_color,
+                width: edge_width,
+                dashed: flags.unpinned || flags.dangling || flags.stale || removed,
+                // Every edge gets a head, including back edges: the c2 -> end tangent is
+                // the local travel direction even where a loop bends backwards.
+                arrow: Some(arrowhead(
+                    viewport.screen(geometry.end),
+                    viewport.screen(geometry.c2),
+                    arrow_size,
+                )),
+            });
+        }
 
-    let mut ghosts = Vec::new();
-    for card in &layout.cards {
-        if card.ghost {
-            let mut color = *theme::DANGER;
-            if dim_level(view, model, &card.id) == DimLevel::DiffDim {
-                color.a *= theme::DIFF_DIM_OPACITY;
-            } else if node_dimmed(view, model, &card.id) {
-                color.a *= 0.55;
+        let mut ghosts = Vec::new();
+        for card in &layout.cards {
+            if card.ghost {
+                let mut color = *theme::DANGER;
+                if dim_level(view, model, &card.id) == DimLevel::DiffDim {
+                    color.a *= theme::DIFF_DIM_OPACITY;
+                } else if node_dimmed(view, model, &card.id) {
+                    color.a *= 0.55;
+                }
+                ghosts.push(GhostDraw {
+                    rect: screen_rect(&card.rect, &viewport),
+                    color,
+                    width: ghost_width,
+                });
             }
-            ghosts.push(GhostDraw {
-                rect: screen_rect(&card.rect, &viewport),
-                color,
-                width: ghost_width,
-            });
+            // A removed card is a real card again, so its removal is painted around the card's own
+            // screen rect through the same dashed outline the ghost path draws.
+            if diff_mark(view, &card.id) == Some(crate::diff_engine::Mark::Removed) {
+                ghosts.push(GhostDraw {
+                    rect: screen_rect(&card.rect, &viewport),
+                    color: *theme::DANGER,
+                    width: ghost_width,
+                });
+            }
         }
-        // A removed card is a real card again, so its removal is painted around the card's own
-        // screen rect through the same dashed outline the ghost path draws.
-        if diff_mark(view, &card.id) == Some(crate::diff_engine::Mark::Removed) {
-            ghosts.push(GhostDraw {
-                rect: screen_rect(&card.rect, &viewport),
-                color: *theme::DANGER,
-                width: ghost_width,
-            });
-        }
-    }
-    let draws = CanvasDraws {
-        edges,
-        ghosts,
-        zoom,
+        let draws = CanvasDraws {
+            edges,
+            ghosts,
+            zoom,
+        };
+        let computed: Arc<CanvasDraws> = Arc::new(draws);
+        view.canvas_draws_cache = Some((cache_key, computed.clone()));
+        computed
     };
     let canvas = canvas(
-        move |_bounds, _window, _cx| draws,
+        move |_bounds, _window, _cx| draws.clone(),
         move |bounds, draws, window, _cx| paint_canvas(bounds, draws, window),
     );
 
@@ -4617,6 +4669,352 @@ mod tests {
             !body.contains("zoom_at(local"),
             "on_scroll must no longer zoom unconditionally at the raw local cursor: {body:?}"
         );
+    }
+
+    /// Stage B (redraw discipline) B2: `on_scroll` must not notify when the scroll step
+    /// was clamped away (zoom already at MIN/MAX, non-finite factor). `Viewport` derives
+    /// `PartialEq` (graph_pane.rs:28), so the handler captures `let before = self.viewport;`
+    /// up front and notifies only under `if self.viewport != before`.
+    #[test]
+    fn scroll_only_notifies_when_viewport_changes() {
+        let production = stage_b_production();
+        let start = production.find("fn on_scroll(").expect("AppView::on_scroll");
+        let end = production[start..]
+            .find("\nfn paint_canvas")
+            .map(|offset| start + offset)
+            .unwrap_or(production.len());
+        let body = &production[start..end];
+        let compact = stage_b_compact(body);
+        assert!(
+            compact.contains("letbefore=self.viewport;"),
+            "on_scroll must capture the pre-scroll viewport (`let before = self.viewport;`): {body:?}"
+        );
+        assert!(
+            compact.contains("ifself.viewport!=before"),
+            "on_scroll must compare the viewport after clamping (`if self.viewport != before`): {body:?}"
+        );
+        let before_at = compact.find("letbefore=self.viewport;").expect("viewport capture");
+        let guard_at = compact.find("ifself.viewport!=before").expect("viewport guard");
+        assert!(
+            before_at < guard_at,
+            "the viewport must be captured before it is mutated and compared after: {body:?}"
+        );
+        let first_notify = compact.find("cx.notify();").expect("on_scroll notify");
+        assert!(
+            first_notify > guard_at,
+            "on_scroll's only notify must sit under the viewport-changed guard, not run unconditionally: {body:?}"
+        );
+    }
+
+    /// Stage B B3 (canvas cache key): `CanvasCacheKey` (graph_pane.rs) must capture every
+    /// input the `CanvasDraws` computation in `render_pane` reads: the layout revision
+    /// (edges/ghosts geometry, flags, and — via the rebuild funnel — the model that
+    /// `dim_level`/`search_matches`/`filters.matches` read), the viewport (screen-space
+    /// edge/ghost coordinates and every zoom-scaled width), the selection and
+    /// `hide_connectors` (the highlighted neighbourhood), the search query and the full
+    /// filter set (generic dimming), and the diff overlay + result identity (marks,
+    /// edge alpha, removed-edge/ghost strokes). `diff_result_ptr` is the Rc identity of
+    /// the answered result: `diff_generation` alone cannot tell two results accepted
+    /// under one generation apart.
+    #[test]
+    fn canvas_cache_key_covers_every_canvas_draws_input() {
+        let production = stage_b_production();
+        let key = stage4_brace_block(&production, "struct CanvasCacheKey");
+        for needle in [
+            "layout_rev: u64",
+            "viewport: Viewport",
+            "selected: Option<String>",
+            "hide_connectors: bool",
+            "search_query: String",
+            "diff_overlay: bool",
+            "diff_generation: u64",
+            "diff_result_ptr: usize",
+        ] {
+            assert!(
+                key.contains(needle),
+                "CanvasCacheKey must capture {needle:?}: {key:?}"
+            );
+        }
+        assert!(
+            key.contains("filters:") && key.contains("Filters"),
+            "CanvasCacheKey must carry the full filter set (`filters: Filters`), not just any_active: {key:?}"
+        );
+    }
+
+    /// Stage B B3 (canvas cache reuse): `render_pane` builds a `CanvasCacheKey`, reuses
+    /// the cached `Arc<CanvasDraws>` on a hit (second `canvas_draws_cache` access), and
+    /// only recomputes + stores (`Arc::new(CanvasDraws { .. })`) on a miss.
+    #[test]
+    fn render_pane_reuses_the_cached_canvas_draws_on_a_hit() {
+        let pane = stage3_pane_source();
+        assert!(
+            pane.contains("CanvasCacheKey"),
+            "render_pane must build a CanvasCacheKey for the draws cache: {pane:?}"
+        );
+        let cache_uses = pane.matches("canvas_draws_cache").count();
+        assert!(
+            cache_uses >= 2,
+            "render_pane must both read (hit) and store (miss) view.canvas_draws_cache, found {cache_uses} use(s): {pane:?}"
+        );
+        assert!(
+            stage_b_contains_any(&pane, &["Arc::new(CanvasDraws", "Arc<CanvasDraws>"]),
+            "the draws must be wrapped in an Arc for the canvas closure (`Arc::new(CanvasDraws {{ .. }})`): {pane:?}"
+        );
+    }
+
+    /// Judge (Stage B): behavioural cache test. A redraw with unchanged inputs must
+    /// reuse the very same `Arc<CanvasDraws>` (source pins cannot prove the hit path
+    /// runs), and changing any claimed key input — selection, search query, filters,
+    /// viewport, layout revision, diff overlay/generation — must recompute (new Arc)
+    /// rather than paint stale draws. Arc identity is a valid oracle here: on a miss
+    /// the new Arc is allocated while the cached predecessor is still alive, so its
+    /// address cannot equal the predecessor's.
+    #[gpui::test]
+    fn judge_canvas_cache_reuses_on_hit_and_recomputes_on_key_change(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, view, mut visual) = stage4_two_card_store(cx);
+        let b = "y".repeat(32);
+        let draw = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, app| {
+                window.draw(app).clear(app);
+            });
+            visual.run_until_parked();
+        };
+        let cached = |visual: &mut gpui::VisualTestContext,
+                      view: &gpui::Entity<AppView>| {
+            visual.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| {
+                    view.canvas_draws_cache
+                        .as_ref()
+                        .map(|(_key, draws)| (Arc::as_ptr(draws) as usize, draws.zoom))
+                        .expect("render_pane must store canvas draws in the cache")
+                })
+            })
+        };
+        draw(&mut visual);
+        let (first_ptr, first_zoom) = cached(&mut visual, &view);
+        assert!(first_zoom > 0., "fixture: cached draws carry the live zoom");
+        draw(&mut visual);
+        draw(&mut visual);
+        assert_eq!(
+            cached(&mut visual, &view).0,
+            first_ptr,
+            "an unchanged redraw must hit the cache and reuse the same Arc<CanvasDraws>"
+        );
+
+        // Selection is a key input.
+        let mut previous = first_ptr;
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.select(b.clone(), cx));
+        });
+        draw(&mut visual);
+        let ptr = cached(&mut visual, &view).0;
+        assert_ne!(ptr, previous, "changing the selection must miss the cache");
+        previous = ptr;
+
+        // Search query is a key input.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.search.query = "nomatch-zzz".to_string();
+                cx.notify();
+            });
+        });
+        draw(&mut visual);
+        let ptr = cached(&mut visual, &view).0;
+        assert_ne!(ptr, previous, "changing the search query must miss the cache");
+        previous = ptr;
+
+        // The full filter set is a key input.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.filters.stale = true;
+                cx.notify();
+            });
+        });
+        draw(&mut visual);
+        let ptr = cached(&mut visual, &view).0;
+        assert_ne!(ptr, previous, "toggling a filter must miss the cache");
+        previous = ptr;
+
+        // Viewport (zoom) is a key input, and the recomputed draws carry the new zoom
+        // (proving the miss branch really recomputed from live state, not a stale hit).
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.viewport.zoom = 1.7;
+                cx.notify();
+            });
+        });
+        draw(&mut visual);
+        let (ptr, zoom) = cached(&mut visual, &view);
+        assert_ne!(ptr, previous, "changing the viewport zoom must miss the cache");
+        assert!(
+            (zoom - 1.7).abs() < 1e-6,
+            "recomputed draws must reflect the new zoom, got {zoom}"
+        );
+        previous = ptr;
+
+        // The layout funnel: rebuild_layout bumps layout_rev, which is a key input.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.rebuild_layout();
+                cx.notify();
+            });
+        });
+        draw(&mut visual);
+        let ptr = cached(&mut visual, &view).0;
+        assert_ne!(ptr, previous, "rebuild_layout (layout_rev bump) must miss the cache");
+        previous = ptr;
+
+        // Diff overlay switch and generation are key inputs.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.diff = Some(crate::diff_view::DiffState {
+                    request: crate::diff_engine::DiffRequest {
+                        from: crate::diff_engine::DiffSide::WorkingTree,
+                        to: crate::diff_engine::DiffSide::WorkingTree,
+                    },
+                    result: None,
+                    error: None,
+                    running: true,
+                    generation: 0,
+                    overlay: true,
+                    history_target: None,
+                    revisions: None,
+                    resolve_default: false,
+                    text: Default::default(),
+                });
+                cx.notify();
+            });
+        });
+        draw(&mut visual);
+        let ptr = cached(&mut visual, &view).0;
+        assert_ne!(ptr, previous, "entering diff (overlay on) must miss the cache");
+        previous = ptr;
+
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.diff.as_mut().expect("diff on").overlay = false;
+                cx.notify();
+            });
+        });
+        draw(&mut visual);
+        let ptr = cached(&mut visual, &view).0;
+        assert_ne!(ptr, previous, "flipping the diff overlay must miss the cache");
+        previous = ptr;
+
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.diff.as_mut().expect("diff on").generation += 1;
+                cx.notify();
+            });
+        });
+        draw(&mut visual);
+        let ptr = cached(&mut visual, &view).0;
+        assert_ne!(ptr, previous, "bumping the diff generation must miss the cache");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Judge (Stage B): behavioural `render_count` test. A notify-causing action
+    /// (select) must re-render; a scroll step clamped at MAX_ZOOM (viewport provably
+    /// unchanged, so `on_scroll` must not notify) and a plain mouse-move with no
+    /// drag must not re-render at all.
+    #[gpui::test]
+    fn judge_render_count_moves_on_select_not_on_clamped_scroll_or_plain_move(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, view, mut visual) = stage4_two_card_store(cx);
+        let b = "y".repeat(32);
+        let draw = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, app| {
+                window.draw(app).clear(app);
+            });
+            visual.run_until_parked();
+        };
+        let count = |visual: &mut gpui::VisualTestContext,
+                     view: &gpui::Entity<AppView>| {
+            visual.update(|_, app| view.read_with(app, |view: &AppView, _| view.render_count))
+        };
+        draw(&mut visual);
+        let baseline = count(&mut visual, &view);
+        assert!(baseline > 0, "fixture: mounting must have rendered");
+
+        // Clamp the viewport at MAX_ZOOM, then draw so any render caused by the
+        // setup itself is inside the baseline.
+        visual.update(|_, app| {
+            view.update(app, |view, _cx| {
+                view.viewport.zoom = Viewport::MAX_ZOOM;
+                view.viewport.pan = (13., 7.);
+            });
+        });
+        draw(&mut visual);
+        let baseline = count(&mut visual, &view);
+        // Control: parked pumps with no intervening action must not re-render, or
+        // the harness renders unconditionally and this oracle cannot see notify.
+        visual.run_until_parked();
+        visual.run_until_parked();
+        assert_eq!(
+            count(&mut visual, &view),
+            baseline,
+            "control: bare draws with no intervening action must not re-render"
+        );
+        let pane_bounds = visual
+            .update(|_, app| {
+                view.read_with(app, |view: &AppView, _| view.graph_pane_bounds)
+            })
+            .expect("the pane must have measured itself on prepaint");
+
+        // Zoom-in wheel at MAX_ZOOM: zoom_at clamps to the same zoom with ratio 1,
+        // so the viewport is unchanged and on_scroll must stay silent.
+        visual.simulate_event(ScrollEvent {
+            position: pane_bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+        let viewport_after_scroll = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.viewport)
+        });
+        assert_eq!(
+            count(&mut visual, &view),
+            baseline,
+            "a scroll clamped at MAX_ZOOM must not notify (render_count must not move)"
+        );
+        assert_eq!(
+            viewport_after_scroll,
+            Viewport {
+                pan: (13., 7.),
+                zoom: Viewport::MAX_ZOOM
+            },
+            "fixture: the clamped scroll really left the viewport unchanged"
+        );
+
+        // Plain mouse-move, no button, at an empty corner of the pane: no drag, so
+        // the pane's move handler must not notify.
+        let corner = point(
+            pane_bounds.origin.x + px(4.),
+            pane_bounds.origin.y + px(4.),
+        );
+        visual.simulate_mouse_move(corner, None, Default::default());
+        visual.run_until_parked();
+        assert_eq!(
+            count(&mut visual, &view),
+            baseline,
+            "a plain mouse-move without drag must not re-render"
+        );
+
+        // Positive control: select notifies, so a parked pump must render again.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.select(b, cx));
+        });
+        visual.run_until_parked();
+        assert!(
+            count(&mut visual, &view) > baseline,
+            "select must notify and re-render (render_count must move)"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The pane surface must measure itself (`on_prepaint`) into the

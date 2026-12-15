@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::component::button::{Button, ButtonVariants as _};
 use gpui::component::input::{InputEvent, InputState};
@@ -17,7 +18,7 @@ use gpui::*;
 use crate::actions::{self, Action, Run};
 use crate::diff_engine;
 use crate::diff_view::{DiffState, TextDiffState};
-use crate::graph_pane::{self, Viewport};
+use crate::graph_pane::{self, CanvasCacheKey, CanvasDraws, Viewport};
 use crate::layout::{self, Layout};
 use crate::model::{LoadError, Model};
 #[cfg(test)]
@@ -54,6 +55,13 @@ pub struct AppView {
     pub(crate) reload_state: watch::ReloadState,
     pub(crate) load_task: Option<Task<()>>,
     pub(crate) layout: Option<Layout>,
+    /// Bumped by every `rebuild_layout`, so the canvas-draws cache can tell a stale
+    /// layout from a live one without comparing the whole layout.
+    pub(crate) layout_rev: u64,
+    /// Cached canvas draws for the last `CanvasCacheKey`; reused on a hit in `render_pane`.
+    pub(crate) canvas_draws_cache: Option<(CanvasCacheKey, Arc<CanvasDraws>)>,
+    /// Number of `render` calls, for measuring redraw behaviour (Stage B instrumentation).
+    pub(crate) render_count: usize,
     pub(crate) viewport: Viewport,
     pub(crate) selected: Option<String>,
     /// Measured bounds of the graph pane surface, recorded on prepaint so scroll
@@ -312,6 +320,9 @@ impl AppView {
             fit_deferrals: 0,
             fit_hold: false,
             layout: None,
+            layout_rev: 0,
+            canvas_draws_cache: None,
+            render_count: 0,
             viewport: Viewport::new(),
             selected: None,
             graph_pane_bounds: None,
@@ -414,6 +425,7 @@ impl AppView {
 
     /// Project the current model through the layout_visible contract, keeping manual centres.
     pub(crate) fn rebuild_layout(&mut self) {
+        self.layout_rev += 1;
         self.layout = self.model.as_ref().map(|model| {
             layout::layout_visible(model, &self.positions, self.hide_connectors)
         });
@@ -1768,6 +1780,7 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
         if self.watch_task.is_none() {
             self.start_watch(cx);
         }
@@ -3463,6 +3476,93 @@ mod tests {
                  (missing {needle:?}): {poll:?}"
             );
         }
+    }
+
+    /// Stage B (redraw discipline) B1: the visible-terminal poll must stay silent while
+    /// the PTY is idle. `Session::drain()` already reports whether bytes were fed, so the
+    /// poll must capture it as `let changed = session.drain();` and guard the visible
+    /// notify with that flag (`if visible && changed`); no unguarded
+    /// `if visible { cx.notify(); }` may remain in the poll block (the exited branch
+    /// included, which notifies on its own transition).
+    #[test]
+    fn terminal_poll_only_notifies_when_output_changed() {
+        let panels = production_source("panels.rs");
+        let drawer = function_source(&panels, "fn render_drawer(");
+        let spawn_at = drawer.find("cx.spawn(async move").expect("terminal poll task in render_drawer");
+        let poll = &drawer[spawn_at..(spawn_at + 1400).min(drawer.len())];
+        let poll_n = poll
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            poll_n.contains("let changed = session.drain();"),
+            "the terminal poll must capture drain()'s fed flag as `let changed = session.drain();`: {poll:?}"
+        );
+        assert!(
+            poll_n.contains("if visible && changed"),
+            "the terminal poll must notify only when visible AND the drain fed new output (`if visible && changed`): {poll:?}"
+        );
+        assert!(
+            !poll_n.contains("if visible { cx.notify(); }"),
+            "no unguarded `if visible {{ cx.notify(); }}` may remain in the terminal poll block: {poll:?}"
+        );
+    }
+
+    /// Stage B B4 (instrumentation): `AppView` carries a `render_count` that starts at 0
+    /// and increments exactly at the top of `render()`, so redraw behaviour can be measured.
+    #[test]
+    fn app_view_render_count_starts_at_zero_and_increments_in_render() {
+        let view = production_source("view.rs");
+        let app_view = brace_block(&view, "pub struct AppView {");
+        assert!(
+            app_view.contains("render_count: usize"),
+            "AppView must own a `render_count: usize` field: {app_view:?}"
+        );
+        let new = function_source(&view, "pub fn new(");
+        assert!(
+            new.contains("render_count: 0"),
+            "AppView::new must initialise `render_count: 0`: {new:?}"
+        );
+        let render = function_source(&view, "fn render(");
+        assert!(
+            render.contains("self.render_count += 1"),
+            "render() must increment the counter once per call (`self.render_count += 1`): {render:?}"
+        );
+    }
+
+    /// Stage B B3 (canvas cache, view side): `AppView` owns the mandated
+    /// `canvas_draws_cache: Option<(CanvasCacheKey, Arc<CanvasDraws>)>` slot (initially
+    /// `None`) plus a `layout_rev: u64` (initially 0) that `rebuild_layout` bumps on every
+    /// rebuild, so the cache key can tell a stale layout from a live one.
+    #[test]
+    fn canvas_draws_cache_field_and_layout_rev_increment() {
+        let view = production_source("view.rs");
+        let app_view = brace_block(&view, "pub struct AppView {");
+        for needle in [
+            "canvas_draws_cache",
+            "Arc<CanvasDraws>",
+            "CanvasCacheKey",
+            "layout_rev: u64",
+        ] {
+            assert!(
+                app_view.contains(needle),
+                "AppView must own the canvas-draws cache slot / layout revision (missing {needle:?}): {app_view:?}"
+            );
+        }
+        let new = function_source(&view, "pub fn new(");
+        for needle in ["canvas_draws_cache:", "layout_rev: 0"] {
+            assert!(
+                new.contains(needle),
+                "AppView::new must initialise {needle:?}: {new:?}"
+            );
+        }
+        let rebuild = function_source(&view, "fn rebuild_layout(");
+        let rebuild_compact: String = rebuild.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(
+            rebuild_compact.contains("self.layout_rev+=1")
+                || rebuild_compact.contains("self.layout_rev=self.layout_rev.wrapping_add(1)"),
+            "rebuild_layout must bump the layout revision (`self.layout_rev += 1`): {rebuild:?}"
+        );
     }
 
     #[test]

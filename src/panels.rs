@@ -1270,31 +1270,23 @@ pub(crate) fn render_drawer(
                         view.terminal_exited = false;
                         view.terminal_task = Some(cx.spawn(async move |this, cx| {
                             loop {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(30))
-                                    .await;
+                                cx.background_executor().timer(Duration::from_millis(30)).await;
                                 let alive = this.update(cx, |view, cx| {
-                                    let visible = view.drawer_open
-                                        && view.drawer_tab == DrawerTab::Terminal;
-                                    let Some(session) = view.terminal.as_mut() else {
-                                        return false;
-                                    };
-                                    session.drain();
-                                    // vt100 advances its scrollback offset as new lines land;
-                                    // mirror it so the indicator and the next wheel step agree.
+                                    let visible = view.drawer_open && view.drawer_tab == DrawerTab::Terminal;
+                                    let Some(session) = view.terminal.as_mut() else { return false };
+                                    // Mirror vt100's scrollback offset as new lines land.
+                                    let changed = session.drain();
                                     view.terminal_scroll = session.scrollback();
-                                    if session.exited() {
-                                        session.drain();
+                                    let exited = session.exited();
+                                    let changed = if exited {
+                                        let exit_changed = session.drain();
+                                        view.terminal_scroll = session.scrollback();
+                                        let first_exit = !view.terminal_exited;
                                         view.terminal_exited = true;
-                                        if visible {
-                                            cx.notify();
-                                        }
-                                        return false;
-                                    }
-                                    if visible {
-                                        cx.notify();
-                                    }
-                                    true
+                                        changed || exit_changed || first_exit
+                                    } else { changed };
+                                    if visible && changed { cx.notify(); }
+                                    !exited
                                 });
                                 if !matches!(alive, Ok(true)) {
                                     break;
