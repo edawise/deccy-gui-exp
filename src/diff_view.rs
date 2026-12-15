@@ -15,7 +15,10 @@
 
 use gpui::base::TestSupportExt as _;
 use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::h_flex;
 use gpui::component::label::Label;
+use gpui::component::list::ListItem;
+use gpui::component::v_virtual_list;
 use gpui::component::resizable::{resizable_panel, v_resizable};
 use gpui::component::scroll::ScrollableElement as _;
 use gpui::component::Sizable as _;
@@ -432,10 +435,15 @@ fn node_row(
     } else {
         *theme::TEXT
     };
-    let mut row = div()
-        .id(format!("diff-node:{id}"))
-        .test_support()
-        .flex()
+    // Stage D2: the root is a gpui-component ListItem under the same
+    // `diff-node:{id}` id; every label lives in one h_flex child because
+    // ListItem stacks its direct children in a block div. `.py_0().px_0()`
+    // refines away ListItem's default py_1/px_3 chrome so the row keeps its
+    // one-line painted height. `.selected(selected)` paints the theme's
+    // list_active, which theme.rs installs as *theme::SELECTION (the fill
+    // this row painted before, kept explicit below).
+    let mut inner = h_flex()
+        .w_full()
         .items_center()
         .gap_1()
         .child(
@@ -462,28 +470,36 @@ fn node_row(
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(*theme::MUTED),
         );
-    if selected {
-        row = row.bg(*theme::SELECTION);
-    }
     if let Some(summary) = summary {
-        row = row.child(
+        inner = inner.child(
             Label::new(summary)
                 .id(format!("diff-node-summary:{id}"))
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(*theme::WARN),
         );
     }
-    if known {
-        let id = id.to_string();
-        row = row.on_click(cx.listener(move |view, _, _, cx| view.select(id.clone(), cx)));
-    }
     if gone {
-        row = row.child(
+        inner = inner.child(
             Label::new("not in the working tree")
                 .id(format!("diff-node-gone:{id}"))
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(*theme::MUTED),
         );
+    }
+    let mut row = ListItem::new(format!("diff-node:{id}"))
+        .py_0()
+        .px_0()
+        .selected(selected)
+        .child(inner);
+    if selected {
+        row = row.bg(*theme::SELECTION);
+    }
+    if known {
+        let id = id.to_string();
+        let entity = cx.entity();
+        row = row.on_click(move |_, _, cx| {
+            let _ = entity.update(cx, |view, cx| view.select(id.clone(), cx));
+        });
     }
     row.into_any_element()
 }
@@ -528,20 +544,28 @@ fn impact_element(
         } else {
             *theme::OK
         };
-        let mut item = div()
-            .id(format!("diff-impact:{}", row.label))
-            .test_support()
-            .flex()
-            .items_center()
-            .gap_1()
+        // Stage D2: same ListItem swap as node_row — one h_flex child holding
+        // the single label, py_0/px_0 refining away the default chrome.
+        let mut item = ListItem::new(format!("diff-impact:{}", row.label))
+            .py_0()
+            .px_0()
             .child(
-                Label::new(text)
-                    .id(format!("diff-impact-text:{}", row.label))
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(impact_color),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Label::new(text)
+                            .id(format!("diff-impact-text:{}", row.label))
+                            .text_size(px(theme::TEXT_SMALL))
+                            .text_color(impact_color),
+                    ),
             );
         if let (true, Some(id)) = (known, node) {
-            item = item.on_click(cx.listener(move |view, _, _, cx| view.select(id.clone(), cx)));
+            let entity = cx.entity();
+            item = item.on_click(move |_, _, cx| {
+                let _ = entity.update(cx, |view, cx| view.select(id.clone(), cx));
+            });
         }
         block = block.child(item);
     }
@@ -1081,52 +1105,24 @@ pub(crate) fn render_diff_left_pane(
                 .on_click(cx.listener(|view, _, _, cx| view.close_diff(cx))),
         );
 
-    // History rows: the pinned working-tree row first, then one row per listed revision.
-    let wt_chip = |which: &str, colour: Rgba, id: String| {
-        Label::new(which.to_string())
-            .id(id)
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(colour)
-    };
-    let mut history_rows: Vec<gpui::AnyElement> = Vec::new();
-    let mut wt_row = div()
-        .id("diff-history-working-tree")
-        .test_support()
-        .flex()
-        .items_center()
-        .pb_1()
-        .gap_1()
-        .on_click(cx.listener(|view, _, _, cx| {
-            let target = view
-                .diff
-                .as_ref()
-                .map(|diff| diff.history_target)
-                .unwrap_or(None);
-            match target {
-                Some(target) => {
-                    view.set_diff_side(target, diff_engine::DiffSide::WorkingTree, cx)
-                }
-                None => view.preview_working_tree(cx),
-            }
-        }))
-        .child(
-            Label::new("working tree")
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::TEXT),
-        );
-    if request.from == diff_engine::DiffSide::WorkingTree {
-        wt_row = wt_row.child(wt_chip(
-            "F",
-            *theme::ACCENT,
-            "diff-history-from-chip:working-tree".to_string(),
-        ));
-    }
-    if request.to == diff_engine::DiffSide::WorkingTree {
-        wt_row = wt_row.child(wt_chip(
-            "T",
-            *theme::PURPLE,
-            "diff-history-to-chip:working-tree".to_string(),
-        ));
+    // The History section header stays outside/above the virtual list.
+    let history_title = Label::new("History")
+        .id("diff-history-title")
+        .text_size(px(theme::TEXT_SMALL))
+        .text_color(*theme::MUTED);
+
+    // History items in paint order (Stage D1): the pinned working-tree row
+    // first (when present), then the pending/error/empty label row or one
+    // item per listed revision. The virtual list paints only the visible
+    // range of these; everything else about each row is built below, inside
+    // the range closure, exactly as the old scroll column built it.
+    #[derive(Clone)]
+    enum HistoryItem {
+        WorkingTree,
+        Pending,
+        Error(String),
+        Empty,
+        Revision(usize),
     }
     let entries: Vec<crate::revisions::HistoryEntry> = match &revisions {
         Some(Ok(entries)) => entries.clone(),
@@ -1136,114 +1132,210 @@ pub(crate) fn render_diff_left_pane(
     // entries (they carry a change_id) there is no separate pinned row. While the
     // listing is pending, failed or empty — and for git — the pinned row stays.
     let is_jj = matches!(&revisions, Some(Ok(listed)) if listed.iter().any(|entry| entry.change_id.is_some()));
+    let mut history_items: Vec<HistoryItem> = Vec::new();
     if !is_jj {
-        history_rows.push(wt_row.into_any_element());
+        history_items.push(HistoryItem::WorkingTree);
+    }
+    match &revisions {
+        None => history_items.push(HistoryItem::Pending),
+        Some(Err(error)) => history_items.push(HistoryItem::Error(error.clone())),
+        Some(Ok(listed)) => {
+            if listed.is_empty() {
+                history_items.push(HistoryItem::Empty);
+            }
+            for index in 0..listed.len() {
+                history_items.push(HistoryItem::Revision(index));
+            }
+        }
     }
     // One continuous graph over every row: each row's gutter paints the lanes
     // crossing it (through, converging and branching), so the rows tile edge to
     // edge with no gaps between them.
     let graph = crate::revisions::history_graph(&entries);
     let lane_count = graph.lane_count;
-    match &revisions {
-        None => {
-            history_rows.push(
-                Label::new("listing revisions\u{2026}")
-                    .id("diff-revisions-pending")
+    // Item sizes must match the painted heights: the working-tree row is its
+    // label line plus pb_1 (19px), revision rows are px(18.) tall, and the
+    // pending/error/empty label rows paint one TEXT_SMALL line (16px). Only
+    // the height is used vertically; the width is inferred by measuring the
+    // first item, so it is 0 here.
+    let item_sizes: std::rc::Rc<Vec<gpui::Size<gpui::Pixels>>> = std::rc::Rc::new(
+        history_items
+            .iter()
+            .map(|item| gpui::Size {
+                width: px(0.),
+                height: match item {
+                    HistoryItem::WorkingTree => px(19.),
+                    HistoryItem::Revision(_) => px(18.),
+                    _ => px(16.),
+                },
+            })
+            .collect(),
+    );
+    let history_list = v_virtual_list(
+        cx.entity(),
+        "diff-history-scroll",
+        item_sizes,
+        move |_view, range, _window, cx| {
+            let wt_chip = |which: &str, colour: Rgba, id: String| {
+                Label::new(which.to_string())
+                    .id(id)
                     .text_size(px(theme::TEXT_SMALL))
-                    .text_color(*theme::MUTED)
-                    .into_any_element(),
-            );
-        }
-        Some(Err(error)) => {
-            history_rows.push(
-                Label::new(error.clone())
-                    .id("diff-revisions-error")
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(*theme::DANGER)
-                    .into_any_element(),
-            );
-        }
-        Some(Ok(entries)) => {
-            if entries.is_empty() {
-                history_rows.push(
-                    Label::new("no revisions")
-                        .id("diff-revisions-empty")
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::MUTED)
-                        .into_any_element(),
-                );
-            }
-            for (index, entry) in entries.iter().enumerate() {
-                let revision = entry.revision.clone();
-                let parents = entry.parents.clone();
-                // The current row's gutter marker: the entry `working_copy` names the
-                // current working-copy/HEAD entry for both backends — jj's working-copy
-                // change carries `@`, git's HEAD commit carries `HEAD` (from its
-                // decorations, never merely because it is listed first). The gutter
-                // paints it at the dot, before the description.
-                let marker: Option<(String, &'static str)> = if entry.working_copy {
-                    Some((
-                        revision.clone(),
-                        if entry.change_id.is_some() { "@" } else { "HEAD" },
-                    ))
-                } else {
-                    None
-                };
-                // jj names its changes by change id; git only has the commit id.
-                let display_id = entry.change_id.as_deref().unwrap_or(&entry.revision);
-                let description = if entry.description.is_empty() {
-                    "(no description)".to_string()
-                } else {
-                    entry.description.clone()
-                };
-                let mut row = div()
-                    .id(format!("diff-history-row:{revision}"))
-                    .test_support()
-                    .flex()
-                    .items_center()
-                    .h(px(18.))
-                    .gap_1()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        let target = view
-                            .diff
-                            .as_ref()
-                            .map(|diff| diff.history_target)
-                            .unwrap_or(None);
-                        match target {
-                            Some(target) => view.set_diff_side(
-                                target,
-                                diff_engine::DiffSide::Revision(revision.clone()),
-                                cx,
-                            ),
-                            None => {
-                                view.preview_history_revision(revision.clone(), parents.clone(), cx)
-                            }
+                    .text_color(colour)
+            };
+            let mut history_rows: Vec<gpui::AnyElement> = Vec::new();
+            for ix in range {
+                match &history_items[ix] {
+                    HistoryItem::WorkingTree => {
+                        let mut wt_row = div()
+                            .id("diff-history-working-tree")
+                            .test_support()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .h(px(19.))
+                            .pb_1()
+                            .gap_1()
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                let target = view
+                                    .diff
+                                    .as_ref()
+                                    .map(|diff| diff.history_target)
+                                    .unwrap_or(None);
+                                match target {
+                                    Some(target) => view.set_diff_side(
+                                        target,
+                                        diff_engine::DiffSide::WorkingTree,
+                                        cx,
+                                    ),
+                                    None => view.preview_working_tree(cx),
+                                }
+                            }))
+                            .child(
+                                Label::new("working tree")
+                                    .text_size(px(theme::TEXT_SMALL))
+                                    .text_color(*theme::TEXT),
+                            );
+                        if request.from == diff_engine::DiffSide::WorkingTree {
+                            wt_row = wt_row.child(wt_chip(
+                                "F",
+                                *theme::ACCENT,
+                                "diff-history-from-chip:working-tree".to_string(),
+                            ));
                         }
-                    }))
-                    .child(history_gutter(&graph.rows[index], lane_count, entry.working_copy, marker))
-                    .child(
-                        Label::new(format!("{} \u{b7} {description}", short(display_id, 8)))
-                            .text_size(px(theme::TEXT_SMALL))
-                            .text_color(*theme::TEXT),
-                    );
-                if request.from == diff_engine::DiffSide::Revision(entry.revision.clone()) {
-                    row = row.child(wt_chip(
-                        "F",
-                        *theme::ACCENT,
-                        format!("diff-history-from-chip:{}", entry.revision),
-                    ));
+                        if request.to == diff_engine::DiffSide::WorkingTree {
+                            wt_row = wt_row.child(wt_chip(
+                                "T",
+                                *theme::PURPLE,
+                                "diff-history-to-chip:working-tree".to_string(),
+                            ));
+                        }
+                        history_rows.push(wt_row.into_any_element());
+                    }
+                    HistoryItem::Pending => {
+                        history_rows.push(
+                            Label::new("listing revisions\u{2026}")
+                                .id("diff-revisions-pending")
+                                .text_size(px(theme::TEXT_SMALL))
+                                .text_color(*theme::MUTED)
+                                .into_any_element(),
+                        );
+                    }
+                    HistoryItem::Error(error) => {
+                        history_rows.push(
+                            Label::new(error.clone())
+                                .id("diff-revisions-error")
+                                .text_size(px(theme::TEXT_SMALL))
+                                .text_color(*theme::DANGER)
+                                .into_any_element(),
+                        );
+                    }
+                    HistoryItem::Empty => {
+                        history_rows.push(
+                            Label::new("no revisions")
+                                .id("diff-revisions-empty")
+                                .text_size(px(theme::TEXT_SMALL))
+                                .text_color(*theme::MUTED)
+                                .into_any_element(),
+                        );
+                    }
+                    HistoryItem::Revision(index) => {
+                        let index = *index;
+                        let entry = &entries[index];
+                        let revision = entry.revision.clone();
+                        let parents = entry.parents.clone();
+                        // The current row's gutter marker: the entry `working_copy` names the
+                        // current working-copy/HEAD entry for both backends — jj's working-copy
+                        // change carries `@`, git's HEAD commit carries `HEAD` (from its
+                        // decorations, never merely because it is listed first). The gutter
+                        // paints it at the dot, before the description.
+                        let marker: Option<(String, &'static str)> = if entry.working_copy {
+                            Some((
+                                revision.clone(),
+                                if entry.change_id.is_some() { "@" } else { "HEAD" },
+                            ))
+                        } else {
+                            None
+                        };
+                        // jj names its changes by change id; git only has the commit id.
+                        let display_id = entry.change_id.as_deref().unwrap_or(&entry.revision);
+                        let description = if entry.description.is_empty() {
+                            "(no description)".to_string()
+                        } else {
+                            entry.description.clone()
+                        };
+                        let mut row = div()
+                            .id(format!("diff-history-row:{revision}"))
+                            .test_support()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .h(px(18.))
+                            .gap_1()
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                let target = view
+                                    .diff
+                                    .as_ref()
+                                    .map(|diff| diff.history_target)
+                                    .unwrap_or(None);
+                                match target {
+                                    Some(target) => view.set_diff_side(
+                                        target,
+                                        diff_engine::DiffSide::Revision(revision.clone()),
+                                        cx,
+                                    ),
+                                    None => {
+                                        view.preview_history_revision(revision.clone(), parents.clone(), cx)
+                                    }
+                                }
+                            }))
+                            .child(history_gutter(&graph.rows[index], lane_count, entry.working_copy, marker))
+                            .child(
+                                Label::new(format!("{} \u{b7} {description}", short(display_id, 8)))
+                                    .text_size(px(theme::TEXT_SMALL))
+                                    .text_color(*theme::TEXT),
+                            );
+                        if request.from == diff_engine::DiffSide::Revision(entry.revision.clone()) {
+                            row = row.child(wt_chip(
+                                "F",
+                                *theme::ACCENT,
+                                format!("diff-history-from-chip:{}", entry.revision),
+                            ));
+                        }
+                        if request.to == diff_engine::DiffSide::Revision(entry.revision.clone()) {
+                            row = row.child(wt_chip(
+                                "T",
+                                *theme::PURPLE,
+                                format!("diff-history-to-chip:{}", entry.revision),
+                            ));
+                        }
+                        history_rows.push(row.into_any_element());
+                    }
                 }
-                if request.to == diff_engine::DiffSide::Revision(entry.revision.clone()) {
-                    row = row.child(wt_chip(
-                        "T",
-                        *theme::PURPLE,
-                        format!("diff-history-to-chip:{}", entry.revision),
-                    ));
-                }
-                history_rows.push(row.into_any_element());
             }
-        }
-    }
+            history_rows
+        },
+    )
+    .track_scroll(&view.history_scroll);
 
     let history_half = div()
         .flex_1()
@@ -1252,12 +1344,7 @@ pub(crate) fn render_diff_left_pane(
         .flex()
         .flex_col()
         .gap_2()
-        .child(
-            Label::new("History")
-                .id("diff-history-title")
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::MUTED),
-        )
+        .child(history_title)
         .child(target_row)
         .children(relocating_label)
         .child(
@@ -1266,23 +1353,7 @@ pub(crate) fn render_diff_left_pane(
                 .test_support()
                 .flex_1()
                 .min_h(px(0.))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .id("diff-history-scroll")
-                        .flex_1()
-                        .min_h(px(0.))
-                        .overflow_y_scrollbar()
-                        .id("diff-history-scroll")
-                        .flex()
-                        .flex_col()
-                        // No gap: revision rows stack edge to edge so their
-                        // graph lanes meet at the shared border. Anything that
-                        // is not a revision row (the working-tree row) carries
-                        // its own bottom padding instead.
-                        .children(history_rows),
-                ),
+                .child(history_list),
         )
         .into_any_element();
 
@@ -11335,7 +11406,10 @@ mod tests {
         let production = production_source("diff_view.rs");
         let pane = function_source(&production, "fn render_diff_left_pane(");
         assert!(pane.contains("crate::revisions::history_graph(&entries)"), "the pane must compute the whole graph via history_graph: {pane:?}");
-        assert!(pane.contains("history_gutter(&graph.rows[index]"), "each history row must emit a gutter from its graph row: {pane:?}");
+        // Stage D: rows are built inside the virtual list's range closure, so the
+        // row index is whatever the closure names — the pin is that each row's
+        // gutter is emitted from its own `graph.rows[…]` slice, not the variable.
+        assert!(pane.contains("history_gutter(&graph.rows["), "each history row must emit a gutter from its graph row: {pane:?}");
         assert!(!pane.contains("parent_lanes"), "rows must not re-derive parent lanes from dot lanes: {pane:?}");
         let gutter = function_source(&production, "fn history_gutter(");
         assert!(gutter.contains("canvas("), "the gutter must paint on a canvas element: {gutter:?}");
@@ -11352,6 +11426,421 @@ mod tests {
         assert!(gutter.contains("working_copy") || gutter.contains("working-copy"), "history_gutter must take an is-working-copy flag: {gutter:?}");
         assert!(gutter.contains("\"@\""), "history_gutter must paint the @ marker at the dot: {gutter:?}");
         assert!(pane.contains("working_copy"), "each history row must pass its entry's working-copy flag to the gutter: {pane:?}");
+    }
+
+    /// Stage D1 source pin: the history rows render through `v_virtual_list` under
+    /// the preserved `diff-history-scroll` id, the list owns its scroll position
+    /// across repaints (a tracked handle, not the per-render default the
+    /// `v_virtual_list` constructor makes), and the old
+    /// `.overflow_y_scrollbar()` history container is gone — the one scrollbar
+    /// left in the pane is the changelist's (Stage D2 keeps the changelist
+    /// unvirtualized; see the node-row pin below). The section header, target
+    /// row and relocating label stay outside/above the virtual list.
+    #[test]
+    fn stage_d_history_rows_render_through_v_virtual_list_under_the_scroll_id() {
+        let production = production_source("diff_view.rs");
+        let pane = function_source(&production, "fn render_diff_left_pane(");
+        let vlist_at = pane
+            .find("v_virtual_list(")
+            .unwrap_or_else(|| panic!("Stage D1: history rows must render through v_virtual_list(: {pane:?}"));
+        let call_window = &pane[vlist_at..(vlist_at + 400).min(pane.len())];
+        assert!(
+            call_window.contains("\"diff-history-scroll\""),
+            "Stage D1: the virtual list must carry the preserved \"diff-history-scroll\" id as its element id (view, id, sizes, rows): {call_window:?}"
+        );
+        assert!(
+            pane.contains(".track_scroll("),
+            "Stage D1: the virtual list must track a persistent scroll handle (.track_scroll(), else a fresh handle per render resets the history scroll to the top every frame): {pane:?}"
+        );
+        assert_eq!(
+            pane.matches(".overflow_y_scrollbar(").count(),
+            1,
+            "Stage D1/D2: the history .overflow_y_scrollbar() container is replaced by the virtual list; the changelist keeps the pane's only one: {pane:?}"
+        );
+        for outside in ["diff-target-from", "diff-relocating", "diff-history-title"] {
+            let at = pane
+                .find(outside)
+                .unwrap_or_else(|| panic!("{outside:?} must remain in the pane"));
+            assert!(
+                at < vlist_at,
+                "Stage D1: {outside:?} (section header / target row / relocating label) must stay outside and above the virtual list: {pane:?}"
+            );
+        }
+        assert!(
+            pane.contains("px(18.)"),
+            "Stage D1: revision-row item sizes must match the painted 18px rows: {pane:?}"
+        );
+    }
+
+    /// Stage D2 source pin: the changelist is NOT virtualized — `node_row` has no
+    /// fixed height and no truncation (its root is a bare flex `div` of `Label`s
+    /// at `diff_view.rs` `node_row`: a long title or a changed node's summary
+    /// wraps and the row grows), so per-item heights for a virtual list do not
+    /// exist. Instead the row root becomes gpui-component `ListItem` under the
+    /// same `diff-node:{id}` id, keeping the displayed-model click rule.
+    #[test]
+    fn stage_d_node_rows_use_list_item_and_the_changelist_keeps_its_scroll() {
+        let production = production_source("diff_view.rs");
+        let row = function_source(&production, "fn node_row(");
+        assert!(
+            row.contains("ListItem::new"),
+            "Stage D2: node_row's root must be a gpui-component ListItem (ListItem::new): {row:?}"
+        );
+        assert!(
+            row.contains("diff-node:{id}"),
+            "Stage D2: the ListItem must keep the exact diff-node:{{id}} element id: {row:?}"
+        );
+        assert!(
+            !row.contains("v_virtual_list("),
+            "Stage D2: node_row heights are content/wrap dependent, so the changelist must not be virtualized: {row:?}"
+        );
+        // D4 audit catch: the impact rows are the same shape (one Label, an id, a
+        // conditional select-on-click) and are an equally clean ListItem swap.
+        let impact = function_source(&production, "fn impact_element(");
+        assert!(
+            impact.contains("ListItem::new"),
+            "Stage D2/D4: impact rows must also root in ListItem::new (same id + conditional click shape as node_row): {impact:?}"
+        );
+        let pane = function_source(&production, "fn render_diff_left_pane(");
+        let changelist_at = pane
+            .find("diff-changelist-scroll")
+            .expect("the changelist scroll id stays in the pane");
+        assert!(
+            pane[changelist_at..].contains(".overflow_y_scrollbar("),
+            "Stage D2: the changelist keeps its .overflow_y_scrollbar() scroll container below its preserved id: {pane:?}"
+        );
+    }
+
+    /// Stage D1+D3 behavioral: a 120-revision history virtualizes — only the
+    /// visible range paints (the last row is absent until scrolled to, unlike
+    /// the old paint-everything scroll div), a wheel over `diff-history-scroll`
+    /// brings the last row into view and it stays there across repaints (the
+    /// tracked handle), the last row clicks through to a preview, revision rows
+    /// keep their painted 18px height and full width, and the git working-tree
+    /// row keeps its own taller painted height tiling edge-to-edge above them.
+    /// The height/tiling/width asserts pass on the pre-D1 code too (regression
+    /// guards for the green item sizes); the initially-absent last row is the
+    /// virtualization pin that fails before D1.
+    #[gpui::test]
+    fn stage_d_long_history_virtualizes_and_the_last_row_scrolls_in_and_clicks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("stage-d-long-history");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        let revision = |n: usize| format!("{n:040x}");
+        let entries: Vec<crate::revisions::HistoryEntry> = (1..=120)
+            .map(|n| crate::revisions::HistoryEntry {
+                revision: revision(n),
+                description: format!("rev {n}"),
+                change_id: None,
+                parents: if n > 1 { vec![revision(n - 1)] } else { Vec::new() },
+                working_copy: false,
+            })
+            .collect();
+        let first = revision(1);
+        let last = revision(120);
+        view.update(cx, |view, cx| {
+            let mut state = DiffState::new(self_request());
+            state.revisions = Some(Ok(entries));
+            view.diff = Some(state);
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+
+        // Painted geometry before any scrolling (regression guards for item sizes).
+        let scroll = diff_element(&mut cx, "diff-history-scroll")
+            .unwrap_or_else(|| panic!("the history scroll owner must paint: {:?}", diff_paths(&mut cx)));
+        let wt = diff_element(&mut cx, "diff-history-working-tree")
+            .unwrap_or_else(|| panic!("the git working-tree row must paint: {:?}", diff_paths(&mut cx)));
+        let first_row = diff_element(&mut cx, &format!("diff-history-row:{first}"))
+            .unwrap_or_else(|| panic!("the first revision row must paint initially: {:?}", diff_paths(&mut cx)));
+        let wt_h = f32::from(wt.bounds().size.height);
+        let rev_h = f32::from(first_row.bounds().size.height);
+        assert!(
+            (rev_h - 18.).abs() <= 1.5,
+            "Stage D1: a revision row's painted height stays 18px: {rev_h} row={:?}",
+            first_row.bounds()
+        );
+        assert!(
+            (wt_h - 19.).abs() <= 1.5 && wt_h > rev_h,
+            "Stage D1: the working-tree row keeps its own taller painted height (measured today: 19px = label line + pb_1, vs 18px revision rows): wt={wt_h} rev={rev_h}"
+        );
+        let seam = f32::from(first_row.bounds().origin.y) - f32::from(wt.bounds().bottom());
+        assert!(
+            seam.abs() <= 1.5,
+            "Stage D1: the working-tree row tiles edge-to-edge above the first revision row (gutter continuity): seam={seam}"
+        );
+        let row_w = f32::from(first_row.bounds().size.width);
+        let scroll_w = f32::from(scroll.bounds().size.width);
+        assert!(
+            (row_w - scroll_w).abs() <= 1.5,
+            "Stage D1: a virtual-list row fills the viewport width (.w_full() on the row root): row={row_w} scroll={scroll_w}"
+        );
+
+        // Virtualization: the last of 120 rows is not painted until scrolled to.
+        assert!(
+            !painted_id_present(&mut cx, &format!("diff-history-row:{last}")),
+            "Stage D1: with 120 revisions only the visible range paints — the last row must be absent before scrolling: {:?}",
+            diff_paths(&mut cx)
+        );
+        let centre = diff_element_center(&mut cx, "diff-history-scroll");
+        for _ in 0..40 {
+            if painted_id_present(&mut cx, &format!("diff-history-row:{last}")) {
+                break;
+            }
+            cx.simulate_event(gpui::ScrollEvent {
+                position: centre,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-1000.))),
+                ..Default::default()
+            });
+            diff_paint(&mut cx);
+        }
+        assert!(
+            painted_id_present(&mut cx, &format!("diff-history-row:{last}")),
+            "Stage D1: wheeling over diff-history-scroll must scroll the virtual list until the last revision row paints: {:?}",
+            diff_paths(&mut cx)
+        );
+        // The tracked handle holds the scroll position across further repaints.
+        diff_paint(&mut cx);
+        diff_paint(&mut cx);
+        assert!(
+            painted_id_present(&mut cx, &format!("diff-history-row:{last}")),
+            "Stage D1: the history scroll position must survive repaints (tracked VirtualListScrollHandle): {:?}",
+            diff_paths(&mut cx)
+        );
+        assert!(
+            !painted_id_present(&mut cx, &format!("diff-history-row:{first}")),
+            "Stage D1: scrolled to the bottom, the first revision row is out of the painted range"
+        );
+
+        click_element(&mut cx, &format!("diff-history-row:{last}"), gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let previewed = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.request.from.clone(), diff.request.to.clone(), diff.history_target)
+            })
+        });
+        assert_eq!(
+            previewed.0,
+            DiffSide::Revision(revision(119)),
+            "Stage D1: clicking the scrolled-to last row previews it against its parent"
+        );
+        assert_eq!(
+            previewed.1,
+            DiffSide::Revision(last.clone()),
+            "Stage D1: the previewed change is the to side"
+        );
+        assert_eq!(previewed.2, None, "previewing arms no marker");
+    }
+
+    /// Stage D2 behavioral guard (passes before and after): a changelist node
+    /// row keeps its painted height — one TEXT_SMALL label line, no added
+    /// ListItem padding — and fills the changelist width. If the ListItem swap
+    /// lets its default `py_1`/`px_3` chrome through, the height grows by 8px
+    /// and this fails on green.
+    #[gpui::test]
+    fn stage_d_changelist_node_rows_keep_their_painted_height_under_list_item(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let (_before, _after, result) = counts_fixture("stage-d-node-row-height");
+        let store = self_store("stage-d-node-row-store");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        view.update(cx, |view, cx| {
+            view.diff = Some(DiffState {
+                request: self_request(),
+                result: Some(std::rc::Rc::new(result.clone())),
+                error: None,
+                running: false,
+                generation: 0,
+                overlay: true,
+                history_target: None,
+                revisions: None,
+                resolve_default: false,
+                text: Default::default(),
+            });
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        for row_id in [format!("diff-node:{}", id('x')), format!("diff-node:{}", id('t'))] {
+            let row = diff_element(&mut cx, &row_id)
+                .unwrap_or_else(|| panic!("the changelist must paint {row_id:?}: {:?}", diff_paths(&mut cx)));
+            let h = f32::from(row.bounds().size.height);
+            assert!(
+                (h - 16.).abs() <= 1.5,
+                "Stage D2: {row_id:?} keeps its one-line painted height under ListItem (no py_1 chrome): h={h} row={:?}",
+                row.bounds()
+            );
+        }
+        let scroll = diff_element(&mut cx, "diff-changelist-scroll")
+            .unwrap_or_else(|| panic!("the changelist scroll owner must paint: {:?}", diff_paths(&mut cx)));
+        let added = diff_element(&mut cx, &format!("diff-node:{}", id('x'))).expect("added row paints");
+        let (row_w, scroll_w) = (
+            f32::from(added.bounds().size.width),
+            f32::from(scroll.bounds().size.width),
+        );
+        assert!(
+            (row_w - scroll_w).abs() <= 1.5,
+            "Stage D2: a ListItem changelist row fills the changelist width: row={row_w} scroll={scroll_w}"
+        );
+    }
+
+    /// JUDGE (Stage D gap): a long, multi-line listing error must stay visible.
+    /// The error string is unbounded (real source: `revisions::list` at
+    /// `revisions.rs` formats `{binary} {args} failed: {stderr}` with the
+    /// backend's whole stderr), and the pre-D1 scroll column gave the label
+    /// auto height. The virtual item is a definite 16px, so this pins whether
+    /// the second line still paints at all and at a height that shows it.
+    #[gpui::test]
+    fn stage_d_judge_long_multiline_listing_error_stays_visible(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = self_store("stage-d-judge-long-error");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        let error = format!(
+            "jj log failed: first-line-detail\nsecond-line-marker tail {}",
+            "padding ".repeat(30)
+        );
+        view.update(cx, |view, cx| {
+            let mut state = DiffState::new(self_request());
+            state.revisions = Some(Err(error));
+            view.diff = Some(state);
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        let texts = diff_painted_texts(&mut cx);
+        let joined = texts.join(" ");
+        assert!(
+            joined.contains("second-line-marker"),
+            "Stage D judge: the second line of a multi-line listing error must paint (not clipped by the definite 16px virtual item): {texts:.800?}"
+        );
+        assert!(joined.contains("first-line-detail"), "Stage D judge: first error line paints: {texts:.800?}");
+        let el = diff_element(&mut cx, "diff-revisions-error")
+            .unwrap_or_else(|| panic!("the error label must paint: {:?}", diff_paths(&mut cx)));
+        let h = f32::from(el.bounds().size.height);
+        assert!(
+            h > 17.,
+            "Stage D judge: a multi-line error label must keep auto height > one line (old scroll column), got h={h} bounds={:?}",
+            el.bounds()
+        );
+    }
+
+    /// JUDGE (Stage D gap): 120 revisions, wheel to the bottom, close diff
+    /// (list unmounts), reinstall the same listing, and the scrolled-to last
+    /// row must paint again without wheeling — the handle lives on AppView.
+    #[gpui::test]
+    fn stage_d_judge_history_scroll_survives_diff_toggle_off_on(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = self_store("stage-d-judge-toggle");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        let revision = |n: usize| format!("{n:040x}");
+        let make_entries = |n_to: usize| {
+            (1..=n_to).map(|n| crate::revisions::HistoryEntry {
+                revision: revision(n), description: format!("rev {n}"), change_id: None,
+                parents: if n > 1 { vec![revision(n - 1)] } else { Vec::new() }, working_copy: false,
+            }).collect::<Vec<_>>()
+        };
+        let install = |view: &gpui::Entity<AppView>, cx: &mut gpui::VisualTestContext, n: usize| {
+            view.update(cx, |view, cx| {
+                let mut state = DiffState::new(self_request());
+                state.revisions = Some(Ok(make_entries(n)));
+                view.diff = Some(state);
+                cx.notify();
+            });
+        };
+        install(&view, &mut cx, 120);
+        diff_paint(&mut cx);
+        let centre = diff_element_center(&mut cx, "diff-history-scroll");
+        let last = revision(120);
+        for _ in 0..40 {
+            if painted_id_present(&mut cx, &format!("diff-history-row:{last}")) { break; }
+            cx.simulate_event(gpui::ScrollEvent { position: centre, delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-1000.))), ..Default::default() });
+            diff_paint(&mut cx);
+        }
+        assert!(painted_id_present(&mut cx, &format!("diff-history-row:{last}")), "premise: scrolled to last row");
+        view.update(cx, |view, cx| view.close_diff(cx));
+        diff_paint(&mut cx);
+        assert!(!painted_id_present(&mut cx, &format!("diff-history-row:{last}")), "premise: list unmounted while diff is off");
+        install(&view, &mut cx, 120);
+        diff_paint(&mut cx);
+        assert!(
+            painted_id_present(&mut cx, &format!("diff-history-row:{last}")),
+            "Stage D judge: history scroll position must survive diff toggle off/on (handle persists on AppView): {:?}",
+            diff_paths(&mut cx)
+        );
+    }
+
+    /// JUDGE (Stage D gap): shrink the listing 120 -> 3 while scrolled to the
+    /// bottom: no panic, the clamp lands on the new top rows.
+    #[gpui::test]
+    fn stage_d_judge_history_shrink_while_scrolled_clamps_without_panic(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = self_store("stage-d-judge-shrink");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        let revision = |n: usize| format!("{n:040x}");
+        let make_entries = |n_to: usize| {
+            (1..=n_to).map(|n| crate::revisions::HistoryEntry {
+                revision: revision(n), description: format!("rev {n}"), change_id: None,
+                parents: if n > 1 { vec![revision(n - 1)] } else { Vec::new() }, working_copy: false,
+            }).collect::<Vec<_>>()
+        };
+        view.update(cx, |view, cx| {
+            let mut state = DiffState::new(self_request());
+            state.revisions = Some(Ok(make_entries(120)));
+            view.diff = Some(state); cx.notify();
+        });
+        diff_paint(&mut cx);
+        let centre = diff_element_center(&mut cx, "diff-history-scroll");
+        for _ in 0..40 {
+            if painted_id_present(&mut cx, &format!("diff-history-row:{}", revision(120))) { break; }
+            cx.simulate_event(gpui::ScrollEvent { position: centre, delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-1000.))), ..Default::default() });
+            diff_paint(&mut cx);
+        }
+        assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", revision(120))), "premise: at bottom of 120");
+        view.update(cx, |view, cx| {
+            if let Some(diff) = view.diff.as_mut() { diff.revisions = Some(Ok(make_entries(3))); }
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", revision(1))), "Stage D judge: after shrink the top rows paint (clamped): {:?}", diff_paths(&mut cx));
+        assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", revision(3))), "Stage D judge: the new last row paints after shrink");
+        assert!(!painted_id_present(&mut cx, &format!("diff-history-row:{}", revision(120))), "Stage D judge: removed revisions are gone after shrink");
+    }
+
+    /// JUDGE (Stage D gap): wheel at the history list's bottom (list cannot
+    /// scroll further) must not fall through to zoom the graph beneath.
+    #[gpui::test]
+    fn stage_d_judge_wheel_at_history_bottom_does_not_zoom_graph(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = self_store("stage-d-judge-wheel-bottom");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        let revision = |n: usize| format!("{n:040x}");
+        view.update(cx, |view, cx| {
+            let mut state = DiffState::new(self_request());
+            state.revisions = Some(Ok((1..=120).map(|n| crate::revisions::HistoryEntry {
+                revision: revision(n), description: format!("rev {n}"), change_id: None,
+                parents: if n > 1 { vec![revision(n - 1)] } else { Vec::new() }, working_copy: false,
+            }).collect()));
+            view.diff = Some(state);
+            let mut vp = view.viewport; vp.zoom = 1.; view.viewport = vp;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        let centre = diff_element_center(&mut cx, "diff-history-scroll");
+        for _ in 0..40 {
+            if painted_id_present(&mut cx, &format!("diff-history-row:{}", revision(120))) { break; }
+            cx.simulate_event(gpui::ScrollEvent { position: centre, delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-1000.))), ..Default::default() });
+            diff_paint(&mut cx);
+        }
+        assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", revision(120))), "premise: history scrolled to bottom");
+        let before = view.read_with(cx, |v: &AppView, _| v.viewport);
+        cx.simulate_event(gpui::ScrollEvent { position: centre, delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-1000.))), ..Default::default() });
+        diff_paint(&mut cx);
+        let after = view.read_with(cx, |v: &AppView, _| v.viewport);
+        assert_eq!(after, before, "Stage D judge: wheel at history bottom must not zoom/pan the graph (fall-through)");
+        assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", revision(120))), "Stage D judge: still at history bottom after extra wheel");
     }
 
     /// Stage A source pin: the current marker (`@` for jj's working copy, `HEAD` for

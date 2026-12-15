@@ -9,6 +9,7 @@ use gpui::component::button::{Button, ButtonVariants as _};
 use gpui::component::input::{InputEvent, InputState};
 use gpui::component::label::Label;
 use gpui::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
+use gpui::component::VirtualListScrollHandle;
 use gpui::component::text::TextViewState;
 use gpui::component::Sizable as _;
 use gpui::component::WindowExt as _;
@@ -96,6 +97,10 @@ pub struct AppView {
     pub(crate) shell: Entity<ResizableState>,
     /// Measured layout of the diff left pane's vertical history/changelist split.
     pub(crate) diff_split: Entity<ResizableState>,
+    /// Persistent scroll handle for the diff history virtual list (Stage D1):
+    /// `v_virtual_list` mints a fresh handle per call, so the history scroll
+    /// position lives here across repaints.
+    pub(crate) history_scroll: VirtualListScrollHandle,
     /// The text-diff cache key the centre viewer is showing, if any.
     pub(crate) diff_text_viewer: Option<String>,
     /// Whether the panes group was last synced with the diff left panel mounted, and the
@@ -342,6 +347,7 @@ impl AppView {
             panes,
             shell,
             diff_split,
+            history_scroll: VirtualListScrollHandle::new(),
             diff_text_viewer: None,
             panes_left_shown: false,
             left_restore_size: theme::LEFT_W,
