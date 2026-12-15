@@ -1392,49 +1392,19 @@ impl AppView {
         cx.notify();
     }
 
-    /// Pane geometry as measured by the resizable groups. Before their first prepaint the
-    /// state is empty, so fall back to the initial rail/drawer sizes for that one frame.
-    pub(crate) fn pane_size(&self, window: &mut Window, cx: &App) -> (f32, f32) {
-        let viewport = window.viewport_size();
-        let pane_sizes = self.panes.read(cx).sizes();
-        // The diff left panel mounts at index 0 only in diff mode, shifting the centre
-        // slot: diff off reads sizes()[0], diff on reads the next slot.
-        let centre_ix = if self.diff.is_some() { 1 } else { 0 };
-        // In diff mode the left pane is whatever the user dragged it to: use its
-        // measured size (sizes()[0]) when present, and only fall back to the
-        // initial LEFT_W when no measured left size exists (mirrors the
-        // selected branch's measured-centre logic via `centre_ix`/sizes()).
-        // "Present" means the shifted three-slot layout (left, centre, rail)
-        // has actually measured: during the toggle transition sizes()[0] is
-        // still the old centre slot, and trusting it would collapse the fit.
-        let left_w = if self.diff.is_some() {
-            match pane_sizes.first() {
-                Some(size) if pane_sizes.len() >= 3 && f32::from(*size) > 0. => {
-                    f32::from(*size)
-                }
-                _ => theme::LEFT_W,
-            }
+    /// Graph geometry: the measured graph underlay (`graph_pane_bounds`,
+    /// recorded on prepaint). Before its first prepaint, fall back to the
+    /// full graph area between the toolbar and the status bar.
+    pub(crate) fn pane_size(&self, window: &mut Window, _cx: &App) -> (f32, f32) {
+        if let Some(bounds) = self.graph_pane_bounds {
+            (f32::from(bounds.size.width), f32::from(bounds.size.height))
         } else {
-            0.
-        };
-        // With no selection the rail panel is hidden and takes no space, whatever
-        // stale centre size the group state still holds from when it was shown.
-        let width = if self.selected.is_none() {
-            f32::from(viewport.width) - left_w
-        } else {
-            pane_sizes
-                .get(centre_ix)
-                .map(|size| f32::from(*size))
-                .unwrap_or_else(|| f32::from(viewport.width) - theme::RIGHT_W - left_w)
+            let viewport = window.viewport_size();
+            (
+                f32::from(viewport.width),
+                f32::from(viewport.height) - theme::TOOLBAR_H - theme::STATUS_H,
+            )
         }
-        .max(1.);
-        let shell_sizes = self.shell.read(cx).sizes();
-        let height = shell_sizes
-            .first()
-            .map(|size| f32::from(*size))
-            .unwrap_or_else(|| f32::from(viewport.height) - theme::TOOLBAR_H - theme::STATUS_H)
-            .max(1.);
-        (width, height)
     }
 
     /// Centre the viewport on one card, using the measured centre pane. Shared by the
@@ -1889,12 +1859,12 @@ impl Render for AppView {
             }
         }
 
-        let center = if self.editor.is_some() {
-            panels::render_editor(self, window, cx)
-        } else if self.diff_text_viewer.is_some() {
-            panels::render_text_diff_pane(self, cx)
-        } else if self.model.is_some() {
-            graph_pane::render_pane(self, window, cx).into_any_element()
+
+        // Stage C: the graph paints in the underlay, always (even while the
+        // editor / text-diff viewer occupy the centre overlay slot); only
+        // when there is no model does the underlay show the empty pane.
+        let graph_underlay = if self.model.is_some() {
+            graph_pane::render_pane(self, window, cx)
         } else {
             let mut pane = div()
                 .flex_1()
@@ -1922,6 +1892,28 @@ impl Render for AppView {
                     .child("run `deccy init` in this directory to create a store"),
             );
             pane.into_any_element()
+        };
+
+        // Centre overlay slot: editor > text-diff viewer > transparent spacer
+        // (the spacer inserts no hitbox, so graph clicks pass through it).
+        let centre_overlay = if self.editor.is_some() {
+            div()
+                .flex()
+                .w_full()
+                .h_full()
+                .occlude()
+                .child(panels::render_editor(self, window, cx))
+                .into_any_element()
+        } else if self.diff_text_viewer.is_some() {
+            div()
+                .flex()
+                .w_full()
+                .h_full()
+                .occlude()
+                .child(panels::render_text_diff_pane(self, cx))
+                .into_any_element()
+        } else {
+            div().size_full().into_any_element()
         };
 
         // A visibility flip must re-measure the shell. `sync_panel_visibility` restores
@@ -2126,7 +2118,13 @@ impl Render for AppView {
             self.editor_focus = false;
         }
         let left_pane = if self.diff.is_some() {
-            crate::diff_view::render_diff_left_pane(self, cx)
+            div()
+                .flex()
+                .w_full()
+                .h_full()
+                .occlude()
+                .child(crate::diff_view::render_diff_left_pane(self, cx))
+                .into_any_element()
         } else {
             div().into_any_element()
         };
@@ -2176,71 +2174,100 @@ impl Render for AppView {
             .on_action(cx.listener(|view: &mut AppView, _: &ToggleWrap, window, cx| view.toggle_editor_wrap(window, cx)))
             .child(panels::render_toolbar(self, cx))
             .child(
-                // The group paints `size_full`; give it the free space between the
-                // toolbar and status bar instead of the whole window height.
+                // Stage C: a relative flex_1 wrapper; the graph underlay paints
+                // first (absolute, inset_0) and the panels overlay second
+                // (absolute, inset_0, no background of its own) on top of it.
+                // The group paints `size_full`; give it the free space between
+                // the toolbar and status bar instead of the whole window height.
                 div()
                     .flex_1()
                     .min_h(px(0.))
-                    .flex()
+                    .relative()
                     .child(
-                        v_resizable("shell")
-                        .with_state(&self.shell)
-                        .child(
-                            resizable_panel()
-                                .size_range(
-                                    px(available_min(
-                                        theme::MIN_CENTER_H,
-                                        shell_h - available_min(120., shell_h),
-                                    ))..px(max_center),
-                                )
+                        div()
+                            .id("graph-underlay")
+                            .absolute()
+                            .inset_0()
+                            .child(graph_underlay),
+                    )
+                    .child(
+                        div()
+                            .id("panels-overlay")
+                            .absolute()
+                            .inset_0()
+                            .child(
+                                v_resizable("shell")
+                                .with_state(&self.shell)
                                 .child(
-                                    h_resizable("panes")
-                                        .with_state(&self.panes)
-                                        .when(self.diff.is_some(), |panes| {
-                                            panes.child(
-                                                resizable_panel()
-                                                    .size(px(theme::LEFT_W))
-                                                    .size_range(px(left_min)..px(max_left))
-                                                    .flex_grow_0()
-                                                    .visible(self.diff.is_some())
-                                                    .child(left_pane),
-                                            )
-                                        })
-                                        .child(
-                                            resizable_panel()
-                                                .size_range(px(graph_min)..px(max_graph))
-                                                .child(center),
+                                    resizable_panel()
+                                        .size_range(
+                                            px(available_min(
+                                                theme::MIN_CENTER_H,
+                                                shell_h - available_min(120., shell_h),
+                                            ))..px(max_center),
                                         )
                                         .child(
-                                            resizable_panel()
-                                                .size(px(theme::RIGHT_W))
-                                                .size_range(
-                                                    px(available_min(theme::MIN_RAIL_W, width))..px(max_rail),
+                                            h_resizable("panes")
+                                                .with_state(&self.panes)
+                                                .when(self.diff.is_some(), |panes| {
+                                                    panes.child(
+                                                        resizable_panel()
+                                                            .size(px(theme::LEFT_W))
+                                                            .size_range(px(left_min)..px(max_left))
+                                                            .flex_grow_0()
+                                                            .visible(self.diff.is_some())
+                                                            .child(left_pane),
+                                                    )
+                                                })
+                                                .child(
+                                                    resizable_panel()
+                                                        .size_range(px(graph_min)..px(max_graph))
+                                                        .child(centre_overlay),
                                                 )
-                                                .flex_none()
-                                                .visible(self.selected.is_some())
-                                                .child(panels::render_right_rail(
-                                                    self, rail_w, window, cx,
-                                                )),
+                                                .child(
+                                                    resizable_panel()
+                                                        .size(px(theme::RIGHT_W))
+                                                        .size_range(
+                                                            px(available_min(theme::MIN_RAIL_W, width))..px(max_rail),
+                                                        )
+                                                        .flex_none()
+                                                        .visible(self.selected.is_some())
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .w_full()
+                                                                .h_full()
+                                                                .occlude()
+                                                                .child(panels::render_right_rail(
+                                                                    self, rail_w, window, cx,
+                                                                )),
+                                                        ),
+                                                ),
                                         ),
-                                ),
-                        )
-                        .child({
-                            let drawer = if self.drawer_open {
-                                panels::render_drawer(self, window, cx)
-                            } else {
-                                div().into_any_element()
-                            };
-                            let view = &*self;
-                            resizable_panel()
-                                .size(px(theme::DRAWER_H))
-                                .size_range(
-                                    px(available_min(120., shell_h))..px(max_drawer),
                                 )
-                                .visible(view.drawer_open)
-                                .child(drawer)
-                        }),
-                    ),
+                                .child({
+                                    let drawer = if self.drawer_open {
+                                        div()
+                                            .flex()
+                                            .w_full()
+                                            .h_full()
+                                            .occlude()
+                                            .child(panels::render_drawer(self, window, cx))
+                                            .into_any_element()
+                                    } else {
+                                        div().into_any_element()
+                                    };
+                                    let view = &*self;
+                                    resizable_panel()
+                                        .size(px(theme::DRAWER_H))
+                                        .size_range(
+                                            px(available_min(120., shell_h))..px(max_drawer),
+                                        )
+                                        .visible(view.drawer_open)
+                                        .child(drawer)
+                                }),
+                            ),
+                    )
             )
             .child(
                 div()
@@ -3004,12 +3031,19 @@ mod tests {
         assert!(render.contains("theme::MIN_RAIL_W"), "the rail clamps at MIN_RAIL_W");
         assert!(render.contains("theme::MIN_GRAPH_W"), "the centre keeps MIN_GRAPH_W as its minimum");
         assert!(!render.contains("\"rail-splitter\""), "the hand-drawn splitter must be gone");
-        // Centre precedence inside the centre slot: editor > text-diff viewer > graph.
-        let editor_at = render.find("self.editor.is_some()").expect("editor branch in render");
-        let viewer_at = render.find("diff_text_viewer").expect("text-diff viewer branch in render");
-        let graph_at = render.find("render_pane(self").expect("graph branch in render");
-        assert!(editor_at < viewer_at && viewer_at < graph_at, "centre precedence editor > text-diff viewer > graph: editor@{editor_at} viewer@{viewer_at} graph@{graph_at}");
+        // Stage C (graph underlay): inside the centre *overlay* slot the precedence
+        // is editor > text-diff viewer > transparent spacer; the graph is no longer
+        // a centre branch at all -- it paints in the underlay before the overlay.
+        let centre_at = render.find("let centre_overlay").expect("centre_overlay local in render");
+        let editor_at = render[centre_at..].find("self.editor.is_some()").map(|o| centre_at + o).expect("editor branch in centre_overlay");
+        let viewer_at = render[centre_at..].find("diff_text_viewer").map(|o| centre_at + o).expect("text-diff viewer branch in centre_overlay");
+        let spacer_at = render[centre_at..].find("div().size_full()").map(|o| centre_at + o).expect("transparent spacer branch in centre_overlay");
+        assert!(centre_at < editor_at && editor_at < viewer_at && viewer_at < spacer_at, "centre_overlay precedence editor > text-diff viewer > spacer: centre@{centre_at} editor@{editor_at} viewer@{viewer_at} spacer@{spacer_at}");
         assert!(render.contains("render_text_diff_pane"), "the centre mounts the text-diff pane");
+        let graph_at = render.find("render_pane(self").expect("graph underlay branch in render");
+        let overlay_at = render.find("\"panels-overlay\"").expect("panels overlay wrapper in render");
+        assert!(graph_at < overlay_at, "the graph underlay must be built before the panels overlay: graph@{graph_at} overlay@{overlay_at}");
+        assert!(graph_at < centre_at || graph_at > spacer_at, "render_pane must not be a branch of centre_overlay (it lives in the underlay): graph@{graph_at} centre@{centre_at} spacer@{spacer_at}");
         let app_view = brace_block(&view, "pub struct AppView {");
         for field in ["panes: Entity<ResizableState>", "shell: Entity<ResizableState>", "diff_text_viewer: Option<String>"] {
             assert!(app_view.contains(field), "AppView must own {field:?}: {app_view:?}");
@@ -3105,31 +3139,36 @@ mod tests {
     }
 
     #[test]
-    fn pane_size_reads_the_measured_center() {
+    fn pane_size_reads_the_measured_graph_pane() {
+        // Stage C: pane_size describes the graph *underlay*, not the centre slot
+        // of the panes overlay, so it reads the prepaint-measured
+        // `graph_pane_bounds` and never the resizable groups' sizes.
         let view = production_source("view.rs");
         let pane_size = brace_block(&view, "fn pane_size(");
         assert!(
-            pane_size.contains("sizes()"),
-            "pane_size must read the group's measured sizes(): {pane_size:?}"
+            pane_size.contains("graph_pane_bounds"),
+            "pane_size must read the measured graph_pane_bounds: {pane_size:?}"
         );
         assert!(
             pane_size.contains("viewport_size()"),
-            "pane_size must still use the viewport for the remaining height: {pane_size:?}"
+            "pane_size must still use the viewport for the pre-measurement fallback: {pane_size:?}"
         );
-        for needle in ["rail_width(", "SPLIT_W", "drawer_h"] {
+        for needle in ["theme::TOOLBAR_H", "theme::STATUS_H"] {
+            assert!(
+                pane_size.contains(needle),
+                "the pre-measurement fallback must inset the toolbar/status bars ({needle:?}): {pane_size:?}"
+            );
+        }
+        for needle in ["panes.read", "pane_sizes", "sizes()", "rail_width(", "SPLIT_W", "drawer_h"] {
             assert!(
                 !pane_size.contains(needle),
-                "pane_size must not reconstruct the rail width ({needle:?}): {pane_size:?}"
+                "pane_size must not read the overlay centre slot or reconstruct panel widths ({needle:?}): {pane_size:?}"
             );
         }
-        // Before the groups' first prepaint there is no measurement, so the fallback may
-        // mirror the initial rail; it must stay a fallback and not the primary path.
-        if pane_size.contains("theme::RIGHT_W") {
-            assert!(
-                pane_size.contains("unwrap_or_else") && pane_size.contains("sizes()"),
-                "the initial rail may only appear in the pre-prepaint fallback: {pane_size:?}"
-            );
-        }
+        assert!(
+            !pane_size.contains("theme::RIGHT_W") && !pane_size.contains("theme::LEFT_W"),
+            "with the graph as a full-size underlay, no panel width is subtracted: {pane_size:?}"
+        );
 
         let graph = production_source("graph_pane.rs");
         let pane = brace_block(&graph, "fn render_pane(");
@@ -3144,6 +3183,49 @@ mod tests {
                 "the fit block must not repeat rail arithmetic ({needle:?}): {fit:?}"
             );
         }
+    }
+
+    /// Stage C structure pin: the flex_1 wrapper between toolbar and status bar
+    /// is `relative`, paints the graph underlay FIRST (`graph-underlay`,
+    /// absolute/inset_0) and the panels overlay SECOND (`panels-overlay`,
+    /// absolute/inset_0), and the centre panel's child is the mandated
+    /// `centre_overlay` local (editor / text-diff / transparent spacer).
+    #[test]
+    fn stage_c_graph_underlay_precedes_panels_overlay() {
+        let view = production_source("view.rs");
+        let render = function_source(&view, "fn render(");
+        let toolbar_at = render.find("render_toolbar(self").expect("toolbar child in render");
+        let flex_at = render[toolbar_at..].find(".flex_1()").map(|o| toolbar_at + o).expect("flex_1 shell wrapper after the toolbar");
+        let underlay_at = render.find("\"graph-underlay\"").expect("graph-underlay id in render");
+        assert!(flex_at < underlay_at, "the underlay must sit inside the flex_1 wrapper below the toolbar");
+        let wrapper = &render[flex_at..underlay_at];
+        assert!(wrapper.contains(".relative()"), "the flex_1 wrapper must be relative so the underlay/overlay can fill it: {wrapper:?}");
+        // Each wrapper's own builder header (from its div() to its first
+        // .child() carries the absolute-fill tokens.
+        let header = |at: usize, _name: &str| -> String {
+            let start = render[..at].rfind("div()").expect("wrapper div() before the named wrapper");
+            let end = render[at..].find(".child(").map(|o| at + o).expect("wrapper .child( after the named wrapper");
+            render[start..end].to_string()
+        };
+        let underlay = header(underlay_at, "graph-underlay");
+        for needle in [".id(\"graph-underlay\")", ".absolute()", ".inset_0()"] {
+            assert!(underlay.contains(needle), "the graph underlay must carry {needle:?}: {underlay:?}");
+        }
+        let overlay_at = render.find("\"panels-overlay\"").expect("panels-overlay id in render");
+        assert!(underlay_at < overlay_at, "the graph underlay must paint before the panels overlay: underlay@{underlay_at} overlay@{overlay_at}");
+        let overlay = header(overlay_at, "panels-overlay");
+        for needle in [".id(\"panels-overlay\")", ".absolute()", ".inset_0()"] {
+            assert!(overlay.contains(needle), "the panels overlay must carry {needle:?}: {overlay:?}");
+        }
+        assert!(render.find("v_resizable(\"shell\")").expect("shell group") > overlay_at, "the shell group must live inside the panels overlay");
+        // The centre resizable panel mounts centre_overlay, not the old centre.
+        let centre_at = render.find("let centre_overlay").expect("centre_overlay local in render");
+        let spacer_at = render[centre_at..].find("div().size_full()").map(|o| centre_at + o).expect("transparent spacer in centre_overlay");
+        let mount_at = render.find(".child(centre_overlay)").expect("centre panel must mount centre_overlay");
+        assert!(spacer_at < mount_at, "centre_overlay must be defined before the centre panel mounts it");
+        assert!(!render.contains("let center ="), "the old mutually-exclusive `center` local must be gone: {render:?}");
+        let graph_at = render.find("graph_pane::render_pane(").expect("graph underlay content in render");
+        assert!(graph_at < overlay_at || (underlay_at < graph_at && graph_at < overlay_at), "render_pane must be built for the underlay before the overlay: graph@{graph_at} underlay@{underlay_at} overlay@{overlay_at}");
     }
 
     #[test]
@@ -3963,12 +4045,17 @@ mod tests {
         }
 
         let render = function_source(&view, "fn render(");
-        let editor_at = render.find("if self.editor.is_some()").expect("editor pane choice");
+        // Stage C: the editor is chosen inside `centre_overlay` (the overlay
+        // centre slot); the graph moved to the underlay painted before it, so
+        // the editor branch no longer precedes a graph fallback in the centre.
+        let centre_at = render.find("let centre_overlay").expect("centre_overlay local in render");
+        let editor_at = render[centre_at..].find("self.editor.is_some()").map(|o| centre_at + o).expect("editor pane choice");
         let panel_at = render.find("panels::render_editor(").expect("editor header in render");
-        let graph_at = render.find("graph_pane::render_pane(").expect("graph fallback");
+        let graph_at = render.find("graph_pane::render_pane(").expect("graph underlay");
+        let overlay_at = render.find("\"panels-overlay\"").expect("panels overlay wrapper in render");
         assert!(
-            editor_at < panel_at && panel_at < graph_at,
-            "render must choose the gpui editor pane before the model/graph pane"
+            editor_at < panel_at && graph_at < overlay_at,
+            "render must choose the gpui editor pane in centre_overlay and paint the graph in the underlay before the overlay"
         );
         assert!(
             !render.contains("layout_editor("),
@@ -5091,6 +5178,17 @@ mod tests {
         })
     }
 
+    /// The graph underlay's measured bounds (captured on prepaint into
+    /// `graph_pane_bounds`); the plain graph div never registers in
+    /// `window.elements()`, so this field is the painted-bounds probe.
+    fn stage2_graph_bounds(
+        cx: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<super::AppView>,
+    ) -> gpui::Bounds<gpui::Pixels> {
+        view.read_with(cx, |view: &super::AppView, _| view.graph_pane_bounds)
+            .expect("the graph pane must have measured itself on prepaint")
+    }
+
     fn stage2_state(
         cx: &mut gpui::VisualTestContext,
         view: &gpui::Entity<super::AppView>,
@@ -5232,11 +5330,15 @@ mod tests {
         });
         draw_stage2(&mut cx, 2);
 
-        let centre_height = stage2_bounds(&mut cx, "Name(\"panes\")").size.height.as_f32();
-        assert_eq!(
-            stage2_pane_size(&mut cx, &view).1, centre_height,
-            "the closed shell must report its measured centre height"
-        );
+        // Stage C: pane_size reports the graph underlay, which fills the whole
+        // flex_1 wrapper -- full window width, toolbar-to-statusbar height --
+        // whether or not the overlay panels/drawer are shown.
+        let graph = stage2_graph_bounds(&mut cx, &view);
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let graph_h = viewport.height.as_f32() - crate::theme::TOOLBAR_H - crate::theme::STATUS_H;
+        assert!((graph.size.width.as_f32() - viewport.width.as_f32()).abs() <= 1., "closed shell: the graph underlay must paint the full window width: {graph:?}");
+        assert!((graph.size.height.as_f32() - graph_h).abs() <= 1., "closed shell: the graph underlay must paint toolbar-to-statusbar height {graph_h}: {graph:?}");
+        assert_eq!(stage2_pane_size(&mut cx, &view), (graph.size.width.as_f32(), graph.size.height.as_f32()), "pane_size must report the measured graph underlay, not the overlay centre slot");
 
         view.update(cx, |view, cx| {
             view.drawer_open = true;
@@ -5248,11 +5350,23 @@ mod tests {
         assert_eq!(shell.len(), 2);
         assert_eq!(shell[1], crate::theme::DRAWER_H, "state keeps the initial drawer height");
         let handle = shell_handle_bounds(&mut cx);
-        let centre = stage2_bounds(&mut cx, "Name(\"panes\")");
+        // Opening the drawer shrinks the overlay centre slot (the "panes"
+        // group now shares the shell with the drawer) but not the graph
+        // underlay behind it: pane_size must still describe the graph.
+        let graph = stage2_graph_bounds(&mut cx, &view);
         assert_eq!(
-            stage2_pane_size(&mut cx, &view).1,
-            centre.size.height.as_f32(),
-            "pane_size must describe the painted centre pane, not stale state"
+            stage2_pane_size(&mut cx, &view),
+            (graph.size.width.as_f32(), graph.size.height.as_f32()),
+            "pane_size must describe the painted graph underlay, not the shrunk overlay centre"
+        );
+        assert!(
+            (graph.size.height.as_f32() - graph_h).abs() <= 1.,
+            "opening the drawer must not shrink the graph underlay height: {graph:?} vs {graph_h}"
+        );
+        let overlay_h = stage2_bounds(&mut cx, "Name(\"panes\")").size.height.as_f32();
+        assert!(
+            overlay_h < graph_h - 100.,
+            "premise: opening the drawer does shrink the overlay centre slot the graph hides behind: overlay={overlay_h} graph={graph_h}"
         );
         let viewport = cx.update(|window, _| window.viewport_size());
         let painted_height =
@@ -5350,7 +5464,7 @@ mod tests {
         let width_after = stage2_state(&mut cx, &view).0[0];
         assert!(
             (width_after - width_before).abs() > 10.,
-            "the rail resize must have changed the centre width: {width_before} -> {width_after}"
+            "the rail resize must have changed the centre overlay slot width: {width_before} -> {width_after}"
         );
 
         let kept = view.read_with(cx, |view: &super::AppView, _| view.viewport);
@@ -5445,8 +5559,9 @@ mod tests {
         );
     }
 
-    /// The first fit runs after the group's first prepaint and must use the measured
-    /// centre width/height, not `viewport - MIN_RAIL_W`.
+    /// The first fit runs after the graph's first prepaint and must use the measured
+    /// graph-underlay width/height (Stage C: full width, not the centre slot
+    /// beside the rail).
     #[gpui::test]
     fn stage2_first_fit_uses_the_measured_panes(cx: &mut gpui::TestAppContext) {
         init_stage2(cx);
@@ -5488,23 +5603,24 @@ mod tests {
         });
         let (panes, _) = stage2_state(&mut cx, &view);
         let measured = stage2_pane_size(&mut cx, &view);
-        assert_eq!(measured.0, panes[0], "pane_size must use the measured rail width");
-        assert_eq!(
-            measured.0,
-            cx.update(|window, _| window.viewport_size()).width.as_f32()
-                - crate::theme::RIGHT_W,
-            "the settled centre must start at the initial RIGHT_W rail"
+        let graph = stage2_graph_bounds(&mut cx, &view);
+        let viewport = cx.update(|window, _| window.viewport_size());
+        assert_eq!(measured, (graph.size.width.as_f32(), graph.size.height.as_f32()), "pane_size must use the measured graph underlay");
+        assert!(
+            (measured.0 - viewport.width.as_f32()).abs() <= 1.,
+            "Stage C: even with the rail open, pane_size must report the full graph width: {measured:?} vs viewport {viewport:?}"
         );
+        assert!(panes[0] < measured.0 - 100., "premise: the centre overlay slot beside the rail is narrower than the graph: {panes:?}");
         let fitted = view.read_with(cx, |view: &super::AppView, _| {
             let layout = view.layout.as_ref().expect("fixture layout");
             crate::graph_pane::Viewport::fit(&layout.bounds, measured, &layout.zoom_to_fit)
                 == view.viewport
         });
-        assert!(fitted, "viewport must be fitted against the measured pane: {measured:?}");
+        assert!(fitted, "viewport must be fitted against the measured graph pane: {measured:?}");
     }
 
-    /// `f` after opening the drawer must centre against the painted centre pane, not
-    /// against stale shell state.
+    /// `f` after opening the drawer must centre against the painted graph
+    /// underlay (Stage C), not against the drawer-shrunk overlay centre.
     #[gpui::test]
     fn stage2_refit_after_drawer_toggle_uses_the_painted_pane(
         cx: &mut gpui::TestAppContext,
@@ -5533,11 +5649,13 @@ mod tests {
             cx.notify();
         });
         draw_stage2(&mut cx, 3);
-        let (panes, _) = stage2_state(&mut cx, &view);
-        let painted = (
-            panes[0],
-            stage2_bounds(&mut cx, "Name(\"panes\")").size.height.as_f32(),
+        let graph = stage2_graph_bounds(&mut cx, &view);
+        let viewport = cx.update(|window, _| window.viewport_size());
+        assert!(
+            (graph.size.width.as_f32() - viewport.width.as_f32()).abs() <= 1.,
+            "premise: the graph underlay paints the full width even with the drawer open: {graph:?}"
         );
+        let painted = (graph.size.width.as_f32(), graph.size.height.as_f32());
         cx.update(|window, cx| window.press("f", cx));
         draw_stage2(&mut cx, 2);
         let fitted = view.read_with(cx, |view: &super::AppView, _| {
@@ -5545,13 +5663,14 @@ mod tests {
             crate::graph_pane::Viewport::fit(&layout.bounds, painted, &layout.zoom_to_fit)
                 == view.viewport
         });
-        assert!(fitted, "fit after toggle must use the painted pane {painted:?}");
+        assert!(fitted, "fit after toggle must use the painted graph pane {painted:?}");
     }
 
     /// `pane_size` can be called by `Enter`/`f` before the first prepaint; its fallback
-    /// must describe the rail that is actually about to be drawn, not a different clamp.
+    /// (Stage C) must describe the full graph underlay about to be drawn, not a
+    /// centre slot narrowed by any panel.
     #[gpui::test]
-    fn stage2_pane_size_fallback_matches_the_initial_rail(cx: &mut gpui::TestAppContext) {
+    fn stage2_pane_size_fallback_is_the_full_graph_area(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
         init_stage2(cx);
         let store = Store::new();
@@ -5576,20 +5695,32 @@ mod tests {
             view.update(app, |view, _| {
                 view.selected = Some("z".repeat(32));
             });
-            *capture_fallback.borrow_mut() =
-                Some(view.read_with(app, |view: &super::AppView, _| {
+            *capture_fallback.borrow_mut() = Some((
+                view.read_with(app, |view: &super::AppView, _| {
                     view.pane_size(window, app)
-                }));
+                }),
+                window.viewport_size().width.as_f32(),
+                window.viewport_size().height.as_f32(),
+            ));
             capture.replace(Some(view.clone()));
             gpui::component::Root::new(view, window, cx)
         });
         let view = captured.borrow().clone().expect("capture AppView");
-        let before_first_paint = fallback.borrow().expect("measure before the first prepaint");
+        let (before_first_paint, viewport_w, viewport_h) =
+            fallback.borrow().expect("measure before the first prepaint");
+        let expected = (
+            viewport_w,
+            viewport_h - crate::theme::TOOLBAR_H - crate::theme::STATUS_H,
+        );
+        assert_eq!(
+            before_first_paint, expected,
+            "the pre-measurement fallback must be the full graph area (even with a selection pending)"
+        );
         draw_stage2(&mut cx, 3);
         let settled = stage2_pane_size(&mut cx, &view);
         assert_eq!(
             before_first_paint, settled,
-            "pre-first-prepaint geometry must not disagree with the painted rail"
+            "pre-first-prepaint geometry must not disagree with the painted graph underlay"
         );
     }
 

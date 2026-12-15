@@ -1872,21 +1872,28 @@ mod tests {
         let view_src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs")).expect("read view source");
         let production = view_src.split("\n#[cfg(test)]\nmod tests {").next().unwrap_or(&view_src);
         assert!(production.contains("theme::LEFT_W"), "view.rs must mount the left panel at its LEFT_W initial size");
-        assert!(production.contains("pane_size(") && production.contains("sizes()"), "pane_size must read the measured centre from the panes group");
+        assert!(production.contains("pane_size("), "view.rs must provide pane_size for the graph fit");
+        let ps_start = production.find("fn pane_size(").expect("pane_size");
+        let ps = &production[ps_start..production[ps_start..].find("\n    fn ").map(|o| ps_start + o).unwrap_or(production.len())];
+        assert!(ps.contains("graph_pane_bounds"), "Stage C: pane_size must read the measured graph bounds: {ps:?}");
+        assert!(!ps.contains("panes.read") && !ps.contains("sizes()"), "Stage C: pane_size must not read the overlay centre slot: {ps:?}");
     }
 
     /// The generic `#[cfg(test)]` cut above stops at view.rs's test-only import (line 13),
     #[test]
-    fn view_pane_geometry_accounts_for_the_left_panel_shifting_the_centre() {
+    fn view_pane_geometry_is_the_full_graph_underlay() {
         let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view.rs")).expect("read view source");
         let production = source.split("\n#[cfg(test)]\nmod tests {").next().expect("view production");
         assert!(production.contains("fn render(") && production.contains("fn pane_size("));
         let start = production.find("fn pane_size(").expect("pane_size");
         let pane_size = &production[start..production[start..].find("\n    fn ").map(|o| start+o).unwrap_or(production.len())];
-        assert!(pane_size.contains("sizes()"), "pane_size must read measured sizes");
-        assert!(pane_size.contains("diff") || pane_size.contains("LEFT_W"), "pane_size must account for the left panel shifting the centre: {pane_size:?}");
-        for needle in ["rail_width(", "SPLIT_W"] {
-            assert!(!pane_size.contains(needle), "pane_size must not reconstruct pane width ({needle:?})");
+        // Stage C: the graph is a full-size underlay behind the overlay panels,
+        // so pane_size is the measured graph bounds (viewport-inset fallback),
+        // independent of the diff left panel / rail widths.
+        assert!(pane_size.contains("graph_pane_bounds"), "pane_size must read the measured graph bounds: {pane_size:?}");
+        assert!(pane_size.contains("viewport_size()") && pane_size.contains("theme::TOOLBAR_H") && pane_size.contains("theme::STATUS_H"), "the fallback must inset toolbar/status: {pane_size:?}");
+        for needle in ["rail_width(", "SPLIT_W", "sizes()", "panes.read", "pane_sizes"] {
+            assert!(!pane_size.contains(needle), "pane_size must not read the centre slot or reconstruct pane width ({needle:?})");
         }
     }
 
@@ -4327,11 +4334,12 @@ mod tests {
                         .and_then(|layout| layout.cards.iter().find(|card| card.id == id))
                         .unwrap_or_else(|| panic!("card {id:?} not laid out"));
                     let (x, y) = view.viewport.screen((card.rect.x, card.rect.y));
-                    // Painted bounds are in window coordinates: the centre pane starts
-                    // below the toolbar and (in diff mode) right of the left pane.
-                    let left = if view.diff.is_some() { crate::theme::LEFT_W } else { 0. };
+                    // Stage C: painted bounds are in window coordinates and the
+                    // graph underlay starts at the window's left edge below the
+                    // toolbar -- the diff left panel is an overlay in front of
+                    // it and no longer shifts the graph's origin.
                     point(
-                        px(left + x + card.rect.w * view.viewport.zoom / 2.),
+                        px(x + card.rect.w * view.viewport.zoom / 2.),
                         px(crate::theme::TOOLBAR_H + y + card.rect.h * view.viewport.zoom / 2.),
                     )
                 })

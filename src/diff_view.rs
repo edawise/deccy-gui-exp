@@ -8617,11 +8617,12 @@ mod tests {
                     .and_then(|layout| layout.cards.iter().find(|card| card.id == id))
                     .unwrap_or_else(|| panic!("card {id:?} is not laid out"));
                 let (x, y) = view.viewport.screen((card.rect.x, card.rect.y));
-                // Painted bounds are in window coordinates: the centre pane starts
-                // below the toolbar, and (in diff mode) right of the left pane.
-                let left = if view.diff.is_some() { crate::theme::LEFT_W } else { 0. };
+                // Stage C: painted bounds are in window coordinates and the
+                // graph underlay starts at the window's left edge below the
+                // toolbar. The diff left panel (and rail) are overlays in
+                // front of the graph; they no longer shift its origin.
                 gpui::point(
-                    gpui::px(left + x + card.rect.w * view.viewport.zoom / 2.),
+                    gpui::px(x + card.rect.w * view.viewport.zoom / 2.),
                     gpui::px(crate::theme::TOOLBAR_H + y + card.rect.h * view.viewport.zoom / 2.),
                 )
             })
@@ -11372,8 +11373,10 @@ mod tests {
     }
 
     /// Toggling diff on/off twice must not corrupt the pane geometry: the left pane is
-    /// absent while diff is off, and after closing the rail returns to RIGHT_W with a
-    /// sane measured centre width for `pane_size`.
+    /// absent while diff is off, and after closing the rail returns to RIGHT_W.
+    /// Stage C: `pane_size` reports the graph underlay (full window width,
+    /// toolbar-to-statusbar height) in both modes -- the overlay slot widths
+    /// in `sizes` still fill the window, but they no longer narrow it.
     #[gpui::test]
     fn toggling_diff_twice_restores_the_rail_width_and_pane_size(cx: &mut gpui::TestAppContext) {
         diff_init(cx);
@@ -11392,7 +11395,8 @@ mod tests {
                 });
                 let size = view.read_with(app, |v: &AppView, _| v.pane_size(window, app));
                 let viewport_w = f32::from(window.viewport_size().width);
-                (sizes, size, viewport_w)
+                let viewport_h = f32::from(window.viewport_size().height);
+                (sizes, size, viewport_w, viewport_h)
             })
         };
         for cycle in 1..=2 {
@@ -11400,30 +11404,31 @@ mod tests {
             cx.run_until_parked();
             diff_paint(&mut cx);
             assert!(painted_id_present(&mut cx, "diff-left-pane"), "cycle {cycle}: left pane paints in diff mode");
-            let (sizes, size, viewport_w) = probe(&mut cx);
+            let (sizes, size, viewport_w, viewport_h) = probe(&mut cx);
             assert_eq!(sizes.len(), 3, "cycle {cycle}: three panes in diff mode: {sizes:?}");
             assert!((sizes[2] - crate::theme::RIGHT_W).abs() <= 1.5, "cycle {cycle}: rail stays RIGHT_W in diff mode: {sizes:?}");
-            assert!(size.0 > 0. && size.1 > 0., "cycle {cycle}: pane_size sane in diff mode: {size:?}");
+            assert!((size.0 - viewport_w).abs() <= 2., "cycle {cycle}: Stage C pane_size is the full graph width in diff mode: {size:?} vs viewport {viewport_w}");
+            assert!((size.1 - (viewport_h - crate::theme::TOOLBAR_H - crate::theme::STATUS_H)).abs() <= 2., "cycle {cycle}: Stage C pane_size height is the graph height in diff mode: {size:?} vs viewport {viewport_h}");
             assert!((sizes.iter().sum::<f32>() - viewport_w).abs() <= 2., "cycle {cycle}: pane widths fill the window: {sizes:?} vs {viewport_w:?}");
 
             view.update(cx, |view, cx| view.toggle_diff(cx));
             cx.run_until_parked();
             diff_paint(&mut cx);
             assert!(!painted_id_present(&mut cx, "diff-left-pane"), "cycle {cycle}: left pane gone after closing diff");
-            let (sizes, size, viewport_w) = probe(&mut cx);
+            let (sizes, size, viewport_w, viewport_h) = probe(&mut cx);
             assert_eq!(sizes.len(), 2, "cycle {cycle}: two panes outside diff mode: {sizes:?}");
             assert!((sizes[1] - crate::theme::RIGHT_W).abs() <= 1.5, "cycle {cycle}: rail restored to RIGHT_W after close: {sizes:?}");
-            assert!((size.0 - sizes[0]).abs() <= 0.01, "cycle {cycle}: pane_size reads the measured centre: {size:?} vs {sizes:?}");
-            assert!(size.0 >= crate::theme::MIN_GRAPH_W - 1., "cycle {cycle}: centre keeps its minimum width: {size:?}");
+            assert!((size.0 - viewport_w).abs() <= 2., "cycle {cycle}: Stage C pane_size is the full graph width outside diff mode: {size:?} vs viewport {viewport_w} (overlay centre slot {sizes:?} is narrower)");
+            assert!((size.1 - (viewport_h - crate::theme::TOOLBAR_H - crate::theme::STATUS_H)).abs() <= 2., "cycle {cycle}: Stage C pane_size height is the graph height outside diff mode: {size:?}");
             assert!((sizes.iter().sum::<f32>() - viewport_w).abs() <= 2., "cycle {cycle}: pane widths fill the window after close: {sizes:?} vs {viewport_w:?}");
         }
     }
 
-    /// Hidden-rail + diff: with no selection, `pane_size` must subtract the
-    /// *measured* (dragged) diff left-pane width from the viewport, not the
-    /// initial LEFT_W constant.
+    /// Hidden-rail + diff (Stage C): `pane_size` is the graph underlay's full
+    /// width -- dragging the diff left pane (an overlay) wider must not narrow
+    /// it at all, let alone fall back to any left-pane arithmetic.
     #[gpui::test]
-    fn pane_size_in_diff_without_selection_reads_the_measured_left_pane(cx: &mut gpui::TestAppContext) {
+    fn pane_size_in_diff_without_selection_is_the_full_graph_width(cx: &mut gpui::TestAppContext) {
         diff_init(cx);
         let store = self_store("judge-pane-size-diff-hidden-rail");
         let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
@@ -11446,24 +11451,534 @@ mod tests {
             });
         });
         diff_paint(&mut cx);
-        let (sizes, size, viewport_w) = cx.update(|window, app| {
+        let (sizes, size, viewport_w, viewport_h) = cx.update(|window, app| {
             let sizes: Vec<f32> = view.read_with(app, |v: &AppView, _| {
                 v.panes.read(app).sizes().iter().map(|s| f32::from(*s)).collect()
             });
             let size = view.read_with(app, |v: &AppView, _| v.pane_size(window, app));
             let viewport_w = f32::from(window.viewport_size().width);
-            (sizes, size, viewport_w)
+            let viewport_h = f32::from(window.viewport_size().height);
+            (sizes, size, viewport_w, viewport_h)
         });
         assert!(view.read_with(cx, |v: &AppView, _| v.selected.is_none()), "still no selection");
         assert!(!sizes.is_empty() && (sizes[0] - target).abs() <= 2., "left pane measured at the dragged width: {sizes:?} vs {target}");
         assert!(
-            (size.0 - (viewport_w - sizes[0])).abs() <= 2.,
-            "pane_size without selection in diff must subtract the measured left pane: {size:?} vs viewport {viewport_w} - sizes {sizes:?}"
+            (size.0 - viewport_w).abs() <= 2.,
+            "Stage C: pane_size without selection in diff is the full graph width, unaffected by the dragged left overlay: {size:?} vs viewport {viewport_w} (overlay sizes {sizes:?})"
         );
         assert!(
-            (size.0 - (viewport_w - crate::theme::LEFT_W)).abs() > 20.,
-            "pane_size must not fall back to LEFT_W once the pane has been dragged: {size:?}"
+            (size.0 - (viewport_w - sizes[0])).abs() > 20.,
+            "pane_size must not subtract the measured left pane anymore: {size:?} vs sizes {sizes:?}"
         );
+        assert!(
+            (size.1 - (viewport_h - crate::theme::TOOLBAR_H - crate::theme::STATUS_H)).abs() <= 2.,
+            "Stage C: pane_size height is the graph height: {size:?} vs viewport {viewport_h}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Stage C: graph underlay bounds stability + overlay click-through.
+    //
+    // The graph pane is a plain div that never registers in `window.elements()`
+    // (see `painted_panes_panel_widths`), so its painted bounds are read from
+    // `graph_pane_bounds`, the field its prepaint captures. Clearing the field
+    // before repainting proves the pane was freshly painted in that phase --
+    // a stale value left over from an earlier layout cannot pass.
+
+    /// Clear `graph_pane_bounds`, repaint/settle, and return the freshly
+    /// measured graph size, asserting the Stage C underlay geometry: origin
+    /// at the window's left edge below the toolbar, full window width,
+    /// toolbar-to-statusbar height.
+    fn stage_c_fresh_graph_size(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+        phase: &str,
+    ) -> (f32, f32) {
+        view.update(cx, |view, cx| {
+            view.graph_pane_bounds = None;
+            cx.notify();
+        });
+        settle_diff_panes(cx);
+        let (bounds, size, viewport_w, viewport_h) = cx.update(|window, app| {
+            let bounds = view.read_with(app, |v: &AppView, _| v.graph_pane_bounds);
+            let size = view.read_with(app, |v: &AppView, _| v.pane_size(window, app));
+            let viewport_w = f32::from(window.viewport_size().width);
+            let viewport_h = f32::from(window.viewport_size().height);
+            (bounds, size, viewport_w, viewport_h)
+        });
+        let bounds = bounds.unwrap_or_else(|| {
+            panic!("{phase}: the graph pane must be freshly painted (graph_pane_bounds stayed None)")
+        });
+        let (ox, oy, w, h) = (
+            bounds.origin.x.as_f32(),
+            bounds.origin.y.as_f32(),
+            bounds.size.width.as_f32(),
+            bounds.size.height.as_f32(),
+        );
+        let expected_h = viewport_h - crate::theme::TOOLBAR_H - crate::theme::STATUS_H;
+        assert!((ox).abs() <= 1.5, "{phase}: graph underlay must start at the window left edge: origin=({ox},{oy})");
+        assert!((oy - crate::theme::TOOLBAR_H).abs() <= 1.5, "{phase}: graph underlay must start below the toolbar: origin=({ox},{oy})");
+        assert!((w - viewport_w).abs() <= 2., "{phase}: graph underlay must paint the full window width {viewport_w}: {w}");
+        assert!((h - expected_h).abs() <= 2., "{phase}: graph underlay must paint toolbar-to-statusbar height {expected_h}: {h}");
+        assert!((size.0 - w).abs() <= 2. && (size.1 - h).abs() <= 2., "{phase}: pane_size must report the measured graph underlay: pane_size={size:?} bounds=({w},{h})");
+        (w, h)
+    }
+
+    /// Stage C behavioural pin: the graph underlay keeps its full-window
+    /// size (and `pane_size` follows it) across every panel toggle, and it
+    /// is still painted while the editor occupies the centre overlay slot.
+    #[gpui::test]
+    fn stage_c_graph_underlay_bounds_stable_across_panel_toggles_and_editor(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("stage-c-underlay-stability");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        let initial = stage_c_fresh_graph_size(&view, &mut cx, "initial (no panels)");
+
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        settle_diff_panes(&mut cx);
+        assert_eq!(stage_c_fresh_graph_size(&view, &mut cx, "rail open (select)"), initial, "selecting (rail opens) must not resize the graph");
+
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        cx.run_until_parked();
+        settle_diff_panes(&mut cx);
+        assert!(painted_id_present(&mut cx, "diff-left-pane"), "premise: diff left pane paints");
+        assert_eq!(stage_c_fresh_graph_size(&view, &mut cx, "diff on (left+rail)"), initial, "entering diff must not resize the graph");
+
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        cx.run_until_parked();
+        settle_diff_panes(&mut cx);
+        assert_eq!(stage_c_fresh_graph_size(&view, &mut cx, "diff off"), initial, "leaving diff must not resize the graph");
+
+        view.update(cx, |view, cx| {
+            view.drawer_open = true;
+            cx.notify();
+        });
+        settle_diff_panes(&mut cx);
+        assert_eq!(stage_c_fresh_graph_size(&view, &mut cx, "drawer open"), initial, "opening the drawer must not shrink the graph");
+
+        view.update(cx, |view, cx| {
+            view.drawer_open = false;
+            cx.notify();
+        });
+        settle_diff_panes(&mut cx);
+        assert_eq!(stage_c_fresh_graph_size(&view, &mut cx, "drawer closed"), initial, "closing the drawer must not resize the graph");
+
+        // Editor open in the centre overlay slot: the graph underlay behind
+        // it must still be painted at the same size.
+        let note = store.path().join("note.md");
+        fs::write(&note, "hello\n").expect("write an editable file");
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.open_editor(note.clone(), window, cx));
+        });
+        diff_paint(&mut cx);
+        let editor_open =
+            cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.editor.is_some()));
+        assert!(editor_open, "premise: the editor must actually be open for this phase");
+        assert_eq!(stage_c_fresh_graph_size(&view, &mut cx, "editor open"), initial, "opening the editor must not resize (or unpaint) the graph");
+    }
+
+    /// Stage C click-through pin: with the diff left pane and the rail both
+    /// overlaying the graph, a click on a card in the centre overlay area
+    /// (transparent spacer) must still reach the graph and select the card.
+    #[gpui::test]
+    fn stage_c_clicking_a_card_through_the_overlay_selects_it(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = Store::new("stage-c-click-through");
+        store.write(&decision(&id('k'), "First node"));
+        store.write(&decision(&id('z'), "Second node"));
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(&mut cx);
+        assert!(painted_id_present(&mut cx, "diff-left-pane"), "premise: diff left pane overlays the graph");
+        let (sizes, _graph_w, viewport_w) = diff_pane_snapshot(&view, &mut cx); // Stage C pane_size full-width is pinned above; here the click itself is the oracle.
+        assert!((sizes[2] - crate::theme::RIGHT_W).abs() <= 2., "premise: rail overlays the graph at RIGHT_W: {sizes:?}");
+
+        // Place card z's centre in the middle of the centre overlay area
+        // (clear of both side panels) under the Stage C origin: the graph
+        // underlay starts at x=0 below the toolbar.
+        let target_x = 940.;
+        let target_y = crate::theme::TOOLBAR_H + 300.;
+        view.update(cx, |view, cx| {
+            let card = view
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.cards.iter().find(|card| card.id == id('z')))
+                .expect("card z laid out")
+                .rect;
+            let centre = (card.x + card.w / 2., card.y + card.h / 2.);
+            view.viewport.pan = (
+                target_x - centre.0 * view.viewport.zoom,
+                (target_y - crate::theme::TOOLBAR_H) - centre.1 * view.viewport.zoom,
+            );
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        let at = revision_card_centre(&view, &mut cx, &id('z'));
+        assert!(
+            (at.x.as_f32() - target_x).abs() <= 4. && (at.y.as_f32() - target_y).abs() <= 4.,
+            "premise: card z centre must sit at the Stage C click point: {at:?} vs ({target_x},{target_y})"
+        );
+        let left_w = sizes[0];
+        assert!(
+            at.x.as_f32() > left_w + 20. && at.x.as_f32() < viewport_w - crate::theme::RIGHT_W - 20.,
+            "premise: the click point must be in the centre overlay area, clear of left ({left_w}) and rail panels: {at:?}"
+        );
+
+        cx.simulate_mouse_down(at, gpui::MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(at, gpui::MouseButton::Left, Default::default());
+        diff_paint(&mut cx);
+        let selected = view.read_with(cx, |v: &AppView, _| v.selected.clone());
+        assert_eq!(
+            selected.as_deref(),
+            Some(id('z').as_str()),
+            "Stage C: clicking card z through the transparent centre overlay must select it (was k with the rail open)"
+        );
+    }
+
+    /// JUDGE (Stage C gap): structure pin for the hit-test contract -- exactly
+    /// five `.occlude()` wrappers in `render` (editor, text-diff, diff-left,
+    /// rail, drawer), and neither the underlay/overlay wrappers nor the centre
+    /// spacer carries a background or an occlude (they must stay transparent
+    /// pass-throughs).
+    #[test]
+    fn stage_c_judge_occlude_wrappers_exactly_on_opaque_panels() {
+        let view = production_source("view.rs");
+        let render = function_source(&view, "fn render(");
+        assert_eq!(
+            render.matches(".occlude()").count(),
+            5,
+            "exactly the five opaque panels (editor, text-diff, left, rail, drawer) may occlude: {render:?}"
+        );
+        for wrapped in [
+            "panels::render_editor(self",
+            "panels::render_text_diff_pane(self",
+            "render_diff_left_pane(self",
+            "panels::render_right_rail(",
+            "panels::render_drawer(self",
+        ] {
+            let at = render
+                .find(wrapped)
+                .unwrap_or_else(|| panic!("{wrapped} must render inside its occlude wrapper"));
+            let window = &render[at.saturating_sub(160)..at];
+            assert!(
+                window.contains(".occlude()"),
+                "{wrapped} must sit in a .flex().w_full().h_full().occlude() wrapper (preceding 160 chars): {window:?}"
+            );
+        }
+        // The named wrappers and the spacer are bare: no bg, no occlude.
+        let header = |id: &str| -> String {
+            let at = render.find(id).expect(id);
+            let start = render[..at].rfind("div()").expect("wrapper div");
+            let end = render[at..]
+                .find(".child(")
+                .map(|o| at + o)
+                .expect("wrapper child");
+            render[start..end].to_string()
+        };
+        for id in ["\"graph-underlay\"", "\"panels-overlay\""] {
+            let h = header(id);
+            assert!(!h.contains(".bg("), "{id} wrapper must not paint a background: {h:?}");
+            assert!(!h.contains(".occlude()"), "{id} wrapper must not occlude the graph: {h:?}");
+        }
+        let centre_at = render.find("let centre_overlay").expect("centre_overlay");
+        let spacer_at = render[centre_at..]
+            .find("div().size_full()")
+            .map(|o| centre_at + o)
+            .expect("spacer");
+        let spacer_line = &render[spacer_at..spacer_at + 60];
+        assert!(
+            !spacer_line.contains("occlude") && !spacer_line.contains(".bg("),
+            "the centre spacer must stay a bare pass-through: {spacer_line:?}"
+        );
+    }
+
+    /// JUDGE (Stage C gap): a wheel over the diff-left pane or the right rail
+    /// (both opaque overlay panels) must not zoom/pan the graph beneath. The
+    /// same wheel over the transparent centre spacer is the positive control:
+    /// it must still zoom, proving the wheel would reach the graph if the
+    /// panels did not block it.
+    #[gpui::test]
+    fn stage_c_judge_wheel_over_left_and_rail_does_not_zoom_graph(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = Store::new("stage-c-judge-wheel");
+        store.write(&decision(&id('k'), "First node"));
+        store.write(&decision(&id('z'), "Second node"));
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(&mut cx);
+        assert!(painted_id_present(&mut cx, "diff-left-pane"), "premise: diff left pane overlays the graph");
+        assert!(diff_paths(&mut cx).iter().any(|p| p.contains("details-scroll")), "premise: rail details pane paints: {:?}", diff_paths(&mut cx));
+
+        // The fitted viewport may sit at MAX_ZOOM, where a zoom-in wheel is
+        // clamped to a no-op; start the control from zoom 1 so it can move.
+        view.update(cx, |view, cx| {
+            let mut vp = view.viewport;
+            vp.zoom = 1.;
+            view.viewport = vp;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        let before = view.read_with(cx, |v: &AppView, _| v.viewport);
+        let wheel = |cx: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>| {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: at,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-120.))),
+                ..Default::default()
+            });
+            diff_paint(cx);
+        };
+
+        // Positive control first: wheel over the centre spacer zooms the graph.
+        let centre = gpui::point(
+            gpui::px(940.),
+            gpui::px(crate::theme::TOOLBAR_H + 300.),
+        );
+        wheel(&mut cx, centre);
+        let zoomed = view.read_with(cx, |v: &AppView, _| v.viewport);
+        assert_ne!(zoomed, before, "control: wheel over the transparent centre must zoom the graph");
+        view.update(cx, |view, cx| {
+            view.viewport = before;
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+
+        // Wheel over the diff-left pane: graph viewport must not move.
+        let left_at = diff_element_center(&mut cx, "diff-left-pane");
+        wheel(&mut cx, left_at);
+        let after_left = view.read_with(cx, |v: &AppView, _| v.viewport);
+        assert_eq!(after_left, before, "wheel over the diff-left pane must not zoom/pan the graph (at {left_at:?})");
+
+        // Wheel over the right rail: centre of the rail panel's painted area
+        // (full window width minus the RIGHT_W rail overlay).
+        let viewport_w = f32::from(cx.update(|window, _| window.viewport_size().width));
+        let rail_at = gpui::point(
+            gpui::px(viewport_w - crate::theme::RIGHT_W / 2.),
+            gpui::px(crate::theme::TOOLBAR_H + 300.),
+        );
+        wheel(&mut cx, rail_at);
+        let after_rail = view.read_with(cx, |v: &AppView, _| v.viewport);
+        assert_eq!(after_rail, before, "wheel over the right rail must not zoom/pan the graph (at {rail_at:?})");
+    }
+
+    /// JUDGE (Stage C gap): clicking / dragging on the diff-left pane or the
+    /// right rail must neither deselect (graph mouse-up) nor start a graph pan
+    /// (graph mouse-down): selection and viewport are preserved and no graph
+    /// drag state is armed.
+    #[gpui::test]
+    fn stage_c_judge_click_and_drag_on_left_and_rail_preserve_selection_and_viewport(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = Store::new("stage-c-judge-panel-clicks");
+        store.write(&decision(&id('k'), "First node"));
+        store.write(&decision(&id('z'), "Second node"));
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        settle_diff_panes(&mut cx);
+        assert!(painted_id_present(&mut cx, "diff-left-pane"), "premise: left pane paints");
+        assert!(diff_paths(&mut cx).iter().any(|p| p.contains("details-scroll")), "premise: rail paints");
+
+        let before_vp = view.read_with(cx, |v: &AppView, _| v.viewport);
+        let assert_preserved = |cx: &mut gpui::VisualTestContext, phase: &str| {
+            let (selected, vp, armed) = view.read_with(cx, |v: &AppView, _| {
+                (v.selected.clone(), v.viewport, v.drag.is_some() || v.card_drag.is_some())
+            });
+            assert_eq!(selected.as_deref(), Some(id('k').as_str()), "{phase}: panel interaction must not deselect or re-select via the graph");
+            assert_eq!(vp, before_vp, "{phase}: panel interaction must not pan the graph");
+            assert!(!armed, "{phase}: no graph pan/card drag may be armed");
+        };
+        let click_and_drag = |cx: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>, phase: &str| {
+            cx.simulate_mouse_down(at, gpui::MouseButton::Left, Default::default());
+            let armed = view.read_with(cx, |v: &AppView, _| v.drag.is_some() || v.card_drag.is_some());
+            assert!(!armed, "{phase}: mouse-down on the panel must not arm a graph drag");
+            let moved_to = gpui::point(at.x + gpui::px(120.), at.y + gpui::px(80.));
+            cx.simulate_mouse_move(moved_to, Some(gpui::MouseButton::Left), Default::default());
+            cx.simulate_mouse_up(moved_to, gpui::MouseButton::Left, Default::default());
+            diff_paint(cx);
+            assert_preserved(cx, phase);
+        };
+
+        // Left pane: centre of its painted bounds.
+        let left_at = diff_element_center(&mut cx, "diff-left-pane");
+        click_and_drag(&mut cx, left_at, "diff-left pane click+drag");
+        // Rail: a point in the middle of the rail panel overlay.
+        let viewport_w = f32::from(cx.update(|window, _| window.viewport_size().width));
+        let rail_at = gpui::point(
+            gpui::px(viewport_w - crate::theme::RIGHT_W / 2.),
+            gpui::px(crate::theme::TOOLBAR_H + 300.),
+        );
+        click_and_drag(&mut cx, rail_at, "right rail click+drag");
+    }
+
+    /// JUDGE (Stage C gap): with the editor open in the centre overlay slot,
+    /// clicking / dragging inside the editor must not select the graph card
+    /// beneath it or pan the graph.
+    #[gpui::test]
+    fn stage_c_judge_editor_click_and_drag_do_not_touch_graph(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = Store::new("stage-c-judge-editor");
+        store.write(&decision(&id('k'), "First node"));
+        store.write(&decision(&id('z'), "Second node"));
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        diff_paint(&mut cx);
+        // Place card z's centre where the editor body will be: x=940 is inside
+        // the centre overlay slot (rail overlays the right edge only), and the
+        // y is below the editor header inside the flex_1 body.
+        let target_y = crate::theme::TOOLBAR_H + crate::theme::EDITOR_HEADER_H + 150.;
+        let target = gpui::point(gpui::px(940.), gpui::px(target_y));
+        view.update(cx, |view, cx| {
+            let card = view.layout.as_ref().and_then(|l| l.cards.iter().find(|c| c.id == id('z'))).expect("card z").rect;
+            let centre = (card.x + card.w / 2., card.y + card.h / 2.);
+            view.viewport.pan = (940. - centre.0 * view.viewport.zoom, target_y - crate::theme::TOOLBAR_H - centre.1 * view.viewport.zoom);
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        let note = store.path().join("note.md");
+        fs::write(&note, "hello\n").expect("write editable file");
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.open_editor(note.clone(), window, cx));
+        });
+        diff_paint(&mut cx);
+        assert!(view.read_with(cx, |v: &AppView, _| v.editor.is_some()), "premise: editor open");
+        // Premise: the click point lies in the centre overlay slot (left of
+        // the rail overlay), below the toolbar -- i.e. inside the editor body
+        // that fills the centre slot under its header.
+        let (sizes, _gw, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        assert!(
+            target.x.as_f32() < viewport_w - crate::theme::RIGHT_W - 20.,
+            "premise: click point must be in the centre slot, clear of the rail: {sizes:?} vs {viewport_w}"
+        );
+        let before_vp = view.read_with(cx, |v: &AppView, _| v.viewport);
+
+        cx.simulate_mouse_down(target, gpui::MouseButton::Left, Default::default());
+        let armed = view.read_with(cx, |v: &AppView, _| v.drag.is_some() || v.card_drag.is_some());
+        assert!(!armed, "editor mouse-down must not arm a graph drag");
+        let moved_to = gpui::point(target.x + gpui::px(120.), target.y + gpui::px(80.));
+        cx.simulate_mouse_move(moved_to, Some(gpui::MouseButton::Left), Default::default());
+        cx.simulate_mouse_up(moved_to, gpui::MouseButton::Left, Default::default());
+        diff_paint(&mut cx);
+        let (selected, vp) = view.read_with(cx, |v: &AppView, _| (v.selected.clone(), v.viewport));
+        assert_eq!(selected.as_deref(), Some(id('k').as_str()), "click inside the editor must not select card z beneath it");
+        assert_eq!(vp, before_vp, "drag inside the editor must not pan the graph");
+    }
+
+    /// JUDGE (Stage C gap): clicking / dragging in the open terminal drawer
+    /// focuses the terminal and must not pan or deselect via the graph.
+    #[gpui::test]
+    fn stage_c_judge_terminal_drawer_click_focuses_terminal_not_graph(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        // Point SHELL at a real shell BEFORE the drawer first renders (a
+        // failed spawn latches `terminal_error` and never retries). Restored
+        // at the end of the test.
+        let prev_shell = std::env::var("SHELL").ok();
+        if std::path::Path::new("/bin/bash").exists() {
+            std::env::set_var("SHELL", "/bin/bash");
+        }
+        let store = self_store("stage-c-judge-drawer");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.select(id('k'), cx));
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            view.drawer_open = true;
+            cx.notify();
+        });
+        settle_diff_panes(&mut cx);
+        assert!(diff_paths(&mut cx).iter().any(|p| p.contains("drawer-tabs")), "premise: drawer paints: {:?}", diff_paths(&mut cx));
+        let spawn_state = view.read_with(cx, |v: &AppView, _| (v.terminal.is_some(), v.terminal_error.clone()));
+        assert!(spawn_state.0, "premise: terminal must spawn (SHELL=/bin/bash): {spawn_state:?}");
+        let before_vp = view.read_with(cx, |v: &AppView, _| v.viewport);
+        // Geometry: the drawer panel (DRAWER_H) sits at the bottom of the
+        // shell above the status bar; the terminal pane fills it under the
+        // tab bar. `terminal-pane` is a plain div (not in `elements()`), so
+        // the point is computed, and the focus assertion below is the oracle.
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let at = gpui::point(
+            gpui::px(f32::from(viewport.width) / 2.),
+            gpui::px(f32::from(viewport.height) - crate::theme::STATUS_H - crate::theme::DRAWER_H / 2.),
+        );
+
+        cx.simulate_mouse_down(at, gpui::MouseButton::Left, Default::default());
+        let (focused, armed) = view.read_with(cx, |v: &AppView, _| (v.terminal_focused, v.drag.is_some() || v.card_drag.is_some()));
+        assert!(focused, "click in the terminal drawer must focus the terminal");
+        assert!(!armed, "terminal mouse-down must not arm a graph drag");
+        let moved_to = gpui::point(at.x + gpui::px(100.), at.y + gpui::px(40.));
+        cx.simulate_mouse_move(moved_to, Some(gpui::MouseButton::Left), Default::default());
+        cx.simulate_mouse_up(moved_to, gpui::MouseButton::Left, Default::default());
+        diff_paint(&mut cx);
+        let (selected, vp) = view.read_with(cx, |v: &AppView, _| (v.selected.clone(), v.viewport));
+        assert_eq!(selected.as_deref(), Some(id('k').as_str()), "terminal drawer interaction must not deselect via the graph");
+        assert_eq!(vp, before_vp, "terminal drawer drag must not pan the graph");
+        match prev_shell {
+            Some(v) => std::env::set_var("SHELL", v),
+            None => std::env::remove_var("SHELL"),
+        }
+    }
+
+    /// JUDGE (Stage C gap): with no model (empty/error pane in the underlay)
+    /// and no panels open, the error + init hint text must still paint above
+    /// the transparent overlay.
+    #[gpui::test]
+    fn stage_c_judge_empty_error_pane_text_paints_above_overlay(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let unique = format!("deccy-gui-stage-c-judge-empty-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        let root = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&root).expect("create empty root");
+        let (view, mut cx) = diff_mount!(cx, root.clone());
+        diff_paint(&mut cx);
+        let premise = view.read_with(cx, |v: &AppView, _| (v.model.is_none(), v.selected.is_none(), v.diff.is_none(), v.editor.is_none()));
+        assert!(premise.0 && premise.1 && premise.2 && premise.3, "premise: no model/selection/diff/editor: {premise:?}");
+        // `AppView::new` sets `error` from the failed load itself (view.rs new:
+        // Model::load Err => (None, Some(failure))), so no field poke is needed.
+        // Behavioural part: the failed-load error reaches a painted,
+        // visible text snapshot (the probe records gpui-base text
+        // components only -- the empty pane's own raw-div error/hint text
+        // registers in neither probe, the same limitation panels.rs
+        // documents for hover-popover text, so its placement is pinned
+        // structurally below).
+        let snaps: Vec<String> = cx.update(|window, _| {
+            gpui::base::test_support::texts(window)
+                .iter()
+                .filter(|s| s.visible())
+                .map(|s| format!("{:?} @{:?}", s.text(), s.bounds()))
+                .collect()
+        });
+        assert!(
+            snaps.iter().any(|t| t.contains("could not list")),
+            "the load error must reach a visible painted text snapshot: {snaps:?}"
+        );
+        // Structural part: the empty/error pane (error child + init hint)
+        // is the `graph_underlay` content, built before the overlay, and
+        // with no model/selection/diff/editor open every overlay panel is
+        // hidden or a bare spacer (rail `visible(selected.is_some())`, left
+        // only under diff, drawer empty, centre spacer) -- so nothing
+        // opaque paints over the error text. The occlude/source pin above
+        // (`stage_c_judge_occlude_wrappers_exactly_on_opaque_panels`) covers
+        // the no-occlude/no-bg half of this argument.
+        let view_src = production_source("view.rs");
+        let render = function_source(&view_src, "fn render(");
+        let underlay_at = render.find("let graph_underlay").expect("graph_underlay local");
+        let empty_at = render[underlay_at..].find("\"empty-pane\"").map(|o| underlay_at + o).expect("empty pane branch");
+        let overlay_at = render.find("\"panels-overlay\"").expect("panels overlay");
+        assert!(underlay_at < empty_at && empty_at < overlay_at, "empty pane must live in the underlay before the overlay");
+        let empty_block = &render[empty_at..overlay_at];
+        assert!(empty_block.contains("deccy init"), "empty pane must carry the init hint: {empty_block:?}");
+        assert!(render.contains(".visible(self.selected.is_some())"), "rail stays hidden with no selection");
+        let _ = fs::remove_dir_all(&root);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -11488,7 +12003,10 @@ mod tests {
         diff_paint(cx);
     }
 
-    /// `(sizes, pane_size().0, viewport_width)` for the panes group.
+    /// `(sizes, pane_size().0, viewport_width)` for the panes group. Stage C:
+    /// the second element is now the graph underlay width `pane_size` reports
+    /// (the full viewport width), NOT the centre overlay slot `sizes[centre]`
+    /// -- the slot widths in `sizes` still describe/fill the overlay.
     fn diff_pane_snapshot(
         view: &gpui::Entity<AppView>,
         cx: &mut gpui::VisualTestContext,
@@ -11502,9 +12020,9 @@ mod tests {
                     .map(|s| f32::from(*s))
                     .collect()
             });
-            let centre = view.read_with(app, |v: &AppView, _| v.pane_size(window, app).0);
+            let graph_w = view.read_with(app, |v: &AppView, _| v.pane_size(window, app).0);
             let viewport_w = f32::from(window.viewport_size().width);
-            (sizes, centre, viewport_w)
+            (sizes, graph_w, viewport_w)
         })
     }
 
@@ -11537,8 +12055,10 @@ mod tests {
     /// The left pane width the user set must survive the rail hiding *and*
     /// showing again in diff mode, like the rail's own RIGHT_W does: hiding
     /// the rail frees its slot without moving the left pane, dragging the
-    /// left pane while the rail is hidden sets the width the show must keep,
-    /// and `pane_size` must read the centre that follows from those widths.
+    /// left pane while the rail is hidden sets the width the show must keep.
+    /// Stage C: `pane_size` is the graph underlay's full width throughout --
+    /// it follows neither slot, so it must read the viewport width in every
+    /// phase while the overlay slot widths still behave as before.
     #[gpui::test]
     fn left_pane_width_stays_consistent_across_rail_hide_and_show_in_diff_mode(
         cx: &mut gpui::TestAppContext,
@@ -11559,19 +12079,19 @@ mod tests {
         // User drags the left pane wider than LEFT_W with the rail open.
         let open_w = crate::theme::LEFT_W + 120.;
         drag_diff_left_pane(&view, &mut cx, open_w);
-        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        let (sizes, graph_w, viewport_w) = diff_pane_snapshot(&view, &mut cx);
         assert_diff_left_width(&sizes, open_w, "selected + dragged");
         assert!(
             (sizes[2] - crate::theme::RIGHT_W).abs() <= 2.,
             "rail open at RIGHT_W: {sizes:?}"
         );
         assert!(
-            (centre - (viewport_w - open_w - crate::theme::RIGHT_W)).abs() <= 2.,
-            "pane_size centre with rail open: {centre} vs {sizes:?} (viewport {viewport_w})"
+            (graph_w - viewport_w).abs() <= 2.,
+            "Stage C: pane_size is the full graph width with rail open: {graph_w} vs {sizes:?} (viewport {viewport_w})"
         );
 
-        // Hiding the rail (deselect) must not move the left pane, and the
-        // centre `pane_size` reports is the whole remainder beside it.
+        // Hiding the rail (deselect) must not move the left pane; Stage C:
+        // pane_size still reports the whole graph width beside it.
         view.update(cx, |view, cx| {
             view.selected = None;
             cx.notify();
@@ -11581,41 +12101,41 @@ mod tests {
             view.read_with(cx, |v: &AppView, _| v.selected.is_none()),
             "rail hidden after deselect"
         );
-        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        let (sizes, graph_w, viewport_w) = diff_pane_snapshot(&view, &mut cx);
         assert_diff_left_width(&sizes, open_w, "rail hidden");
         assert!(
-            (centre - (viewport_w - open_w)).abs() <= 2.,
-            "pane_size centre with rail hidden must be viewport - left: {centre} vs {sizes:?} (viewport {viewport_w})"
+            (graph_w - viewport_w).abs() <= 2.,
+            "Stage C: pane_size is the full graph width with rail hidden: {graph_w} vs {sizes:?} (viewport {viewport_w})"
         );
 
         // The user drags the left pane to a new width while the rail is
         // hidden; that width is now the one that must survive the show.
         let hidden_w = crate::theme::LEFT_W + 220.;
         drag_diff_left_pane(&view, &mut cx, hidden_w);
-        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        let (sizes, graph_w, viewport_w) = diff_pane_snapshot(&view, &mut cx);
         assert_diff_left_width(&sizes, hidden_w, "rail hidden + dragged");
         assert!(
-            (centre - (viewport_w - hidden_w)).abs() <= 2.,
-            "pane_size centre after hidden drag: {centre} vs {sizes:?} (viewport {viewport_w})"
+            (graph_w - viewport_w).abs() <= 2.,
+            "Stage C: pane_size is the full graph width after the hidden drag: {graph_w} vs {sizes:?} (viewport {viewport_w})"
         );
 
-        // Showing the rail again takes its RIGHT_W from the centre, not from
-        // the left pane: the left width and the centre `pane_size` follows.
+        // Showing the rail again takes its RIGHT_W from the centre overlay
+        // slot, not from the left pane; the graph width is unchanged.
         view.update(cx, |view, cx| view.select(id('k'), cx));
         settle_diff_panes(&mut cx);
-        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        let (sizes, graph_w, viewport_w) = diff_pane_snapshot(&view, &mut cx);
         assert_diff_left_width(&sizes, hidden_w, "rail shown again");
         assert!(
             (sizes[2] - crate::theme::RIGHT_W).abs() <= 2.,
             "rail restored to RIGHT_W on show: {sizes:?}"
         );
         assert!(
-            (centre - sizes[1]).abs() <= 2.,
-            "pane_size reads the measured centre on show: {centre} vs {sizes:?}"
+            (graph_w - viewport_w).abs() <= 2.,
+            "Stage C: pane_size is the full graph width on show, not the centre overlay slot: {graph_w} vs {sizes:?} (viewport {viewport_w})"
         );
         assert!(
-            (centre - (viewport_w - hidden_w - crate::theme::RIGHT_W)).abs() <= 2.,
-            "pane_size centre on show must be viewport - left - rail: {centre} vs {sizes:?} (viewport {viewport_w})"
+            (graph_w - sizes[1]).abs() > 100.,
+            "Stage C: pane_size must differ from the centre overlay slot beside left+rail: {graph_w} vs {sizes:?}"
         );
         assert!(
             (sizes.iter().sum::<f32>() - viewport_w).abs() <= 2.,
@@ -11625,8 +12145,9 @@ mod tests {
 
     /// Entering diff with no selection (rail hidden), setting the left width,
     /// then selecting a node must open the rail without shrinking the left
-    /// pane; the centre yields the rail's width and `pane_size` follows, and
-    /// hiding the rail again leaves the left width where the user set it.
+    /// pane; the centre overlay slot yields the rail's width while Stage C
+    /// `pane_size` stays at the full graph width, and hiding the rail again
+    /// leaves the left width where the user set it.
     #[gpui::test]
     fn entering_diff_with_rail_hidden_then_selecting_does_not_change_left_width(
         cx: &mut gpui::TestAppContext,
@@ -11647,28 +12168,28 @@ mod tests {
 
         let target = crate::theme::LEFT_W + 120.;
         drag_diff_left_pane(&view, &mut cx, target);
-        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        let (sizes, graph_w, viewport_w) = diff_pane_snapshot(&view, &mut cx);
         assert_diff_left_width(&sizes, target, "hidden rail + dragged");
         assert!(
-            (centre - (viewport_w - target)).abs() <= 2.,
-            "pane_size centre with rail hidden: {centre} vs {sizes:?} (viewport {viewport_w})"
+            (graph_w - viewport_w).abs() <= 2.,
+            "Stage C: pane_size is the full graph width with rail hidden: {graph_w} vs {sizes:?} (viewport {viewport_w})"
         );
 
         view.update(cx, |view, cx| view.select(id('k'), cx));
         settle_diff_panes(&mut cx);
-        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        let (sizes, graph_w, viewport_w) = diff_pane_snapshot(&view, &mut cx);
         assert_diff_left_width(&sizes, target, "after selecting (rail opens)");
         assert!(
             (sizes[2] - crate::theme::RIGHT_W).abs() <= 2.,
             "rail opens at RIGHT_W: {sizes:?}"
         );
         assert!(
-            (centre - sizes[1]).abs() <= 2.,
-            "pane_size reads the measured centre after select: {centre} vs {sizes:?}"
+            (graph_w - viewport_w).abs() <= 2.,
+            "Stage C: pane_size is the full graph width after select, not the centre overlay slot: {graph_w} vs {sizes:?} (viewport {viewport_w})"
         );
         assert!(
-            (centre - (viewport_w - target - crate::theme::RIGHT_W)).abs() <= 2.,
-            "pane_size centre after select must be viewport - left - rail: {centre} vs {sizes:?} (viewport {viewport_w})"
+            (graph_w - sizes[1]).abs() > 100.,
+            "Stage C: pane_size must differ from the centre overlay slot: {graph_w} vs {sizes:?}"
         );
 
         view.update(cx, |view, cx| {
@@ -11676,11 +12197,11 @@ mod tests {
             cx.notify();
         });
         settle_diff_panes(&mut cx);
-        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        let (sizes, graph_w, viewport_w) = diff_pane_snapshot(&view, &mut cx);
         assert_diff_left_width(&sizes, target, "after deselecting again");
         assert!(
-            (centre - (viewport_w - target)).abs() <= 2.,
-            "pane_size centre after deselect must be viewport - left: {centre} vs {sizes:?} (viewport {viewport_w})"
+            (graph_w - viewport_w).abs() <= 2.,
+            "Stage C: pane_size is the full graph width after deselect: {graph_w} vs {sizes:?} (viewport {viewport_w})"
         );
     }
 
@@ -11705,26 +12226,26 @@ mod tests {
             painted_id_present(&mut cx, "diff-left-pane"),
             "left pane paints in diff mode"
         );
-        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        let (sizes, graph_w, viewport_w) = diff_pane_snapshot(&view, &mut cx);
         assert_eq!(sizes.len(), 3, "three panes in diff mode: {sizes:?}");
         assert!(sizes[0] > 0., "left pane measured before selecting: {sizes:?}");
         let hidden_left = sizes[0];
         assert!(
-            (centre - (viewport_w - hidden_left)).abs() <= 2.,
-            "pane_size centre with rail hidden: {centre} vs {sizes:?} (viewport {viewport_w})"
+            (graph_w - viewport_w).abs() <= 2.,
+            "Stage C: pane_size is the full graph width with rail hidden: {graph_w} vs {sizes:?} (viewport {viewport_w})"
         );
 
         view.update(cx, |view, cx| view.select(id('k'), cx));
         settle_diff_panes(&mut cx);
-        let (sizes, centre, viewport_w) = diff_pane_snapshot(&view, &mut cx);
+        let (sizes, graph_w, viewport_w) = diff_pane_snapshot(&view, &mut cx);
         assert_diff_left_width(&sizes, hidden_left, "after selecting (rail opens)");
         assert!(
             (sizes[2] - crate::theme::RIGHT_W).abs() <= 2.,
             "rail opens at RIGHT_W: {sizes:?}"
         );
         assert!(
-            (centre - (viewport_w - hidden_left - crate::theme::RIGHT_W)).abs() <= 2.,
-            "pane_size centre after select must be viewport - left - rail: {centre} vs {sizes:?} (viewport {viewport_w})"
+            (graph_w - viewport_w).abs() <= 2.,
+            "Stage C: pane_size is the full graph width after select: {graph_w} vs {sizes:?} (viewport {viewport_w})"
         );
     }
 
@@ -11901,8 +12422,10 @@ mod tests {
 
     /// Pin the painted geometry at `phase`: the left pane paints at the
     /// user-set `target`, its panel wrapper agrees, `sizes()[0]` agrees with
-    /// both (painted must not diverge from state), the centre panel paints the
-    /// remainder of the window, and the rail paints RIGHT_W when shown and
+    /// both (painted must not diverge from state), the centre *overlay* slot
+    /// paints the remainder of the window beside left+rail (Stage C: the
+    /// overlay group still fills the width; only the graph behind it stopped
+    /// being that centre slot), and the rail paints RIGHT_W when shown and
     /// nothing when hidden.
     fn assert_painted_diff_left_width(
         view: &gpui::Entity<AppView>,
