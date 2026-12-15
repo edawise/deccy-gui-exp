@@ -10,12 +10,12 @@ use gpui::component::highlighter::HighlightTheme;
 use gpui::component::{Theme, ThemeMode};
 use gpui::{App, Hsla, Rgba, px, rgb, rgba};
 
-pub static BACKGROUND: LazyLock<Rgba> = LazyLock::new(|| rgb(0x020617));
-pub static PANEL: LazyLock<Rgba> = LazyLock::new(|| rgb(0x0f172a));
-pub static BORDER: LazyLock<Rgba> = LazyLock::new(|| rgb(0x334155));
-pub static EDGE: LazyLock<Rgba> = LazyLock::new(|| rgb(0x64748b));
-pub static TEXT: LazyLock<Rgba> = LazyLock::new(|| rgb(0xe2e8f0));
-pub static MUTED: LazyLock<Rgba> = LazyLock::new(|| rgb(0x94a3b8));
+pub static BACKGROUND: LazyLock<Rgba> = LazyLock::new(|| rgb(0x09090b));
+pub static PANEL: LazyLock<Rgba> = LazyLock::new(|| rgb(0x18181b));
+pub static BORDER: LazyLock<Rgba> = LazyLock::new(|| rgb(0x3f3f46));
+pub static EDGE: LazyLock<Rgba> = LazyLock::new(|| rgb(0x71717a));
+pub static TEXT: LazyLock<Rgba> = LazyLock::new(|| rgb(0xe4e4e7));
+pub static MUTED: LazyLock<Rgba> = LazyLock::new(|| rgb(0xa1a1aa));
 pub static ACCENT: LazyLock<Rgba> = LazyLock::new(|| rgb(0x38bdf8));
 pub static WARN: LazyLock<Rgba> = LazyLock::new(|| rgb(0xfbbf24));
 pub static DANGER: LazyLock<Rgba> = LazyLock::new(|| rgb(0xfb7185));
@@ -23,16 +23,16 @@ pub static OK: LazyLock<Rgba> = LazyLock::new(|| rgb(0x34d399));
 pub static PURPLE: LazyLock<Rgba> = LazyLock::new(|| rgb(0xa78bfa));
 
 /// Hover/pressed chrome: one step above [`PANEL`].
-pub static RAISED: LazyLock<Rgba> = LazyLock::new(|| rgb(0x1e293b));
+pub static RAISED: LazyLock<Rgba> = LazyLock::new(|| rgb(0x27272a));
 
 /// Text selection and active-row fills built from [`ACCENT`].
 pub static SELECTION: LazyLock<Rgba> = LazyLock::new(|| rgba(0x38bdf82e));
 
 /// Modal backdrop.
-pub static OVERLAY: LazyLock<Rgba> = LazyLock::new(|| rgba(0x020617a6));
+pub static OVERLAY: LazyLock<Rgba> = LazyLock::new(|| rgba(0x09090ba6));
 
 /// The current-line band in the editor.
-pub static ACTIVE_LINE: LazyLock<Rgba> = LazyLock::new(|| rgba(0xe2e8f00c));
+pub static ACTIVE_LINE: LazyLock<Rgba> = LazyLock::new(|| rgba(0xe4e4e70c));
 
 pub const TEXT_MONO: f32 = 11.;
 pub const TEXT_SMALL: f32 = 12.;
@@ -239,17 +239,18 @@ mod tests {
         assert_eq!(TEXT_LARGE, 16.);
     }
 
-    /// Stage A: the palette is Tailwind slate (plus sky/amber/rose/emerald/violet-400
-    /// accents), pinned to the exact hex values; SELECTION is translucent ACCENT.
+    /// Stage A: the palette is neutral Tailwind zinc for surfaces/text
+    /// (plus unchanged sky/amber/rose/emerald/violet-400 accents), pinned to
+    /// the exact hex values; SELECTION is translucent ACCENT.
     #[test]
-    fn palette_is_the_tailwind_slate_palette() {
-        assert_eq!(*BACKGROUND, rgb(0x020617), "BACKGROUND is slate-950");
-        assert_eq!(*PANEL, rgb(0x0f172a), "PANEL is slate-900");
-        assert_eq!(*RAISED, rgb(0x1e293b), "RAISED is slate-800");
-        assert_eq!(*BORDER, rgb(0x334155), "BORDER is slate-700");
-        assert_eq!(*EDGE, rgb(0x64748b), "EDGE is slate-500");
-        assert_eq!(*TEXT, rgb(0xe2e8f0), "TEXT is slate-200");
-        assert_eq!(*MUTED, rgb(0x94a3b8), "MUTED is slate-400");
+    fn palette_is_the_neutral_zinc_palette_with_sky_accent() {
+        assert_eq!(*BACKGROUND, rgb(0x09090b), "BACKGROUND is zinc-950");
+        assert_eq!(*PANEL, rgb(0x18181b), "PANEL is zinc-900");
+        assert_eq!(*RAISED, rgb(0x27272a), "RAISED is zinc-800");
+        assert_eq!(*BORDER, rgb(0x3f3f46), "BORDER is zinc-700");
+        assert_eq!(*EDGE, rgb(0x71717a), "EDGE is zinc-500");
+        assert_eq!(*TEXT, rgb(0xe4e4e7), "TEXT is zinc-200");
+        assert_eq!(*MUTED, rgb(0xa1a1aa), "MUTED is zinc-400");
         assert_eq!(*ACCENT, rgb(0x38bdf8), "ACCENT is sky-400");
         assert_eq!(*WARN, rgb(0xfbbf24), "WARN is amber-400");
         assert_eq!(*DANGER, rgb(0xfb7185), "DANGER is rose-400");
@@ -259,6 +260,12 @@ mod tests {
             *SELECTION,
             rgba(0x38bdf82e),
             "SELECTION is ACCENT at alpha 0x2e"
+        );
+        assert_eq!(*OVERLAY, rgba(0x09090ba6), "OVERLAY is zinc-950 at alpha 0xa6");
+        assert_eq!(
+            *ACTIVE_LINE,
+            rgba(0xe4e4e70c),
+            "ACTIVE_LINE is zinc-200 at alpha 0x0c"
         );
         assert_eq!(
             SELECTION.r, ACCENT.r,
@@ -293,16 +300,54 @@ mod tests {
             assert_eq!(theme.sidebar, hsla(*PANEL));
             assert_eq!(theme.mono_font_size, px(TEXT_SMALL));
 
+            // Absolute zinc/sky pins: the relative checks above would also pass
+            // on the old slate statics, so pin the installed values directly.
+            assert_eq!(theme.background, hsla(rgb(0x09090b)), "installed background is zinc-950");
+            assert_eq!(theme.foreground, hsla(rgb(0xe4e4e7)), "installed foreground is zinc-200");
+            assert_eq!(theme.border, hsla(rgb(0x3f3f46)), "installed border is zinc-700");
+            assert_eq!(theme.sidebar, hsla(rgb(0x18181b)), "installed panel/sidebar is zinc-900");
+            assert_eq!(theme.colors.list_hover, hsla(rgb(0x27272a)), "installed raised/list_hover is zinc-800");
+            assert_eq!(theme.colors.overlay, hsla(rgba(0x09090ba6)), "installed overlay is zinc-950 at alpha 0xa6");
+            assert_eq!(theme.caret, hsla(rgb(0x38bdf8)), "installed caret is sky-400");
+            assert_eq!(theme.selection, hsla(rgba(0x38bdf82e)), "installed selection is sky-400 at alpha 0x2e");
+
             let style = &theme.highlight_theme.style;
             assert_eq!(style.editor_background, Some(hsla(*BACKGROUND)));
             assert_eq!(style.editor_foreground, Some(hsla(*TEXT)));
             assert_eq!(style.editor_gutter_background, Some(hsla(*PANEL)));
             assert_eq!(style.editor_line_number, Some(hsla(*MUTED)));
             assert_eq!(style.editor_active_line, Some(hsla(*ACTIVE_LINE)));
+            assert_eq!(style.editor_background, Some(hsla(rgb(0x09090b))), "editor background is zinc-950");
+            assert_eq!(style.editor_foreground, Some(hsla(rgb(0xe4e4e7))), "editor foreground is zinc-200");
+            assert_eq!(style.editor_gutter_background, Some(hsla(rgb(0x18181b))), "editor gutter is zinc-900");
+            assert_eq!(style.editor_line_number, Some(hsla(rgb(0xa1a1aa))), "editor line number is zinc-400");
+            assert_eq!(style.editor_active_line, Some(hsla(rgba(0xe4e4e70c))), "editor active line is zinc-200 at alpha 0x0c");
             assert_ne!(
                 theme.highlight_theme.as_ref(),
                 HighlightTheme::default_light().as_ref(),
                 "the editor must not keep the light syntax theme"
+            );
+        });
+    }
+
+    /// Judge-added Stage A gap: EDGE (zinc-500) reaches the installed Theme only
+    /// via `scrollbar_thumb_hover`; pin it absolutely so remapping that field
+    /// to another static cannot silently pass the relative palette checks.
+    #[gpui::test]
+    fn install_maps_edge_to_zinc_500_scrollbar_thumb_hover(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            install(cx);
+            let theme = Theme::global(cx);
+            assert_eq!(
+                theme.colors.scrollbar_thumb_hover,
+                hsla(*EDGE),
+                "installed scrollbar thumb hover is EDGE"
+            );
+            assert_eq!(
+                theme.colors.scrollbar_thumb_hover,
+                hsla(rgb(0x71717a)),
+                "installed scrollbar thumb hover is zinc-500"
             );
         });
     }

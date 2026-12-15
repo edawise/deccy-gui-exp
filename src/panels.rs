@@ -1173,8 +1173,8 @@ fn push_terminal_run(
 ) {
     let (fg, bg) = if invert {
         (
-            Some(bg.unwrap_or([0xdc, 0xe4, 0xee])),
-            Some(fg.unwrap_or([0x11, 0x15, 0x1b])),
+            Some(bg.unwrap_or([0xe4, 0xe4, 0xe7])),
+            Some(fg.unwrap_or([0x09, 0x09, 0x0b])),
         )
     } else {
         (fg, bg)
@@ -1885,6 +1885,43 @@ mod tests {
     /// deccy ids are 32 reverse-hex characters (`k..z`), not 0-9a-f.
     fn id(letter: char) -> String {
         letter.to_string().repeat(32)
+    }
+
+    /// Judge-added Stage A gap: reverse-video cells with no explicit fg/bg
+    /// fall back to neutral zinc TEXT (#e4e4e7) on BACKGROUND (#09090b),
+    /// not the old blue-tinted pair they replaced.
+    #[test]
+    fn push_terminal_run_reverse_video_fallbacks_are_neutral_zinc() {
+        let mut runs = Vec::new();
+        let mut line = String::new();
+        push_terminal_run(&mut runs, &mut line, "x".to_string(), None, None, false, true);
+        assert_eq!(line, "x");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].color,
+            Hsla::from(rgb(0xe4e4e7)),
+            "reverse-video fallback fg is zinc-200"
+        );
+        assert_eq!(
+            runs[0].background_color,
+            Some(Hsla::from(rgb(0x09090b))),
+            "reverse-video fallback bg is zinc-950"
+        );
+
+        // Explicit colours still swap: the fallbacks are only the unwrap_or defaults.
+        let mut runs = Vec::new();
+        let mut line = String::new();
+        push_terminal_run(
+            &mut runs,
+            &mut line,
+            "y".to_string(),
+            Some([0x01, 0x02, 0x03]),
+            Some([0x04, 0x05, 0x06]),
+            false,
+            true,
+        );
+        assert_eq!(runs[0].color, Hsla::from(rgb(0x040506)));
+        assert_eq!(runs[0].background_color, Some(Hsla::from(rgb(0x010203))));
     }
 
     fn node(id: &str) -> VisNode {
