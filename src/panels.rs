@@ -1700,6 +1700,9 @@ pub(crate) fn render_editor(
         .min_h(px(0.))
         .flex()
         .flex_col()
+        // Opaque root: the editor now floats over the graph underlay, so the
+        // header band (and any gap around the body) must not show it through.
+        .bg(*theme::BACKGROUND)
         .child(header)
         .child(
             div()
@@ -1740,6 +1743,8 @@ pub(crate) fn render_text_diff_pane(view: &mut AppView, cx: &mut Context<AppView
         .min_h(px(0.))
         .flex()
         .flex_col()
+        // Opaque root, like the editor's: floats over the graph underlay.
+        .bg(*theme::BACKGROUND)
         .gap_2()
         .p_2()
         .child(
@@ -3658,6 +3663,27 @@ mod tests {
                 "render_editor must call the view directly, not {banned:?}: {editor:?}"
             );
         }
+    }
+
+    /// Regression: since the graph-underlay layout (Stage C) the editor and
+    /// text-diff viewer float OVER the graph instead of replacing it, so
+    /// their roots must paint an opaque background — previously only
+    /// #editor-body did, and the graph showed through the header band.
+    #[test]
+    fn editor_and_text_diff_roots_paint_an_opaque_background_over_the_graph() {
+        let production = hover_production_source("panels.rs");
+        let editor = hover_function_source(&production, "fn render_editor(");
+        let root_at = editor.find(".bg(*theme::BACKGROUND)").expect("editor root bg");
+        let body_at = editor.find(".id(\"editor-body\")").expect("editor body");
+        assert!(
+            root_at < body_at,
+            "the opaque bg must be on the editor root above #editor-body: {editor:?}"
+        );
+        let viewer = hover_function_source(&production, "fn render_text_diff_pane(");
+        assert!(
+            viewer.contains(".bg(*theme::BACKGROUND)"),
+            "the text-diff pane root must paint an opaque background over the graph: {viewer:?}"
+        );
     }
 
     #[test]

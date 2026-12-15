@@ -4,7 +4,7 @@ This guide covers system requirements, building and launching `deccy-gui`, how i
 
 ## Prerequisites
 
-1. **Rust Toolchain** — A current stable Rust toolchain (`cargo` and `rustc`).
+1. **Rust Toolchain** — Rust **1.100 or newer** (`cargo` and `rustc`): GPUI 0.3.0 uses `core::mem::DropGuard`, stable only from 1.100, so older stables fail inside `gpui` with `E0658: use of unstable library feature 'drop_guard'`. The floor is declared as `rust-version = "1.100"` in `Cargo.toml`, so Cargo rejects older toolchains up front and accepts any newer stable — there is no exact toolchain pin. Verify with `rustc --version`.
 2. **Platform Graphics Dependencies**:
    - **macOS**: Xcode and the Metal toolchain are required to compile the GPU shaders used by the UI framework. Install the Metal component once and verify it:
      ```sh

@@ -2,6 +2,9 @@
 name = "deccy-gui"
 version = "0.0.0"
 edition = "2021"
+# GPUI 0.3.0 (zed-industries/gpui) uses `core::mem::DropGuard`, stable only
+# from Rust 1.100 — so 1.100 is the floor, and any newer toolchain works.
+rust-version = "1.100"
 
 [dependencies]
 # gpui-kit 1.0: the facade's default (`gpui-pre`) engine is official GPUI
