@@ -292,19 +292,120 @@ pub(crate) fn diff_mark(view: &AppView, id: &str) -> Option<crate::diff_engine::
         .and_then(|result| result.marks.get(id).copied())
 }
 
-/// `Some(Mark::Removed)` when either endpoint is a removed node, otherwise `None`. A self-pin
-/// is a flag rather than an edge, so a pair whose two ends are one id is never marked.
+/// The diff mark of one drawn edge, with priority Removed > Added > Changed.
+///
+/// Removed: a removed pin matches this edge, or either endpoint is Removed.
+/// Added: an added pin matches, or either endpoint is Added.
+/// Changed: only a repinned pin matching this edge (an endpoint merely marked
+/// Changed does not mark the edge). A self-pair is never marked. When there is
+/// no direct mark and connectors are hidden, the walk through connector-only
+/// hops to `to` lets a condensed edge inherit a Removed/Added intermediate
+/// connector's mark (or a pin change on it) at the same priority.
 pub(crate) fn diff_edge_mark(
     view: &AppView,
     from: &str,
     to: &str,
 ) -> Option<crate::diff_engine::Mark> {
+    use crate::diff_engine::Mark;
     if from == to {
         return None;
     }
-    let removed = |id: &str| diff_mark(view, id) == Some(crate::diff_engine::Mark::Removed);
-    if removed(from) || removed(to) {
-        Some(crate::diff_engine::Mark::Removed)
+    // Answered overlay only: `diff_mark` already returns None otherwise, and the
+    // pin scan below likewise needs the answered result.
+    let result = view
+        .diff
+        .as_ref()
+        .filter(|diff| diff.overlay)
+        .and_then(|diff| diff.result.as_ref());
+    let Some(result) = result else {
+        return None;
+    };
+    let mut removed = false;
+    let mut added = false;
+    let mut changed = false;
+    // Endpoint marks: Removed/Added count; a merely Changed endpoint does not.
+    for endpoint in [from, to] {
+        match diff_mark(view, endpoint) {
+            Some(Mark::Removed) => removed = true,
+            Some(Mark::Added) => added = true,
+            _ => {}
+        }
+    }
+    // Pin marks: the NodeChange's id is the connector; a Head pin is the edge
+    // connector -> target, a Tail pin is target -> connector.
+    let pin_mark_on = |edge_from: &str, edge_to: &str,
+                       removed: &mut bool,
+                       added: &mut bool,
+                       changed: &mut bool| {
+        for change in &result.graph.changed {
+            let connector = change.id.as_str();
+            for pin in &change.pins {
+                let target = pin.id();
+                let (pin_from, pin_to) = match pin.end() {
+                    deccy::diff::End::Head => (connector, target),
+                    deccy::diff::End::Tail => (target, connector),
+                };
+                if pin_from == edge_from && pin_to == edge_to {
+                    match pin {
+                        deccy::diff::PinChange::Removed { .. } => *removed = true,
+                        deccy::diff::PinChange::Added { .. } => *added = true,
+                        deccy::diff::PinChange::Repinned { .. } => *changed = true,
+                    }
+                }
+            }
+        }
+    };
+    pin_mark_on(from, to, &mut removed, &mut added, &mut changed);
+    if !removed && view.hide_connectors {
+        if let Some(model) = view.model.as_ref() {
+            // Walk model edges from `from` through connector-only intermediates
+            // to `to`; collect Removed/Added node marks (or pin changes) of
+            // intermediates on any successful path, plus pin marks of each hop.
+            let is_connector = |id: &str| {
+                model
+                    .nodes
+                    .get(id)
+                    .is_some_and(|node| node.kind == deccy::record::Kind::Connector)
+            };
+            let mut stack: Vec<(String, Vec<String>)> = vec![(from.to_string(), vec![from.to_string()])];
+            while let Some((current, path)) = stack.pop() {
+                for edge in &model.edges {
+                    if edge.from != current {
+                        continue;
+                    }
+                    let next = edge.to.as_str();
+                    if next == to {
+                        // A successful condensed path: every intermediate (all nodes
+                        // between the endpoints) contributes its Removed/Added
+                        // mark (a merely Changed one contributes nothing, exactly
+                        // like a Changed endpoint), and every hop contributes any
+                        // pin change recorded on it.
+                        for intermediate in &path[1..] {
+                            match diff_mark(view, intermediate) {
+                                Some(Mark::Removed) => removed = true,
+                                Some(Mark::Added) => added = true,
+                                _ => {}
+                            }
+                        }
+                        for hop in path.windows(2) {
+                            pin_mark_on(&hop[0], &hop[1], &mut removed, &mut added, &mut changed);
+                        }
+                        pin_mark_on(&current, to, &mut removed, &mut added, &mut changed);
+                    } else if is_connector(next) && !path.iter().any(|seen| seen == next) {
+                        let mut next_path = path.clone();
+                        next_path.push(next.to_string());
+                        stack.push((next.to_string(), next_path));
+                    }
+                }
+            }
+        }
+    }
+    if removed {
+        Some(Mark::Removed)
+    } else if added {
+        Some(Mark::Added)
+    } else if changed {
+        Some(Mark::Changed)
     } else {
         None
     }
@@ -868,6 +969,9 @@ fn diff_chip(mark: crate::diff_engine::Mark) -> (String, Rgba) {
 }
 
 /// The diff chip (when there is a mark) followed by `card_badges(node)`.
+/// Card faces no longer paint chips; kept as the chip-list contract under test
+/// (the details strip paints the fuller `status_chips` list).
+#[allow(dead_code)]
 pub(crate) fn card_chips(
     node: &crate::model::VisNode,
     mark: Option<crate::diff_engine::Mark>,
@@ -6132,9 +6236,9 @@ fn later() {}
             "its two hops collapse into one premise -> conclusion arrow"
         );
         assert_eq!(
-            edge_mark, None,
-            "the condensed arrow's endpoints are live, so it carries no removed styling: \
-             this is the overlay's one blind spot under `hide connectors`"
+            edge_mark,
+            Some(crate::diff_engine::Mark::Removed),
+            "the condensed arrow inherits the hidden removed connector's mark"
         );
 
         // `select` must still refuse a hidden connector, removed or not.
@@ -7547,4 +7651,704 @@ fn later() {}
         );
     }
 
+
+    // -----------------------------------------------------------------------------------
+    // RED (diff rings/edges stage): extended `diff_edge_mark` semantics. These tests pin the
+    // planned behaviour — Added/Changed edge marks (endpoint- and pin-driven), Removed
+    // priority, and mark inheritance through a condensed (hidden) connector — against the
+    // current implementation, which only ever answers `Some(Removed)` for a removed endpoint.
+
+    /// One `NodeChange` for the connector `id` carrying exactly `pins`.
+    fn red_node_change(
+        id: &str,
+        pins: Vec<deccy::diff::PinChange>,
+    ) -> deccy::diff::NodeChange {
+        deccy::diff::NodeChange {
+            id: id.to_string(),
+            from: "1a2b3c4d".repeat(8),
+            to: "5e6f7a8b".repeat(8),
+            fields: Vec::new(),
+            prose: None,
+            claims: Vec::new(),
+            pins,
+        }
+    }
+
+    /// An answered comparison with `marks` and `graph.changed` carrying `changed`
+    /// (the pin facts `diff_edge_mark` must read), unlike `overlay_result` whose
+    /// graph is always the empty diff.
+    fn red_overlay_result(
+        marks: &[(&str, crate::diff_engine::Mark)],
+        changed: Vec<deccy::diff::NodeChange>,
+    ) -> crate::diff_engine::DiffResult {
+        let mut result = overlay_result(marks);
+        result.graph.changed = changed;
+        result
+    }
+
+    fn red_pin_added(end: deccy::diff::End, id: &str) -> deccy::diff::PinChange {
+        deccy::diff::PinChange::Added {
+            end,
+            id: id.to_string(),
+            at: "1a2b3c4d".repeat(8),
+        }
+    }
+
+    fn red_pin_removed(end: deccy::diff::End, id: &str) -> deccy::diff::PinChange {
+        deccy::diff::PinChange::Removed {
+            end,
+            id: id.to_string(),
+            at: "1a2b3c4d".repeat(8),
+        }
+    }
+
+    fn red_pin_repinned(end: deccy::diff::End, id: &str) -> deccy::diff::PinChange {
+        deccy::diff::PinChange::Repinned {
+            end,
+            id: id.to_string(),
+            from: "1a2b3c4d".repeat(8),
+            to: "5e6f7a8b".repeat(8),
+        }
+    }
+
+    #[gpui::test]
+    fn red_diff_edge_mark_is_added_via_added_endpoint(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let store = TempStore::new("red-added-endpoint");
+        let (a, b, c, d, e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+
+        // `a` (the premise) is Added; nothing else is marked.
+        let result = overlay_result(&[(&a, crate::diff_engine::Mark::Added)]);
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(result.clone()), true));
+            cx.notify();
+        });
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &a, &c),
+            Some(crate::diff_engine::Mark::Added),
+            "an edge whose `from` endpoint is Added must be marked Added"
+        );
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &c, &a),
+            Some(crate::diff_engine::Mark::Added),
+            "an edge whose `to` endpoint is Added must be marked Added"
+        );
+        for (from, to) in [(&c, &b), (&d, &e), (&a, &a)] {
+            assert_eq!(
+                diff_edge_mark_of(&mut cx, &view, from, to),
+                None,
+                "an edge with no Added endpoint and no added pin stays unmarked ({from} -> {to})"
+            );
+        }
+
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(result), false));
+            cx.notify();
+        });
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &a, &c),
+            None,
+            "with the overlay off an Added endpoint marks nothing"
+        );
+    }
+
+    #[gpui::test]
+    fn red_diff_edge_mark_is_added_via_added_pin(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let store = TempStore::new("red-added-pin");
+        let (a, b, c, _d, _e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+        // Fixture wiring: `a` is the tail pin and `b` the head pin of connector `c`,
+        // so the drawn edges are a -> c (tail) and c -> b (head).
+
+        // Head pin added: connector `c` is the changed node carrying the pin fact;
+        // neither endpoint `c` nor `b` is itself Added.
+        let head = red_overlay_result(
+            &[(&c, crate::diff_engine::Mark::Changed)],
+            vec![red_node_change(
+                &c,
+                vec![red_pin_added(deccy::diff::End::Head, &b)],
+            )],
+        );
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(head), true));
+            cx.notify();
+        });
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &c, &b),
+            Some(crate::diff_engine::Mark::Added),
+            "a head pin added on the connector marks the connector -> target edge Added"
+        );
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &a, &c),
+            None,
+            "the untouched tail edge stays unmarked (a Changed connector endpoint alone marks nothing)"
+        );
+
+        // Tail pin added: the marked edge is target -> connector.
+        let tail = red_overlay_result(
+            &[(&c, crate::diff_engine::Mark::Changed)],
+            vec![red_node_change(
+                &c,
+                vec![red_pin_added(deccy::diff::End::Tail, &a)],
+            )],
+        );
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(tail), true));
+            cx.notify();
+        });
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &a, &c),
+            Some(crate::diff_engine::Mark::Added),
+            "a tail pin added on the connector marks the target -> connector edge Added"
+        );
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &c, &b),
+            None,
+            "the untouched head edge stays unmarked"
+        );
+    }
+
+    #[gpui::test]
+    fn red_diff_edge_mark_is_changed_via_repinned_pin_not_changed_endpoint(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let store = TempStore::new("red-repinned-pin");
+        let (a, b, c, _d, _e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+
+        // The endpoint itself changed (title-only, say) but its pin on `c` did not:
+        // the edge must stay unmarked.
+        let endpoint = overlay_result(&[(&b, crate::diff_engine::Mark::Changed)]);
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(endpoint), true));
+            cx.notify();
+        });
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &c, &b),
+            None,
+            "a Changed endpoint with an unchanged pin must NOT mark the edge Changed"
+        );
+
+        // Head pin repinned on the connector: c -> b is Changed, a -> c is not.
+        let head = red_overlay_result(
+            &[(&c, crate::diff_engine::Mark::Changed)],
+            vec![red_node_change(
+                &c,
+                vec![red_pin_repinned(deccy::diff::End::Head, &b)],
+            )],
+        );
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(head), true));
+            cx.notify();
+        });
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &c, &b),
+            Some(crate::diff_engine::Mark::Changed),
+            "a repinned head pin marks the connector -> target edge Changed"
+        );
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &a, &c),
+            None,
+            "the untouched tail edge through the same Changed connector stays unmarked"
+        );
+
+        // Tail pin repinned: a -> c is Changed, c -> b is not.
+        let tail = red_overlay_result(
+            &[(&c, crate::diff_engine::Mark::Changed)],
+            vec![red_node_change(
+                &c,
+                vec![red_pin_repinned(deccy::diff::End::Tail, &a)],
+            )],
+        );
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(tail), true));
+            cx.notify();
+        });
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &a, &c),
+            Some(crate::diff_engine::Mark::Changed),
+            "a repinned tail pin marks the target -> connector edge Changed"
+        );
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &c, &b),
+            None,
+            "the untouched head edge stays unmarked"
+        );
+    }
+
+    #[gpui::test]
+    fn red_diff_edge_mark_removed_outranks_added_and_changed(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let store = TempStore::new("red-removed-priority");
+        let (a, b, c, _d, _e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+        let set = |cx: &mut gpui::VisualTestContext, result: crate::diff_engine::DiffResult| {
+            view.update(cx, |view, cx| {
+                view.diff = Some(overlay_state(Some(result), true));
+                cx.notify();
+            });
+        };
+
+        // Added endpoint (b) + repinned head pin on the same edge: Added wins.
+        set(
+            &mut cx,
+            red_overlay_result(
+                &[
+                    (&b, crate::diff_engine::Mark::Added),
+                    (&c, crate::diff_engine::Mark::Changed),
+                ],
+                vec![red_node_change(
+                    &c,
+                    vec![red_pin_repinned(deccy::diff::End::Head, &b)],
+                )],
+            ),
+        );
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &c, &b),
+            Some(crate::diff_engine::Mark::Added),
+            "Added outranks Changed when an Added endpoint meets a repinned pin"
+        );
+
+        // Removed endpoint (b) + repinned head pin: Removed wins.
+        set(
+            &mut cx,
+            red_overlay_result(
+                &[
+                    (&b, crate::diff_engine::Mark::Removed),
+                    (&c, crate::diff_engine::Mark::Changed),
+                ],
+                vec![red_node_change(
+                    &c,
+                    vec![red_pin_repinned(deccy::diff::End::Head, &b)],
+                )],
+            ),
+        );
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &c, &b),
+            Some(crate::diff_engine::Mark::Removed),
+            "Removed outranks Changed when a Removed endpoint meets a repinned pin"
+        );
+
+        // Removed endpoint (a) + Added endpoint (b) on one pair: Removed wins.
+        set(
+            &mut cx,
+            overlay_result(&[
+                (&a, crate::diff_engine::Mark::Removed),
+                (&b, crate::diff_engine::Mark::Added),
+            ]),
+        );
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &a, &b),
+            Some(crate::diff_engine::Mark::Removed),
+            "Removed outranks Added when the two endpoints carry those marks"
+        );
+
+        // Pin removed on the connector (no endpoint mark at all): Removed.
+        set(
+            &mut cx,
+            red_overlay_result(
+                &[(&c, crate::diff_engine::Mark::Changed)],
+                vec![red_node_change(
+                    &c,
+                    vec![red_pin_removed(deccy::diff::End::Head, &b)],
+                )],
+            ),
+        );
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &c, &b),
+            Some(crate::diff_engine::Mark::Removed),
+            "a pin removed on the connector marks the connector -> target edge Removed"
+        );
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &a, &c),
+            None,
+            "the untouched tail edge stays unmarked"
+        );
+    }
+
+    /// Hide connectors, mark connector `c` (or leave it unmarked when `mark` is
+    /// `None`), and read back (card present?, drawn edge pairs, edge mark of the
+    /// condensed premise -> conclusion arrow a -> b).
+    fn red_condensed_state(
+        cx: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<AppView>,
+        a: &str,
+        b: &str,
+        c: &str,
+        mark: Option<crate::diff_engine::Mark>,
+    ) -> (bool, Vec<(String, String)>, Option<crate::diff_engine::Mark>) {
+        let owned = mark.map(|mark| (c.to_string(), mark));
+        let refs: Vec<(&str, crate::diff_engine::Mark)> = owned
+            .iter()
+            .map(|(id, mark)| (id.as_str(), *mark))
+            .collect();
+        let result = overlay_result(&refs);
+        view.update(cx, |view, cx| {
+            view.hide_connectors = true;
+            view.diff = Some(overlay_state(Some(result), true));
+            view.rebuild_layout();
+            cx.notify();
+        });
+        cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let layout = view.layout.clone().expect("a layout");
+                (
+                    layout.cards.iter().any(|card| card.id == c),
+                    layout
+                        .edges
+                        .iter()
+                        .map(|edge| (edge.from.clone(), edge.to.clone()))
+                        .collect::<Vec<_>>(),
+                    diff_edge_mark(view, a, b),
+                )
+            })
+        })
+    }
+
+    #[gpui::test]
+    fn red_diff_condensed_edge_inherits_removed_connector_mark(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let store = TempStore::new("red-condensed-removed");
+        let (a, b, c, _d, _e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+
+        // Control: an unmarked hidden connector condenses to an unmarked arrow.
+        let (card, condensed, mark) = red_condensed_state(&mut cx, &view, &a, &b, &c, None);
+        assert!(!card, "hide connectors condenses the connector away");
+        assert_eq!(condensed, vec![(a.clone(), b.clone())]);
+        assert_eq!(mark, None, "an unmarked hidden connector marks nothing");
+
+        // New behaviour: the condensed edge inherits the hidden connector's mark.
+        // (Supersedes the `edge_mark == None` assertion in
+        // `a_removed_connector_under_hide_connectors_...`: that test's card-absence
+        // and select-refusal assertions stand, its None assertion must change.)
+        let (card, condensed, mark) = red_condensed_state(
+            &mut cx,
+            &view,
+            &a,
+            &b,
+            &c,
+            Some(crate::diff_engine::Mark::Removed),
+        );
+        assert!(!card, "a removed connector is still condensed away");
+        assert_eq!(
+            condensed,
+            vec![(a.clone(), b.clone())],
+            "the two hops collapse into one premise -> conclusion arrow"
+        );
+        assert_eq!(
+            mark,
+            Some(crate::diff_engine::Mark::Removed),
+            "the condensed edge must inherit the hidden Removed connector's mark"
+        );
+    }
+
+    #[gpui::test]
+    fn red_diff_condensed_edge_inherits_added_connector_mark(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let store = TempStore::new("red-condensed-added");
+        let (a, b, c, _d, _e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+
+        let (card, condensed, mark) = red_condensed_state(
+            &mut cx,
+            &view,
+            &a,
+            &b,
+            &c,
+            Some(crate::diff_engine::Mark::Added),
+        );
+        assert!(!card, "an added connector is condensed away under hide connectors");
+        assert_eq!(condensed, vec![(a.clone(), b.clone())]);
+        assert_eq!(
+            mark,
+            Some(crate::diff_engine::Mark::Added),
+            "the condensed edge must inherit the hidden Added connector's mark"
+        );
+    }
+
+    #[gpui::test]
+    fn judge_diff_condensed_removed_hidden_outranks_added_endpoint(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let store = TempStore::new("judge-condensed-priority");
+        let (a, b, c, _d, _e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+
+        // Premise `a` is Added (a direct Added endpoint mark on the condensed
+        // a -> b arrow) while the hidden connector `c` on its path is Removed.
+        // Plan priority Removed > Added must still win through condensation.
+        let result = overlay_result(&[
+            (&a, crate::diff_engine::Mark::Added),
+            (&c, crate::diff_engine::Mark::Removed),
+        ]);
+        view.update(cx, |view, cx| {
+            view.hide_connectors = true;
+            view.diff = Some(overlay_state(Some(result), true));
+            view.rebuild_layout();
+            cx.notify();
+        });
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &a, &b),
+            Some(crate::diff_engine::Mark::Removed),
+            "a hidden Removed connector on the condensed path outranks an Added endpoint"
+        );
+    }
+
+    /// JUDGE2 (second iteration): the condensed walk must match layout's own
+    /// condensation (`condensed_plans`): a shared multi-hop connector chain
+    /// fans in and out to every premise x conclusion pair, hidden marks
+    /// inherit at the usual priority on each such pair, and no mark leaks
+    /// to a pair that is not actually joined through the hidden connectors
+    /// (reverse direction, premise-to-premise, or a leaf-to-leaf pair).
+    #[gpui::test]
+    fn judge2_condensed_multi_hop_fan_in_out_inherits_and_does_not_leak(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        stage5_init(cx);
+        let store = TempStore::new("judge2-condensed-fan");
+        let (a, b, d, e) = (id('k'), id('l'), id('n'), id('p'));
+        let (c1, c2) = (id('m'), id('q'));
+        store.write_node(&a, &overlay_decision(&a, "Premise one"));
+        store.write_node(&b, &overlay_decision(&b, "Conclusion one"));
+        store.write_node(&d, &overlay_decision(&d, "Premise two"));
+        store.write_node(&e, &overlay_decision(&e, "Conclusion two"));
+        store.write_node(&c1, &overlay_connector(&c1, "Chain one", &[&c2], &[&a, &d]));
+        store.write_node(&c2, &overlay_connector(&c2, "Chain two", &[&b, &e], &[&c1]));
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+
+        // c1 Added, c2 Removed: every condensed pair through both hidden
+        // connectors must inherit Removed (Removed > Added, multi-hop).
+        let result = overlay_result(&[
+            (&c1, crate::diff_engine::Mark::Added),
+            (&c2, crate::diff_engine::Mark::Removed),
+        ]);
+        view.update(cx, |view, cx| {
+            view.hide_connectors = true;
+            view.diff = Some(overlay_state(Some(result), true));
+            view.rebuild_layout();
+            cx.notify();
+        });
+        let mut pairs = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let layout = view.layout.clone().expect("a layout");
+                assert!(
+                    layout.cards.iter().all(|card| card.id != c1 && card.id != c2),
+                    "both chain connectors are condensed away"
+                );
+                layout
+                    .edges
+                    .iter()
+                    .map(|edge| (edge.from.clone(), edge.to.clone()))
+                    .collect::<Vec<_>>()
+            })
+        });
+        pairs.sort();
+        let mut expected = vec![
+            (a.clone(), b.clone()),
+            (a.clone(), e.clone()),
+            (d.clone(), b.clone()),
+            (d.clone(), e.clone()),
+        ];
+        expected.sort();
+        assert_eq!(
+            pairs, expected,
+            "layout condenses the chain by fan-in x fan-out (premises x conclusions)"
+        );
+        for (from, to) in &expected {
+            assert_eq!(
+                diff_edge_mark_of(&mut cx, &view, from, to),
+                Some(crate::diff_engine::Mark::Removed),
+                "condensed {from} -> {to} inherits the hidden Removed connector over the hidden Added one"
+            );
+        }
+        // No leak to pairs the hidden chain does not actually join.
+        for (from, to) in [(&a, &d), (&b, &a), (&e, &b), (&b, &e)] {
+            assert_eq!(
+                diff_edge_mark_of(&mut cx, &view, from, to),
+                None,
+                "no path {from} -> {to} through the hidden connectors, so no inherited mark"
+            );
+        }
+    }
+
+    /// JUDGE2 (second iteration): the plan's Changed rule is repinned-pin
+    /// ONLY — a merely Changed endpoint marks no edge. The same must hold
+    /// for a merely Changed *hidden* connector: inheritance through
+    /// condensation may carry Removed/Added connector marks and repinned
+    /// pins on the hops, but a Changed connector mark with no repinned pin
+    /// on the path must not amber the condensed edge.
+    #[gpui::test]
+    fn judge2_condensed_changed_connector_without_repinned_pin_marks_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        stage5_init(cx);
+        let store = TempStore::new("judge2-condensed-changed");
+        let (a, b, c, _d, _e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+
+        // Control: a repinned head pin on the hidden connector's hop to `b`
+        // DOES mark the condensed a -> b edge Changed.
+        let repinned = red_overlay_result(
+            &[(&c, crate::diff_engine::Mark::Changed)],
+            vec![red_node_change(&c, vec![red_pin_repinned(deccy::diff::End::Head, &b)])],
+        );
+        view.update(cx, |view, cx| {
+            view.hide_connectors = true;
+            view.diff = Some(overlay_state(Some(repinned), true));
+            view.rebuild_layout();
+            cx.notify();
+        });
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &a, &b),
+            Some(crate::diff_engine::Mark::Changed),
+            "control: a repinned pin on a hop of the condensed path marks it Changed"
+        );
+
+        // The connector is still merely Changed, but no pin was repinned:
+        // exactly like a Changed visible endpoint, it must mark nothing.
+        let changed_only = red_overlay_result(
+            &[(&c, crate::diff_engine::Mark::Changed)],
+            Vec::new(),
+        );
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(changed_only), true));
+            cx.notify();
+        });
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &a, &b),
+            None,
+            "a merely Changed hidden connector (no repinned pin) must not mark the condensed edge"
+        );
+    }
+
+    /// JUDGE3 probe: removing the Changed-intermediate leak must not lose a
+    /// tail repin on the first hop of a condensed path. The repinned pin
+    /// lives on the hidden connector `c` (Tail -> `a`), so the hop is
+    /// `a -> c`; only the per-hop pin scan can carry Changed to `a -> b`.
+    #[gpui::test]
+    fn judge_condensed_tail_repinned_hop_marks_changed(cx: &mut gpui::TestAppContext) {
+        stage5_init(cx);
+        let store = TempStore::new("judge3-condensed-tail-repin");
+        let (a, b, c, _d, _e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+
+        let repinned = red_overlay_result(
+            &[(&c, crate::diff_engine::Mark::Changed)],
+            vec![red_node_change(
+                &c,
+                vec![red_pin_repinned(deccy::diff::End::Tail, &a)],
+            )],
+        );
+        view.update(cx, |view, cx| {
+            view.hide_connectors = true;
+            view.diff = Some(overlay_state(Some(repinned), true));
+            view.rebuild_layout();
+            cx.notify();
+        });
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &a, &b),
+            Some(crate::diff_engine::Mark::Changed),
+            "a repinned tail pin on the a -> c hop marks the condensed edge Changed"
+        );
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &b, &a),
+            None,
+            "the tail repin must not leak to the reverse pair"
+        );
+    }
+
+    /// JUDGE3 probe (fan): a merely Changed hidden chain marks nothing, an
+    /// Added premise endpoint marks its own condensed pairs Added, and a
+    /// repinned tail pin on the shared first connector marks the other
+    /// premise's condensed pairs Changed (Added still outranks Changed).
+    #[gpui::test]
+    fn judge_condensed_fan_changed_intermediate_added_endpoint_and_tail_repin(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        stage5_init(cx);
+        let store = TempStore::new("judge3-condensed-fan-changed");
+        let (a, b, d, e) = (id('k'), id('l'), id('n'), id('p'));
+        let (c1, c2) = (id('m'), id('q'));
+        store.write_node(&a, &overlay_decision(&a, "Premise one"));
+        store.write_node(&b, &overlay_decision(&b, "Conclusion one"));
+        store.write_node(&d, &overlay_decision(&d, "Premise two"));
+        store.write_node(&e, &overlay_decision(&e, "Conclusion two"));
+        store.write_node(&c1, &overlay_connector(&c1, "Chain one", &[&c2], &[&a, &d]));
+        store.write_node(&c2, &overlay_connector(&c2, "Chain two", &[&b, &e], &[&c1]));
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+
+        // Phase 1: both hidden connectors merely Changed, premise `a` Added.
+        let changed_only = red_overlay_result(
+            &[
+                (&a, crate::diff_engine::Mark::Added),
+                (&c1, crate::diff_engine::Mark::Changed),
+                (&c2, crate::diff_engine::Mark::Changed),
+            ],
+            Vec::new(),
+        );
+        view.update(cx, |view, cx| {
+            view.hide_connectors = true;
+            view.diff = Some(overlay_state(Some(changed_only), true));
+            view.rebuild_layout();
+            cx.notify();
+        });
+        for to in [&b, &e] {
+            assert_eq!(
+                diff_edge_mark_of(&mut cx, &view, &a, to),
+                Some(crate::diff_engine::Mark::Added),
+                "Added endpoint outranks merely Changed intermediates: a -> {to} is Added, not Changed"
+            );
+            assert_eq!(
+                diff_edge_mark_of(&mut cx, &view, &d, to),
+                None,
+                "merely Changed intermediates mark nothing for the unmarked premise: d -> {to}"
+            );
+        }
+        // Direction note: an Added endpoint marks an edge in either direction
+        // (direct endpoint logic, pinned by red_diff_edge_mark_is_added_via_added_endpoint),
+        // so b -> a is legitimately Added via endpoint `a`. The walk itself
+        // must not leak: b -> d joins two unmarked endpoints with no path.
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &b, &a),
+            Some(crate::diff_engine::Mark::Added),
+            "an Added endpoint marks the pair in either direction"
+        );
+        assert_eq!(
+            diff_edge_mark_of(&mut cx, &view, &b, &d),
+            None,
+            "no path b -> d through the hidden connectors, so no inherited mark"
+        );
+
+        // Phase 2: repin the tail pin of `d` on the shared connector `c1`.
+        // The d -> c1 hop now carries Changed through every condensed pair
+        // out of `d`; pairs out of Added `a` stay Added.
+        let repinned = red_overlay_result(
+            &[
+                (&a, crate::diff_engine::Mark::Added),
+                (&c1, crate::diff_engine::Mark::Changed),
+                (&c2, crate::diff_engine::Mark::Changed),
+            ],
+            vec![red_node_change(
+                &c1,
+                vec![red_pin_repinned(deccy::diff::End::Tail, &d)],
+            )],
+        );
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(repinned), true));
+            cx.notify();
+        });
+        for to in [&b, &e] {
+            assert_eq!(
+                diff_edge_mark_of(&mut cx, &view, &d, to),
+                Some(crate::diff_engine::Mark::Changed),
+                "repinned tail hop d -> c1 marks the condensed d -> {to} Changed"
+            );
+            assert_eq!(
+                diff_edge_mark_of(&mut cx, &view, &a, to),
+                Some(crate::diff_engine::Mark::Added),
+                "Added endpoint still outranks the repinned hop: a -> {to} stays Added"
+            );
+        }
+    }
 }
