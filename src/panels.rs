@@ -698,8 +698,10 @@ pub(crate) fn render_actions_menu(
 /// backdrop dismissal; every close path writes `settings_open = false` through `on_close`.
 pub(crate) fn render_settings(view: Entity<AppView>, cx: &mut App) -> Dialog {
     let hide_connectors = view.read(cx).hide_connectors;
+    let group_by_type = view.read(cx).group_by_type;
     let close_view = view.clone();
     let switch_view = view.clone();
+    let group_switch_view = view.clone();
     let file_view = view.clone();
     let footer_view = view.clone();
     Dialog::new(cx)
@@ -732,6 +734,20 @@ pub(crate) fn render_settings(view: Entity<AppView>, cx: &mut App) -> Dialog {
                     view.update(cx, |view, cx| {
                         view.terminal_focused = false;
                         view.toggle_hide_connectors(cx);
+                    });
+                }),
+        )
+        .child(
+            Switch::new("setting-group-by-type")
+                .label("group nodes by type")
+                .checked(group_by_type)
+                .small()
+                .on_click(move |_, _, cx| {
+                    let view = group_switch_view.clone();
+                    cx.stop_propagation();
+                    view.update(cx, |view, cx| {
+                        view.terminal_focused = false;
+                        view.toggle_group_by_type(cx);
                     });
                 }),
         )
@@ -3914,6 +3930,7 @@ mod tests {
         );
         for (needle, why) in [
             ("Switch::new(\"setting-hide-connectors\")", "hide connectors switch"),
+            ("Switch::new(\"setting-group-by-type\")", "group by type switch"),
             ("Button::new(\"settings-close\")", "close button"),
             ("Button::new(\"open-settings-file\")", "open settings button"),
         ] {
@@ -6783,6 +6800,13 @@ fn later() {}
             ),
         )
         .expect("write node");
+        // Stage B: free card dragging is flow-mode only, and this probe's
+        // premise is that a press starts a card drag — pin flow on disk.
+        fs::write(
+            root.join(".deccy/settings.json"),
+            "{\"groupByType\":false}\n",
+        )
+        .expect("write flow settings fixture");
         let (view, mut cx) = stage5_mount!(cx, root);
         view.update(cx, |view, cx| {
             view.viewport.zoom = 1.;
@@ -7544,6 +7568,78 @@ fn later() {}
         assert!(
             deferred[size_if_at..].contains("cx.notify()"),
             "a grid resize must still notify: {prepaint:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Stage B (group-by-type wiring): settings dialog switch.
+
+    /// The component settings dialog gains a `setting-group-by-type` switch
+    /// labelled "group nodes by type", checked from the view's grouping
+    /// state, dispatching `toggle_group_by_type` and stopping propagation;
+    /// the hide-connectors switch is retained alongside it.
+    #[test]
+    fn stage_b_settings_dialog_has_group_by_type_switch() {
+        let panels = stage_c_production("panels.rs");
+        let modal = stage_c_fn(&panels, "fn render_settings(");
+        let at = modal
+            .find("Switch::new(\"setting-group-by-type\")")
+            .unwrap_or_else(|| panic!("group-by-type component switch in render_settings: {modal:?}"));
+        let segment_end = [
+            modal[at..].find("Switch::new("),
+            modal[at..].find("Button::new("),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|offset| at + offset)
+        .filter(|&end| end > at)
+        .min()
+        .unwrap_or(modal.len());
+        let segment = &modal[at..segment_end.max(at + 700).min(modal.len())];
+        for needle in [
+            ".label(\"group nodes by type\")",
+            "toggle_group_by_type(",
+            "stop_propagation",
+        ] {
+            assert!(
+                segment.contains(needle),
+                "the group-by-type switch must do {needle:?}: {segment:?}"
+            );
+        }
+        assert!(
+            segment.contains(".checked(") && segment.contains("group_by_type"),
+            "the switch must be checked from the grouping state: {segment:?}"
+        );
+        assert!(
+            modal.contains("Switch::new(\"setting-hide-connectors\")"),
+            "the existing hide-connectors switch must be retained: {modal:?}"
+        );
+        assert!(
+            modal.contains(".label(\"hide connectors\")"),
+            "the hide-connectors label must be retained: {modal:?}"
+        );
+    }
+
+    /// The dialog reads its checked state from the same view field the toggle
+    /// flips (not a stale local): `render_settings` must read
+    /// `view.group_by_type` when building the switch.
+    #[test]
+    fn stage_b_settings_dialog_reads_group_by_type_from_the_view() {
+        let panels = stage_c_production("panels.rs");
+        let modal = stage_c_fn(&panels, "fn render_settings(");
+        assert!(
+            modal.contains("group_by_type"),
+            "render_settings must read the view's group_by_type state: {modal:?}"
+        );
+        let read_at = modal
+            .find("group_by_type")
+            .expect("group_by_type read in render_settings");
+        let switch_at = modal
+            .find("setting-group-by-type")
+            .expect("group-by-type switch in render_settings");
+        assert!(
+            read_at < switch_at || modal[switch_at..].contains("group_by_type"),
+            "the grouping state must feed the switch (read before it or checked from it): {modal:?}"
         );
     }
 

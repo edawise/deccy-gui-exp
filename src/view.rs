@@ -83,6 +83,7 @@ pub struct AppView {
     pub(crate) filters_open: bool,
     pub(crate) actions_open: bool,
     pub(crate) hide_connectors: bool,
+    pub(crate) group_by_type: bool,
     pub(crate) settings: crate::settings::Settings,
     pub(crate) settings_open: bool,
     pub(crate) search: SearchState,
@@ -338,6 +339,7 @@ impl AppView {
             filters_open: false,
             actions_open: false,
             hide_connectors: false,
+            group_by_type: true,
             settings: crate::settings::Settings::default(),
             settings_open: false,
             search: SearchState::default(),
@@ -418,6 +420,7 @@ impl AppView {
         let (merged, added) = settings::merge(loaded, kinds);
         self.settings = merged;
         self.hide_connectors = self.settings.hide_evaluation;
+        self.group_by_type = self.settings.group_by_type;
         if added {
             if let Some(parent) = settings_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -429,11 +432,17 @@ impl AppView {
         }
     }
 
-    /// Project the current model through the layout_visible contract, keeping manual centres.
+    /// Project the current model through the active layout contract. Grouped mode
+    /// uses the by-type lanes (manual positions are preserved but ignored);
+    /// flow mode uses layout_visible with those manual centres restored.
     pub(crate) fn rebuild_layout(&mut self) {
         self.layout_rev += 1;
         self.layout = self.model.as_ref().map(|model| {
-            layout::layout_visible(model, &self.positions, self.hide_connectors)
+            if self.group_by_type {
+                crate::layout::layout_by_type(model, self.hide_connectors)
+            } else {
+                layout::layout_visible(model, &self.positions, self.hide_connectors)
+            }
         });
     }
 
@@ -528,6 +537,19 @@ impl AppView {
             self.selected = None;
             self.clear_extras();
         }
+        self.rebuild_layout();
+        self.fit_pending = true;
+        cx.notify();
+    }
+
+    /// Switch between grouped-by-type lanes and the free flow layout, persisting
+    /// the choice. Manual card positions are kept untouched so flow mode
+    /// restores them; any in-progress card drag is dropped.
+    pub(crate) fn toggle_group_by_type(&mut self, cx: &mut Context<Self>) {
+        self.group_by_type = !self.group_by_type;
+        self.settings.group_by_type = self.group_by_type;
+        self.persist_settings();
+        self.card_drag = None;
         self.rebuild_layout();
         self.fit_pending = true;
         cx.notify();
@@ -3255,20 +3277,45 @@ mod tests {
             .split("\n}")
             .next()
             .expect("end of AppView struct");
-        for field in ["hide_connectors: bool", "settings_open: bool", "actions_open: bool"] {
+        for field in [
+            "hide_connectors: bool",
+            // Stage B: view mirrors settings.group_by_type (default true).
+            "group_by_type: bool",
+            "settings_open: bool",
+            "actions_open: bool",
+        ] {
             assert!(struct_src.contains(field), "AppView must own {field:?}");
         }
         let new = function_source(&view, "pub fn new(");
-        for needle in ["hide_connectors: false", "settings_open: false", "actions_open: false"] {
+        for needle in [
+            "hide_connectors: false",
+            "group_by_type: true",
+            "settings_open: false",
+            "actions_open: false",
+        ] {
             assert!(new.contains(needle), "AppView::new must start with {needle:?}");
         }
 
         let rebuild = function_source(&view, "fn rebuild_layout(");
+        // Stage B: grouped mode routes through layout_by_type; flow mode keeps
+        // the layout_visible projection with manual positions.
+        assert!(
+            rebuild.contains("layout_by_type(") && rebuild.contains("self.group_by_type"),
+            "rebuild_layout must use layout_by_type when grouped: {rebuild:?}"
+        );
+        assert!(
+            rebuild.contains("layout_by_type(") && rebuild.contains("self.hide_connectors"),
+            "the grouped projection must still honour hide_connectors: {rebuild:?}"
+        );
         assert!(
             rebuild.contains("layout_visible(") && rebuild.contains("self.hide_connectors"),
             "rebuild_layout must project through layout_visible with the toggle: {rebuild:?}"
         );
         assert!(rebuild.contains("self.positions"), "rebuild_layout must keep overrides: {rebuild:?}");
+        assert!(
+            !rebuild.contains("positions.clear") && !rebuild.contains("positions.retain"),
+            "rebuild_layout must keep manual positions untouched (toggling back restores them): {rebuild:?}"
+        );
         for name in ["fn apply_load(", "fn reset_positions("] {
             let function = function_source(&view, name);
             assert!(function.contains("rebuild_layout("), "{name} must rebuild: {function:?}");
@@ -4529,6 +4576,10 @@ mod tests {
             view.lines().any(|line| line.contains("hide_connectors") && line.contains("hide_evaluation")),
             "loading must apply settings.hide_evaluation to self.hide_connectors"
         );
+        assert!(
+            view.lines().any(|line| line.contains("group_by_type") && line.contains("settings.group_by_type")),
+            "loading must apply settings.group_by_type to self.group_by_type"
+        );
         assert!(view.contains("self.settings"), "merged settings must be stored on the view");
 
         let merge_at = view.find("settings::merge(").expect("settings merge call");
@@ -4637,6 +4688,12 @@ mod tests {
                 line.contains("hide_connectors") && line.contains("hide_evaluation")
             })),
             "AppView::new must take hide_connectors from the loaded settings"
+        );
+        assert!(
+            [new, loaded].iter().any(|body| body.lines().any(|line| {
+                line.contains("group_by_type") && line.contains("settings.group_by_type")
+            })),
+            "AppView::new must take group_by_type from the loaded settings (before the first rebuild)"
         );
 
         let toggle = function_source(&view, "fn toggle_hide_connectors(");
@@ -6278,6 +6335,147 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------------------------
+    // Stage B (group-by-type wiring): view state, settings load, rebuild
+    // branch and the toggle. Source pins in the established style (toggle_hide
+    // analogues); the grouped behaviour itself is covered behaviourally in
+    // graph_pane tests.
+
+    #[test]
+    fn stage_b_group_by_type_field_defaults_true_and_applies_from_settings() {
+        let view = production_source("view.rs");
+        let app_view = brace_block(&view, "pub struct AppView {");
+        assert!(
+            app_view.contains("group_by_type: bool"),
+            "AppView must own the group_by_type view state: {app_view:?}"
+        );
+        let new = function_source(&view, "pub fn new(");
+        assert!(
+            new.contains("group_by_type: true"),
+            "AppView::new must initialise group_by_type to true (matching Settings::default): {new:?}"
+        );
+        let apply = function_source(&view, "fn apply_settings_to(");
+        assert!(
+            apply.lines().any(|line| {
+                line.contains("group_by_type") && line.contains("settings.group_by_type")
+            }),
+            "apply_settings_to must copy settings.group_by_type into the view: {apply:?}"
+        );
+        let new_at = new.find("apply_settings_to(").or_else(|| {
+            new.lines()
+                .any(|line| line.contains("group_by_type") && line.contains("settings.group_by_type"))
+                .then_some(0)
+        });
+        assert!(
+            new_at.is_some(),
+            "AppView::new must apply loaded settings (incl. groupByType) via its settings path: {new:?}"
+        );
+    }
+
+    #[test]
+    fn stage_b_rebuild_layout_branches_grouped_vs_flow_and_keeps_positions() {
+        let view = production_source("view.rs");
+        let rebuild = function_source(&view, "fn rebuild_layout(");
+        let compact: String = rebuild.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(
+            compact.contains("ifself.group_by_type") || compact.contains("self.group_by_type"),
+            "rebuild_layout must branch on self.group_by_type: {rebuild:?}"
+        );
+        assert!(
+            rebuild.contains("layout::layout_by_type(") || rebuild.contains("layout_by_type(model"),
+            "the grouped branch must call layout_by_type(model, hide): {rebuild:?}"
+        );
+        assert!(
+            rebuild.contains("self.hide_connectors"),
+            "both branches must honour hide_connectors: {rebuild:?}"
+        );
+        assert!(
+            rebuild.contains("layout_visible(model,&self.positions")
+                || rebuild.contains("layout_visible(model, &self.positions"),
+            "the flow branch must keep layout_visible(model, &self.positions, hide): {rebuild:?}"
+        );
+        let grouped_at = rebuild.find("layout_by_type(").expect("grouped branch");
+        let flow_at = rebuild.find("layout_visible(").expect("flow branch");
+        assert!(
+            grouped_at != flow_at,
+            "grouped and flow projections must both be present: {rebuild:?}"
+        );
+        assert!(
+            !rebuild.contains("positions.clear") && !rebuild.contains("positions.retain"),
+            "rebuild_layout must not touch manual positions (grouped ignores, flow restores): {rebuild:?}"
+        );
+    }
+
+    #[test]
+    fn stage_b_toggle_group_by_type_flips_persists_clears_drag_and_refits() {
+        let view = production_source("view.rs");
+        let toggle = function_source(&view, "fn toggle_group_by_type(");
+        let compact: String = toggle.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(
+            compact.contains("self.group_by_type=!self.group_by_type"),
+            "toggle_group_by_type must flip the view state: {toggle:?}"
+        );
+        assert!(
+            toggle.contains("settings.group_by_type"),
+            "the toggle must sync settings.group_by_type: {toggle:?}"
+        );
+        let persists = ["persist_settings(", "save_settings(", "write_settings(", "fs::write("]
+            .iter()
+            .any(|needle| toggle.contains(needle));
+        assert!(persists, "the toggle must persist settings (best effort): {toggle:?}");
+        assert!(
+            !toggle.contains(".unwrap(") && !toggle.contains(".expect("),
+            "settings persistence in the toggle must be best effort, never panic: {toggle:?}"
+        );
+        if toggle.contains("persist_settings(") {
+            let persist = function_source(&view, "fn persist_settings(");
+            assert!(
+                persist.lines().any(|line| {
+                    line.contains("settings::render(") && line.contains("self.settings")
+                }),
+                "persist_settings must render the merged self.settings: {persist:?}"
+            );
+            assert!(
+                !persist.contains(".unwrap(") && !persist.contains(".expect("),
+                "persist_settings must tolerate I/O errors (notice, not panic): {persist:?}"
+            );
+        }
+        assert!(
+            toggle.contains("card_drag = None") || toggle.contains("card_drag.take("),
+            "toggling grouping on must clear any active card drag: {toggle:?}"
+        );
+        assert!(
+            toggle.contains("rebuild_layout("),
+            "the toggle must rebuild the layout: {toggle:?}"
+        );
+        assert!(
+            toggle.contains("fit_pending = true"),
+            "the toggle must request a refit: {toggle:?}"
+        );
+        assert!(toggle.contains("cx.notify()"), "the toggle must notify: {toggle:?}");
+        assert!(
+            !toggle.contains("positions.clear") && !toggle.contains("positions.retain"),
+            "toggling must keep manual positions so flow mode restores them: {toggle:?}"
+        );
+        let notify_at = toggle.find("cx.notify()").expect("notify in toggle");
+        let _ = notify_at;
+    }
+
+    #[test]
+    fn stage_b_toggling_group_by_type_persists_group_by_type_without_unwrap() {
+        let view = production_source("view.rs");
+        let toggle = function_source(&view, "fn toggle_group_by_type(");
+        assert!(
+            view.contains("self.settings.group_by_type"),
+            "the view must update self.settings.group_by_type"
+        );
+        assert!(view.contains("settings::render("), "persist rendered settings");
+        assert!(view.contains("notice = Some("), "report settings I/O errors as notices");
+        assert!(
+            !toggle.contains("Settings::default()"),
+            "toggling must persist the merged settings, not a fresh default: {toggle:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6447,8 +6645,4 @@ mod keymap_tests {
             "cmd-d is not the diff intent"
         );
     }
-
-
-
-
 }
