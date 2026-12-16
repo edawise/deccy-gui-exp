@@ -23,6 +23,15 @@ const BACK_STEP: f32 = 16.;
 const BACK_THRESHOLD: f32 = 24.;
 const MIN_ZOOM: f32 = 0.35;
 const MAX_ZOOM: f32 = 2.5;
+/// Grouped (by-type) layout geometry.
+const LANE_GUTTER: f32 = 56.;
+const LANE_PAD_X: f32 = 20.;
+const LANE_TOP_PAD: f32 = 12.;
+const LANE_HEADER_H: f32 = 28.;
+const LANE_HEADER_GAP: f32 = 22.;
+const LANE_BOTTOM_PAD: f32 = 24.;
+const CHANNEL_OFFSET: f32 = 28.;
+const BELOW_LANE_OFFSET: f32 = 28.;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -96,6 +105,9 @@ pub struct EdgeGeom {
     pub c1: (f32, f32),
     pub c2: (f32, f32),
     pub end: (f32, f32),
+    /// Full orthogonal polyline including `start` and `end` for grouped layouts;
+    /// empty for the flow layout (which routes through `c1`/`c2`).
+    pub path: Vec<(f32, f32)>,
     /// A back edge (target not strictly below its source, or a cycle) loops sideways visibly.
     pub back: bool,
     /// Styling flags for this arrow, OR'd across hops when connectors are hidden.
@@ -112,12 +124,25 @@ pub struct ZoomToFit {
     pub max_zoom: f32,
 }
 
+/// One structural type lane: a disjoint column holding every card of one exact
+/// `kind_type` (or, for `None`, every untyped/ghost card).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lane {
+    pub kind_type: Option<String>,
+    pub label: String,
+    pub rect: Rect,
+    pub header: Rect,
+    pub members: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
     pub cards: Vec<Card>,
     pub edges: Vec<EdgeGeom>,
     pub bounds: Rect,
     pub zoom_to_fit: ZoomToFit,
+    /// Type lanes for the grouped layout; empty for the flow layout.
+    pub lanes: Vec<Lane>,
 }
 
 fn card_size(model: &Model, id: &str) -> (f32, f32) {
@@ -405,6 +430,7 @@ fn route_edges(
             c1,
             c2,
             end,
+            path: Vec::new(),
             back,
             flags: plan.flags,
         });
@@ -567,6 +593,7 @@ fn build(model: &Model, positions: &BTreeMap<String, (f32, f32)>, hide: bool) ->
             min_zoom: MIN_ZOOM,
             max_zoom: MAX_ZOOM,
         },
+        lanes: Vec::new(),
     };
     if !positions.is_empty() {
         for card in &mut result.cards {
@@ -608,9 +635,365 @@ pub fn layout_visible(
     build(model, positions, hide)
 }
 
+/// Grouped layout: cards sit in disjoint lanes by exact `kind_type` (named types
+/// sorted ascending, the untyped/ghost lane last), while global dependency ranks
+/// stay exactly the flow ranks and form aligned horizontal bands across lanes.
+/// Edges carry a full orthogonal `path` routed through inter-rank gaps and
+/// inter-lane gutters (forward) or around the outside of all lanes (back/cycle).
+pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
+    // Visible ids and edge plans exactly as in the flow layout (hide_connectors
+    // condensation happens before grouping, so hidden types leave no lane).
+    let mut ids: BTreeSet<String> = model
+        .nodes
+        .iter()
+        .filter(|(_, node)| !hide || node.kind != deccy::record::Kind::Connector)
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.extend(model.ghosts.keys().cloned());
+    let plans = if hide {
+        condensed_plans(model)
+    } else {
+        plain_plans(model)
+    };
+
+    let mut predecessors: BTreeMap<String, BTreeSet<String>> =
+        ids.iter().map(|id| (id.clone(), BTreeSet::new())).collect();
+    let mut successors: BTreeMap<String, BTreeSet<String>> =
+        ids.iter().map(|id| (id.clone(), BTreeSet::new())).collect();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for plan in &plans {
+        if plan.from == plan.to || !ids.contains(&plan.from) || !ids.contains(&plan.to) {
+            continue;
+        }
+        pairs.push((plan.from.clone(), plan.to.clone()));
+        successors
+            .get_mut(&plan.from)
+            .expect("edge source was initialised")
+            .insert(plan.to.clone());
+        predecessors
+            .get_mut(&plan.to)
+            .expect("edge target was initialised")
+            .insert(plan.from.clone());
+    }
+    let ranks = rank(&ids, &pairs, &predecessors, &successors);
+
+    if ids.is_empty() {
+        let bounds = bounds_of(&[]);
+        let (cx, cy) = bounds.centre();
+        return Layout {
+            cards: Vec::new(),
+            edges: Vec::new(),
+            bounds,
+            zoom_to_fit: ZoomToFit {
+                centre: (cx, cy),
+                min_zoom: MIN_ZOOM,
+                max_zoom: MAX_ZOOM,
+            },
+            lanes: Vec::new(),
+        };
+    }
+
+    // Lane key per card: ghosts and empty/whitespace-only types are untyped.
+    let key_of = |id: &str| -> Option<String> {
+        if model.ghosts.contains_key(id) {
+            None
+        } else {
+            let kind_type = &model.nodes[id].kind_type;
+            if kind_type.trim().is_empty() {
+                None
+            } else {
+                Some(kind_type.clone())
+            }
+        }
+    };
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    let mut has_untyped = false;
+    for id in &ids {
+        match key_of(id) {
+            Some(kind_type) => {
+                named.insert(kind_type);
+            }
+            None => has_untyped = true,
+        }
+    }
+    let mut lane_keys: Vec<Option<String>> =
+        named.into_iter().map(Some).collect();
+    if has_untyped {
+        lane_keys.push(None);
+    }
+    // Members per lane, in id order (ids is a BTreeSet).
+    let mut lane_members: Vec<Vec<String>> = vec![Vec::new(); lane_keys.len()];
+    let mut lane_index_of: BTreeMap<String, usize> = BTreeMap::new();
+    for id in &ids {
+        let key = key_of(id);
+        let index = lane_keys.iter().position(|candidate| candidate == &key)
+            .expect("lane key was collected from the visible ids");
+        lane_members[index].push(id.clone());
+        lane_index_of.insert(id.clone(), index);
+    }
+
+    // Global rank bands: one horizontal band per rank, aligned across lanes.
+    let lane_y = MARGIN;
+    let header_y = lane_y + LANE_TOP_PAD;
+    let header_bottom = header_y + LANE_HEADER_H;
+    let first_band_top = header_bottom + LANE_HEADER_GAP;
+    let present_ranks: Vec<usize> = {
+        let mut present: BTreeSet<usize> = BTreeSet::new();
+        for id in &ids {
+            present.insert(ranks[id]);
+        }
+        present.into_iter().collect()
+    };
+    let mut band_top: BTreeMap<usize, f32> = BTreeMap::new();
+    let mut band_bottom: BTreeMap<usize, f32> = BTreeMap::new();
+    {
+        let mut cursor = first_band_top;
+        for rank_value in &present_ranks {
+            let height = ids
+                .iter()
+                .filter(|id| ranks[*id] == *rank_value)
+                .map(|id| card_size(model, id).1)
+                .fold(0.0_f32, f32::max);
+            band_top.insert(*rank_value, cursor);
+            band_bottom.insert(*rank_value, cursor + height);
+            cursor += height + LAYER_DX;
+        }
+    }
+    let last_band_bottom = present_ranks
+        .iter()
+        .map(|rank_value| band_bottom[rank_value])
+        .fold(0.0_f32, f32::max);
+    let lane_bottom = last_band_bottom + LANE_BOTTOM_PAD;
+    let lane_height = lane_bottom - lane_y;
+    let gap_above = |rank_value: usize| -> f32 {
+        match present_ranks.iter().position(|value| *value == rank_value) {
+            Some(0) | None => (header_bottom + band_top[&rank_value]) * 0.5,
+            Some(index) => {
+                (band_bottom[&present_ranks[index - 1]] + band_top[&rank_value]) * 0.5
+            }
+        }
+    };
+    let gap_below = |rank_value: usize| -> f32 {
+        match present_ranks.iter().position(|value| *value == rank_value) {
+            Some(index) if index + 1 < present_ranks.len() => {
+                (band_bottom[&rank_value] + band_top[&present_ranks[index + 1]]) * 0.5
+            }
+            _ => lane_bottom + BELOW_LANE_OFFSET,
+        }
+    };
+
+    // Lane widths: fit the widest same-lane+rank row, plus side padding.
+    let mut lane_rects: Vec<Rect> = Vec::with_capacity(lane_keys.len());
+    let mut lane_headers: Vec<Rect> = Vec::with_capacity(lane_keys.len());
+    {
+        let mut cursor_x = MARGIN;
+        for members in &lane_members {
+            let mut inner = 0.0_f32;
+            let mut by_rank: BTreeMap<usize, Vec<&String>> = BTreeMap::new();
+            for member in members {
+                by_rank.entry(ranks[member]).or_default().push(member);
+            }
+            for (_, row) in &by_rank {
+                let span: f32 = row
+                    .iter()
+                    .map(|id| card_size(model, id).0)
+                    .sum::<f32>()
+                    + ROW_DY * row.len().saturating_sub(1) as f32;
+                inner = inner.max(span);
+            }
+            let width = inner + 2. * LANE_PAD_X;
+            let rect = Rect {
+                x: cursor_x,
+                y: lane_y,
+                w: width,
+                h: lane_height,
+            };
+            lane_headers.push(Rect {
+                x: rect.x + 8.,
+                y: header_y,
+                w: (rect.w - 16.).max(1.),
+                h: LANE_HEADER_H,
+            });
+            lane_rects.push(rect);
+            cursor_x += width + LANE_GUTTER;
+        }
+    }
+
+    // Cards: within a lane+rank, id order left-to-right; vertically centred in
+    // the global rank band so same-rank cards align across lanes.
+    let mut rects: BTreeMap<String, Rect> = BTreeMap::new();
+    for (lane_index, members) in lane_members.iter().enumerate() {
+        let mut by_rank: BTreeMap<usize, Vec<&String>> = BTreeMap::new();
+        for member in members {
+            by_rank.entry(ranks[member]).or_default().push(member);
+        }
+        for (rank_value, row) in &by_rank {
+            let mut x = lane_rects[lane_index].x + LANE_PAD_X;
+            for id in row {
+                let (w, h) = card_size(model, id);
+                let top = band_top[rank_value];
+                let band_h = band_bottom[rank_value] - top;
+                let rect = Rect {
+                    x,
+                    y: top + (band_h - h) * 0.5,
+                    w,
+                    h,
+                };
+                rects.insert((*id).clone(), rect);
+                x += w + ROW_DY;
+            }
+        }
+    }
+    let mut cards: Vec<Card> = ids
+        .iter()
+        .map(|id| Card {
+            id: id.clone(),
+            rect: rects[id],
+            rank: ranks[id],
+            ghost: model.ghosts.contains_key(id),
+        })
+        .collect();
+    cards.sort_by(|left, right| {
+        left.rank
+            .cmp(&right.rank)
+            .then_with(|| lane_index_of[&left.id].cmp(&lane_index_of[&right.id]))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    // Edge routing. Forward edges detour through a gutter beside the source lane,
+    // travelling only in inter-rank gaps horizontally; back edges loop around the
+    // outside (right of every lane). Neither can cross a card interior: horizontal
+    // runs lie in gaps / header pad / below the lanes, vertical runs lie at card
+    // centres within their own band edge or in gutters/outside the lanes.
+    let gutters: Vec<f32> = lane_rects
+        .windows(2)
+        .map(|pair| (pair[0].right() + pair[1].x) * 0.5)
+        .collect();
+    let last_lane_right = lane_rects.last().expect("lanes exist").right();
+    let mut edges: Vec<EdgeGeom> = Vec::new();
+    let mut back_index: usize = 0;
+    for plan in &plans {
+        let (Some(from), Some(to)) = (rects.get(&plan.from), rects.get(&plan.to)) else {
+            continue;
+        };
+        let start = (from.x + from.w * 0.5, from.bottom());
+        let end = (to.x + to.w * 0.5, to.y);
+        let from_rank = ranks[&plan.from];
+        let to_rank = ranks[&plan.to];
+        let back = plan.flags.cycle
+            || to_rank <= from_rank
+            || to.y < from.bottom() + BACK_THRESHOLD;
+        let channel_x = if back {
+            let offset = CHANNEL_OFFSET + 16. * (back_index % 2) as f32;
+            back_index += 1;
+            last_lane_right + offset
+        } else {
+            let source_lane = lane_index_of[&plan.from];
+            if source_lane + 1 < lane_rects.len() {
+                gutters[source_lane]
+            } else if source_lane > 0 {
+                gutters[source_lane - 1]
+            } else {
+                lane_rects[0].right() + CHANNEL_OFFSET
+            }
+        };
+        let y1 = gap_below(from_rank);
+        let y2 = gap_above(to_rank);
+        let mut path: Vec<(f32, f32)> = Vec::new();
+        for point in [
+            start,
+            (start.0, y1),
+            (channel_x, y1),
+            (channel_x, y2),
+            (end.0, y2),
+            end,
+        ] {
+            if path.last() != Some(&point) {
+                path.push(point);
+            }
+        }
+        let c1 = path.get(1).copied().unwrap_or(start);
+        let c2 = path
+            .get(path.len().saturating_sub(2))
+            .copied()
+            .unwrap_or(end);
+        edges.push(EdgeGeom {
+            from: plan.from.clone(),
+            to: plan.to.clone(),
+            start,
+            c1,
+            c2,
+            end,
+            path,
+            back,
+            flags: plan.flags,
+        });
+    }
+
+    let lanes: Vec<Lane> = lane_keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| Lane {
+            kind_type: key.clone(),
+            label: match key {
+                Some(kind_type) => kind_type.clone(),
+                None => "untyped".to_string(),
+            },
+            rect: lane_rects[index],
+            header: lane_headers[index],
+            members: lane_members[index].clone(),
+        })
+        .collect();
+
+    // Bounds enclose cards, lanes, headers and routed paths, plus a margin.
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    let mut include = |x: f32, y: f32| {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    };
+    for card in &cards {
+        include(card.rect.x, card.rect.y);
+        include(card.rect.right(), card.rect.bottom());
+    }
+    for lane in &lanes {
+        include(lane.rect.x, lane.rect.y);
+        include(lane.rect.right(), lane.rect.bottom());
+        include(lane.header.x, lane.header.y);
+        include(lane.header.right(), lane.header.bottom());
+    }
+    for edge in &edges {
+        for point in &edge.path {
+            include(point.0, point.1);
+        }
+    }
+    let bounds = Rect {
+        x: min_x - MARGIN,
+        y: min_y - MARGIN,
+        w: max_x - min_x + 2. * MARGIN,
+        h: max_y - min_y + 2. * MARGIN,
+    };
+    let (cx, cy) = bounds.centre();
+    Layout {
+        cards,
+        edges,
+        bounds,
+        zoom_to_fit: ZoomToFit {
+            centre: (cx, cy),
+            min_zoom: MIN_ZOOM,
+            max_zoom: MAX_ZOOM,
+        },
+        lanes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use crate::model::{Badness, Counts, End, Ghost, PinRow, VisEdge, VisNode};
 
@@ -712,6 +1095,415 @@ mod tests {
             .find(|card| card.id == id)
             .unwrap_or_else(|| panic!("no card for {id}: {:#?}", result.cards))
             .rect
+    }
+
+    // ---- helpers for the grouped-by-type contract (Stage A) ----
+
+    fn typed_decision(id: &str, kind_type: &str) -> VisNode {
+        let mut node = decision_card(id);
+        node.kind_type = kind_type.to_string();
+        node
+    }
+
+    fn typed_connector(id: &str, kind_type: &str, head: &[&str], tail: &[&str]) -> VisNode {
+        let mut node = connector_card(id, head, tail);
+        node.kind_type = kind_type.to_string();
+        node
+    }
+
+    fn lane_of<'a>(result: &'a Layout, id: &str) -> &'a Lane {
+        result
+            .lanes
+            .iter()
+            .find(|lane| lane.members.iter().any(|member| member == id))
+            .unwrap_or_else(|| panic!("no lane contains {id}: {:#?}", result.lanes))
+    }
+
+    /// The lane key a card must land in: ghosts and empty/whitespace-only types are
+    /// untyped (`None`); every other type is its exact, case-sensitive `kind_type`.
+    fn expected_lane_key(model: &Model, card: &Card) -> Option<String> {
+        if card.ghost {
+            return None;
+        }
+        let node = model
+            .nodes
+            .get(&card.id)
+            .unwrap_or_else(|| panic!("card {} has no node or ghost in the model", card.id));
+        if node.kind_type.trim().is_empty() {
+            None
+        } else {
+            Some(node.kind_type.clone())
+        }
+    }
+
+    fn contains_rect(outer: &Rect, inner: &Rect) -> bool {
+        let eps = 0.01;
+        outer.x <= inner.x + eps
+            && outer.y <= inner.y + eps
+            && outer.x + outer.w + eps >= inner.x + inner.w
+            && outer.y + outer.h + eps >= inner.y + inner.h
+    }
+
+    fn point_in_rect(point: (f32, f32), rect: &Rect) -> bool {
+        let eps = 0.01;
+        point.0 >= rect.x - eps
+            && point.0 <= rect.x + rect.w + eps
+            && point.1 >= rect.y - eps
+            && point.1 <= rect.y + rect.h + eps
+    }
+
+    /// True when segment `p`--`q` passes through the strict interior of `rect`
+    /// (touching an edge or a corner does not count). Liang--Barsky clipping
+    /// against a rect inset by a hair, so endpoint contact is not a crossing.
+    fn segment_crosses_card_interior(p: (f32, f32), q: (f32, f32), rect: &Rect) -> bool {
+        let inset = Rect {
+            x: rect.x + 0.001,
+            y: rect.y + 0.001,
+            w: rect.w - 0.002,
+            h: rect.h - 0.002,
+        };
+        if inset.w <= 0.0 || inset.h <= 0.0 {
+            return false;
+        }
+        let dx = q.0 - p.0;
+        let dy = q.1 - p.1;
+        let mut t0 = 0.0_f32;
+        let mut t1 = 1.0_f32;
+        for (a, b) in [
+            (-dx, p.0 - inset.x),
+            (dx, inset.x + inset.w - p.0),
+            (-dy, p.1 - inset.y),
+            (dy, inset.y + inset.h - p.1),
+        ] {
+            if a.abs() <= f32::EPSILON {
+                if b < 0.0 {
+                    return false;
+                }
+            } else {
+                let t = b / a;
+                if a < 0.0 {
+                    t0 = t0.max(t);
+                } else {
+                    t1 = t1.min(t);
+                }
+                if t0 > t1 {
+                    return false;
+                }
+            }
+        }
+        t1 - t0 > 1e-4
+    }
+
+    fn path_crosses_card(path: &[(f32, f32)], rect: &Rect) -> bool {
+        path.windows(2).any(|pair| segment_crosses_card_interior(pair[0], pair[1], rect))
+    }
+
+    /// A rich grouped fixture: a cross-type chain (ghost -> alpha -> beta -> alpha,
+    /// plus a long alpha->alpha edge), a capitalised type, and an untyped decision.
+    fn rich_grouped_model() -> (Model, BTreeMap<&'static str, String>) {
+        let ids: BTreeMap<&'static str, String> = BTreeMap::from([
+            ("alpha_src", id('z')),
+            ("beta_mid", id('y')),
+            ("alpha_target", id('x')),
+            ("beta_side", id('w')),
+            ("ghost", id('t')),
+            ("untyped", id('u')),
+            ("capital", id('s')),
+        ]);
+        let ghost_id = ids["ghost"].clone();
+        let input = model(
+            vec![
+                typed_decision(&ids["alpha_src"], "alpha"),
+                typed_decision(&ids["beta_mid"], "beta"),
+                typed_decision(&ids["alpha_target"], "alpha"),
+                typed_decision(&ids["beta_side"], "beta"),
+                typed_decision(&ids["untyped"], ""),
+                typed_decision(&ids["capital"], "Alpha"),
+            ],
+            vec![
+                edge(&ghost_id, &ids["alpha_src"]),
+                edge(&ids["alpha_src"], &ids["beta_mid"]),
+                edge(&ids["alpha_src"], &ids["beta_side"]),
+                edge(&ids["beta_mid"], &ids["alpha_target"]),
+                edge(&ids["alpha_src"], &ids["alpha_target"]),
+            ],
+            vec![Ghost {
+                id: ghost_id.clone(),
+                short: ghost_id[..8].to_string(),
+                pinned_by: vec![ids["alpha_src"].clone()],
+            }],
+        );
+        (input, ids)
+    }
+
+    /// Every invariant the grouped layout promises, checked geometrically (no
+    /// pixel constants): lane ordering/labelling, containment of each card in
+    /// exactly its type lane, disjoint columns with gutters, reserved headers,
+    /// global rank rows aligned across lanes, id order within a lane+rank,
+    /// bounds/zoom accounting, and orthogonal edge paths that never cross a card.
+    fn assert_grouped_invariants(input: &Model, result: &Layout, hide: bool) {
+        // Visible card ids: hidden connectors are excluded first.
+        let mut expected_cards: BTreeSet<String> = input
+            .nodes
+            .iter()
+            .filter(|(_, node)| !hide || node.kind != deccy::record::Kind::Connector)
+            .map(|(card_id, _)| card_id.clone())
+            .collect();
+        expected_cards.extend(input.ghosts.keys().cloned());
+        let actual_cards: BTreeSet<String> = result.cards.iter().map(|card| card.id.clone()).collect();
+        assert_eq!(
+            actual_cards, expected_cards,
+            "grouped cards must be exactly the visible nodes plus ghosts: {:#?}",
+            result.cards
+        );
+        assert_eq!(
+            result.cards.len(),
+            expected_cards.len(),
+            "every visible node/ghost gets exactly one card: {:#?}",
+            result.cards
+        );
+
+        // --- Lane order, labels, uniqueness ---
+        let mut previous_named: Option<&str> = None;
+        let mut seen_none = false;
+        for (index, lane) in result.lanes.iter().enumerate() {
+            assert!(!lane.members.is_empty(), "lane {index} {:?} must not be empty", lane.kind_type);
+            match &lane.kind_type {
+                Some(kind_type) => {
+                    assert!(!seen_none, "named lane {kind_type:?} must not follow the untyped lane");
+                    assert_eq!(lane.label, *kind_type, "named lane label must be the exact type string");
+                    if let Some(previous) = previous_named {
+                        assert!(
+                            previous < kind_type.as_str(),
+                            "named lanes must be sorted by exact string ascending: {previous:?} then {kind_type:?}"
+                        );
+                    }
+                    previous_named = Some(kind_type.as_str());
+                    assert!(
+                        !kind_type.trim().is_empty(),
+                        "a whitespace-only type belongs in the untyped lane, not {kind_type:?}"
+                    );
+                }
+                None => {
+                    assert!(!seen_none, "there must be a single shared untyped lane");
+                    seen_none = true;
+                    assert_eq!(lane.label, "untyped", "the None lane must be labelled exactly \"untyped\"");
+                }
+            }
+        }
+
+        // --- Disjoint columns with a gutter, in lane order ---
+        for pair in result.lanes.windows(2) {
+            let (left, right) = (&pair[0].rect, &pair[1].rect);
+            assert!(
+                left.x + left.w < right.x,
+                "lanes must be disjoint columns with a positive gutter: {left:?} then {right:?}"
+            );
+        }
+        for lane in &result.lanes {
+            assert!(lane.rect.w > 0.0 && lane.rect.h > 0.0, "lane rect must have area: {:?}", lane.rect);
+            assert!(
+                contains_rect(&lane.rect, &lane.header),
+                "header {:?} must be inside its lane rect {:?}",
+                lane.header, lane.rect
+            );
+            assert!(lane.header.w > 0.0 && lane.header.h > 0.0, "header band must have area: {:?}", lane.header);
+            for card in &result.cards {
+                assert!(
+                    !overlaps(&lane.header, &card.rect),
+                    "header {:?} of lane {:?} must never overlap card {} {:?}",
+                    lane.header, lane.kind_type, card.id, card.rect
+                );
+            }
+        }
+
+        // --- Membership and containment: each card in exactly its type lane ---
+        let mut membership: BTreeMap<String, usize> = BTreeMap::new();
+        for lane in &result.lanes {
+            let mut lane_members: BTreeSet<String> = BTreeSet::new();
+            for member in &lane.members {
+                assert!(lane_members.insert(member.clone()), "lane {:?} lists {member} twice", lane.kind_type);
+                *membership.entry(member.clone()).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(
+            membership.keys().cloned().collect::<BTreeSet<_>>(),
+            expected_cards,
+            "lane members must cover exactly the cards: {:#?}",
+            result.lanes
+        );
+        assert!(
+            membership.values().all(|count| *count == 1),
+            "each card must be in exactly one lane: {membership:?}"
+        );
+        for card in &result.cards {
+            let lane = lane_of(result, &card.id);
+            assert_eq!(
+                lane.kind_type,
+                expected_lane_key(input, card),
+                "card {} must sit in the lane for its exact type",
+                card.id
+            );
+            assert!(
+                contains_rect(&lane.rect, &card.rect),
+                "card {} {:?} must lie inside its lane {:?}: {:#?}",
+                card.id, card.rect, lane.kind_type, lane.rect
+            );
+            assert!(
+                card.rect.y + 0.01 >= lane.header.y + lane.header.h,
+                "card {} must start below its lane's reserved header {:?}: {:?}",
+                card.id, lane.header, card.rect
+            );
+        }
+
+        // --- No two cards overlap ---
+        for (index, left) in result.cards.iter().enumerate() {
+            for other in result.cards.iter().skip(index + 1) {
+                assert!(
+                    !overlaps(&left.rect, &other.rect),
+                    "cards {} and {} overlap: {:?} / {:?}",
+                    left.id, other.id, left.rect, other.rect
+                );
+            }
+        }
+
+        // --- Global rank rows: bands disjoint and ordered top-to-bottom across
+        //     lanes; same-rank cards in different lanes share a row band. ---
+        let mut by_rank: BTreeMap<usize, Vec<&Card>> = BTreeMap::new();
+        for card in &result.cards {
+            by_rank.entry(card.rank).or_default().push(card);
+        }
+        let mut previous_band: Option<(usize, f32)> = None;
+        for (rank, cards) in &by_rank {
+            let band_top = cards.iter().map(|card| card.rect.y).fold(f32::MAX, f32::min);
+            let band_bottom = cards.iter().map(|card| card.rect.y + card.rect.h).fold(f32::MIN, f32::max);
+            if let Some((previous_rank, previous_bottom)) = previous_band {
+                assert!(
+                    previous_bottom <= band_top + 0.01,
+                    "rank rows must be disjoint and ordered: rank {previous_rank} bottom {previous_bottom} vs rank {rank} top {band_top}"
+                );
+            }
+            previous_band = Some((*rank, band_bottom));
+            for pair in cards.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if lane_of(result, &a.id).kind_type != lane_of(result, &b.id).kind_type {
+                    let overlap_top = a.rect.y.max(b.rect.y);
+                    let overlap_bottom = (a.rect.y + a.rect.h).min(b.rect.y + b.rect.h);
+                    assert!(
+                        overlap_top < overlap_bottom,
+                        "same-rank cards {} and {} in different lanes must share the aligned rank row: {:?} / {:?}",
+                        a.id, b.id, a.rect, b.rect
+                    );
+                }
+            }
+        }
+
+        // --- Within a lane+rank, cards follow id order left-to-right; lane width
+        //     fits the widest same-type rank row it contains. ---
+        for lane in &result.lanes {
+            let mut lane_ranks: BTreeMap<usize, Vec<&Card>> = BTreeMap::new();
+            for member in &lane.members {
+                let card = result.cards.iter().find(|card| &card.id == member).expect("lane member has a card");
+                lane_ranks.entry(card.rank).or_default().push(card);
+            }
+            for (rank, mut cards) in lane_ranks {
+                cards.sort_by(|a, b| a.id.cmp(&b.id));
+                for pair in cards.windows(2) {
+                    assert!(
+                        pair[0].rect.x + pair[0].rect.w <= pair[1].rect.x + 0.01,
+                        "lane {:?} rank {rank}: cards must follow id order left-to-right: {} {:?} then {} {:?}",
+                        lane.kind_type, pair[0].id, pair[0].rect, pair[1].id, pair[1].rect
+                    );
+                }
+                let span_left = cards.iter().map(|card| card.rect.x).fold(f32::MAX, f32::min);
+                let span_right = cards.iter().map(|card| card.rect.x + card.rect.w).fold(f32::MIN, f32::max);
+                assert!(
+                    lane.rect.w + 0.01 >= span_right - span_left,
+                    "lane {:?} width {} must fit its widest rank row span {} (rank {rank})",
+                    lane.kind_type, lane.rect.w, span_right - span_left
+                );
+            }
+        }
+
+        // --- Bounds include cards, lanes and headers; zoom centre is bounds centre ---
+        for card in &result.cards {
+            assert!(contains_rect(&result.bounds, &card.rect), "bounds {:?} must contain card {} {:?}", result.bounds, card.id, card.rect);
+        }
+        for lane in &result.lanes {
+            assert!(contains_rect(&result.bounds, &lane.rect), "bounds {:?} must contain lane rect {:?}", result.bounds, lane.rect);
+            assert!(contains_rect(&result.bounds, &lane.header), "bounds {:?} must contain lane header {:?}", result.bounds, lane.header);
+        }
+        assert_eq!(
+            result.zoom_to_fit.centre,
+            result.bounds.centre(),
+            "zoom_to_fit.centre must equal bounds.centre()"
+        );
+
+        // --- Edge paths: endpoints, orthogonality, no card crossing, back loops ---
+        for line in &result.edges {
+            let from = rect_of(result, &line.from);
+            let to = rect_of(result, &line.to);
+            let expected_start = (from.x + from.w * 0.5, from.y + from.h);
+            let expected_end = (to.x + to.w * 0.5, to.y);
+            assert!(
+                (line.start.0 - expected_start.0).abs() <= 0.01 && (line.start.1 - expected_start.1).abs() <= 0.01,
+                "grouped edge {} -> {} must start at the source bottom centre {:?}: {:?}",
+                line.from, line.to, expected_start, line.start
+            );
+            assert!(
+                (line.end.0 - expected_end.0).abs() <= 0.01 && (line.end.1 - expected_end.1).abs() <= 0.01,
+                "grouped edge {} -> {} must end at the target top centre {:?}: {:?}",
+                line.from, line.to, expected_end, line.end
+            );
+            assert!(
+                line.path.len() >= 2,
+                "grouped edge {} -> {} must carry a full polyline including start and end: {:?}",
+                line.from, line.to, line.path
+            );
+            let first = line.path.first().copied().expect("non-empty path");
+            let last = line.path.last().copied().expect("non-empty path");
+            assert!(
+                (first.0 - line.start.0).abs() <= 0.01 && (first.1 - line.start.1).abs() <= 0.01,
+                "path of {} -> {} must begin exactly at start {:?}: first {:?}",
+                line.from, line.to, line.start, first
+            );
+            assert!(
+                (last.0 - line.end.0).abs() <= 0.01 && (last.1 - line.end.1).abs() <= 0.01,
+                "path of {} -> {} must finish exactly at end {:?}: last {:?}",
+                line.from, line.to, line.end, last
+            );
+            for pair in line.path.windows(2) {
+                let (p, q) = (pair[0], pair[1]);
+                assert!(
+                    (p.0 - q.0).abs() <= 0.01 || (p.1 - q.1).abs() <= 0.01,
+                    "grouped edge {} -> {} path segment {:?} -> {:?} must be orthogonal",
+                    line.from, line.to, p, q
+                );
+            }
+            for card in &result.cards {
+                assert!(
+                    !path_crosses_card(&line.path, &card.rect),
+                    "grouped edge {} -> {} path must not cross the interior of card {} {:?}: path {:?}",
+                    line.from, line.to, card.id, card.rect, line.path
+                );
+            }
+            if line.back {
+                let loops_outside = line.path[1..line.path.len().saturating_sub(1)]
+                    .iter()
+                    .any(|point| result.lanes.iter().all(|lane| !point_in_rect(*point, &lane.rect)));
+                assert!(
+                    loops_outside,
+                    "back edge {} -> {} must loop outside all lane rectangles: path {:?} lanes {:?}",
+                    line.from, line.to, line.path, result.lanes
+                );
+            } else {
+                assert!(
+                    rank_of(result, &line.from) < rank_of(result, &line.to),
+                    "forward grouped edge {} -> {} must go from a lower rank to a higher rank",
+                    line.from, line.to
+                );
+            }
+        }
     }
 
     #[test]
@@ -1723,6 +2515,693 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn flow_layouts_have_no_lanes_and_no_edge_paths() {
+        let (input, _ids) = rich_grouped_model();
+        let mut positions = BTreeMap::new();
+        positions.insert(id('z'), (700.0, 120.0));
+        for (name, result) in [
+            ("layout", layout(&input)),
+            ("layout_with(empty)", layout_with(&input, &BTreeMap::new())),
+            ("layout_with(positions)", layout_with(&input, &positions)),
+            ("layout_visible(false)", layout_visible(&input, &positions, false)),
+            ("layout_visible(true)", layout_visible(&input, &BTreeMap::new(), true)),
+        ] {
+            assert!(result.lanes.is_empty(), "{name} is a flow layout and must have lanes == []: {:#?}", result.lanes);
+            for line in &result.edges {
+                assert!(
+                    line.path.is_empty(),
+                    "{name} edge {} -> {} must have path == [] in flow layout: {:?}",
+                    line.from, line.to, line.path
+                );
+            }
+            assert_eq!(result.zoom_to_fit.centre, result.bounds.centre(), "{name} zoom centre");
+        }
+    }
+
+    #[test]
+    fn grouped_lanes_sort_named_types_case_sensitively_then_untyped_last() {
+        let beta = id('z');
+        let beta_connector = id('y');
+        let beta_trailing_space = id('x');
+        let alpha = id('w');
+        let capital_alpha = id('v');
+        let empty = id('u');
+        let whitespace = id('t');
+        let ghost_id = id('s');
+        let input = model(
+            vec![
+                typed_decision(&beta, "beta"),
+                typed_connector(&beta_connector, "beta", &[], &[]),
+                // Exact-string grouping: "beta " is a different type from "beta".
+                typed_decision(&beta_trailing_space, "beta "),
+                typed_decision(&alpha, "alpha"),
+                typed_decision(&capital_alpha, "Alpha"),
+                typed_decision(&empty, ""),
+                typed_decision(&whitespace, " \t "),
+            ],
+            Vec::new(),
+            vec![Ghost {
+                id: ghost_id.clone(),
+                short: ghost_id[..8].to_string(),
+                pinned_by: vec![beta.clone()],
+            }],
+        );
+
+        let result = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &result, false);
+        let keys: Vec<Option<String>> = result.lanes.iter().map(|lane| lane.kind_type.clone()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                Some("Alpha".to_string()),
+                Some("alpha".to_string()),
+                Some("beta".to_string()),
+                Some("beta ".to_string()),
+                None,
+            ],
+            "named types sort by exact string ascending (case-sensitive), None last: {:#?}",
+            result.lanes
+        );
+        let labels: Vec<String> = result.lanes.iter().map(|lane| lane.label.clone()).collect();
+        assert_eq!(labels, vec!["Alpha", "alpha", "beta", "beta ", "untyped"]);
+        // Decisions and connectors of the same type share a lane; empty,
+        // whitespace-only and ghost cards share the single untyped lane.
+        let beta_lane = lane_of(&result, &beta);
+        assert_eq!(beta_lane.kind_type.as_deref(), Some("beta"));
+        assert!(
+            beta_lane.members.contains(&beta_connector),
+            "a connector groups with decisions of its exact type: {:#?}",
+            beta_lane.members
+        );
+        let untyped = lane_of(&result, &ghost_id);
+        assert_eq!(untyped.kind_type, None);
+        for member in [&empty, &whitespace, &ghost_id] {
+            assert!(untyped.members.contains(member), "{member} must be in the untyped lane: {:#?}", untyped.members);
+        }
+    }
+
+    #[test]
+    fn grouped_headers_are_reserved_inside_lanes_and_bounds_cover_lanes() {
+        let (input, _ids) = rich_grouped_model();
+        let result = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &result, false);
+        assert!(!result.lanes.is_empty(), "grouped layout must produce lanes");
+        for lane in &result.lanes {
+            assert!(lane.header.h > 0.0, "header of {:?} must reserve vertical space: {:?}", lane.kind_type, lane.header);
+            assert!(contains_rect(&lane.rect, &lane.header), "header inside lane rect: {:?} / {:?}", lane.header, lane.rect);
+            assert!(contains_rect(&result.bounds, &lane.header), "bounds must include header {:?}", lane.header);
+            assert!(contains_rect(&result.bounds, &lane.rect), "bounds must include lane rect {:?}", lane.rect);
+            for member in &lane.members {
+                let card_rect = rect_of(&result, member);
+                assert!(
+                    card_rect.y >= lane.header.y + lane.header.h - 0.01,
+                    "member {member} {:?} must sit below the reserved header {:?}",
+                    card_rect, lane.header
+                );
+                assert!(!overlaps(&lane.header, &card_rect), "header must not overlap member {member}");
+            }
+        }
+        assert_eq!(result.zoom_to_fit.centre, result.bounds.centre(), "grouped zoom-to-fit centre equals bounds centre");
+    }
+
+    #[test]
+    fn grouped_rank_rows_are_global_and_aligned_across_lanes() {
+        let (input, ids) = rich_grouped_model();
+        let grouped = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &grouped, false);
+        let flow = layout(&input);
+        // Grouping must not re-rank: every card keeps its flow (dependency) rank.
+        for card in &grouped.cards {
+            assert_eq!(
+                card.rank,
+                rank_of(&flow, &card.id),
+                "grouped rank of {} must be its global dependency rank",
+                card.id
+            );
+        }
+        // A concrete cross-lane same-rank pair: the two beta cards share a rank
+        // in the beta lane, and alpha's target is strictly below both beta cards.
+        assert_eq!(rank_of(&grouped, &ids["beta_mid"]), rank_of(&grouped, &ids["beta_side"]));
+        let alpha_target = rect_of(&grouped, &ids["alpha_target"]);
+        for beta_card in [&ids["beta_mid"], &ids["beta_side"]] {
+            let rect = rect_of(&grouped, beta_card);
+            assert!(
+                rect.y + rect.h <= alpha_target.y + 0.01,
+                "the higher-rank alpha target must be below the beta row: {:?} / {:?}",
+                rect, alpha_target
+            );
+        }
+        // Dependency direction still flows top-to-bottom in world y.
+        assert!(rect_of(&grouped, &ids["alpha_src"]).y < rect_of(&grouped, &ids["beta_mid"]).y);
+        assert!(rect_of(&grouped, &ids["beta_mid"]).y < alpha_target.y);
+    }
+
+    #[test]
+    fn grouped_within_same_lane_and_rank_cards_follow_id_order() {
+        // All rank 0, one lane: left-to-right order must be id order,
+        // regardless of construction order.
+        let first = id('a');
+        let second = id('m');
+        let third = id('z');
+        let input = model(
+            vec![
+                typed_decision(&third, "same"),
+                typed_decision(&first, "same"),
+                typed_decision(&second, "same"),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let result = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &result, false);
+        assert_eq!(result.lanes.len(), 1);
+        assert!(
+            rect_of(&result, &first).x < rect_of(&result, &second).x
+                && rect_of(&result, &second).x < rect_of(&result, &third).x,
+            "same lane+rank cards must be laid out in id order: first {:?}, second {:?}, third {:?}",
+            rect_of(&result, &first),
+            rect_of(&result, &second),
+            rect_of(&result, &third)
+        );
+    }
+
+    #[test]
+    fn grouped_lane_width_fits_the_widest_same_type_rank() {
+        let source = id('z');
+        let wide: Vec<String> = vec![id('a'), id('b'), id('c')];
+        let mut nodes = vec![typed_decision(&source, "wide")];
+        nodes.extend(wide.iter().map(|card_id| typed_decision(card_id, "wide")));
+        nodes.push(typed_decision(&id('y'), "narrow"));
+        let input = model(
+            nodes,
+            wide.iter().map(|card_id| edge(&source, card_id)).collect(),
+            Vec::new(),
+        );
+        let result = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &result, false);
+        let lane = lane_of(&result, &source);
+        assert_eq!(lane.kind_type.as_deref(), Some("wide"));
+        let wide_span_right = wide.iter().map(|card_id| { let r = rect_of(&result, card_id); r.x + r.w }).fold(f32::MIN, f32::max);
+        let wide_span_left = wide.iter().map(|card_id| rect_of(&result, card_id).x).fold(f32::MAX, f32::min);
+        assert!(
+            wide_span_right - wide_span_left > rect_of(&result, &source).w,
+            "fixture check: the three-card rank must be wider than the one-card rank"
+        );
+        assert!(
+            lane.rect.w + 0.01 >= wide_span_right - wide_span_left,
+            "lane {:?} width {} must fit the widest (three-card) rank span {}",
+            lane.kind_type, lane.rect.w, wide_span_right - wide_span_left
+        );
+        assert!(
+            lane.rect.x <= wide_span_left + 0.01 && lane.rect.x + lane.rect.w + 0.01 >= wide_span_right,
+            "lane rect {:?} must horizontally contain the widest rank row",
+            lane.rect
+        );
+    }
+
+    #[test]
+    fn grouped_empty_model_and_untyped_only_models_have_no_phantom_lanes() {
+        let empty_input = model(Vec::new(), Vec::new(), Vec::new());
+        let empty_result = layout_by_type(&empty_input, false);
+        assert!(empty_result.cards.is_empty());
+        assert!(empty_result.lanes.is_empty(), "no cards means no lanes (not even an untyped one): {:#?}", empty_result.lanes);
+        assert!(empty_result.edges.is_empty());
+        assert!(empty_result.bounds.w > 0.0 && empty_result.bounds.h > 0.0, "empty bounds stay well-formed: {:?}", empty_result.bounds);
+        assert_eq!(empty_result.zoom_to_fit.centre, empty_result.bounds.centre());
+        assert_grouped_invariants(&empty_input, &empty_result, false);
+
+        let ghost_id = id('z');
+        let blank = id('y');
+        let input = model(
+            vec![typed_decision(&blank, "  ")],
+            vec![edge(&ghost_id, &blank)],
+            vec![Ghost {
+                id: ghost_id.clone(),
+                short: ghost_id[..8].to_string(),
+                pinned_by: vec![blank.clone()],
+            }],
+        );
+        let result = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &result, false);
+        assert_eq!(result.lanes.len(), 1, "only untyped cards means a single lane: {:#?}", result.lanes);
+        assert_eq!(result.lanes[0].kind_type, None);
+        assert_eq!(result.lanes[0].label, "untyped");
+    }
+
+    #[test]
+    fn grouped_hidden_connectors_are_excluded_first_and_edges_condensed() {
+        let a = id('z');
+        let connector = id('y');
+        let b = id('x');
+        let mut stale_hop = edge(&connector, &b);
+        stale_hop.stale = true;
+        let input = model(
+            vec![
+                typed_decision(&a, "alpha"),
+                typed_connector(&connector, "link", &[&b], &[&a]),
+                typed_decision(&b, "beta"),
+            ],
+            vec![edge(&a, &connector), stale_hop],
+            Vec::new(),
+        );
+
+        let shown = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &shown, false);
+        assert!(shown.cards.iter().any(|card| card.id == connector), "shown connectors get cards");
+        assert_eq!(lane_of(&shown, &connector).kind_type.as_deref(), Some("link"), "connectors group by their type too");
+        assert_eq!(shown.edges.len(), 2);
+
+        let hidden = layout_by_type(&input, true);
+        assert_grouped_invariants(&input, &hidden, true);
+        assert!(
+            hidden.cards.iter().all(|card| card.id != connector),
+            "hidden connector must have no card: {:#?}",
+            hidden.cards
+        );
+        assert!(
+            hidden.lanes.iter().all(|lane| lane.kind_type.as_deref() != Some("link")),
+            "a connector-only type must not leave an empty lane when connectors are hidden first: {:#?}",
+            hidden.lanes
+        );
+        assert_eq!(hidden.edges.len(), 1, "one condensed alpha->beta arrow: {:#?}", hidden.edges);
+        let line = &hidden.edges[0];
+        assert_eq!((line.from.as_str(), line.to.as_str()), (a.as_str(), b.as_str()));
+        assert!(line.flags.stale, "condensed flags must OR across hops: {line:?}");
+        assert!(!line.path.is_empty(), "condensed grouped edge still carries a full path: {line:?}");
+    }
+
+    #[test]
+    fn grouped_edge_paths_are_orthogonal_full_polylines_avoiding_every_card() {
+        let (input, ids) = rich_grouped_model();
+        let result = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &result, false);
+        assert!(!result.edges.is_empty());
+        for line in &result.edges {
+            assert!(line.path.len() >= 2, "path must include start and end: {line:?}");
+            assert_eq!(line.path.first().copied(), Some(line.start), "path starts at start: {line:?}");
+            assert_eq!(line.path.last().copied(), Some(line.end), "path ends at end: {line:?}");
+            for pair in line.path.windows(2) {
+                assert!(
+                    pair[0].0 == pair[1].0 || pair[0].1 == pair[1].1,
+                    "every grouped segment must be axis-aligned: {:?} -> {:?} in {line:?}",
+                    pair[0], pair[1]
+                );
+            }
+            for card in &result.cards {
+                assert!(
+                    !path_crosses_card(&line.path, &card.rect),
+                    "edge {} -> {} must not cross unrelated card {} {:?}: {:?}",
+                    line.from, line.to, card.id, card.rect, line.path
+                );
+            }
+        }
+        // The cross-type edge really travels between lanes (alpha lane -> beta lane).
+        let cross = result
+            .edges
+            .iter()
+            .find(|line| line.from == ids["alpha_src"] && line.to == ids["beta_mid"])
+            .expect("cross-type edge");
+        assert!(
+            lane_of(&result, &cross.from).kind_type != lane_of(&result, &cross.to).kind_type,
+            "fixture edge must cross lanes: {cross:?}"
+        );
+        assert!(!cross.back, "fixture cross-type edge is forward: {cross:?}");
+    }
+
+    #[test]
+    fn grouped_long_forward_edges_route_around_intermediate_cards() {
+        let a_src = id('z');
+        let a_mid = id('y');
+        let a_target = id('x');
+        let b_mid = id('w');
+        let b_target = id('v');
+        let input = model(
+            vec![
+                typed_decision(&a_src, "alpha"),
+                typed_decision(&a_mid, "alpha"),
+                typed_decision(&a_target, "alpha"),
+                typed_decision(&b_mid, "beta"),
+                typed_decision(&b_target, "beta"),
+            ],
+            vec![
+                edge(&a_src, &a_mid),
+                edge(&a_mid, &a_target),
+                edge(&a_src, &a_target), // long forward edge over the alpha intermediate card
+                edge(&a_src, &b_mid),
+                edge(&b_mid, &b_target),
+                edge(&a_src, &b_target), // long forward edge over the beta intermediate card
+            ],
+            Vec::new(),
+        );
+        let result = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &result, false);
+
+        // Through the intermediate card's y-band the path must pass beside it
+        // (in a gutter / side channel), never through its interior.
+        let passes_beside_through_band = |line: &EdgeGeom, obstacle: &Rect| -> bool {
+            line.path.windows(2).any(|pair| {
+                let (p, q) = (pair[0], pair[1]);
+                let band_overlap = q.1.max(p.1).min(obstacle.y + obstacle.h) - p.1.min(q.1).max(obstacle.y);
+                if band_overlap <= 0.01 {
+                    return false;
+                }
+                if (p.0 - q.0).abs() <= 0.01 {
+                    // Vertical segment crossing the band beside the card.
+                    p.0 <= obstacle.x + 0.01 || p.0 >= obstacle.x + obstacle.w - 0.01
+                } else {
+                    // Horizontal segment at band height, disjoint from the card interior.
+                    p.0.max(q.0) <= obstacle.x + 0.01 || p.0.min(q.0) >= obstacle.x + obstacle.w - 0.01
+                }
+            })
+        };
+        for (from, to, obstacle_id) in [
+            (&a_src, &a_target, &a_mid),
+            (&a_src, &b_target, &b_mid),
+        ] {
+            let line = result
+                .edges
+                .iter()
+                .find(|line| &line.from == from && &line.to == to)
+                .unwrap_or_else(|| panic!("missing long edge {from} -> {to}"));
+            assert!(!line.back, "long spanning edge must be forward: {line:?}");
+            let obstacle = rect_of(&result, obstacle_id);
+            assert!(
+                !path_crosses_card(&line.path, &obstacle),
+                "long edge {from} -> {to} must not route through intermediate card {} {:?}: {:?}",
+                obstacle_id, obstacle, line.path
+            );
+            assert!(
+                passes_beside_through_band(line, &obstacle),
+                "long edge {from} -> {to} must pass beside intermediate card {} through its rank band: {:?}",
+                obstacle_id, line.path
+            );
+            assert!(line.path.len() >= 3, "routing around a card needs intermediate vertices: {line:?}");
+        }
+    }
+
+    #[test]
+    fn grouped_back_and_cycle_edges_loop_outside_lanes_without_crossing_cards() {
+        // A three-lane cycle: no straight/downward channel exists for any hop.
+        let a = id('z');
+        let b = id('y');
+        let c = id('x');
+        let mut closing = edge(&c, &a);
+        closing.cycle = true;
+        let input = model(
+            vec![
+                typed_decision(&a, "alpha"),
+                typed_decision(&b, "beta"),
+                typed_decision(&c, "gamma"),
+            ],
+            vec![edge(&a, &b), edge(&b, &c), closing],
+            Vec::new(),
+        );
+        let result = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &result, false);
+        assert_eq!(result.edges.len(), 3);
+        for line in &result.edges {
+            assert!(line.back, "cycle hop {} -> {} must be a back edge: {line:?}", line.from, line.to);
+            assert!(
+                line.path[1..line.path.len() - 1]
+                    .iter()
+                    .any(|point| result.lanes.iter().all(|lane| !point_in_rect(*point, &lane.rect))),
+                "back edge {} -> {} must have an intermediate point outside every lane rect: {:?} lanes {:?}",
+                line.from, line.to, line.path, result.lanes
+            );
+            for card in &result.cards {
+                assert!(!path_crosses_card(&line.path, &card.rect), "back edge must not cross card {}: {line:?}", card.id);
+            }
+        }
+
+        // A cycle-flagged edge whose ranks do increase is still a back edge
+        // and must still loop outside the lanes.
+        let p = id('z');
+        let q = id('y');
+        let r = id('x');
+        let mut flagged = edge(&p, &q);
+        flagged.cycle = true;
+        let chain = model(
+            vec![
+                typed_decision(&p, "alpha"),
+                typed_decision(&q, "beta"),
+                typed_decision(&r, "beta"),
+            ],
+            vec![flagged, edge(&q, &r)],
+            Vec::new(),
+        );
+        let chained = layout_by_type(&chain, false);
+        assert_grouped_invariants(&chain, &chained, false);
+        let flagged_line = chained
+            .edges
+            .iter()
+            .find(|line| line.from == p && line.to == q)
+            .expect("cycle-flagged edge");
+        assert!(flagged_line.back && flagged_line.flags.cycle, "cycle flag must force a back edge: {flagged_line:?}");
+        assert!(
+            flagged_line.path[1..flagged_line.path.len() - 1]
+                .iter()
+                .any(|point| chained.lanes.iter().all(|lane| !point_in_rect(*point, &lane.rect))),
+            "cycle-flagged edge must loop outside all lane rects: {:?}",
+            flagged_line.path
+        );
+    }
+
+    #[test]
+    fn grouped_layout_is_deterministic_and_preserves_flow_ranks_sizes_and_edge_facts() {
+        let (input, _ids) = rich_grouped_model();
+        let first = layout_by_type(&input, false);
+        let second = layout_by_type(&input, false);
+        assert_eq!(first, second, "grouped layout must be byte-identical across runs");
+
+        let flow = layout(&input);
+        let grouped_cards: BTreeMap<String, (usize, f32, f32)> = first
+            .cards
+            .iter()
+            .map(|card| (card.id.clone(), (card.rank, card.rect.w, card.rect.h)))
+            .collect();
+        let flow_cards: BTreeMap<String, (usize, f32, f32)> = flow
+            .cards
+            .iter()
+            .map(|card| (card.id.clone(), (card.rank, card.rect.w, card.rect.h)))
+            .collect();
+        assert_eq!(grouped_cards, flow_cards, "grouping must preserve flow ranks and card sizes");
+
+        // EdgeFlags has no Ord, so carry its fields explicitly in the set key.
+        let edge_facts =
+            |result: &Layout| -> BTreeSet<(String, String, bool, bool, bool, bool, bool)> {
+                result
+                    .edges
+                    .iter()
+                    .map(|line| {
+                        (
+                            line.from.clone(),
+                            line.to.clone(),
+                            line.back,
+                            line.flags.stale,
+                            line.flags.unpinned,
+                            line.flags.dangling,
+                            line.flags.cycle,
+                        )
+                    })
+                    .collect()
+            };
+        assert_eq!(
+            edge_facts(&first),
+            edge_facts(&flow),
+            "grouping must preserve edge pairs, back classification and flags for the same visible set"
+        );
+        assert!(first.edges.iter().all(|line| !line.path.is_empty()));
+        assert!(flow.edges.iter().all(|line| line.path.is_empty()));
+
+        // Hidden mode must likewise match the flow visible layout's facts.
+        let (hidden_input, _) = rich_grouped_model();
+        let grouped_hidden = layout_by_type(&hidden_input, true);
+        let flow_hidden = layout_visible(&hidden_input, &BTreeMap::new(), true);
+        assert_eq!(edge_facts(&grouped_hidden), edge_facts(&flow_hidden));
+    }
+
+    #[test]
+    fn grouped_bounds_include_every_lane_and_header() {
+        let (input, _ids) = rich_grouped_model();
+        let result = layout_by_type(&input, false);
+        let outer_x = result.lanes.iter().map(|lane| lane.rect.x).fold(f32::MAX, f32::min);
+        let outer_right = result.lanes.iter().map(|lane| lane.rect.x + lane.rect.w).fold(f32::MIN, f32::max);
+        let outer_y = result.lanes.iter().map(|lane| lane.rect.y).fold(f32::MAX, f32::min);
+        let outer_bottom = result.lanes.iter().map(|lane| lane.rect.y + lane.rect.h).fold(f32::MIN, f32::max);
+        assert!(
+            result.bounds.x <= outer_x
+                && result.bounds.y <= outer_y
+                && result.bounds.x + result.bounds.w >= outer_right
+                && result.bounds.y + result.bounds.h >= outer_bottom,
+            "bounds {:?} must enclose all lane rects [{outer_x}, {outer_right}] x [{outer_y}, {outer_bottom}]: {:#?}",
+            result.bounds, result.lanes
+        );
+        for lane in &result.lanes {
+            assert!(contains_rect(&result.bounds, &lane.header), "bounds must include header {:?}", lane.header);
+        }
+        assert_eq!(result.zoom_to_fit.centre, result.bounds.centre());
+    }
+
+    // ---- Judge-added coverage (Stage A review): combinations the original
+    // ---- fixtures did not exercise together. ----
+
+    #[test]
+    fn judge_grouped_variable_heights_multi_lane_ranks_long_and_back_edges() {
+        // Rank 0: alpha decision, beta decision, ghost (untyped).
+        // Rank 1: alpha connector (shorter), beta decision, gamma decision.
+        // Rank 2: gamma decision, alpha decision. Plus a rank-skipping
+        // alpha->gamma edge, a right-to-left-lane forward edge, and back
+        // edges from the last rank to the first rank.
+        let (a0, b0, ghost, a1, b1, g1, g2, a2) = (
+            id('z'), id('y'), id('t'), id('x'), id('w'), id('v'), id('u'), id('s'),
+        );
+        // A separate two-node cycle component (its own fallback rank band), so
+        // the back edges do not collapse the forward component's ranks.
+        let (m, n) = (id('r'), id('q'));
+        let mut closing = edge(&n, &m);
+        closing.cycle = true;
+        let input = model(
+            vec![
+                typed_decision(&a0, "alpha"),
+                typed_decision(&b0, "beta"),
+                typed_connector(&a1, "alpha", &[], &[]),
+                typed_decision(&b1, "beta"),
+                typed_decision(&g1, "gamma"),
+                typed_decision(&g2, "gamma"),
+                typed_decision(&a2, "alpha"),
+                typed_decision(&m, "alpha"),
+                typed_decision(&n, "beta"),
+            ],
+            vec![
+                edge(&a0, &a1),
+                edge(&a0, &b1),
+                edge(&ghost, &g1),
+                edge(&a0, &g2), // skips rank 1, crosses two lanes
+                edge(&b1, &a2), // forward into a lane left of the source lane
+                edge(&a1, &a2),
+                edge(&g1, &g2),
+                edge(&m, &n),
+                closing, // cycle component hop, cycle-flagged
+            ],
+            vec![Ghost {
+                id: ghost.clone(),
+                short: ghost[..8].to_string(),
+                pinned_by: vec![a0.clone()],
+            }],
+        );
+        let result = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &result, false);
+        // Same-rank alignment across lanes despite different card heights:
+        // the shorter alpha connector shares its band with taller decisions.
+        let conn = rect_of(&result, &a1);
+        let dec = rect_of(&result, &b1);
+        assert!(conn.h < dec.h, "fixture check: connector is shorter than a decision");
+        let overlap_top = conn.y.max(dec.y);
+        let overlap_bottom = (conn.y + conn.h).min(dec.y + dec.h);
+        assert!(overlap_top < overlap_bottom, "rank-1 cards in different lanes must share the aligned band: {conn:?} / {dec:?}");
+        // Both cycle-component edges are back edges looping outside every
+        // lane, and bounds cover their out-of-lane channel points.
+        for (from, to) in [(&m, &n), (&n, &m)] {
+            let line = result.edges.iter().find(|l| &l.from == from && &l.to == to).expect("back edge present");
+            assert!(line.back, "cycle-component edge must be back: {line:?}");
+            for card in &result.cards {
+                assert!(!path_crosses_card(&line.path, &card.rect), "back edge {line:?} must not cross card {}", card.id);
+            }
+            for point in &line.path {
+                assert!(point.0 <= result.bounds.x + result.bounds.w && point.1 <= result.bounds.y + result.bounds.h, "bounds must fit back-edge channel point {point:?}: {:?}", result.bounds);
+            }
+        }
+        // Long skip edge is forward, orthogonal and card-free (helper-checked),
+        // and the right-to-left forward edge is not misclassified as back.
+        let skip = result.edges.iter().find(|l| l.from == a0 && l.to == g2).expect("skip edge");
+        assert!(!skip.back, "rank-skipping edge must be forward: {skip:?}");
+        let rtl = result.edges.iter().find(|l| l.from == b1 && l.to == a2).expect("right-to-left edge");
+        assert!(!rtl.back, "forward edge into a leftward lane must stay forward: {rtl:?}");
+    }
+
+    #[test]
+    fn judge_grouped_pure_cycle_and_self_loop_stay_outside_lanes() {
+        let (a, b, c) = (id('z'), id('y'), id('x'));
+        let mut closing = edge(&c, &a);
+        closing.cycle = true;
+        let input = model(
+            vec![
+                typed_decision(&a, "alpha"),
+                typed_decision(&b, "beta"),
+                typed_decision(&c, "gamma"),
+            ],
+            vec![edge(&a, &b), edge(&b, &c), closing, edge(&a, &a)],
+            Vec::new(),
+        );
+        let result = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &result, false);
+        assert_eq!(result.edges.len(), 4, "cycle hops plus the self-loop: {:#?}", result.edges);
+        assert!(result.edges.iter().all(|l| l.back), "every pure-cycle/self-loop edge must be back: {:#?}", result.edges);
+        // Single-rank fallback: all cards share one aligned band.
+        assert_eq!(rank_of(&result, &a), rank_of(&result, &b));
+        assert_eq!(rank_of(&result, &b), rank_of(&result, &c));
+    }
+
+    #[test]
+    fn judge_grouped_single_type_back_edge_routes_right_of_the_only_lane() {
+        let (a, b, c) = (id('z'), id('y'), id('x'));
+        let mut closing = edge(&c, &a);
+        closing.cycle = true;
+        let input = model(
+            vec![
+                typed_decision(&a, "only"),
+                typed_decision(&b, "only"),
+                typed_decision(&c, "only"),
+            ],
+            vec![edge(&a, &b), edge(&b, &c), closing],
+            Vec::new(),
+        );
+        let result = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &result, false);
+        assert_eq!(result.lanes.len(), 1);
+        let line = result.edges.iter().find(|l| l.from == c && l.to == a).expect("closing edge");
+        assert!(line.back, "closing edge must be back: {line:?}");
+        let lane_right = result.lanes[0].rect.x + result.lanes[0].rect.w;
+        assert!(line.path[1..line.path.len() - 1].iter().any(|p| p.0 > lane_right), "single-lane back edge must channel right of the lane: {:?} lane right {lane_right}", line.path);
+        assert!(result.bounds.x + result.bounds.w > lane_right, "bounds must extend to the back channel: {:?}", result.bounds);
+    }
+
+    #[test]
+    fn judge_grouped_hidden_connectors_reflow_without_phantom_lanes() {
+        // Two connector-only types in a chain; hiding must remove both lanes
+        // and compact the remaining alpha/beta columns (no gaps left behind
+        // beyond the normal gutter, checked via lane adjacency in helpers).
+        let (a, link_a, link_b, b, c) = (id('z'), id('y'), id('x'), id('w'), id('v'));
+        let input = model(
+            vec![
+                typed_decision(&a, "alpha"),
+                typed_connector(&link_a, "link-a", &[], &[]),
+                typed_connector(&link_b, "link-b", &[], &[]),
+                typed_decision(&b, "beta"),
+                typed_decision(&c, "beta"),
+            ],
+            vec![edge(&a, &link_a), edge(&link_a, &link_b), edge(&link_b, &b), edge(&link_b, &c)],
+            Vec::new(),
+        );
+        let shown = layout_by_type(&input, false);
+        assert_grouped_invariants(&input, &shown, false);
+        let shown_keys: Vec<Option<String>> = shown.lanes.iter().map(|l| l.kind_type.clone()).collect();
+        assert_eq!(shown_keys, vec![Some("alpha".into()), Some("beta".into()), Some("link-a".into()), Some("link-b".into())]);
+        let hidden = layout_by_type(&input, true);
+        assert_grouped_invariants(&input, &hidden, true);
+        let hidden_keys: Vec<Option<String>> = hidden.lanes.iter().map(|l| l.kind_type.clone()).collect();
+        assert_eq!(hidden_keys, vec![Some("alpha".into()), Some("beta".into())], "hidden connector types must leave no lane: {:#?}", hidden.lanes);
+        // Condensed edges match the flow hidden layout's endpoints.
+        let flow_hidden = layout_visible(&input, &BTreeMap::new(), true);
+        let mut grouped_pairs: Vec<(String, String)> = hidden.edges.iter().map(|l| (l.from.clone(), l.to.clone())).collect();
+        let mut flow_pairs: Vec<(String, String)> = flow_hidden.edges.iter().map(|l| (l.from.clone(), l.to.clone())).collect();
+        grouped_pairs.sort();
+        flow_pairs.sort();
+        assert_eq!(grouped_pairs, flow_pairs);
+        assert!(hidden.edges.iter().all(|l| !l.path.is_empty()));
     }
 
 }
