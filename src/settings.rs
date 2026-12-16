@@ -6,11 +6,23 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 /// A merged settings document. Unknown top-level keys are kept verbatim for re-emission.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub hide_evaluation: bool,
+    pub group_by_type: bool,
     pub node_colors: BTreeMap<String, String>,
     extra: Map<String, Value>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            hide_evaluation: false,
+            group_by_type: true,
+            node_colors: BTreeMap::new(),
+            extra: Map::new(),
+        }
+    }
 }
 
 /// The store's settings file lives beside its `.deccy/nodes` directory.
@@ -31,6 +43,11 @@ pub fn parse(text: &str) -> Result<Settings, String> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err("hideEvaluation must be a boolean".into()),
     };
+    let group_by_type = match fields.get("groupByType") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err("groupByType must be a boolean".into()),
+    };
     let node_colors = match fields.get("nodeColors") {
         None => BTreeMap::new(),
         Some(Value::Object(colors)) => colors
@@ -44,15 +61,16 @@ pub fn parse(text: &str) -> Result<Settings, String> {
     };
     let extra = fields
         .into_iter()
-        .filter(|(key, _)| key != "hideEvaluation" && key != "nodeColors")
+        .filter(|(key, _)| key != "hideEvaluation" && key != "groupByType" && key != "nodeColors")
         .collect();
-    Ok(Settings { hide_evaluation, node_colors, extra })
+    Ok(Settings { hide_evaluation, group_by_type, node_colors, extra })
 }
 
 /// Render stable, pretty settings with known fields first and unknown keys kept after.
 pub fn render(settings: &Settings) -> String {
     let mut fields: Vec<(String, Value)> = Vec::new();
     fields.push(("hideEvaluation".into(), Value::Bool(settings.hide_evaluation)));
+    fields.push(("groupByType".into(), Value::Bool(settings.group_by_type)));
     fields.push((
         "nodeColors".into(),
         Value::Object(
@@ -174,10 +192,16 @@ mod tests {
     fn parse_defaults_missing_fields_and_keeps_values_verbatim() {
         let empty = settings("{}");
         assert!(!empty.hide_evaluation);
+        assert!(empty.group_by_type, "groupByType must default to true when missing");
         assert!(empty.node_colors.is_empty());
+        assert!(
+            super::Settings::default().group_by_type,
+            "the default Settings value must agree with the missing-field default (true)"
+        );
 
         let parsed = settings(r##"{"nodeColors":{"Text":"#AbCdEf","raw":"not-a-colour"}}"##);
         assert!(!parsed.hide_evaluation);
+        assert!(parsed.group_by_type, "missing groupByType defaults to true alongside other fields");
         assert_eq!(parsed.node_colors.get("Text").map(String::as_str), Some("#AbCdEf"));
         assert_eq!(parsed.node_colors.get("raw").map(String::as_str), Some("not-a-colour"));
     }
@@ -192,6 +216,11 @@ mod tests {
             "{",
             r##"{"hideEvaluation":"yes"}"##,
             r##"{"hideEvaluation":1}"##,
+            r##"{"groupByType":"yes"}"##,
+            r##"{"groupByType":1}"##,
+            r##"{"groupByType":null}"##,
+            r##"{"groupByType":[]}"##,
+            r##"{"groupByType":{}}"##,
             r##"{"nodeColors":[]}"##,
             r##"{"nodeColors":{"A":7}}"##,
         ] {
@@ -204,31 +233,115 @@ mod tests {
 
     #[test]
     fn parse_preserves_unknown_top_level_keys_for_rewriting() {
-        let text = r##"{"hideEvaluation":true,"nodeColors":{"A":"#112233"},"theme":"dark","extras":{"n":1}}"##;
-        let rendered = super::render(&settings(text));
-        for needle in ["\"theme\": \"dark\"", "\"extras\": {", "\"n\": 1"] {
+        let text = r##"{"nodeColors":{"A":"#112233"},"groupByType":false,"theme":"dark","hideEvaluation":true,"extras":{"n":1}}"##;
+        let parsed = settings(text);
+        assert!(!parsed.group_by_type, "an explicit groupByType=false must be honoured");
+        let rendered = super::render(&parsed);
+        for needle in ["\"theme\": \"dark\"", "\"extras\": {", "\"n\": 1", "\"groupByType\": false"] {
             assert!(rendered.contains(needle), "unknown values must round-trip: {needle:?} in {rendered:?}");
         }
-        let keys = ["hideEvaluation", "nodeColors", "theme", "extras"];
+        let keys = ["hideEvaluation", "groupByType", "nodeColors", "theme", "extras"];
         let positions: Vec<usize> = keys
             .iter()
             .map(|key| rendered.find(&format!("\"{key}\":")).expect("key in rendered settings"))
             .collect();
         assert!(
             positions.windows(2).all(|pair| pair[0] < pair[1]),
-            "unknown keys must follow hideEvaluation/nodeColors: {positions:?}"
+            "field order must be hideEvaluation, groupByType, nodeColors, then unknown keys: {positions:?}"
         );
+    }
+
+    #[test]
+    fn group_by_type_defaults_true_and_only_explicit_false_disables_it() {
+        for text in [
+            "{}",
+            r##"{"hideEvaluation":true}"##,
+            r##"{"nodeColors":{"A":"#112233"}}"##,
+            r##"{"groupByType":true}"##,
+        ] {
+            assert!(settings(text).group_by_type, "{text:?} must yield groupByType=true");
+        }
+        assert!(!settings(r##"{"groupByType":false}"##).group_by_type);
+        // hideEvaluation keeps its own, independent default/behaviour.
+        assert!(!settings(r##"{"groupByType":false}"##).hide_evaluation);
+        assert!(settings(r##"{"hideEvaluation":true}"##).group_by_type);
+    }
+
+    #[test]
+    fn group_by_type_wrong_types_are_errors_naming_the_field() {
+        for text in [
+            r##"{"groupByType":"true"}"##,
+            r##"{"groupByType":0}"##,
+            r##"{"groupByType":1}"##,
+            r##"{"groupByType":null}"##,
+            r##"{"groupByType":[]}"##,
+            r##"{"groupByType":{}}"##,
+        ] {
+            match super::parse(text) {
+                Ok(_) => panic!("groupByType must reject wrong-typed value in {text:?}"),
+                Err(error) => assert!(
+                    error.contains("groupByType"),
+                    "error for {text:?} must name groupByType, got {error:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn group_by_type_round_trips_as_a_known_field_not_an_unknown_key() {
+        for value in [true, false] {
+            let text = format!(r##"{{"nodeColors":{{}},"groupByType":{value},"zz":1}}"##);
+            let parsed = settings(&text);
+            assert_eq!(parsed.group_by_type, value);
+            let rendered = super::render(&parsed);
+            assert_eq!(
+                rendered.matches("\"groupByType\":").count(),
+                1,
+                "groupByType must be emitted exactly once as a known field: {rendered:?}"
+            );
+            assert_eq!(
+                super::render(&settings(&rendered)),
+                rendered,
+                "groupByType={value} must round-trip stably: {rendered:?}"
+            );
+            let group_pos = rendered.find("\"groupByType\":").expect("groupByType in rendered");
+            let colors_pos = rendered.find("\"nodeColors\":").expect("nodeColors in rendered");
+            let unknown_pos = rendered.find("\"zz\":").expect("unknown key in rendered");
+            assert!(
+                group_pos < colors_pos && colors_pos < unknown_pos,
+                "order hideEvaluation < groupByType < nodeColors < unknown keys: {rendered:?}"
+            );
+        }
+        // A merely similar key is unknown: preserved verbatim and does not set the setting.
+        let parsed = settings(r##"{"groupByTypeExtra":false}"##);
+        assert!(parsed.group_by_type, "groupByTypeExtra is not groupByType");
+        let rendered = super::render(&parsed);
+        assert!(rendered.contains("\"groupByTypeExtra\": false"), "similar unknown key preserved: {rendered:?}");
+        assert!(
+            rendered.find("\"nodeColors\":").expect("nodeColors")
+                < rendered.find("\"groupByTypeExtra\":").expect("groupByTypeExtra"),
+            "unknown keys render after nodeColors: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn merge_preserves_group_by_type() {
+        let (merged, added) = super::merge(settings(r##"{"groupByType":false}"##), ["new".into()]);
+        assert!(added);
+        assert!(!merged.group_by_type, "merge must not reset an explicit groupByType=false");
+        let (merged, _) = super::merge(settings("{}"), ["new".into()]);
+        assert!(merged.group_by_type, "merge must not reset the groupByType=true default");
     }
 
     #[test]
     fn render_is_stable_pretty_json_with_sorted_colours() {
         assert_eq!(
             super::render(&settings("{}")),
-            "{\n  \"hideEvaluation\": false,\n  \"nodeColors\": {}\n}\n"
+            "{\n  \"hideEvaluation\": false,\n  \"groupByType\": true,\n  \"nodeColors\": {}\n}\n"
         );
 
         let parsed = settings(r##"{"nodeColors":{"z":"#222222","a":"#111111"},"hideEvaluation":true}"##);
-        let expected = "{\n  \"hideEvaluation\": true,\n  \"nodeColors\": {\n    \"a\": \"#111111\",\n    \"z\": \"#222222\"\n  }\n}\n";
+        let expected = "{\n  \"hideEvaluation\": true,\n  \"groupByType\": true,\n  \"nodeColors\": {\n    \"a\": \"#111111\",\n    \"z\": \"#222222\"\n  }\n}\n";
         assert_eq!(super::render(&parsed), expected);
         assert_eq!(super::render(&settings(&super::render(&parsed))), expected);
     }
