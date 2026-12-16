@@ -11,6 +11,7 @@ Visual settings for a store live in `<store>/.deccy/settings.json`:
 ```json
 {
   "hideEvaluation": false,
+  "groupByType": true,
   "nodeColors": {
     "non-contradiction": "#6fb6ff",
     "text": "#f0b95c"
@@ -23,6 +24,7 @@ Visual settings for a store live in `<store>/.deccy/settings.json`:
 - Click the **settings gear icon** in the top toolbar or press **`⌘,`** (`Ctrl+,` on Linux/Windows) to open the Settings modal dialog.
 - Inside the dialog:
   - Toggle **`hide connectors`** to condense or expand connector cards in the graph.
+  - Toggle **`group nodes by type`** to switch between the grouped-by-type lane layout (default) and the free flow layout. See [Grouping Nodes by Type](#grouping-nodes-by-type-groupbytype).
   - Click **`open settings.json`** to create `.deccy/settings.json` (if it does not yet exist) and open it in the built-in JSON editor.
   - Click **`close`**, click the `×` button, click the dimmed backdrop, or press **`Esc`** to dismiss the dialog.
 - Saving `.deccy/settings.json` in the built-in editor reloads the store and applies your changes immediately.
@@ -32,6 +34,7 @@ Visual settings for a store live in `<store>/.deccy/settings.json`:
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `hideEvaluation` | `boolean` | `false` | Backing field for the `hide connectors` switch. When `true`, connector cards are hidden and their edges are condensed. |
+| `groupByType` | `boolean` | `true` | Backing field for the `group nodes by type` switch. When `true` (the default), cards are laid out in per-type lanes; when `false`, the free flow layout with manual card dragging applies. A missing field defaults to `true`; only an explicit `false` disables grouping. |
 | `nodeColors` | `object` (`string → string`) | `{}` | Maps each node `type` string (case-sensitive) to a 6-digit hex color (`#rrggbb` or `rrggbb`). |
 
 How `deccy-gui` reads and updates `.deccy/settings.json`:
@@ -45,8 +48,8 @@ How `deccy-gui` reads and updates `.deccy/settings.json`:
    - `#ffc48c` (peach)
    - `#c4a3ff` (lavender)
    - `#b7e36b` (lime)
-2. **Existing Keys Preserved**: Existing entries in `nodeColors` are never overwritten, and any extra top-level JSON keys in `.deccy/settings.json` are preserved verbatim when the file is saved. If no new node types were discovered on load, the file is not rewritten.
-3. **Validation**: If `.deccy/settings.json` contains invalid JSON or wrong field types (`hideEvaluation` not a boolean, or `nodeColors` not an object of strings), `deccy-gui` falls back to default settings and displays an `invalid <path>: <reason>` notice in the bottom feedback bar.
+2. **Existing Keys Preserved**: Existing entries in `nodeColors` are never overwritten, and any extra top-level JSON keys in `.deccy/settings.json` are preserved verbatim when the file is saved. The `groupByType` value is likewise preserved by merges and rewrites (an explicit `false` stays `false`, a missing field keeps its `true` default), and it round-trips as the known `groupByType` field rather than an unknown key. If no new node types were discovered on load, the file is not rewritten.
+3. **Validation**: If `.deccy/settings.json` contains invalid JSON or wrong field types (`hideEvaluation` or `groupByType` not a boolean, or `nodeColors` not an object of strings), `deccy-gui` falls back to default settings and displays an `invalid <path>: <reason>` notice in the bottom feedback bar.
 
 ---
 
@@ -60,6 +63,16 @@ Toggling **`hide connectors`** in the `settings` dialog (or setting `"hideEvalua
 - **Navigation, Search & Neighbourhoods**:
   - `j` / `k` (`↓` / `↑`) keyboard navigation and search match cycling (`Enter` / `Shift-Enter`) skip hidden connectors.
   - Selecting a decision keeps all decisions connected to it through a hidden connector at full brightness (two-hop visible neighbours).
+
+---
+
+## Grouping Nodes by Type (`groupByType`)
+
+Toggling **`group nodes by type`** in the `settings` dialog (or setting `"groupByType": false` in `.deccy/settings.json`) switches the graph layout:
+
+- **Grouped (`true`, default)**: Cards are placed in disjoint vertical lanes by their exact node `type` (named types sorted ascending; untyped decisions and ghosts share a final `untyped` lane), each lane headed by a non-interactive `<type> · <count>` label and tinted subtly from that type's `nodeColors` entry. Global dependency ranks still flow top to bottom as aligned bands across lanes, and edges are routed as orthogonal polylines through the gaps between ranks and the gutters between lanes (back-edges loop around the outside). Because every lane adds width, the fit-to-pane zoom is smaller than in flow mode. Free card dragging is disabled in this mode — pressing a card selects it, but automatic lane placement wins.
+- **Flow (`false`)**: The automatic top-to-bottom layered layout is used, edges are cubic Bézier curves, and cards can be freely dragged to manual positions that persist across reloads. Toggling back to grouped keeps those manual positions in memory (ignored while grouped) and restores them in flow mode.
+- **Refit & Composition**: Toggling grouping rebuilds the layout and refits the viewport, and composes with `hide connectors` (concealed connector types leave no lane).
 
 ---
 
@@ -89,7 +102,7 @@ During a background reload, the current graph remains on screen until the new mo
 
 - **Viewport (Zoom & Pan)**: Preserved across both automatic watcher reloads and manual reloads (`r` / `reload`).
 - **Selection**: Preserved if the selected node ID still exists in the reloaded store (and its rationale/details refresh automatically); cleared if the node was removed.
-- **Manual Card Positions**: Any card (or ghost) you dragged to a custom position keeps its position as long as its ID remains in the store. Positions for deleted IDs are dropped.
+- **Manual Card Positions**: In the flow layout (`groupByType: false`), any card you dragged to a custom position keeps its position as long as its ID remains in the store. Positions for deleted IDs are dropped. While grouped mode is on, manual positions are kept in memory but ignored, and toggling back to flow restores them.
 
 ### Error Recovery on Reload Refusal
 

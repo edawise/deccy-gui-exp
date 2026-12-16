@@ -16,7 +16,7 @@
 
 - Drag the vertical divider between the center pane and the right rail to adjust the inspector width. With no node selected the rail is hidden and the graph takes the full width.
 - When the drawer is open, drag its top border to adjust its height.
-- **Viewport Stability**: Dragging a pane divider or toggling the drawer never alters your graph zoom or pan. The graph viewport changes only when you explicitly fit (`f`), centre (`Enter`), reset moved cards (`reset`), toggle `hide connectors`, load the store for the first time, or enter/leave diff mode or change either diff side (see [Diff Overlay](#diff-overlay)).
+- **Viewport Stability**: Dragging a pane divider or toggling the drawer never alters your graph zoom or pan. The graph viewport changes only when you explicitly fit (`f`), centre (`Enter`), reset moved cards (`reset`), toggle `hide connectors`, toggle `group nodes by type`, load the store for the first time, or enter/leave diff mode or change either diff side (see [Diff Overlay](#diff-overlay)).
 - Both `f` (fit) and `Enter` (centre on selection) account for the current positions of the right rail and bottom drawer splitters.
 - Pane sizes are session-only and reset to their defaults on restart.
 
@@ -38,7 +38,22 @@ The graph flows **top to bottom**:
 
 - **Tail pins** run from a premise/support node at the top into a connector below it (`target → connector`).
 - **Head pins** run from a connector at the top into a conclusion/dependent node below it (`connector → target`).
-- **Back-edges and cycles** (where a target is not strictly below its source) curve outward around the side of the rank so loops remain clearly visible and still carry an arrowhead at the destination.
+- **Back-edges and cycles** (where a target is not strictly below its source) loop outward around the side of the ranks so loops remain clearly visible and still carry an arrowhead at the destination.
+
+### Grouped by Type (Default) vs Flow Layout
+
+By default (`groupByType: true`) the graph uses the **grouped-by-type layout**; turning `group nodes by type` off in the settings dialog (or setting `"groupByType": false` in `.deccy/settings.json`) switches back to the free **flow layout** described by the pins above.
+
+In grouped mode:
+
+- **Type lanes**: Cards sit in disjoint vertical columns — lanes — by their exact node `type`, with named types sorted ascending and a final `untyped` lane holding untyped decisions and ghost cards. Each lane has a very subtle fill and border, tinted from that type's color in `nodeColors` (muted when the type is untyped or has no valid color), painted behind the cards and edges.
+- **Lane headers**: Every lane is headed by a non-interactive label showing the type name and its member count (for example `text · 12`), so grouping is readable from the text alone, not from color alone. Headers never intercept clicks, drags, or panning.
+- **Global ranks**: Dependency ranks are still computed globally and flow top to bottom as aligned horizontal bands across all lanes, so a card's vertical position keeps its dependency depth regardless of its type lane.
+- **Orthogonal edges**: Edges are routed as right-angled polylines that travel down from the source, across in the gap between ranks, and into the target through the gutter beside the source lane (back-edges and cycles loop around the outside of all lanes instead). They carry the same colors, dashing, and arrowheads as flow edges; the arrowhead follows the final segment into the target.
+- **Width/zoom tradeoff**: More types means more lanes means a wider graph, so at fit-to-pane the graph appears smaller than the flow layout would. Turn grouping off when width matters more than type grouping.
+- **No free dragging**: Cards cannot be dragged in grouped mode — pressing a card selects it as usual, but the automatic lane placement always wins. Manual positions made in flow mode are kept in memory while grouped and are restored when you toggle back to flow.
+
+Toggling `group nodes by type` (or `hide connectors`) in the settings dialog rebuilds the layout and refits the graph to the pane; the two toggles compose, so hidden connector types leave no lane behind. Grouped rendering works the same under `hide connectors`, the diff overlay, and search/filter dimming.
 
 ### Node Cards
 
@@ -60,7 +75,7 @@ Cards are drawn in front of edges and come in three shapes:
 
 ### Edges (Arrows)
 
-Edges are cubic Bézier curves with filled arrowheads indicating direction:
+In the flow layout edges are cubic Bézier curves; in the grouped-by-type layout they are orthogonal polylines through the inter-rank gaps and inter-lane gutters (see [Grouped by Type](#grouped-by-type-default-vs-flow-layout)). Either way they have filled arrowheads indicating direction:
 
 | Edge Condition | Color | Line Style |
 | --- | --- | --- |
@@ -117,9 +132,11 @@ Ghost cards do not have hover popovers, and no popover opens while you are dragg
 
 ### Moving Cards & Resetting Layout
 
-- **Drag a Card**: Click and drag any node card (or ghost card) to reposition it. The dragged card renders on top of all other cards while moving, and all attached edges re-route smoothly in real time.
-- **Persistence Across Reloads**: Manual card positions are kept in memory across automatic file-watcher reloads and manual reloads (`r`) for as long as the node ID remains in the store.
-- **Reset Layout**: Moving any card reveals a `reset` button on the right side of the top toolbar. Clicking `reset` discards all manual card positions, restores the automatic layered layout, and refits the graph to the pane.
+Free card dragging is a **flow-layout-only** feature: in grouped-by-type mode (the default) a card press selects the card but never starts a drag, and the lane placement always wins.
+
+- **Drag a Card (flow layout only)**: With `group nodes by type` turned off, click and drag any node card to reposition it. The dragged card renders on top of all other cards while moving, and all attached edges re-route smoothly in real time.
+- **Persistence Across Reloads**: Manual card positions are kept in memory across automatic file-watcher reloads and manual reloads (`r`) for as long as the node ID remains in the store. While grouped mode is on they are preserved but ignored, and toggling back to flow restores them.
+- **Reset Layout**: Moving any card reveals a `reset` button on the right side of the top toolbar. Clicking `reset` discards all manual card positions, restores the automatic layout for the active mode, and refits the graph to the pane.
 
 ---
 
