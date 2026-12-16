@@ -46,17 +46,17 @@ Cards are drawn in front of edges and come in three shapes:
 
 | Card Kind | Glyph | World Size | Description |
 | --- | --- | --- | --- |
-| **Decision** | `●` | `216 × 64` | Standard decision node. Top row shows `●`, shortest unique ID prefix, and any warning chips; second row shows the title. |
-| **Connector** | `◇` | `176 × 48` | Connector node linking tail premises to head conclusions. Can be hidden via Settings (`hide connectors`). |
+| **Decision** | — | `216 × 64` | Standard decision node. Top row shows the shortest unique ID prefix; second row shows the title. No kind glyph and no chips are painted on the card face. |
+| **Connector** | — | `176 × 48` | Connector node linking tail premises to head conclusions. Can be hidden via Settings (`hide connectors`). |
 | **Missing Target (Ghost)** | — | `160 × 40` | Dashed red outline rendered when a connector pins a node ID that does not exist on disk. Displays the abbreviated ID in red and the label `missing`. |
 
-#### Card Borders & Warning Chips
+#### Card Borders & Warnings
 
 - **Selected or Search Match**: `2px` accent-blue border (`#38bdf8`).
 - **Hover**: `1px` accent-blue border.
-- **Stale or Drift Warning**: Cards with stale pins or drifted claims carry compact `stale <n>` and/or `drift <n>` chips in their top-right corner and a warning-amber border (`#fbbf24`) when not selected.
-  - Note: A connector card's `stale <n>` chip counts the number of stale pins on that connector, while `repin all (n)` in the `Details` tab counts the number of stale connectors.
-- **Custom Type Colors**: If a node's `type` has a color in `.deccy/settings.json`, the card body fills with that color and its text, glyph, and chips automatically switch to black or white for contrast.
+- **Stale or Drift Warning**: Cards with stale pins or drifted claims get a warning-amber border (`#fbbf24`) when not selected/search-matched and no answered diff overlay is displayed (in diff view amber means exclusively "changed"). No chips are painted on the card face; the warning counts appear as text lines in the hover popover and the rail status strip.
+  - Note: `repin all (n)` in the `Details` tab counts the number of stale connectors.
+- **Custom Type Colors**: If a node's `type` has a color in `.deccy/settings.json`, the card body fills with that color and its text automatically switches to black or white for contrast.
 
 ### Edges (Arrows)
 
@@ -74,14 +74,15 @@ When multiple conditions apply to the same edge, color priority from highest to 
 
 ### Diff Overlay
 
-In diff mode the canvas paints the `to` side's graph — the working tree when `to` is `working tree`, or the answered revision's snapshot when `to` is a revision — plus a card for every node that exists only on the `from` side. Every marked node gets a chip and, where the mark calls for it, a border tint; selection and search rings win over the diff tint.
+In diff mode the canvas paints the `to` side's graph — the working tree when `to` is `working tree`, or the answered revision's snapshot when `to` is a revision — plus a card for every node that exists only on the `from` side. Marked real cards get a solid outer ring on the canvas and marked edges are solid and thick, both in the mark's colour; card faces carry no chips or kind glyphs. Selection and search rings win over the diff ring/tint. A slim top-left legend counts `+N added` / `~N changed` / `−N removed` while the overlay is answered, and the stale edge tint and stale/drift card border are suppressed there (amber means exclusively "changed").
 
-| Card / edge mark | Chip | Border, title and edges |
+| Card / edge mark | Ring / edge colour | Border, title and edges |
 | --- | --- | --- |
-| `+ added` (only on the `to` side) | `+ added` in green (`#34d399`) | No extra border tint. |
-| `~ changed` | `~ changed` in blue (`#38bdf8`) | Accent-blue card border. |
-| `− removed` (only on the `from` side) | `− removed` in red (`#fb7185`) | Red card border and red title; a dashed red outline surrounds the card, and the ghost of the same ID is dropped while the card is displayed. |
-| Edge touching a removed node | — | Dashed red, with its arrowhead kept, whatever its normal problem flags say. |
+| `+ added` (only on the `to` side) | Green (`theme::OK`, `#34d399`) | Solid green ring around the card; solid thick green edges. |
+| `~ changed` | Amber (`theme::WARN`, `#fbbf24`) | Solid amber ring around the card; an edge whose pin was repinned is solid thick amber (a merely changed endpoint does not mark its edges). |
+| `− removed` (only on the `from` side) | Red (`theme::DANGER`, `#fb7185`) | Solid red ring around the card and a red title; the ghost of the same ID is dropped while the card is displayed. Ghosts keep their dashed red outline + `missing`. |
+| Marked edge (priority Removed > Added > Changed) | Mark colour | Solid and thick whatever stale/unpinned/dangling flags say, arrowhead kept. Under `hide connectors` a condensed edge inherits a hidden connector's Removed/Added mark (or a pin change on it). |
+| Unmarked stale edge under the overlay | Slate (`theme::EDGE`) | The stale amber tint is suppressed in diff view (outside diff mode stale edges stay amber and dashed). |
 
 Unmarked cards dim to `25%` under the overlay unless they are in the selected node's neighbourhood, and edges dim with them (15% alpha when neither endpoint is marked, 45% when exactly one is, full strength when both endpoints are marked or either is removed). A marked card hit by a generic cause (search/filter/neighbourhood) dims only to `55%`; ghosts follow the same two levels, their dashed stroke included. Removed cards can be selected and inspected just like working-tree cards. A revision basis disables only the card command `validate store`; `open claims in editor` and `open rationale in editor` stay live (they open the working-tree files), as do `copy id` and `centre on card`; see [Revision Basis](diff-view.md#revision-basis). Entering or leaving diff mode, choosing a side, or clicking `refresh`/`close` refits the viewport; a store reload recomputes while keeping the displayed basis without refitting. See [Diff View](diff-view.md#graph-overlay) for the full comparison UI.
 
@@ -91,6 +92,7 @@ Hovering the cursor over any real node card opens a `320px` popover anchored to 
 
 - `<kind> · <type>` header in muted small text
 - Full node title, large
+- A one-line diff summary when the node is marked (`added <kind> · <type>`, `removed <kind> · <type>`, or `changed: <summary>`)
 - Warnings as plain coloured text lines (no digest, no node id), each shown once
 - Finding count and up to 3 human-readable finding lines (plus `<n> more findings` if more exist)
 
