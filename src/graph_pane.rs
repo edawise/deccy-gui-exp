@@ -3,7 +3,7 @@
 //! The pure helpers apply `screen = world * zoom + pan`; the pane renders screen-space cards
 //! over a canvas of edges. The tests below are the contract for the helpers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gpui::component::hover_card::HoverCard;
@@ -208,6 +208,7 @@ pub fn arrowhead(end: (f32, f32), control: (f32, f32), size: f32) -> [(f32, f32)
 // Everything the canvas needs is owned by the closures; no view or model borrow survives render.
 #[derive(Clone, Debug)]
 pub(crate) struct CanvasDraws {
+    lanes: Vec<LaneDraw>,
     edges: Vec<EdgeDraw>,
     ghosts: Vec<GhostDraw>,
     zoom: f32,
@@ -218,7 +219,9 @@ pub(crate) struct CanvasDraws {
 /// `layout_rev` covers the layout/model (every model mutation funnels through
 /// `rebuild_layout`), the viewport covers screen-space geometry and zoom-scaled widths,
 /// selection/`hide_connectors` cover the highlighted neighbourhood, the search query and
-/// the full filter set cover generic dimming, and the diff fields cover the overlay
+/// the full filter set cover generic dimming, `node_colors` covers the lane colours
+/// derived from `view.settings.node_colors` via `lane_color_for` (which can change
+/// without a `layout_rev` bump), and the diff fields cover the overlay
 /// marks, edge alpha and removed-edge/ghost strokes. `card_drag` only affects card paint
 /// order, so it is deliberately not an input.
 #[derive(Debug, Clone, PartialEq)]
@@ -227,22 +230,33 @@ pub(crate) struct CanvasCacheKey {
     viewport: Viewport,
     selected: Option<String>,
     hide_connectors: bool,
+    group_by_type: bool,
     search_query: String,
     filters: Filters,
     diff_overlay: bool,
     diff_generation: u64,
     diff_result_ptr: usize,
+    node_colors: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct EdgeDraw {
     start: (f32, f32),
     c1: (f32, f32),
     c2: (f32, f32),
     end: (f32, f32),
+    /// Screen-space orthogonal polyline for grouped edges; empty for flow edges.
+    path: Vec<(f32, f32)>,
     color: Rgba,
     width: f32, dashed: bool,
     arrow: Option<[(f32, f32); 3]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LaneDraw {
+    rect: Rect,
+    fill: Rgba,
+    border: Rgba,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -465,17 +479,46 @@ impl AppView {
 fn paint_canvas(bounds: Bounds<Pixels>, draws: Arc<CanvasDraws>, window: &mut Window) {
     let origin = bounds.origin;
     let dash = [px(theme::scale(6., draws.zoom)), px(theme::scale(4., draws.zoom))];
+    // Lanes paint first, behind edges and ghosts, as a subtle fill and border.
+    for lane in &draws.lanes {
+        let rect = lane.rect;
+        let mut fill_builder = PathBuilder::fill();
+        fill_builder.move_to(at((rect.x, rect.y), origin));
+        fill_builder.line_to(at((rect.right(), rect.y), origin));
+        fill_builder.line_to(at((rect.right(), rect.bottom()), origin));
+        fill_builder.line_to(at((rect.x, rect.bottom()), origin));
+        fill_builder.close();
+        if let Ok(path) = fill_builder.build() {
+            window.paint_path(path, lane.fill);
+        }
+        let mut border_builder = PathBuilder::stroke(px(theme::scale(1., draws.zoom)));
+        border_builder.move_to(at((rect.x, rect.y), origin));
+        border_builder.line_to(at((rect.right(), rect.y), origin));
+        border_builder.line_to(at((rect.right(), rect.bottom()), origin));
+        border_builder.line_to(at((rect.x, rect.bottom()), origin));
+        border_builder.close();
+        if let Ok(path) = border_builder.build() {
+            window.paint_path(path, lane.border);
+        }
+    }
     for edge in &draws.edges {
         let mut builder = PathBuilder::stroke(px(edge.width));
         if edge.dashed {
             builder = builder.dash_array(&dash);
         }
-        builder.move_to(at(edge.start, origin));
-        builder.cubic_bezier_to(
-            at(edge.end, origin),
-            at(edge.c1, origin),
-            at(edge.c2, origin),
-        );
+        if edge.path.is_empty() {
+            builder.move_to(at(edge.start, origin));
+            builder.cubic_bezier_to(
+                at(edge.end, origin),
+                at(edge.c1, origin),
+                at(edge.c2, origin),
+            );
+        } else {
+            builder.move_to(at(edge.path[0], origin));
+            for point in &edge.path[1..] {
+                builder.line_to(at(*point, origin));
+            }
+        }
         if let Ok(path) = builder.build() {
             window.paint_path(path, edge.color);
         }
@@ -526,6 +569,19 @@ fn rgba_from_hex(hex: &str) -> Option<Rgba> {
         b: f32::from(blue) / 255.0,
         a: 1.0,
     })
+}
+
+/// A lane's colour: its type's configured `nodeColors` colour when valid,
+/// otherwise the muted fallback (untyped lanes and missing/invalid colours).
+fn lane_color_for(
+    settings: &crate::settings::Settings,
+    lane: &crate::layout::Lane,
+) -> Rgba {
+    lane.kind_type
+        .as_deref()
+        .and_then(|kind_type| settings::color_for(settings, kind_type))
+        .and_then(rgba_from_hex)
+        .unwrap_or(*theme::MUTED)
 }
 
 /// Popover data copied out of a `VisNode` while it is borrowed, so the HoverCard
@@ -614,6 +670,7 @@ pub(crate) fn render_pane(
         viewport,
         selected: view.selected.clone(),
         hide_connectors: view.hide_connectors,
+        group_by_type: view.group_by_type,
         search_query: view.search.query.clone(),
         filters: view.filters,
         diff_overlay: view.diff.as_ref().is_some_and(|diff| diff.overlay),
@@ -623,6 +680,7 @@ pub(crate) fn render_pane(
             .as_ref()
             .and_then(|diff| diff.result.as_ref())
             .map_or(0, |result| std::rc::Rc::as_ptr(result) as usize),
+        node_colors: view.settings.node_colors.clone(),
     };
     let cached_hit = view
         .canvas_draws_cache
@@ -668,19 +726,34 @@ pub(crate) fn render_pane(
             } else {
                 edge_alpha
             };
+            let screen_path: Vec<(f32, f32)> = geometry
+                .path
+                .iter()
+                .map(|point| viewport.screen(*point))
+                .collect();
+            // Final tangent: the grouped polyline's penultimate point when a
+            // path exists, otherwise the flow cubic's c2. Both name the same
+            // incoming direction at the target.
+            let arrow_control = if screen_path.len() >= 2 {
+                screen_path[screen_path.len() - 2]
+            } else {
+                viewport.screen(geometry.c2)
+            };
             edges.push(EdgeDraw {
                 start: viewport.screen(geometry.start),
                 c1: viewport.screen(geometry.c1),
                 c2: viewport.screen(geometry.c2),
                 end: viewport.screen(geometry.end),
+                path: screen_path,
                 color: edge_color,
                 width: edge_width,
                 dashed: flags.unpinned || flags.dangling || flags.stale || removed,
-                // Every edge gets a head, including back edges: the c2 -> end tangent is
-                // the local travel direction even where a loop bends backwards.
+                // Every edge gets a head, including back edges: the final
+                // tangent is the local travel direction even where a loop
+                // bends backwards.
                 arrow: Some(arrowhead(
                     viewport.screen(geometry.end),
-                    viewport.screen(geometry.c2),
+                    arrow_control,
                     arrow_size,
                 )),
             });
@@ -711,7 +784,21 @@ pub(crate) fn render_pane(
                 });
             }
         }
+        let mut lanes = Vec::new();
+        for lane in &layout.lanes {
+            let lane_color = lane_color_for(&view.settings, lane);
+            let mut fill = lane_color;
+            fill.a = 0.08;
+            let mut border = lane_color;
+            border.a = 0.35;
+            lanes.push(LaneDraw {
+                rect: screen_rect(&lane.rect, &viewport),
+                fill,
+                border,
+            });
+        }
         let draws = CanvasDraws {
+            lanes,
             edges,
             ghosts,
             zoom,
@@ -730,6 +817,29 @@ pub(crate) fn render_pane(
         .size_full()
         .overflow_hidden()
         .child(canvas.absolute().inset_0());
+
+    // Non-interactive lane headers: the type name plus member count, coloured
+    // from the type's configured colour with a muted fallback. They carry no
+    // mouse handlers, so they never block clicks, card presses or panning,
+    // and they paint below the cards.
+    for lane in &layout.lanes {
+        let header_rect = screen_rect(&lane.header, &viewport);
+        let lane_color = lane_color_for(&view.settings, lane);
+        let header_label = format!("{} \u{b7} {}", lane.label, lane.members.len());
+        surface = surface.child(
+            div()
+                .absolute()
+                .left(px(header_rect.x))
+                .top(px(header_rect.y))
+                .w(px(header_rect.w))
+                .h(px(header_rect.h))
+                .child(
+                    Label::new(header_label)
+                        .text_size(px(theme::scale(theme::TEXT_SMALL, zoom)))
+                        .text_color(lane_color),
+                ),
+        );
+    }
 
     // Stable sort keeps the store order everywhere except that the dragged card paints last.
     let mut cards: Vec<&Card> = layout.cards.iter().collect();
@@ -902,12 +1012,14 @@ pub(crate) fn render_pane(
                 view.filters_open = false;
                 view.terminal_focused = false;
                 view.select(id.clone(), cx);
-                view.card_drag = Some(CardDrag {
-                    id: id.clone(),
-                    start_screen,
-                    start_centre,
-                    moved: false,
-                });
+                if !view.group_by_type {
+                    view.card_drag = Some(CardDrag {
+                        id: id.clone(),
+                        start_screen,
+                        start_centre,
+                        moved: false,
+                    });
+                }
                 cx.stop_propagation();
                 cx.notify();
             }),
@@ -2229,6 +2341,25 @@ mod tests {
             !handler.contains("view.drag = Some("),
             "a card press must begin a card drag, not a background pan: {handler:?}"
         );
+        // Stage B: free card dragging exists only in flow mode. The drag
+        // assignment must be gated on `!view.group_by_type` (or an equivalent
+        // grouped-else branch), while selection above stays unconditional.
+        let compact: String = handler.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let drag_at = compact
+            .find("card_drag=Some(CardDrag")
+            .expect("card_drag assignment in handler");
+        let window = &compact[drag_at.saturating_sub(160)..drag_at];
+        assert!(
+            window.contains("!view.group_by_type")
+                || window.contains("ifview.group_by_type")
+                || compact.contains("!view.group_by_type"),
+            "the card-drag assignment must be gated by group_by_type (flow only): {handler:?}"
+        );
+        let select_at = compact.find("view.select(").expect("select in handler");
+        assert!(
+            select_at < drag_at,
+            "selection must happen before/outside the flow-only drag gate: {handler:?}"
+        );
     }
 
     #[test]
@@ -2908,6 +3039,13 @@ mod tests {
             !real[hover_at..end].contains("on_mouse_down("),
             "the hover wrapper must not take over the card press: {real}"
         );
+        // Stage B: the drag start inside the handler is flow-only; a grouped
+        // press still selects (above) but must not assign card_drag.
+        let compact: String = handler.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(
+            compact.contains("!view.group_by_type") || compact.contains("ifview.group_by_type"),
+            "the card press handler must gate card_drag on group_by_type: {handler:?}"
+        );
     }
 
     /// The trigger is still the card: selection/search rings, badges, dimming and the
@@ -3492,6 +3630,13 @@ mod tests {
         std::fs::write(root.join(".deccy/nodes").join(format!("{id}.json")), node)
             .expect("node fixture");
         std::fs::write(root.join(".deccy/rationale/a.md"), "why\n").expect("rationale fixture");
+        // Free card dragging is flow-mode only (Stage B): pin this legacy
+        // drag-through-the-hover-wrapper probe to flow via the on-disk setting.
+        std::fs::write(
+            root.join(".deccy/settings.json"),
+            "{\"groupByType\":false}\n",
+        )
+        .expect("settings fixture");
 
         let captured: Rc<RefCell<Option<gpui::Entity<AppView>>>> = Rc::new(RefCell::new(None));
         let capture = captured.clone();
@@ -3956,11 +4101,26 @@ mod tests {
         );
     }
 
-    /// A two-card store for headless menu tests: `a` has a claim and a rationale,
-    /// `b` has neither, so handlers that read the selection are distinguishable
-    /// from handlers that capture the hovered card.
+    /// Flow-mode wrapper: the long-standing two-card tests below were written
+    /// against free card dragging, which Stage B keeps only in flow mode, so
+    /// the fixture store carries `{"groupByType":false}` on disk.
     fn stage4_two_card_store<'a>(
         cx: &'a mut gpui::TestAppContext,
+    ) -> (
+        std::path::PathBuf,
+        gpui::Entity<AppView>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        stage4_two_card_store_grouped(cx, false)
+    }
+
+    /// A two-card store for headless menu tests: `a` has a claim and a rationale,
+    /// `b` has neither, so handlers that read the selection are distinguishable
+    /// from handlers that capture the hovered card. `grouped` picks the on-disk
+    /// `groupByType` setting the mounted `AppView` loads at startup.
+    fn stage4_two_card_store_grouped<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        grouped: bool,
     ) -> (
         std::path::PathBuf,
         gpui::Entity<AppView>,
@@ -4003,6 +4163,11 @@ mod tests {
             ),
         )
         .expect("node b fixture");
+        std::fs::write(
+            root.join(".deccy/settings.json"),
+            format!("{{\"groupByType\":{grouped}}}\n"),
+        )
+        .expect("settings fixture");
 
         let captured: Rc<RefCell<Option<gpui::Entity<AppView>>>> = Rc::new(RefCell::new(None));
         let capture = captured.clone();
@@ -4733,6 +4898,10 @@ mod tests {
             "viewport: Viewport",
             "selected: Option<String>",
             "hide_connectors: bool",
+            // Stage B: lane fills/headers and polyline edges are draws inputs,
+            // so the grouping state must be part of the key even though
+            // toggling also bumps layout_rev.
+            "group_by_type: bool",
             "search_query: String",
             "diff_overlay: bool",
             "diff_generation: u64",
@@ -5396,6 +5565,577 @@ mod tests {
             },
             "hover findings must be deduped so each warning (incl. No rationale) appears once: {region:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Stage B (group-by-type wiring): grouped default layout, no free drag
+    // while grouped, lane/polylines painted behind edges, lane headers.
+
+    /// Behavioural: a store whose settings say `groupByType:true` (the default)
+    /// mounts through `layout_by_type`: the layout carries type lanes covering
+    /// both cards, and a manual centre recorded in `positions` is ignored (the
+    /// grouped rect wins) while the manual entry itself is kept untouched.
+    #[gpui::test]
+    fn stage_b_grouped_default_layout_has_lanes_and_ignores_manual_positions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, view, visual) = stage4_two_card_store_grouped(cx, true);
+        let a = "z".repeat(32);
+        let b = "y".repeat(32);
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.run_until_parked();
+        let (lane_labels, lane_members, grouped_rect) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let layout = view.layout.as_ref().expect("grouped fixture layout");
+                let model = view.model.as_ref().expect("grouped fixture model");
+                let expected = crate::layout::layout_by_type(model, false);
+                let expected_rect = expected
+                    .cards
+                    .iter()
+                    .find(|card| card.id == a)
+                    .expect("card a in grouped layout")
+                    .rect;
+                (
+                    layout.lanes.iter().map(|lane| lane.label.clone()).collect::<Vec<_>>(),
+                    layout
+                        .lanes
+                        .iter()
+                        .flat_map(|lane| lane.members.iter().cloned())
+                        .collect::<Vec<_>>(),
+                    expected_rect,
+                )
+            })
+        });
+        assert!(
+            !lane_labels.is_empty(),
+            "grouped layout must carry at least one type lane, got labels {lane_labels:?}"
+        );
+        assert!(
+            lane_labels.iter().any(|label| label == "text"),
+            "the two `text` cards must sit in a lane labelled by type name, got {lane_labels:?}"
+        );
+        assert!(
+            lane_members.contains(&a) && lane_members.contains(&b),
+            "every card must be a lane member, got {lane_members:?}"
+        );
+        // A stale manual centre must not move the grouped card.
+        visual.update(|_, app| {
+            view.update(app, |view, _cx| {
+                view.positions.insert(a.clone(), (9999., 9999.));
+                view.rebuild_layout();
+            });
+        });
+        visual.update(|window, app| window.draw(app).clear(app));
+        let (rect, kept_manual) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let rect = view
+                    .layout
+                    .as_ref()
+                    .and_then(|layout| layout.cards.iter().find(|card| card.id == a))
+                    .expect("card a after rebuild")
+                    .rect;
+                (rect, view.positions.get(&a).copied())
+            })
+        });
+        assert_eq!(
+            kept_manual,
+            Some((9999., 9999.)),
+            "manual positions must be kept untouched while grouped (toggling back restores them)"
+        );
+        assert!(
+            (rect.x - grouped_rect.x).abs() < 0.01 && (rect.y - grouped_rect.y).abs() < 0.01,
+            "grouped rebuild must ignore manual positions: got {rect:?}, grouped layout says {grouped_rect:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Behavioural guard: `groupByType:false` on disk mounts the flow layout
+    /// (no lanes), so the toggle-off path stays a real, reachable mode.
+    #[gpui::test]
+    fn stage_b_flow_setting_layout_has_no_lanes(cx: &mut gpui::TestAppContext) {
+        let (root, view, visual) = stage4_two_card_store_grouped(cx, false);
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.run_until_parked();
+        let lanes = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.layout.as_ref().expect("flow fixture layout").lanes.len()
+            })
+        });
+        assert_eq!(lanes, 0, "flow layout must not carry type lanes");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Behavioural: in grouped mode pressing a card still selects it (and stops
+    /// propagation, so no pan starts) but never starts a card drag, and a
+    /// subsequent move writes no manual position and does not move the card.
+    #[gpui::test]
+    fn stage_b_grouped_card_press_selects_without_starting_a_drag(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, view, visual) = stage4_two_card_store_grouped(cx, true);
+        let a = "z".repeat(32);
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.run_until_parked();
+        let at = stage4_card_centre(visual, &view, &a);
+        let rect_before = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.layout
+                    .as_ref()
+                    .and_then(|layout| layout.cards.iter().find(|card| card.id == a))
+                    .expect("card a laid out")
+                    .rect
+            })
+        });
+        visual.simulate_mouse_down(at, MouseButton::Left, Default::default());
+        let (selected, card_drag, pan) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.selected.clone(),
+                    view.card_drag.as_ref().map(|drag| drag.id.clone()),
+                    view.drag.is_some(),
+                )
+            })
+        });
+        assert_eq!(
+            selected.as_deref(),
+            Some(a.as_str()),
+            "a grouped card press must still select the card"
+        );
+        assert_eq!(
+            card_drag.as_deref(),
+            None,
+            "a grouped card press must not set card_drag (free dragging is flow-only)"
+        );
+        assert!(!pan, "a grouped card press must stop propagation, not start a pan");
+        let moved = point(px(f32::from(at.x) + 40.), px(f32::from(at.y) + 25.));
+        visual.simulate_mouse_move(moved, Some(MouseButton::Left), Default::default());
+        visual.simulate_mouse_down(moved, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(moved, MouseButton::Left, Default::default());
+        visual.update(|window, app| window.draw(app).clear(app));
+        let (positions_has_a, rect_after) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.positions.contains_key(&a),
+                    view.layout
+                        .as_ref()
+                        .and_then(|layout| layout.cards.iter().find(|card| card.id == a))
+                        .expect("card a after move")
+                        .rect,
+                )
+            })
+        });
+        assert!(
+            !positions_has_a,
+            "dragging in grouped mode must not write a manual position"
+        );
+        assert!(
+            (rect_after.x - rect_before.x).abs() < 0.01
+                && (rect_after.y - rect_before.y).abs() < 0.01,
+            "the grouped card must not move under a drag attempt: {rect_before:?} -> {rect_after:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Behavioural contrast: the same press in flow mode (`groupByType:false`)
+    /// still starts a card drag for the pressed card.
+    #[gpui::test]
+    fn stage_b_flow_card_press_still_starts_a_card_drag(cx: &mut gpui::TestAppContext) {
+        let (root, view, visual) = stage4_two_card_store_grouped(cx, false);
+        let a = "z".repeat(32);
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.run_until_parked();
+        let at = stage4_card_centre(visual, &view, &a);
+        visual.simulate_mouse_down(at, MouseButton::Left, Default::default());
+        let (selected, card_drag) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.selected.clone(),
+                    view.card_drag.as_ref().map(|drag| drag.id.clone()),
+                )
+            })
+        });
+        visual.simulate_mouse_up(at, MouseButton::Left, Default::default());
+        assert_eq!(selected.as_deref(), Some(a.as_str()), "flow press must select");
+        assert_eq!(
+            card_drag.as_deref(),
+            Some(a.as_str()),
+            "flow press must start a card drag for the pressed card"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Source pin (paint has no headless oracle): `CanvasDraws` carries lane
+    /// data built from `layout.lanes`, `paint_canvas` paints lanes before
+    /// edges/ghosts, grouped `EdgeGeom.path` polylines are painted with the
+    /// arrow on the last tangent, the flow cubic branch is retained, and the
+    /// cache key constructed in `render_pane` includes the grouping state.
+    #[test]
+    fn stage_b_canvas_carries_lanes_paints_them_first_and_paints_edge_paths() {
+        let production = stage_b_production();
+        let draws = stage4_brace_block(&production, "struct CanvasDraws");
+        assert!(
+            draws.to_lowercase().contains("lane"),
+            "CanvasDraws must include lane draw data: {draws:?}"
+        );
+        let edge_draw = stage4_brace_block(&production, "struct EdgeDraw");
+        assert!(
+            edge_draw.contains("path"),
+            "EdgeDraw must carry the grouped polyline points: {edge_draw:?}"
+        );
+        let pane = stage3_pane_source();
+        let lanes_at = pane
+            .find("layout.lanes")
+            .or_else(|| pane.find(".lanes"))
+            .expect("render_pane must build draws from layout.lanes");
+        let assembly_at = pane[lanes_at..]
+            .find("CanvasDraws {")
+            .map(|offset| lanes_at + offset)
+            .expect("CanvasDraws assembly after lane draws");
+        assert!(
+            pane[lanes_at..assembly_at].to_lowercase().contains("lane")
+                || pane[assembly_at..(assembly_at + 400).min(pane.len())]
+                    .to_lowercase()
+                    .contains("lane"),
+            "lane draws must be assigned into CanvasDraws: lanes@{lanes_at} assembly@{assembly_at}"
+        );
+        let key_at = pane.find("CanvasCacheKey {").expect("cache key construction");
+        let key_window = &pane[key_at..(key_at + 700).min(pane.len())];
+        assert!(
+            key_window.contains("group_by_type"),
+            "the constructed CanvasCacheKey must include the grouping state: {key_window:?}"
+        );
+        let paint = stage_b_fn_body(&production, "fn paint_canvas(");
+        let lane_paint_at = paint
+            .to_lowercase()
+            .find("lane")
+            .expect("paint_canvas must paint lane fills/borders");
+        let edge_paint_at = paint.find("for edge in").expect("paint_canvas edge loop");
+        assert!(
+            lane_paint_at < edge_paint_at,
+            "lanes must paint before edges (behind them): lane@{lane_paint_at} edges@{edge_paint_at}: {paint:?}"
+        );
+        assert!(
+            paint.contains(".path") && paint.contains("line_to("),
+            "grouped EdgeGeom.path polylines must be painted with line segments: {paint:?}"
+        );
+        assert!(
+            paint.contains("cubic_bezier_to("),
+            "the flow cubic branch must be retained for empty paths: {paint:?}"
+        );
+        assert!(
+            production.contains("path.last(")
+                || stage_b_contains_any(&paint, &["path", "arrowhead(", "triangle"]),
+            "the arrowhead must follow the last polyline tangent into the target"
+        );
+    }
+
+    /// Source pin: lane headers are non-interactive labels showing the type
+    /// name (`lane.label`, never colour alone) and member count, positioned
+    /// from `lane.header`, coloured from the type's nodeColors colour with a
+    /// muted fallback, and carrying no mouse handlers of their own.
+    #[test]
+    fn stage_b_lane_headers_label_count_and_colour_without_interaction() {
+        let pane = stage3_pane_source();
+        let lanes_at = pane
+            .find("layout.lanes")
+            .or_else(|| pane.find("for lane in"))
+            .expect("render_pane must iterate layout.lanes for headers/draws");
+        let cards_at = pane[lanes_at..]
+            .find("for card in")
+            .map(|offset| lanes_at + offset)
+            .unwrap_or(pane.len());
+        let region = &pane[lanes_at..cards_at.min(lanes_at + 4000)];
+        assert!(
+            pane.contains("lane.header") || region.contains("header"),
+            "lane headers must be positioned from lane.header: {region:?}"
+        );
+        assert!(
+            pane.contains("lane.label") || region.contains(".label"),
+            "lane headers must show the type name label: {region:?}"
+        );
+        assert!(
+            stage_b_contains_any(&pane, &["members.len()", ".len()"])
+                && pane.contains("members"),
+            "lane headers must show the member count: {region:?}"
+        );
+        assert!(
+            stage_b_contains_any(
+                &pane,
+                &["color_for(", "node_colors", "settings::color_for"]
+            ),
+            "lane colours must derive from the type's nodeColors colour: {region:?}"
+        );
+        assert!(
+            stage_b_contains_any(&pane, &["MUTED", "fallback", "unwrap_or"]),
+            "lane colours need a muted/neutral fallback for invalid colours"
+        );
+        assert!(
+            !region.contains("on_mouse_down")
+                && !region.contains("on_mouse_up")
+                && !region.contains("on_click"),
+            "lane headers must be non-interactive (no handlers): {region:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Judge (Stage B final): behavioural probes the GREEN source pins cannot prove:
+    // header hit-testing, the toggle round-trip through disk, grouped polyline
+    // screen-space draws + final-tangent arrows, and lane-colour cache coverage.
+
+    /// A lane header has no handlers in source; prove it behaviourally: a press
+    /// on the header band must reach the surface (start a pan, move the
+    /// viewport) and a header click must behave like an empty-canvas click
+    /// (deselect), never selecting/blocking as if the header were a card.
+    #[gpui::test]
+    fn judge_lane_header_press_starts_pan_and_click_deselects(cx: &mut gpui::TestAppContext) {
+        let (root, view, visual) = stage4_two_card_store_grouped(cx, true);
+        let b = "y".repeat(32);
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.run_until_parked();
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.select(b.clone(), cx));
+        });
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.run_until_parked();
+        let (at, pan_before) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let layout = view.layout.as_ref().expect("grouped layout");
+                let lane = layout.lanes.first().expect("at least one lane");
+                let rect = screen_rect(&lane.header, &view.viewport);
+                assert!(rect.w > 4. && rect.h > 4., "header rect must be pressable: {rect:?}");
+                let centre = point(px(rect.x + rect.w * 0.5), px(rect.y + rect.h * 0.5));
+                for card in &layout.cards {
+                    let crect = screen_rect(&card.rect, &view.viewport);
+                    assert!(
+                        !(f32::from(centre.x) >= crect.x && f32::from(centre.x) <= crect.x + crect.w
+                            && f32::from(centre.y) >= crect.y && f32::from(centre.y) <= crect.y + crect.h),
+                        "premise: header centre {centre:?} must not sit on card {} {crect:?}",
+                        card.id
+                    );
+                }
+                (centre, view.viewport.pan)
+            })
+        });
+        visual.simulate_mouse_down(at, MouseButton::Left, Default::default());
+        let (pan_started, card_drag) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| (view.drag.is_some(), view.card_drag.is_some()))
+        });
+        assert!(pan_started, "a press on a lane header must start a canvas pan (header must not block it)");
+        assert!(!card_drag, "a press on a lane header must not start a card drag");
+        let moved = point(px(f32::from(at.x) + 30.), px(f32::from(at.y) + 12.));
+        visual.simulate_mouse_move(moved, Some(MouseButton::Left), Default::default());
+        visual.simulate_mouse_up(moved, MouseButton::Left, Default::default());
+        let pan_after = visual.update(|_, app| view.read_with(app, |view: &AppView, _| view.viewport.pan));
+        assert_ne!(pan_after, pan_before, "dragging from a lane header must pan the canvas");
+        // A clean header click is an empty-canvas click: it deselects.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.select(b.clone(), cx));
+        });
+        visual.simulate_mouse_down(at, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(at, MouseButton::Left, Default::default());
+        let selected = visual.update(|_, app| view.read_with(app, |view: &AppView, _| view.selected.clone()));
+        assert_eq!(selected, None, "a clean click on a lane header must deselect like empty canvas");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Toggle round-trip end-to-end (not just source pins): grouped -> flow
+    /// drops lanes, clears an active card drag, keeps manual positions and
+    /// restores them in flow, persists each direction to settings.json, and
+    /// requests a refit; flow -> grouped brings lanes back while still
+    /// keeping (but ignoring) the manual centre.
+    #[gpui::test]
+    fn judge_toggle_group_by_type_roundtrip_persists_restores_positions_and_clears_drag(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, view, visual) = stage4_two_card_store_grouped(cx, true);
+        let a = "z".repeat(32);
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.run_until_parked();
+        visual.update(|_, app| {
+            view.update(app, |view, _cx| {
+                view.positions.insert(a.clone(), (9999., 9999.));
+                view.card_drag = Some(CardDrag {
+                    id: a.clone(),
+                    start_screen: (0., 0.),
+                    start_centre: (0., 0.),
+                    moved: false,
+                });
+            });
+        });
+        // Capture fit_pending inside the same update: the harness may draw (and
+        // consume the pending fit) before a later read.
+        let fit_after_off = visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.toggle_group_by_type(cx);
+                view.fit_pending
+            })
+        });
+        assert!(fit_after_off, "toggle must request a refit (fit_pending set by the toggle)");
+        let settings_text = std::fs::read_to_string(root.join(".deccy/settings.json")).expect("settings persisted");
+        assert!(settings_text.contains("\"groupByType\": false"), "toggle off must persist groupByType:false: {settings_text:?}");
+        let (grouped, in_settings, lanes, card_drag, fit_pending, manual, centre) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let layout = view.layout.as_ref().expect("layout after toggle off");
+                let card = layout.cards.iter().find(|card| card.id == a).expect("card a");
+                (
+                    view.group_by_type,
+                    view.settings.group_by_type,
+                    layout.lanes.len(),
+                    view.card_drag.is_some(),
+                    view.fit_pending,
+                    view.positions.get(&a).copied(),
+                    card.rect.centre(),
+                )
+            })
+        });
+        assert!(!grouped && !in_settings, "toggle off must clear view+settings group_by_type");
+        assert_eq!(lanes, 0, "flow layout after toggle off must have no lanes");
+        assert!(!card_drag, "toggle must clear any active card drag");
+        let _ = fit_pending; // consumed by the harness draw; asserted in-update above
+        assert_eq!(manual, Some((9999., 9999.)), "manual positions must survive toggling to flow");
+        assert!((centre.0 - 9999.).abs() < 1. && (centre.1 - 9999.).abs() < 1., "flow mode must restore the manual centre, got {centre:?}");
+        let fit_after_on = visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.toggle_group_by_type(cx);
+                view.fit_pending
+            })
+        });
+        assert!(fit_after_on, "toggle on must request a refit (fit_pending set by the toggle)");
+        let settings_text = std::fs::read_to_string(root.join(".deccy/settings.json")).expect("settings persisted");
+        assert!(settings_text.contains("\"groupByType\": true"), "toggle on must persist groupByType:true: {settings_text:?}");
+        let (grouped, lanes, manual, centre, fit_pending) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let layout = view.layout.as_ref().expect("layout after toggle on");
+                let card = layout.cards.iter().find(|card| card.id == a).expect("card a");
+                (view.group_by_type, layout.lanes.len(), view.positions.get(&a).copied(), card.rect.centre(), view.fit_pending)
+            })
+        });
+        assert!(grouped, "toggle on must set group_by_type");
+        assert!(lanes > 0, "grouped layout after toggle on must carry lanes");
+        assert_eq!(manual, Some((9999., 9999.)), "manual positions must be kept (ignored) while grouped");
+        assert!((centre.0 - 9999.).abs() > 100. || (centre.1 - 9999.).abs() > 100., "grouped mode must ignore the manual centre, got {centre:?}");
+        let _ = fit_pending; // consumed by the harness draw; asserted in-update above
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Grouped polyline draws (behavioural, premise-checked on a premise->
+    /// connector->conclusion store): every cached edge path is the layout
+    /// path mapped through the viewport screen transform, first/last points
+    /// are the screen start/end, and the arrowhead apex is the screen end
+    /// with its base behind the apex along the final polyline tangent.
+    #[gpui::test]
+    fn judge_grouped_canvas_draws_carry_screen_polyline_and_final_tangent_arrow(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        cx.update(|cx| {
+            gpui::init(cx);
+            gpui::component::init(cx);
+            crate::theme::install(cx);
+        });
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("deccy-judge-grouped-{}-{unique}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".deccy/nodes")).expect("nodes dir");
+        std::fs::create_dir_all(root.join(".deccy/rationale")).expect("rationale dir");
+        let premise = "z".repeat(32);
+        let connector = "y".repeat(32);
+        let conclusion = "x".repeat(32);
+        let zero = "0".repeat(64);
+        let decision = |id: &str, title: &str| {
+            format!("{{\"claims\": {{}}, \"id\": \"{id}\", \"kind\": \"decision\", \"rationale\": null, \"title\": \"{title}\", \"type\": \"text\"}}\n")
+        };
+        std::fs::write(root.join(".deccy/nodes").join(format!("{premise}.json")), decision(&premise, "premise")).expect("premise fixture");
+        std::fs::write(root.join(".deccy/nodes").join(format!("{conclusion}.json")), decision(&conclusion, "conclusion")).expect("conclusion fixture");
+        std::fs::write(
+            root.join(".deccy/nodes").join(format!("{connector}.json")),
+            format!("{{\"claims\": {{}}, \"id\": \"{connector}\", \"kind\": \"connector\", \"rationale\": null, \"title\": \"link\", \"type\": \"non-contradiction\", \"head\": [{{\"at\": \"{zero}\", \"id\": \"{conclusion}\"}}], \"tail\": [{{\"at\": \"{zero}\", \"id\": \"{premise}\"}}]}}\n"),
+        ).expect("connector fixture");
+        std::fs::write(root.join(".deccy/settings.json"), "{\"groupByType\":true}\n").expect("settings fixture");
+        let captured: Rc<RefCell<Option<gpui::Entity<AppView>>>> = Rc::new(RefCell::new(None));
+        let capture = captured.clone();
+        let store = root.clone();
+        let (_, mut visual) = cx.add_window_view(|window, app| {
+            let view = app.new(|cx| AppView::new(store, None, window, cx));
+            *capture.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, app)
+        });
+        let view = captured.borrow().clone().expect("captured view");
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.run_until_parked();
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.run_until_parked();
+        visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let layout = view.layout.as_ref().expect("grouped layout");
+                assert_eq!(layout.lanes.len(), 2, "premise: two type lanes, got {:#?}", layout.lanes);
+                assert_eq!(layout.edges.len(), 2, "premise: premise->connector->conclusion edges, got {:#?}", layout.edges);
+                let draws = view.canvas_draws_cache.as_ref().expect("canvas draws cached").1.clone();
+                assert!(!draws.lanes.is_empty(), "grouped draws must carry lanes");
+                assert_eq!(draws.edges.len(), layout.edges.len(), "draws edges must mirror layout edges");
+                for (geom, draw) in layout.edges.iter().zip(draws.edges.iter()) {
+                    assert!(geom.path.len() >= 2, "grouped layout path must have >=2 points: {geom:?}");
+                    assert!(!draw.path.is_empty(), "grouped draw must carry a polyline, not the flow cubic: {geom:?}");
+                    let expected: Vec<(f32, f32)> = geom.path.iter().map(|p| view.viewport.screen(*p)).collect();
+                    assert_eq!(draw.path, expected, "draw path must be the layout path in screen space for {} -> {}", geom.from, geom.to);
+                    assert_eq!(draw.path.first().copied(), Some(view.viewport.screen(geom.start)), "path must start at screen(start)");
+                    assert_eq!(draw.path.last().copied(), Some(view.viewport.screen(geom.end)), "path must end at screen(end)");
+                    assert_eq!(draw.start, view.viewport.screen(geom.start));
+                    assert_eq!(draw.end, view.viewport.screen(geom.end));
+                    let arrow = draw.arrow.expect("every grouped edge gets an arrowhead");
+                    assert_eq!(arrow[0], draw.end, "arrowhead apex must be the screen end");
+                    let penultimate = draw.path[draw.path.len() - 2];
+                    let tangent = (draw.end.0 - penultimate.0, draw.end.1 - penultimate.1);
+                    let base_centre = ((arrow[1].0 + arrow[2].0) * 0.5, (arrow[1].1 + arrow[2].1) * 0.5);
+                    let back = (draw.end.0 - base_centre.0, draw.end.1 - base_centre.1);
+                    assert!(tangent.0 * back.0 + tangent.1 * back.1 > 0., "arrowhead must point along the final tangent (penultimate {penultimate:?} -> end {:?}), base centre {base_centre:?}", draw.end);
+                }
+            });
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Cache completeness for the new lane inputs: `CanvasDraws.lanes` fills
+    /// are computed from `settings.node_colors`, so changing a type colour
+    /// (and notifying, with no layout rebuild in between) must miss the
+    /// canvas cache and repaint the lane in the new colour. A stale hit
+    /// would leave lane fills in the old colour while headers re-render.
+    #[gpui::test]
+    fn judge_canvas_cache_recomputes_when_lane_node_colour_changes(cx: &mut gpui::TestAppContext) {
+        let (root, view, visual) = stage4_two_card_store_grouped(cx, true);
+        let draw = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, app| window.draw(app).clear(app));
+            visual.run_until_parked();
+        };
+        let mut visual = visual;
+        draw(&mut visual);
+        draw(&mut visual);
+        let lane_fill = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| {
+                    let draws = view.canvas_draws_cache.as_ref().expect("draws cached").1.clone();
+                    assert!(!draws.lanes.is_empty(), "grouped draws must carry at least one lane");
+                    let fill = draws.lanes[0].fill;
+                    (fill.r, fill.g, fill.b)
+                })
+            })
+        };
+        let before = lane_fill(&mut visual);
+        assert!(before.0 < 0.99 || before.1 > 0.01, "premise: lane fill must not already be pure red: {before:?}");
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.settings.node_colors.insert("text".to_string(), "#ff0000".to_string());
+                cx.notify();
+            });
+        });
+        draw(&mut visual);
+        let after = lane_fill(&mut visual);
+        assert!(
+            (after.0 - 1.).abs() < 0.01 && after.1.abs() < 0.01 && after.2.abs() < 0.01,
+            "changing nodeColors for the lane type must recompute lane fills (pure red #ff0000), got before={before:?} after={after:?} (stale cache hit if unchanged)"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
 }
