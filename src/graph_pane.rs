@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use gpui::component::hover_card::HoverCard;
 use gpui::component::menu::{ContextMenuExt, PopupMenuItem};
-use gpui::component::{label::Label, tag::Tag, ElementExt as _};
+use gpui::component::{label::Label, ElementExt as _};
 use gpui::prelude::*;
 use gpui::{
     canvas, div, point, px, Anchor, AnyElement, Bounds, Context, MouseButton, MouseDownEvent,
@@ -19,8 +19,8 @@ use gpui::{
 use crate::layout::{Card, EdgeFlags, Rect, ZoomToFit};
 use crate::model::Model;
 use crate::panels::{
-    card_badges, card_chips, diff_edge_alpha, diff_edge_mark, diff_mark, dim_level, Filters,
-    node_dimmed, search_ring, visible_neighbours, DimLevel,
+    card_badges, diff_edge_alpha, diff_edge_mark, diff_mark, dim_level, Filters, node_dimmed,
+    search_ring, visible_neighbours, DimLevel,
 };
 use crate::settings;
 use crate::theme;
@@ -210,6 +210,7 @@ pub fn arrowhead(end: (f32, f32), control: (f32, f32), size: f32) -> [(f32, f32)
 pub(crate) struct CanvasDraws {
     edges: Vec<EdgeDraw>,
     ghosts: Vec<GhostDraw>,
+    rings: Vec<RingDraw>,
     zoom: f32,
 }
 
@@ -250,6 +251,23 @@ struct GhostDraw {
     rect: Rect,
     color: Rgba,
     width: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RingDraw {
+    rect: Rect,
+    color: Rgba,
+    width: f32,
+}
+
+/// The solid ring/edge colour for a diff mark: green added, amber changed, red removed.
+pub(crate) fn ring_color(mark: Option<crate::diff_engine::Mark>) -> Option<gpui::Rgba> {
+    match mark {
+        Some(crate::diff_engine::Mark::Added) => Some(*theme::OK),
+        Some(crate::diff_engine::Mark::Changed) => Some(*theme::WARN),
+        Some(crate::diff_engine::Mark::Removed) => Some(*theme::DANGER),
+        None => None,
+    }
 }
 
 fn fx(value: Pixels) -> f32 {
@@ -491,30 +509,55 @@ fn paint_canvas(bounds: Bounds<Pixels>, draws: Arc<CanvasDraws>, window: &mut Wi
         }
     }
     for ghost in &draws.ghosts {
-        let rect = ghost.rect;
-        let radius = theme::scale(4., draws.zoom);
-        let left = rect.x;
-        let top = rect.y;
-        let right = rect.right();
-        let bottom = rect.bottom();
-        let mut builder = PathBuilder::stroke(px(ghost.width)).dash_array(&dash);
-        builder.move_to(at((left + radius, top), origin));
-        builder.line_to(at((right - radius, top), origin));
-        builder.curve_to(at((right, top + radius), origin), at((right, top), origin));
-        builder.line_to(at((right, bottom - radius), origin));
-        builder.curve_to(
-            at((right - radius, bottom), origin),
-            at((right, bottom), origin),
+        let builder = rounded_rect_path(
+            origin,
+            ghost.rect,
+            theme::scale(4., draws.zoom),
+            PathBuilder::stroke(px(ghost.width)).dash_array(&dash),
         );
-        builder.line_to(at((left + radius, bottom), origin));
-        builder.curve_to(at((left, bottom - radius), origin), at((left, bottom), origin));
-        builder.line_to(at((left, top + radius), origin));
-        builder.curve_to(at((left + radius, top), origin), at((left, top), origin));
-        builder.close();
         if let Ok(path) = builder.build() {
             window.paint_path(path, ghost.color);
         }
     }
+    for ring in &draws.rings {
+        let builder = rounded_rect_path(
+            origin,
+            ring.rect,
+            theme::scale(4., draws.zoom),
+            PathBuilder::stroke(px(ring.width)),
+        );
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, ring.color);
+        }
+    }
+}
+
+/// A rounded-rect stroke path around `rect` in screen space, used for both the
+/// dashed ghost outline and the solid diff card rings.
+fn rounded_rect_path(
+    origin: Point<Pixels>,
+    rect: Rect,
+    radius: f32,
+    mut builder: PathBuilder,
+) -> PathBuilder {
+    let left = rect.x;
+    let top = rect.y;
+    let right = rect.right();
+    let bottom = rect.bottom();
+    builder.move_to(at((left + radius, top), origin));
+    builder.line_to(at((right - radius, top), origin));
+    builder.curve_to(at((right, top + radius), origin), at((right, top), origin));
+    builder.line_to(at((right, bottom - radius), origin));
+    builder.curve_to(
+        at((right - radius, bottom), origin),
+        at((right, bottom), origin),
+    );
+    builder.line_to(at((left + radius, bottom), origin));
+    builder.curve_to(at((left, bottom - radius), origin), at((left, bottom), origin));
+    builder.line_to(at((left, top + radius), origin));
+    builder.curve_to(at((left + radius, top), origin), at((left, top), origin));
+    builder.close();
+    builder
 }
 
 /// Parse a configured `#rrggbb` colour into an opaque gpui colour.
@@ -538,6 +581,7 @@ struct CardHoverDetails {
     finding_total: usize,
     more_findings: String,
     badges: Vec<(String, Rgba)>,
+    diff_summary: String,
 }
 
 /// Render the center pane. The caller keeps refusal/empty states in the same slot.
@@ -639,34 +683,57 @@ pub(crate) fn render_pane(
         let arrow_size = theme::scale(9., zoom);
         let edge_width = theme::scale(1.4, zoom);
         let ghost_width = theme::scale(1., zoom);
+        let diff_overlay_answered = view
+            .diff
+            .as_ref()
+            .is_some_and(|diff| diff.overlay && diff.result.is_some());
         let mut edges = Vec::new();
         for geometry in &layout.edges {
             let flags = geometry.flags;
             let dim = highlighted.as_ref().map_or(false, |set| {
                 !set.contains(&geometry.from) && !set.contains(&geometry.to)
             });
-            // An edge with a removed endpoint is what the overlay is pointing at: it is drawn
-            // dashed in the removal colour, whatever its own derived flags say.
-            let removed = diff_edge_mark(view, &geometry.from, &geometry.to).is_some();
+            // A diff-marked edge is what the overlay is pointing at: solid, thick and
+            // in its mark colour, whatever its own derived flags say.
+            let edge_diff_mark = diff_edge_mark(view, &geometry.from, &geometry.to);
             let edge_alpha = diff_edge_alpha(view, &geometry.from, &geometry.to);
             debug_assert!(
                 edge_alpha == 1.0
                     || edge_alpha == theme::DIFF_EDGE_DIM_ALPHA
                     || edge_alpha == theme::DIFF_EDGE_ONE_MARKED_ALPHA
             );
-            let selected_outside_edge = !removed
+            let selected_outside_edge = edge_diff_mark.is_none()
                 && view.selected.is_some()
                 && (dim_level(view, model, &geometry.from) == DimLevel::DiffDim
                     || dim_level(view, model, &geometry.to) == DimLevel::DiffDim);
-            let mut edge_color = if removed {
-                *theme::DANGER
+            let mut edge_color = if let Some(mark_color) = ring_color(edge_diff_mark) {
+                mark_color
             } else {
                 edge_color_flags(flags, dim && !selected_outside_edge)
             };
+            if diff_overlay_answered
+                && edge_diff_mark.is_none()
+                && flags.stale
+                && !flags.cycle
+                && !flags.dangling
+            {
+                // Amber means exclusively changed in diff view: a stale edge loses
+                // its WARN tint under the overlay and renders slate, keeping the
+                // dim alpha `edge_color_flags` already applied.
+                let slate = *theme::EDGE;
+                edge_color.r = slate.r;
+                edge_color.g = slate.g;
+                edge_color.b = slate.b;
+            }
             edge_color.a *= if selected_outside_edge {
                 theme::DIFF_EDGE_DIM_ALPHA.min(edge_alpha)
             } else {
                 edge_alpha
+            };
+            let this_edge_width = if diff_overlay_answered && edge_diff_mark.is_some() {
+                theme::scale(2.2, zoom)
+            } else {
+                edge_width
             };
             edges.push(EdgeDraw {
                 start: viewport.screen(geometry.start),
@@ -674,8 +741,8 @@ pub(crate) fn render_pane(
                 c2: viewport.screen(geometry.c2),
                 end: viewport.screen(geometry.end),
                 color: edge_color,
-                width: edge_width,
-                dashed: flags.unpinned || flags.dangling || flags.stale || removed,
+                width: this_edge_width,
+                dashed: if edge_diff_mark.is_some() { false } else { flags.unpinned || flags.dangling || flags.stale },
                 // Every edge gets a head, including back edges: the c2 -> end tangent is
                 // the local travel direction even where a loop bends backwards.
                 arrow: Some(arrowhead(
@@ -687,6 +754,7 @@ pub(crate) fn render_pane(
         }
 
         let mut ghosts = Vec::new();
+        let mut rings = Vec::new();
         for card in &layout.cards {
             if card.ghost {
                 let mut color = *theme::DANGER;
@@ -701,19 +769,29 @@ pub(crate) fn render_pane(
                     width: ghost_width,
                 });
             }
-            // A removed card is a real card again, so its removal is painted around the card's own
-            // screen rect through the same dashed outline the ghost path draws.
-            if diff_mark(view, &card.id) == Some(crate::diff_engine::Mark::Removed) {
-                ghosts.push(GhostDraw {
-                    rect: screen_rect(&card.rect, &viewport),
-                    color: *theme::DANGER,
-                    width: ghost_width,
-                });
+            // A marked real card gets a solid outer ring in its mark colour; an
+            // unmarked card gets no ring at all.
+            if !card.ghost {
+                if let Some(mark) = diff_mark(view, &card.id) {
+                    if let Some(color) = ring_color(Some(mark)) {
+                        let mut ring_rect = screen_rect(&card.rect, &viewport);
+                        ring_rect.x -= 3.0;
+                        ring_rect.y -= 3.0;
+                        ring_rect.w += 6.0;
+                        ring_rect.h += 6.0;
+                        rings.push(RingDraw {
+                            rect: ring_rect,
+                            color,
+                            width: theme::scale(2.2, zoom).max(1.5),
+                        });
+                    }
+                }
             }
         }
         let draws = CanvasDraws {
             edges,
             ghosts,
+            rings,
             zoom,
         };
         let computed: Arc<CanvasDraws> = Arc::new(draws);
@@ -843,42 +921,26 @@ pub(crate) fn render_pane(
             findings: seen.into_iter().take(3).collect::<Vec<_>>(),
             finding_total,
             badges: Vec::new(),
-        };
-        let decision = node.kind == deccy::record::Kind::Decision;
-        let glyph = if decision { "●" } else { "◇" };
-        let glyph_color = match custom_color {
-            Some(_) => contrast,
-            None if decision => *theme::ACCENT,
-            None => *theme::MUTED,
+            diff_summary: String::new(),
         };
         let selected = view.selected.as_deref() == Some(card.id.as_str());
         if selected || search_ring(view, model, &card.id) {
             element = element.border_2().border_color(*theme::ACCENT);
         }
-        // Stale pins and drifted claims are invisible otherwise: chip them on the card and
-        // tint the border, without overriding the selection/search accent above.
+        // Stale pins and drifted claims tint the border outside diff mode, without
+        // overriding the selection/search accent above; under an answered overlay
+        // amber means exclusively changed, so this tint is suppressed there.
+        let diff_overlay_answered = view
+            .diff
+            .as_ref()
+            .is_some_and(|diff| diff.overlay && diff.result.is_some());
         let badges = card_badges(node);
-        if !selected && !search_ring(view, model, &card.id) && !badges.is_empty() {
+        if !selected && !search_ring(view, model, &card.id) && !diff_overlay_answered && !badges.is_empty() {
             element = element.border_color(*theme::WARN);
         }
-        // The overlay's own tint never overrides the selection/search accent above: an added
-        // card reads green, a removed card red, and a removed card's title in that same red.
+        // The mark is carried by the canvas ring around the card; a removed card's
+        // title stays in its removal red here on the face.
         let mark = diff_mark(view, &card.id);
-        let chips = card_chips(node, mark);
-        if !selected && !search_ring(view, model, &card.id) {
-            match mark {
-                Some(crate::diff_engine::Mark::Added) => {
-                    element = element.border_color(*theme::OK);
-                }
-                Some(crate::diff_engine::Mark::Removed) => {
-                    element = element.border_color(*theme::DANGER);
-                }
-                Some(crate::diff_engine::Mark::Changed) => {
-                    element = element.border_color(*theme::ACCENT);
-                }
-                None => {}
-            }
-        }
         let title_color = match mark {
             Some(crate::diff_engine::Mark::Removed) => *theme::DANGER,
             _ if custom_color.is_some() => contrast,
@@ -912,16 +974,10 @@ pub(crate) fn render_pane(
                 cx.notify();
             }),
         );
-        let mut top = div()
+        let top = div()
             .flex()
             .items_center()
             .gap(gap)
-            .child(
-                div()
-                    .text_size(small)
-                    .text_color(glyph_color)
-                    .child(glyph.to_string()),
-            )
             .child(
                 div()
                     .font_family("Menlo")
@@ -929,32 +985,37 @@ pub(crate) fn render_pane(
                     .text_color(if custom_color.is_some() { contrast } else { *theme::MUTED })
                     .child(node.short.clone()),
             );
-        if !chips.is_empty() {
-            top = top.child(div().flex_1());
-            for (label, color) in &chips {
-                let (background, badge_text) = match custom_color {
-                    Some(_) => (Rgba { a: 0.16, ..contrast }, contrast),
-                    None => {
-                        let mut background = *color;
-                        background.a = 0.16;
-                        (background, *color)
-                    }
-                };
-                top = top.child(
-                    Tag::custom(background.into(), badge_text.into(), background.into())
-                        .px(px(theme::scale(2., zoom)))
-                        .py(px(0.))
-                        .rounded(px(theme::scale(2., zoom)))
-                        .border_0()
-                        .text_size(px(theme::scale(8., zoom)))
-                        .child(label.clone()),
-                );
-            }
-        }
         element = element.child(top);
         // The card's full title and warnings are clipped on the graph; carry them here.
         let mut hover_node = hover_node;
-        hover_node.badges = chips.clone();
+        hover_node.badges = badges.clone();
+        hover_node.diff_summary = match mark {
+            Some(crate::diff_engine::Mark::Added) => {
+                format!("added {} \u{00b7} {}", hover_node.kind, hover_node.kind_type)
+            }
+            Some(crate::diff_engine::Mark::Removed) => {
+                format!("removed {} \u{00b7} {}", hover_node.kind, hover_node.kind_type)
+            }
+            Some(crate::diff_engine::Mark::Changed) => {
+                let summary = view
+                    .diff
+                    .as_ref()
+                    .and_then(|diff| diff.result.as_ref())
+                    .and_then(|result| {
+                        result
+                            .graph
+                            .changed
+                            .iter()
+                            .find(|change| change.id == card.id)
+                    })
+                    .map(crate::diff_view::summarize);
+                match summary {
+                    Some(text) if !text.is_empty() => format!("changed: {text}"),
+                    _ => "changed".to_string(),
+                }
+            }
+            None => String::new(),
+        };
         // Identical warnings were already deduped (full list, first occurrence
         // wins) when the hover details were built above, before `.take(3)`.
         element = element.child(
@@ -1083,6 +1144,13 @@ pub(crate) fn render_pane(
                                 .text_color(*theme::MUTED)
                                 .child(kind_label),
                         );
+                    if !node.diff_summary.is_empty() {
+                        body = body.child(
+                            div()
+                                .text_color(*theme::MUTED)
+                                .child(node.diff_summary.clone()),
+                        );
+                    }
                     if !node.findings.is_empty() {
                         for line in &node.findings {
                             body = body.child(
@@ -1111,6 +1179,65 @@ pub(crate) fn render_pane(
                     body
                 });
             surface = surface.child(hover);
+        }
+    }
+
+    // Slim diff legend, only while an answered overlay is displayed.
+    let diff_overlay_answered = view
+        .diff
+        .as_ref()
+        .is_some_and(|diff| diff.overlay && diff.result.is_some());
+    if diff_overlay_answered {
+        if let Some(result) = view.diff.as_ref().and_then(|diff| diff.result.as_ref()) {
+            let mut legend = div()
+                .absolute()
+                .top(px(8.))
+                .left(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .p(px(4.))
+                .rounded(px(4.))
+                .bg(*theme::PANEL);
+            let mut any = false;
+            for (count, label, color) in [
+                (result.graph.added.len(), "added", *theme::OK),
+                (result.graph.changed.len(), "changed", *theme::WARN),
+                (result.graph.removed.len(), "removed", *theme::DANGER),
+            ] {
+                if count == 0 {
+                    continue;
+                }
+                any = true;
+                let prefix = match label {
+                    "added" => "+",
+                    "changed" => "~",
+                    _ => "\u{2212}",
+                };
+                legend = legend.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .w(px(10.))
+                                .h(px(10.))
+                                .rounded(px(2.))
+                                .border_2()
+                                .border_color(color),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_SMALL))
+                                .text_color(color)
+                                .child(format!("{prefix}{count} {label}")),
+                        ),
+                );
+            }
+            if any {
+                surface = surface.child(legend);
+            }
         }
     }
 
@@ -2410,37 +2537,18 @@ mod tests {
                 && (tint_code.contains("else") || tint_code.contains("if !")),
             "badge border must be conditional and use the badge list: {tint_code:?}"
         );
-        let tag_call = "Tag::custom(background.into(), badge_text.into(), background.into())";
-        let chip_at = card[badges..]
-            .find("Tag::custom(")
-            .expect("badge chip rendered as a component Tag");
-        let chip_code = &card[badges..badges + chip_at + tag_call.len()];
+        // Chips are gone from the card face: badges now only tint the border
+        // (outside diff mode), they are not rendered as Tag chips.
         assert!(
-            chip_code.contains("theme::WARN"),
-            "badge chips must use theme::WARN: {chip_code:?}"
+            border_code.contains("*theme::WARN"),
+            "the badge border tint must use theme::WARN: {border_code:?}"
         );
+        let face_end = card.find("HoverCard::new(").unwrap_or(card.len());
         assert!(
-            chip_code.contains("background.into()") && chip_code.contains("badge_text.into()"),
-            "the Tag must carry the translucent palette fill and coloured text: {chip_code:?}"
+            !card[..face_end].contains("Tag::custom("),
+            "no badge chip Tag is rendered on the card face: {:?}",
+            &card[..face_end]
         );
-        assert!(
-            chip_code.contains("for ") || chip_code.contains(".map(") || chip_code.contains("into_iter"),
-            "every badge label must be rendered in a chip: {chip_code:?}"
-        );
-        let tag = &card[badges + chip_at..];
-        let tag_end = tag.find(".child(label").expect("badge label as the Tag child");
-        let tag_code = &tag[..tag_end + ".child(label".len()];
-        for needle in [
-            ".border_0()",
-            ".text_size(px(theme::scale(8., zoom)))",
-            ".rounded(px(theme::scale(2., zoom)))",
-        ] {
-            assert!(
-                tag_code.contains(needle),
-                "the Tag must keep the old chip geometry without a component border: {needle:?}: \
-                 {tag_code:?}"
-            );
-        }
     }
 
     #[test]
@@ -4457,10 +4565,10 @@ mod tests {
         ] {
             assert!(pane.contains(needle), "render_pane must wire {why} ({needle:?})");
         }
-        let changed_at = pane.find("Mark::Changed").expect("changed arm in the mark border match");
-        assert!(pane[changed_at..(changed_at + 200).min(pane.len())].contains("theme::ACCENT"), "a changed card's border is ACCENT");
-        let guard_at = pane[..changed_at].rfind("!selected && !search_ring").expect("selection/search guard before mark borders");
-        assert!(guard_at < changed_at, "selection/search ring must still win over the changed accent");
+        assert!(pane.contains("ring_color("), "marked cards and edges paint through ring_color");
+        assert!(pane.contains("\"changed\", *theme::WARN"), "a changed mark reads in theme::WARN (amber), not ACCENT");
+        let guard_at = pane.find("!selected && !search_ring").expect("selection/search guard before the WARN badge border");
+        assert!(guard_at < pane.find("border_color(*theme::WARN)").expect("WARN badge border"), "selection/search ring must still win over the badge tint");
     }
 
     #[test]
@@ -5398,4 +5506,511 @@ mod tests {
         );
     }
 
+
+    // -----------------------------------------------------------------------------------
+    // RED (diff rings/edges stage): canvas-level behaviour for marked edges, plus
+    // source-level gates for card faces (chips/glyphs), card rings and the WARN
+    // border, which have no cheaper seam. Marked edges must render solid, thick
+    // (scale(2.2, zoom)) and in their mark colour; stale amber must vanish while
+    // an answered overlay is displayed, amber meaning exclusively "changed".
+
+    /// A three-node store (`a` tail -> connector `c` -> head `b`) whose pins sit at
+    /// the zero digest, so both edges are stale, under a mounted view.
+    fn red_diff_store<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        gpui::Entity<AppView>,
+        &'a mut gpui::VisualTestContext,
+        String,
+        String,
+        String,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            gpui::component::init(cx);
+            crate::theme::install(cx);
+        });
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "deccy-red-diff-{name}-{}-{unique}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".deccy/nodes")).expect("nodes dir");
+        std::fs::create_dir_all(root.join(".deccy/rationale")).expect("rationale dir");
+        let a = "z".repeat(32);
+        let b = "y".repeat(32);
+        let c = "x".repeat(32);
+        let zero = "0".repeat(64);
+        let decision = |id: &str, title: &str| {
+            format!(
+                "{{\"claims\":{{}},\"id\":\"{id}\",\"kind\":\"decision\",\"rationale\":null,\"title\":\"{title}\",\"type\":\"text\"}}\n"
+            )
+        };
+        let connector = format!(
+            "{{\"claims\":{{}},\"id\":\"{c}\",\"kind\":\"connector\",\"rationale\":null,\"title\":\"Check\",\"type\":\"review-criteria\",\"head\":[{{\"at\":\"{zero}\",\"id\":\"{b}\"}}],\"tail\":[{{\"at\":\"{zero}\",\"id\":\"{a}\"}}]}}\n"
+        );
+        for (id, body) in [
+            (a.as_str(), decision(&a, "Premise")),
+            (b.as_str(), decision(&b, "Conclusion")),
+            (c.as_str(), connector),
+        ] {
+            std::fs::write(root.join(".deccy/nodes").join(format!("{id}.json")), body)
+                .expect("write fixture node");
+        }
+
+        let captured: Rc<RefCell<Option<gpui::Entity<AppView>>>> = Rc::new(RefCell::new(None));
+        let capture = captured.clone();
+        let store = root.clone();
+        let (_, visual) = cx.add_window_view(|window, app| {
+            let view = app.new(|cx| AppView::new(store, None, window, cx));
+            *capture.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, app)
+        });
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+            window.draw(app).clear(app);
+        });
+        visual.run_until_parked();
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+        });
+        let view = captured.borrow().clone().expect("captured AppView");
+        (root, view, visual, a, b, c)
+    }
+
+    /// An answered comparison with `marks` and `graph.changed` carrying `changed`.
+    fn red_result(
+        marks: &[(&str, crate::diff_engine::Mark)],
+        changed: Vec<deccy::diff::NodeChange>,
+    ) -> crate::diff_engine::DiffResult {
+        let mut map = std::collections::BTreeMap::new();
+        for (id, mark) in marks {
+            map.insert((*id).to_string(), *mark);
+        }
+        let mut graph = deccy::diff::diff(&deccy::diff::Snapshot::new(), &deccy::diff::Snapshot::new());
+        graph.changed = changed;
+        crate::diff_engine::DiffResult {
+            from: crate::diff_engine::DiffSide::WorkingTree,
+            to: crate::diff_engine::DiffSide::WorkingTree,
+            graph,
+            from_snapshot: deccy::diff::Snapshot::new(),
+            to_snapshot: deccy::diff::Snapshot::new(),
+            marks: map,
+        }
+    }
+
+    fn red_draw(visual: &mut gpui::VisualTestContext) {
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+        });
+        visual.run_until_parked();
+    }
+
+    fn red_set_diff(
+        visual: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<AppView>,
+        result: Option<crate::diff_engine::DiffResult>,
+    ) {
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.diff = result.map(|result| crate::diff_view::DiffState {
+                    request: crate::diff_engine::DiffRequest {
+                        from: crate::diff_engine::DiffSide::WorkingTree,
+                        to: crate::diff_engine::DiffSide::WorkingTree,
+                    },
+                    result: Some(std::rc::Rc::new(result)),
+                    error: None,
+                    running: false,
+                    generation: 0,
+                    overlay: true,
+                    history_target: None,
+                    revisions: None,
+                    resolve_default: false,
+                    text: Default::default(),
+                });
+                cx.notify();
+            });
+        });
+        red_draw(visual);
+    }
+
+    /// The drawn edge `from -> to` as (colour, width, dashed, zoom), located by
+    /// matching its endpoints against the laid-out cards' screen geometry.
+    fn red_drawn_edge(
+        visual: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<AppView>,
+        from: &str,
+        to: &str,
+    ) -> (Rgba, f32, bool, f32) {
+        visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let draws = view
+                    .canvas_draws_cache
+                    .as_ref()
+                    .expect("render_pane must store canvas draws in the cache")
+                    .1
+                    .clone();
+                let layout = view.layout.as_ref().expect("a layout");
+                let rect_of = |id: &str| {
+                    let card = layout
+                        .cards
+                        .iter()
+                        .find(|card| card.id == id)
+                        .unwrap_or_else(|| panic!("card {id:?} not laid out"));
+                    screen_rect(&card.rect, &view.viewport)
+                };
+                let fr = rect_of(from);
+                let to_rect = rect_of(to);
+                let start = (fr.x + fr.w * 0.5, fr.y + fr.h);
+                let end = (to_rect.x + to_rect.w * 0.5, to_rect.y);
+                let near = |actual: (f32, f32), expected: (f32, f32)| {
+                    (actual.0 - expected.0).abs() < 1.0 && (actual.1 - expected.1).abs() < 1.0
+                };
+                let edge = draws
+                    .edges
+                    .iter()
+                    .find(|edge| near(edge.start, start) && near(edge.end, end))
+                    .unwrap_or_else(|| {
+                        panic!("no drawn edge {from} -> {to} (start {start:?}, end {end:?}): {:?}",
+                            draws.edges.iter().map(|e| (e.start, e.end)).collect::<Vec<_>>())
+                    });
+                (edge.color, edge.width, edge.dashed, draws.zoom)
+            })
+        })
+    }
+
+    fn red_rgb_matches(color: Rgba, expected: Rgba) -> bool {
+        (color.r - expected.r).abs() < 1e-6
+            && (color.g - expected.g).abs() < 1e-6
+            && (color.b - expected.b).abs() < 1e-6
+    }
+
+    #[gpui::test]
+    fn red_diff_overlay_suppresses_stale_warn_edge_tint(cx: &mut gpui::TestAppContext) {
+        let (root, view, mut visual, a, b, c) = red_diff_store(cx, "stale-tint");
+        red_draw(&mut visual);
+
+        // Control (outside diff mode): both fixture edges are stale and WARN.
+        for (from, to) in [(&a, &c), (&c, &b)] {
+            let (color, _width, _dashed, _zoom) = red_drawn_edge(&mut visual, &view, from, to);
+            assert!(
+                red_rgb_matches(color, *theme::WARN),
+                "outside diff mode a stale edge stays WARN ({from} -> {to}): {color:?}"
+            );
+        }
+
+        // Under an answered overlay with no marks, stale amber is suppressed:
+        // the edges render slate (EDGE), at the normal width.
+        red_set_diff(&mut visual, &view, Some(red_result(&[], vec![])));
+        for (from, to) in [(&a, &c), (&c, &b)] {
+            let (color, width, _dashed, zoom) = red_drawn_edge(&mut visual, &view, from, to);
+            assert!(
+                red_rgb_matches(color, *theme::EDGE),
+                "under an answered overlay a stale edge loses its WARN tint and renders slate ({from} -> {to}): {color:?}"
+            );
+            assert!(
+                !red_rgb_matches(color, *theme::WARN),
+                "amber in diff view means exclusively \"changed\" ({from} -> {to}): {color:?}"
+            );
+            close(width, theme::scale(1.4, zoom), 1e-4, "an unmarked edge keeps the normal width");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn red_diff_added_edge_is_solid_ok_and_thick(cx: &mut gpui::TestAppContext) {
+        let (root, view, mut visual, a, b, c) = red_diff_store(cx, "added-edge");
+        red_set_diff(
+            &mut visual,
+            &view,
+            Some(red_result(&[(&b, crate::diff_engine::Mark::Added)], vec![])),
+        );
+        let (color, width, dashed, zoom) = red_drawn_edge(&mut visual, &view, &c, &b);
+        assert!(
+            red_rgb_matches(color, *theme::OK),
+            "an edge into an Added node renders in theme::OK green: {color:?}"
+        );
+        assert!(
+            !dashed,
+            "a diff-marked edge renders solid, never dashed (even when stale)"
+        );
+        close(width, theme::scale(2.2, zoom), 1e-4, "a marked edge is thicker than normal (scale(2.2, zoom))");
+        assert!(width > theme::scale(1.4, zoom), "marked width {width} must beat the normal 1.4 scale at zoom {zoom}");
+
+        // The other (unmarked, stale) edge renders slate at normal width.
+        let (color, width, _dashed, _zoom) = red_drawn_edge(&mut visual, &view, &a, &c);
+        assert!(
+            red_rgb_matches(color, *theme::EDGE),
+            "the unmarked stale edge renders slate under the overlay: {color:?}"
+        );
+        close(width, theme::scale(1.4, zoom), 1e-4, "an unmarked edge keeps the normal width");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn red_diff_removed_edge_is_solid_danger_and_thick(cx: &mut gpui::TestAppContext) {
+        let (root, view, mut visual, a, _b, c) = red_diff_store(cx, "removed-edge");
+        red_set_diff(
+            &mut visual,
+            &view,
+            Some(red_result(&[(&a, crate::diff_engine::Mark::Removed)], vec![])),
+        );
+        let (color, width, dashed, zoom) = red_drawn_edge(&mut visual, &view, &a, &c);
+        assert!(
+            red_rgb_matches(color, *theme::DANGER),
+            "an edge from a Removed node renders in theme::DANGER red: {color:?}"
+        );
+        assert!(
+            !dashed,
+            "a Removed edge renders solid, replacing the current dashed red outline/edge"
+        );
+        close(width, theme::scale(2.2, zoom), 1e-4, "a marked edge is thicker than normal (scale(2.2, zoom))");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn red_diff_changed_edge_is_solid_warn_and_thick_via_repinned_pin(cx: &mut gpui::TestAppContext) {
+        let (root, view, mut visual, a, b, c) = red_diff_store(cx, "changed-edge");
+        let repinned = deccy::diff::NodeChange {
+            id: c.clone(),
+            from: "1a2b3c4d".repeat(8),
+            to: "5e6f7a8b".repeat(8),
+            fields: Vec::new(),
+            prose: None,
+            claims: Vec::new(),
+            pins: vec![deccy::diff::PinChange::Repinned {
+                end: deccy::diff::End::Head,
+                id: b.clone(),
+                from: "1a2b3c4d".repeat(8),
+                to: "5e6f7a8b".repeat(8),
+            }],
+        };
+        red_set_diff(
+            &mut visual,
+            &view,
+            Some(red_result(&[(&c, crate::diff_engine::Mark::Changed)], vec![repinned])),
+        );
+        let (color, width, dashed, zoom) = red_drawn_edge(&mut visual, &view, &c, &b);
+        assert!(
+            red_rgb_matches(color, *theme::WARN),
+            "an edge whose head pin was repinned renders in theme::WARN amber (\"changed\"): {color:?}"
+        );
+        assert!(!dashed, "a Changed-marked edge renders solid, never dashed");
+        close(width, theme::scale(2.2, zoom), 1e-4, "a marked edge is thicker than normal (scale(2.2, zoom))");
+
+        // The tail edge through the same Changed connector is unmarked: slate.
+        let (color, width, _dashed, _zoom) = red_drawn_edge(&mut visual, &view, &a, &c);
+        assert!(
+            red_rgb_matches(color, *theme::EDGE),
+            "a Changed connector endpoint alone leaves its other edge unmarked slate: {color:?}"
+        );
+        close(width, theme::scale(1.4, zoom), 1e-4, "an unmarked edge keeps the normal width");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn judge_diff_stale_cycle_edge_keeps_danger_under_overlay(cx: &mut gpui::TestAppContext) {
+        let (root, view, mut visual, _a, _b, _c) = red_diff_store(cx, "judge-stale-cycle");
+        // Two connectors pinning each other with zero digests: the single drawn
+        // edge p -> q is both cyclic (deccy cycle steps p->q and q->p) and stale.
+        let p = "w".repeat(32);
+        let q = "v".repeat(32);
+        let zero = "0".repeat(64);
+        for (id, title, head, tail) in [
+            (p.as_str(), "P", format!("{{\"at\":\"{zero}\",\"id\":\"{q}\"}}"), String::new()),
+            (q.as_str(), "Q", String::new(), format!("{{\"at\":\"{zero}\",\"id\":\"{p}\"}}")),
+        ] {
+            let body = format!("{{\"claims\":{{}},\"id\":\"{id}\",\"kind\":\"connector\",\"rationale\":null,\"title\":\"{title}\",\"type\":\"review-criteria\",\"head\":[{head}],\"tail\":[{tail}]}}\n");
+            std::fs::write(root.join(".deccy/nodes").join(format!("{id}.json")), body)
+                .expect("write cycle connector");
+        }
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.reload(cx));
+        });
+        red_draw(&mut visual);
+        red_draw(&mut visual);
+
+        // Control outside diff: a stale+cycle edge is DANGER (cycle beats stale).
+        let (color, ..) = red_drawn_edge(&mut visual, &view, &p, &q);
+        assert!(
+            red_rgb_matches(color, *theme::DANGER),
+            "outside diff a stale+cycle edge renders DANGER: {color:?}"
+        );
+        // Under an answered overlay with no diff mark, only the amber stale tint
+        // is suppressed; the cycle fallback colour must remain (plan clause 6).
+        red_set_diff(&mut visual, &view, Some(red_result(&[], vec![])));
+        let (color, ..) = red_drawn_edge(&mut visual, &view, &p, &q);
+        assert!(
+            red_rgb_matches(color, *theme::DANGER),
+            "under the overlay a stale+cycle edge keeps its DANGER cycle colour, not slate: {color:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The real-card face: from the node lookup to the HoverCard wrap, i.e. what is
+    /// painted on the card itself (the popover content after it may keep its text).
+    fn red_card_face_source() -> String {
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
+        let hover_at = real
+            .find("HoverCard::new(")
+            .expect("real cards wrapped in a HoverCard");
+        real[..hover_at].to_string()
+    }
+
+    #[test]
+    fn red_diff_card_faces_have_no_chips_or_kind_glyphs() {
+        let face = red_card_face_source();
+        // Control: short id + title remain the card face.
+        assert!(face.contains("node.short"), "the card face keeps the short id: {face:?}");
+        assert!(face.contains("node.title"), "the card face keeps the title: {face:?}");
+        assert!(
+            !face.contains("card_chips("),
+            "no diff/warning chips are built for the card face: {face:?}"
+        );
+        assert!(
+            !face.contains("Tag::custom("),
+            "no chip Tag is painted on the card face: {face:?}"
+        );
+        assert!(
+            !face.contains('\u{25cf}') && !face.contains('\u{25c7}') && !face.contains("let glyph"),
+            "no kind glyph (\u{25cf}/\u{25c7}) is painted on the card face: {face:?}"
+        );
+    }
+
+    #[test]
+    fn red_diff_warn_card_border_is_suppressed_under_answered_overlay() {
+        let face = red_card_face_source();
+        let warn_at = face
+            .find("border_color(*theme::WARN)")
+            .expect("the stale/drift WARN card border outside diff mode");
+        // The gate on that border must consult the answered diff overlay in the
+        // stretch of code that sets it up (its own block or a flag just above it).
+        let mut lo = warn_at.saturating_sub(1200);
+        while lo < warn_at && !face.is_char_boundary(lo) {
+            lo += 1;
+        }
+        let window = &face[lo..warn_at];
+        assert!(
+            stage_b_contains_any(
+                window,
+                &[
+                    "view.diff",
+                    "diff_overlay",
+                    "overlay_active",
+                    "overlay_answered",
+                    "diff_answered",
+                    "answered_overlay",
+                    "diff_overlay_active",
+                ]
+            ),
+            "the WARN card border must be suppressed while an answered diff overlay is displayed \
+             (amber means exclusively \"changed\" in diff view); its gate shows no diff-overlay \
+             check: {window:?}"
+        );
+    }
+
+    /// The canvas-draws computation in `render_pane`: edge loop + ghost/ring loop.
+    fn red_canvas_region() -> String {
+        let pane = stage3_pane_source();
+        let start = pane.find("let mut edges").expect("canvas edge loop");
+        let end = pane
+            .find("let canvas = canvas(")
+            .expect("canvas assembly");
+        pane[start..end].to_string()
+    }
+
+    fn red_window_around(haystack: &str, needle: &str, before: usize, after: usize) -> String {
+        let at = haystack
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} in canvas computation: {haystack:?}"));
+        let mut lo = at.saturating_sub(before);
+        while lo < at && !haystack.is_char_boundary(lo) {
+            lo += 1;
+        }
+        let mut hi = (at + needle.len() + after).min(haystack.len());
+        while hi > at && !haystack.is_char_boundary(hi) {
+            hi -= 1;
+        }
+        haystack[lo..hi].to_string()
+    }
+
+    #[test]
+    fn red_diff_card_rings_are_solid_mark_coloured_canvas_outlines() {
+        let region = red_canvas_region();
+        // Either an inline mark match in the canvas computation, or the canvas
+        // calling a `ring_color(mark)` helper (in this module) that maps the
+        // mark there, draws each ring in its mark colour.
+        let helper = |mark: &str, colour: &str| -> bool {
+            if region.contains(mark) {
+                let window = red_window_around(&region, mark, 350, 400);
+                if window.contains(colour)
+                    && !(mark == "Mark::Changed" && window.contains("theme::ACCENT"))
+                {
+                    return true;
+                }
+            }
+            if region.contains("ring_color(") {
+                let production = stage_b_production();
+                if let Some(body) = production
+                    .find("fn ring_color(")
+                    .map(|at| &production[at..])
+                {
+                    let body = &body[..body.find("\nfn ").unwrap_or(body.len())];
+                    if body.contains(mark) && body.contains(colour) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        for (mark, colour) in [
+            ("Mark::Added", "theme::OK"),
+            ("Mark::Changed", "theme::WARN"),
+            ("Mark::Removed", "theme::DANGER"),
+        ] {
+            assert!(
+                helper(mark, colour),
+                "the canvas must draw a {mark} card ring in {colour}: {region:?}"
+            );
+        }
+
+        // Solid, not dashed: rings are painted through their own path (a rings
+        // loop, or a per-draw dashed flag), never the unconditional ghost dash.
+        let production = stage_b_production();
+        let paint = stage_b_fn_body(&production, "fn paint_canvas(");
+        assert!(
+            paint.contains("ring") || paint.contains("ghost.dashed") || paint.contains("draw.dashed"),
+            "paint_canvas must paint card rings solid through a non-dashed path: {paint:?}"
+        );
+    }
+
+    #[test]
+    fn red_diff_unmarked_cards_get_no_ring_guard() {
+        let region = red_canvas_region();
+        assert!(
+            stage_b_contains_any(
+                &region,
+                &[
+                    "if let Some",
+                    "match diff_mark",
+                    "match mark",
+                    "let Some(mark)",
+                    "ring_color(",
+                ]
+            ),
+            "card rings must be pushed only for a marked card (an Option/mark guard in the \
+             canvas computation); unmarked cards get no ring: {region:?}"
+        );
+    }
 }
