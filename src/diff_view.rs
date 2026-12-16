@@ -6039,8 +6039,8 @@ mod tests {
             diff_paths(&mut cx)
         );
 
-        // The canvas itself records no text and no element: the chips, the borders and the
-        // dashed outline are gated at source level instead.
+        // The canvas itself records no text and no element: the solid rings, the
+        // borders and the ring outlines are gated at source level instead.
         let production = production_source("graph_pane.rs");
         let pane = production
             .split("fn render_pane(")
@@ -6051,8 +6051,8 @@ mod tests {
             .expect("non-ghost card block");
         let card = &pane[node_at..];
         assert!(
-            card.contains("card_chips("),
-            "the card block must build its chip list from card_chips(: {card:?}"
+            !card.contains("card_chips("),
+            "no diff/warning chips are built for the card face: {card:?}"
         );
         assert!(
             card.contains("diff_mark(view, &card.id)"),
@@ -6063,8 +6063,8 @@ mod tests {
             "the amber warn border must still read card_badges(node): {card:?}"
         );
         assert!(
-            card.contains("*theme::OK"),
-            "an added card's border is theme::OK: {card:?}"
+            production.contains("fn ring_color(") && production.contains("*theme::OK"),
+            "an added card's solid ring is theme::OK via ring_color: {production:?}"
         );
         assert!(
             card.contains("*theme::DANGER"),
@@ -6115,15 +6115,16 @@ mod tests {
             "every edge with a removed endpoint must be marked through diff_edge_mark("
         );
         assert!(
-            pane[..ghosts_at].contains("*theme::DANGER"),
-            "an edge with a removed endpoint is drawn in theme::DANGER"
+            pane[..ghosts_at].contains("ring_color("),
+            "a marked edge is drawn solid in its ring_color"
         );
         let draws_at = pane
             .find("let draws = CanvasDraws {")
             .expect("canvas draws in render_pane");
         assert!(
-            pane[ghosts_at..draws_at].contains("diff_mark("),
-            "a dashed theme::DANGER outline must be painted around a removed card's screen rect"
+            pane[ghosts_at..draws_at].contains("diff_mark(")
+                && pane[ghosts_at..draws_at].contains("ring_color("),
+            "a solid mark-coloured ring must be painted around a marked card's screen rect"
         );
     }
 
@@ -6138,9 +6139,9 @@ mod tests {
             .find("let Some(node) = model.nodes.get(&card.id)")
             .expect("non-ghost card block");
         let card = &render_pane[node_at..];
-        let chips_at = card
-            .find("card_chips(")
-            .expect("the card block must call card_chips(");
+        let mark_at = card
+            .find("diff_mark(view, &card.id)")
+            .expect("the card block must call diff_mark(view, &card.id)");
         let selected_at = card
             .find("view.selected.as_deref() == Some(card.id.as_str())")
             .expect("selection branch in the card block");
@@ -6158,8 +6159,8 @@ mod tests {
              selected {selected_at}, accent {accent_at}, warn {warn_at}, handler {handler_at}"
         );
         assert!(
-            chips_at < handler_at,
-            "card_chips must be built in the card render block before the handler"
+            mark_at < handler_at,
+            "the card's diff mark must be read in the card render block before the handler"
         );
 
         let panels = production_source("panels.rs");

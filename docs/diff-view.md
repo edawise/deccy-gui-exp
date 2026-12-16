@@ -155,19 +155,24 @@ ceiling is applied then. A failed text load paints its refusal in red in the vie
 While an answered comparison is displayed, the canvas shows the `to` side's graph — the working
 tree when `to` is `working tree`, or the revision snapshot when `to` is a revision — plus one card
 for every node that exists only on the `from` side, with the edges its record pins. Marks come from
-deccy's graph diff and are carried by the rail's status strip and the card face as chips.
+deccy's graph diff: marked real cards carry a solid outer ring on the canvas and marked edges are
+solid and thick, both in the mark's colour. Card faces carry no chips and no kind glyphs (short id
++ title only, in and out of diff mode); the rail's status strip still carries the diff chip for a
+selection. A slim legend at the top-left of the graph counts `+N added` / `~N changed` / `−N removed`
+while the overlay is answered. In diff view amber means exclusively "changed": the stale edge tint
+and the stale/drift card border are suppressed under an answered overlay.
 
 | Encoding | Meaning | Painted as |
 | --- | --- | --- |
-| `+ added` | ID present only on the `to` side (the displayed side) | Green chip (`#34d399`). |
-| `~ changed` | ID on both sides with a changed fact | Blue chip (`#38bdf8`) and an accent-blue card border. |
-| `− removed` | ID present only on the `from` side | Red chip (`#fb7185`), red card border and red title. |
-| Edge touching a removed node | Removal takes priority over stale/dangling/cycle flags | Dashed red line with its arrowhead kept. |
-| Removed card outline | Same dashed red path a ghost uses | The ghost of the same ID is dropped while its card is displayed. |
+| `+ added` | ID present only on the `to` side (the displayed side) | Solid green ring (`theme::OK`) around the card; solid thick green edges. |
+| `~ changed` | ID on both sides with a changed fact | Solid amber ring (`theme::WARN`) around the card; an edge whose pin was repinned is solid thick amber (a merely changed endpoint does not mark its edges). |
+| `− removed` | ID present only on the `from` side | Solid red ring (`theme::DANGER`) around the card and a red title; the ghost of the same ID is dropped while its card is displayed. |
+| Marked edge | A removed/added pin or endpoint, or a repinned pin; priority Removed > Added > Changed | Solid thick line in the mark colour, whatever stale/unpinned/dangling flags say. Under `hide connectors` a condensed edge inherits a Removed/Added mark of a hidden connector on its path (or a pin change on it), at the same priority. |
+| Removed card outline | The solid red ring above | Replaces the old dashed outline; ghosts keep their dashed red outline + `missing`. |
 | Unmarked node | No difference in the comparison | Dimmed to 25% opacity under the overlay, unless it is in the selected node's neighbourhood. Edges scale too: 15% alpha when neither endpoint is marked, 45% when exactly one is, full when both are or either endpoint is removed. A marked node hit by a generic cause (search/filter/neighbourhood) dims only to 55%. |
 | Ghost | A dangling pin target, never a markable ID | Dimmed like an unmarked node under the overlay (25%, including its dashed stroke), 55% for generic causes. |
 
-A selection or search ring wins over the diff tint. Removed cards can be selected from the canvas
+A selection or search ring wins over the diff ring/tint. Removed cards can be selected from the canvas
 or their changelist row and inspected in `Details`; their claim and rationale paths can be missing on the
 displayed side. Their claim and rationale paths resolve against the store root, so opening one
 opens the working-tree file when it exists and shows a `could not read …` notice when it does not.
