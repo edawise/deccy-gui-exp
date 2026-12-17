@@ -104,6 +104,9 @@ pub struct AppView {
     pub(crate) history_scroll: VirtualListScrollHandle,
     /// The text-diff cache key the centre viewer is showing, if any.
     pub(crate) diff_text_viewer: Option<String>,
+    /// Whether the centre text-diff viewer soft-wraps long lines instead of scrolling
+    /// horizontally. Toggled by the viewer's `wrap off`/`wrap on` button and `alt-z`.
+    pub(crate) diff_text_wrap: bool,
     /// Whether the panes group was last synced with the diff left panel mounted, and the
     /// left width to restore when it returns.
     pub(crate) panes_left_shown: bool,
@@ -351,6 +354,7 @@ impl AppView {
             diff_split,
             history_scroll: VirtualListScrollHandle::new(),
             diff_text_viewer: None,
+            diff_text_wrap: false,
             panes_left_shown: false,
             left_restore_size: theme::LEFT_W,
             centre_restore_size: 0.,
@@ -1411,6 +1415,18 @@ impl AppView {
         cx.notify();
     }
 
+    /// Toggle soft line wrapping in the centre text-diff viewer. Only active while a
+    /// text diff is open, so `alt-z` stays the editor's shortcut everywhere else.
+    pub(crate) fn toggle_diff_text_wrap(&mut self, cx: &mut Context<Self>) {
+        if self.diff_text_viewer.is_none() {
+            return;
+        }
+        self.diff_text_wrap = !self.diff_text_wrap;
+        let state = if self.diff_text_wrap { "on" } else { "off" };
+        self.toast = Some(format!("wrap {state}"));
+        cx.notify();
+    }
+
     /// Drop the gpui session and hand focus back to the rest of the window.
     fn close_editor(&mut self, cx: &mut Context<Self>) {
         self.editor_sub = None;
@@ -1610,6 +1626,17 @@ impl AppView {
             && self.diff_text_viewer.is_some()
         {
             self.close_text_diff(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if key == "z"
+            && modifiers.alt
+            && !modifiers.platform
+            && !self.terminal_focused
+            && self.diff_text_viewer.is_some()
+        {
+            self.toggle_diff_text_wrap(cx);
             cx.stop_propagation();
             return;
         }
@@ -2199,7 +2226,13 @@ impl Render for AppView {
                     cx.stop_propagation();
                 }
             }))
-            .on_action(cx.listener(|view: &mut AppView, _: &ToggleWrap, window, cx| view.toggle_editor_wrap(window, cx)))
+            .on_action(cx.listener(|view: &mut AppView, _: &ToggleWrap, window, cx| {
+                if view.editor.is_some() {
+                    view.toggle_editor_wrap(window, cx);
+                } else if view.diff_text_viewer.is_some() {
+                    view.toggle_diff_text_wrap(cx);
+                }
+            }))
             .child(panels::render_toolbar(self, cx))
             .child(
                 // Stage C: a relative flex_1 wrapper; the graph underlay paints
@@ -4266,6 +4299,41 @@ mod tests {
         assert!(
             unguarded.is_empty(),
             "every cx.notify() in editor_changed must sit inside a refresh_dirty/changed guard: {unguarded:?}: {changed:?}"
+        );
+    }
+
+    #[test]
+    fn toggle_diff_text_wrap_only_acts_while_a_text_diff_is_open() {
+        let view = production_source("view.rs");
+        let toggle = function_source(&view, "fn toggle_diff_text_wrap(");
+        for needle in [
+            "cx: &mut Context<Self>",
+            "self.diff_text_viewer.is_none()",
+            "self.diff_text_wrap = !self.diff_text_wrap",
+            "wrap {state}",
+            "cx.notify()",
+        ] {
+            assert!(
+                toggle.contains(needle),
+                "toggle_diff_text_wrap must contain {needle:?}: {toggle:?}"
+            );
+        }
+        let init = function_source(&view, "pub fn new(");
+        assert!(
+            init.contains("diff_text_wrap: false"),
+            "the diff viewer starts unwrapped: {init:?}"
+        );
+        let on_key = function_source(&view, "fn on_key(");
+        assert!(
+            on_key.contains("toggle_diff_text_wrap(cx)"),
+            "alt-z must toggle diff wrapping while the viewer is open: {on_key:?}"
+        );
+        let key_at = on_key.find("toggle_diff_text_wrap(cx)").expect("alt-z arm");
+        let arm_start = on_key[..key_at].rfind("if key == \"z\"").unwrap_or(0);
+        let arm = &on_key[arm_start..key_at];
+        assert!(
+            arm.contains("self.diff_text_viewer.is_some()") && arm.contains("!self.terminal_focused"),
+            "alt-z for the diff viewer must require an open viewer and no terminal focus: {arm:?}"
         );
     }
 

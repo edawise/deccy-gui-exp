@@ -124,7 +124,10 @@ the **centre pane**, replacing the graph (an open editor still wins over the vie
 editor refuses the viewer with `unsaved changes: save or close the editor first`; opening a real
 editor clears the viewer). While its key is the open viewer the button reads **`hide diff`**;
 otherwise `show diff`. The viewer's header names the path (or `rationale`), the `from → to` sides,
-and a `✕` close button; `Esc` also closes it. A moved rationale pointer is shown as a fact row and
+a `wrap off`/`wrap on` toggle, and a `✕` close button; `Esc` also closes it, and `⌥z`/`Alt+Z`
+toggles wrapping while the viewer is open. Long lines without wrapping scroll horizontally
+inside the centre pane and are clipped there rather than painting under the right rail. A moved
+rationale pointer is shown as a fact row and
 gets no prose diff; added and removed claims stay digest-only. Each toggle has a tooltip (`Show or
 hide the line diff of the two rationale texts` / `Show or hide the line diff of the two claimed
 files`). Prose bytes come from the answered comparison's two snapshots; claim bytes are read from
@@ -134,7 +137,9 @@ rather than from a working-tree file.
 Loads are lazy and start when a diff is shown; while one is pending the viewer says `loading
 diff…`, and a second diff opened meanwhile queues behind the in-flight load (closing the viewer
 drops a still-queued key; an in-flight load may still finish and cache its answer). The viewer
-fills the centre pane — it is not capped at 320px — with its own scroll container, showing:
+fills the centre pane — it is not capped at 320px — with its own scroll container; soft wrapping
+starts off, long lines stay on one line and scroll horizontally (and vertically), and turning
+wrapping on constrains rows to the pane width so they wrap with vertical scrolling only. It shows:
 
 - a unified line diff with three context lines, hunk headers shaped `@@ -a,b +c,d @@`, and a
   right-aligned `old | new` gutter with a `+`, `−` or space marker before each line;

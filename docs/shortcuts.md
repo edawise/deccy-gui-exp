@@ -61,6 +61,18 @@ Active while a file is open in the built-in code editor (and the terminal is not
 
 ---
 
+## Diff Viewer Shortcuts
+
+Active while a centre-pane text diff is open (and no editor is open):
+
+| macOS | Linux / Windows | Action |
+| --- | --- | --- |
+| `⌥z` | `Alt+Z` | Toggle soft line wrapping (`wrap on` / `wrap off`). The viewer header's `wrap off`/`wrap on` button does the same. |
+| `Esc` | `Esc` | Close the text-diff viewer and return to the graph. |
+| Scroll | Scroll | Scroll vertically through the diff; without wrapping, shift-scroll or the horizontal scrollbar scrolls long lines sideways. |
+
+---
+
 ## Terminal Drawer Shortcuts
 
 Active while the drawer's `Terminal` tab is focused (click inside the terminal pane or press `⌃``):

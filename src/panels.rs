@@ -1856,6 +1856,7 @@ pub(crate) fn render_text_diff_pane(view: &mut AppView, cx: &mut Context<AppView
         .diff
         .as_ref()
         .and_then(|diff| diff.text.get(&key).cloned());
+    let wrap = view.diff_text_wrap;
     div()
         .id("diff-text-pane")
         .test_support()
@@ -1863,6 +1864,9 @@ pub(crate) fn render_text_diff_pane(view: &mut AppView, cx: &mut Context<AppView
         .min_h(px(0.))
         .flex()
         .flex_col()
+        // The viewer is confined to the centre pane; long lines must never paint over the
+        // right rail even when wrapping is off and the horizontal scrollbar is in use.
+        .overflow_hidden()
         // Opaque root, like the editor's: floats over the graph underlay.
         .bg(*theme::BACKGROUND)
         .gap_2()
@@ -1879,6 +1883,14 @@ pub(crate) fn render_text_diff_pane(view: &mut AppView, cx: &mut Context<AppView
                         .text_color(*theme::TEXT),
                 )
                 .child(
+                    Button::new("diff-text-wrap")
+                        .label(if wrap { "wrap on" } else { "wrap off" })
+                        .tooltip("Toggle soft line wrapping of the diff")
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(|view, _, _, cx| view.toggle_diff_text_wrap(cx))),
+                )
+                .child(
                     Button::new("diff-text-close")
                         .label("\u{2715}")
                         .tooltip("Close the text diff")
@@ -1893,9 +1905,10 @@ pub(crate) fn render_text_diff_pane(view: &mut AppView, cx: &mut Context<AppView
                 .test_support()
                 .flex_1()
                 .min_h(px(0.))
+                .min_w(px(0.))
                 .flex()
                 .flex_col()
-                .child(crate::diff_view::text_diff_element(&key, state.as_ref())),
+                .child(crate::diff_view::text_diff_element(&key, state.as_ref(), wrap)),
         )
         .into_any_element()
 }
@@ -3804,6 +3817,26 @@ mod tests {
             viewer.contains(".bg(*theme::BACKGROUND)"),
             "the text-diff pane root must paint an opaque background over the graph: {viewer:?}"
         );
+    }
+
+    #[test]
+    fn text_diff_pane_offers_a_wrap_toggle_and_clips_to_the_centre() {
+        let production = hover_production_source("panels.rs");
+        let viewer = hover_function_source(&production, "fn render_text_diff_pane(");
+        for needle in [
+            "Button::new(\"diff-text-wrap\")",
+            "if wrap { \"wrap on\" } else { \"wrap off\" }",
+            ".tooltip(\"Toggle soft line wrapping of the diff\")",
+            "toggle_diff_text_wrap(",
+            "let wrap = view.diff_text_wrap;",
+            ".overflow_hidden()",
+            "text_diff_element(&key, state.as_ref(), wrap)",
+        ] {
+            assert!(
+                viewer.contains(needle),
+                "render_text_diff_pane must contain {needle:?}: {viewer:?}"
+            );
+        }
     }
 
     #[test]

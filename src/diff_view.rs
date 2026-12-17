@@ -1441,9 +1441,13 @@ fn muted_diff_line(id: String, text: String) -> gpui::AnyElement {
 }
 
 /// One text-diff state as the pane paints it: the pending line, the refusal, or the diff itself.
-pub(crate) fn text_diff_element(key: &str, state: Option<&TextDiffState>) -> gpui::AnyElement {
+pub(crate) fn text_diff_element(
+    key: &str,
+    state: Option<&TextDiffState>,
+    wrap: bool,
+) -> gpui::AnyElement {
     match state {
-        Some(TextDiffState::Ready(diff)) => render_text_diff(key, diff),
+        Some(TextDiffState::Ready(diff)) => render_text_diff(key, diff, wrap),
         Some(TextDiffState::Failed(text)) => Label::new(text.clone())
             .id(format!("diff-text-failed:{key}"))
             .text_size(px(theme::TEXT_SMALL))
@@ -1517,9 +1521,11 @@ fn claim_diff_toggle(
 /// `theme::DANGER` at 0.14 alpha, hunk rows in `theme::ACCENT`; `Binary` and `TooLarge` become one
 /// muted line each (`binary content differs (N → M bytes)` / `too large to diff (N → M bytes)`).
 /// Rows are built with `StyledText` + `TextRun` the way `panels::push_terminal_run` does, in Menlo
-/// at `theme::TEXT_MONO`. Exactly one scroll owner: `div().id(format!("diff-text-scroll:{key}"))`
-/// with `overflow_y_scrollbar()` and the id re-applied, filling the centre pane.
-pub(crate) fn render_text_diff(key: &str, diff: &diff_engine::TextDiff) -> gpui::AnyElement {
+/// at `theme::TEXT_MONO`. The viewer owns one scroll container keyed to the diff: without wrap
+/// the rows stay on one line and the container scrolls both axes; with wrap the rows take the
+/// pane's width, the text wraps, and only vertical scrolling remains. The per-key id is re-applied
+/// after the scrollbar wrapper, filling the centre pane.
+pub(crate) fn render_text_diff(key: &str, diff: &diff_engine::TextDiff, wrap: bool) -> gpui::AnyElement {
     let lines = match diff {
         diff_engine::TextDiff::Lines(lines) => lines,
         diff_engine::TextDiff::Binary {
@@ -1585,18 +1591,33 @@ pub(crate) fn render_text_diff(key: &str, diff: &diff_engine::TextDiff) -> gpui:
         if let Some(tint) = tint {
             row = row.bg(tint);
         }
-        rows.push(
-            row.child(StyledText::new(text).with_runs(vec![run]))
-                .into_any_element(),
-        );
+        // In wrap mode the cell takes the remaining row width and may shrink below its
+        // single-line width, so the text wraps inside the pane instead of running past the
+        // right rail. Without wrap the cell keeps its content width and the scroll
+        // container scrolls horizontally.
+        let mut cell = div()
+            .min_w(px(0.))
+            .child(StyledText::new(text).with_runs(vec![run]));
+        if wrap {
+            cell = cell.flex_1();
+        }
+        rows.push(row.child(cell).into_any_element());
     }
 
-    div()
+    let scroll = div()
         .id(format!("diff-text-scroll:{key}"))
         .test_support()
         .flex_1()
-        .min_h(px(0.))
-        .overflow_y_scrollbar()
+        .min_h(px(0.));
+    let scroll = if wrap {
+        scroll
+            .w_full()
+            .whitespace_normal()
+            .overflow_y_scrollbar()
+    } else {
+        scroll.whitespace_nowrap().overflow_scrollbar()
+    };
+    scroll
         .id(format!("diff-text-scroll:{key}"))
         .text_size(px(theme::TEXT_MONO))
         .flex()
@@ -2819,7 +2840,7 @@ mod tests {
         let production = production_source("diff_view.rs");
         let render = function_source(&production, "fn render_text_diff(");
         let compact: String = render.chars().filter(|ch| !ch.is_whitespace()).collect();
-        assert!(compact.contains("fnrender_text_diff(key:&str,diff:&diff_engine::TextDiff)"), "render_text_diff must take the cache key: {render:?}");
+        assert!(compact.contains("fnrender_text_diff(key:&str,diff:&diff_engine::TextDiff,wrap:bool)"), "render_text_diff must take the cache key and wrap flag: {render:?}");
         let per_key_id = "format!(\"diff-text-scroll:{key}\")";
         let marker = ".overflow_y_scrollbar(";
         let scroll_at = compact.find(marker).expect("render_text_diff must own a component scrollbar");
@@ -8219,8 +8240,8 @@ mod tests {
         let compact: String = render.chars().filter(|ch| !ch.is_whitespace()).collect();
 
         assert!(
-            compact.contains("fnrender_text_diff(key:&str,diff:&diff_engine::TextDiff)"),
-            "render_text_diff must take the cache key: {render:?}"
+            compact.contains("fnrender_text_diff(key:&str,diff:&diff_engine::TextDiff,wrap:bool)"),
+            "render_text_diff must take the cache key and wrap flag: {render:?}"
         );
         for needle in ["StyledText", "TextRun"] {
             assert!(
@@ -8271,6 +8292,47 @@ mod tests {
                 "render_text_diff must draw its rows with {needle}: {render:?}"
             );
         }
+    }
+
+    /// Long lines must stay inside the centre pane: without wrap the diff scrolls on both
+    /// axes (clipped by the component scrollbar), with wrap the cells shrink to the row
+    /// width and the text soft-wraps with vertical scrolling only.
+    #[test]
+    fn render_text_diff_scrolls_horizontally_or_wraps_within_the_pane() {
+        let production = production_source("diff_view.rs");
+        let render = function_source(&production, "fn render_text_diff(");
+
+        assert!(
+            render.contains(".overflow_scrollbar()"),
+            "unwrapped diffs need a horizontal scrollbar on the scroll container: {render:?}"
+        );
+        assert_eq!(
+            render.matches(".overflow_y_scrollbar(").count(),
+            1,
+            "wrapped diffs keep one vertical scrollbar branch: {render:?}"
+        );
+        assert!(
+            render.contains(".whitespace_nowrap()") && render.contains(".whitespace_normal()"),
+            "the two wrap branches must set the text white-space explicitly: {render:?}"
+        );
+        assert!(
+            render.contains("min_w(px(0.))") && render.contains("cell = cell.flex_1()"),
+            "a wrapped row cell must be shrinkable and take the remaining row width: {render:?}"
+        );
+        assert!(
+            render.contains("scroll.whitespace_nowrap().overflow_scrollbar()"),
+            "the unwrapped branch must scroll both axes: {render:?}"
+        );
+        assert!(
+            render.contains(".w_full()") && render.contains(".whitespace_normal()"),
+            "the wrapped branch must constrain rows to the pane width: {render:?}"
+        );
+
+        let element = function_source(&production, "fn text_diff_element(");
+        assert!(
+            element.contains("wrap: bool") && element.contains("render_text_diff(key, diff, wrap)"),
+            "text_diff_element must pass the wrap flag through: {element:?}"
+        );
     }
 
     /// Both toggles paint a visible `show diff` / `hide diff` label and a tooltip; a shared
