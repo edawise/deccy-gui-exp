@@ -1,6 +1,6 @@
 # Built-in Editor & Terminal Drawer
 
-`deccy-gui` includes an embedded code editor for inspecting and modifying claimed files, rationale prose, and store settings, along with a collapsible bottom drawer housing a live PTY shell (`Terminal`) and the CLI action log (`Outputs`).
+`deccy-gui` includes an embedded code editor for inspecting and modifying claimed files, rationale, and store settings, along with a collapsible bottom drawer housing a live PTY shell (`Terminal`) and the CLI action log (`Outputs`).
 
 ---
 

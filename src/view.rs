@@ -201,12 +201,11 @@ enum TextLoad {
 /// The load one cache key asks for; `None` names no side the comparison holds.
 ///
 /// A prose key reads the two rationale byte strings the answered comparison already holds, so
-/// nothing is opened; a claim key names a path, and both sides of the request are read through
-/// the capped reader the Diff tab's size ceiling lives in.
+/// nothing is opened; a claim key names a path, and both sides of the answered comparison are
+/// read through the capped reader the Diff tab's size ceiling lives in.
 fn text_load(
     key: &str,
     result: Option<&diff_engine::DiffResult>,
-    request: &diff_engine::DiffRequest,
     root: PathBuf,
     path_var: std::ffi::OsString,
 ) -> Option<TextLoad> {
@@ -224,11 +223,15 @@ fn text_load(
         });
     }
     let (_id, path) = key.strip_prefix("claim:")?.split_once(':')?;
+    // Read the claim from the comparison whose facts are on screen, not from the live
+    // request: a pending side change updates `request` before its answer lands, and the
+    // displayed result (basis, facts, removed cards) still belongs to `from`/`to` below.
+    let result = result?;
     Some(TextLoad::Claim {
         root,
         path_var,
-        from: request.from.clone(),
-        to: request.to.clone(),
+        from: result.from.clone(),
+        to: result.to.clone(),
         path: path.to_string(),
     })
 }
@@ -249,17 +252,31 @@ fn load_text_diff(load: TextLoad) -> TextDiffState {
                 Ok(oracle) => oracle,
                 Err(refusal) => return TextDiffState::Failed(refusal.to_string()),
             };
-            let from_bytes =
-                diff_engine::side_bytes_capped(&root, oracle.as_ref(), &from, &path, cap);
+            let from_bytes = diff_engine::side_bytes_capped_or_absent(
+                &root,
+                oracle.as_ref(),
+                &from,
+                &path,
+                cap,
+            );
             let from_bytes = match from_bytes {
-                Ok(bytes) => bytes,
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => Vec::new(),
                 Err(text) => return TextDiffState::Failed(text),
             };
-            let to_bytes = diff_engine::side_bytes_capped(&root, oracle.as_ref(), &to, &path, cap);
-            match to_bytes {
-                Ok(bytes) => TextDiffState::Ready(diff_engine::text_diff(&from_bytes, &bytes)),
-                Err(text) => TextDiffState::Failed(text),
-            }
+            let to_bytes = diff_engine::side_bytes_capped_or_absent(
+                &root,
+                oracle.as_ref(),
+                &to,
+                &path,
+                cap,
+            );
+            let to_bytes = match to_bytes {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => Vec::new(),
+                Err(text) => return TextDiffState::Failed(text),
+            };
+            TextDiffState::Ready(diff_engine::text_diff(&from_bytes, &to_bytes))
         }
     }
 }
@@ -1148,11 +1165,10 @@ impl AppView {
             return;
         };
         let generation = diff.generation;
-        let request = diff.request.clone();
         let result = diff.result.clone();
         let root = self.root.clone();
         let path_var = std::env::var_os("PATH").unwrap_or_default();
-        let Some(load) = text_load(&key, result.as_deref(), &request, root, path_var) else {
+        let Some(load) = text_load(&key, result.as_deref(), root, path_var) else {
             // No side holds this key: an unanswerable load must end as a refusal, never as a
             // `Loading` entry with no task to resolve it. No slot is claimed here, so the
             // caller's drain loop moves straight on to the next queued key.

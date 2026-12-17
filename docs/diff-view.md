@@ -4,7 +4,7 @@ Diff mode is a read-only view of what `deccy diff` found between two sides of a 
 can be the working tree or a revision; the canvas draws the `to` side's graph with cards for nodes
 that exist only on the `from` side. A left pane — visible only in diff mode — picks the two sides
 from a graph of the repository's recent revisions (top half) and lists impact and
-added/removed/changed nodes (bottom half); a node's prose or claim text diff opens in the centre
+added/removed/changed nodes (bottom half); a node's rationale or claim text diff opens in the centre
 pane, replacing the graph until it is closed. No record is written and no structural action is added: the `deccy` CLI
 remains the only writer, and the top bar's `actions` dropdown remains the place for `validate`, `repin` and
 `refresh claims` when the canvas shows the working tree.
@@ -102,7 +102,7 @@ title is red; the selected node's row fills with the selection colour:
 
 - The row's marker is `+`, `−` or `~`, followed by an 8-character ID, the title, `<kind> · <type>`,
   and — for changed nodes — a one-line summary of the changed facts, in record order (kind, type,
-  title, rationale), then prose, claims and pins, with terms such as `claims +1 ~1` and `pins −1`
+  title, rationale), then rationale, claims and pins, with terms such as `claims +1 ~1` and `pins −1`
   omitted when that part did not change.
 - A row whose node is in the displayed graph selects that node on click. A row for an ID that is
   absent from the working tree also carries the muted note `not in the working tree`; removed
@@ -111,35 +111,41 @@ title is red; the selected node's row fills with the selection colour:
 - Selecting a marked node pins a **`Changes · <id8>`** section in its own scroll sub-block at the
   bottom of the changelist half. For a changed node it lists one line
   per changed fact: the abbreviated `digest <from> → <to>`, then field changes such as
-  `title "Before" → "After"` and `rationale "<old>" → "<new>"`, `prose <N> → <M> bytes`, claim rows
+  `title "Before" → "After"` and `rationale "<old>" → "<new>"`, `rationale <N> → <M> bytes`, claim rows
   (`claim + <path> <hash>`, `claim − …`, `claim ~ …`) and pin rows (`pin +/−/~ <end> <id8> …`).
-  Added and removed nodes get a single line instead: `added <kind> · <type>` or `removed <kind> ·
-  <type>`.
+  Added and removed nodes show `added <kind> · <type>` or `removed <kind> · <type>`, then their
+  `rationale 0 → <N> bytes` / `rationale <N> → 0 bytes` line when they carry rationale, and one claim row per
+  recorded claim (`claim + <path> <hash>` for added, `claim − <path> <hash>` for removed).
 
 ### Text Diffs in the Centre Pane
 
-A **`show diff`** button appears under a changed node's `prose` fact row when the rationale pointer
-is the same on both sides, and under a re-hashed (`claim ~`) row. Clicking it opens that diff in
+The content-bearing fact lines in the **`Changes · <id8>`** section are clickable instead of
+having separate buttons: any rationale fact row whose two sides hold different rationale content
+(a changed node's `rationale` row or moved-`rationale` field row, and an added or removed node's
+`rationale` row, whose absent side is empty) and every claim fact row (`claim +`, `claim −`,
+`claim ~`, including each claim of an added or removed node). Clicking a line opens that diff in
 the **centre pane**, replacing the graph (an open editor still wins over the viewer, and a dirty
 editor refuses the viewer with `unsaved changes: save or close the editor first`; opening a real
-editor clears the viewer). While its key is the open viewer the button reads **`hide diff`**;
-otherwise `show diff`. The viewer's header names the path (or `rationale`), the `from → to` sides,
-a `wrap off`/`wrap on` toggle, and a `✕` close button; `Esc` also closes it, and `⌥z`/`Alt+Z`
-toggles wrapping while the viewer is open. Long lines without wrapping scroll horizontally
-inside the centre pane and are clipped there rather than painting under the right rail. A moved
-rationale pointer is shown as a fact row and
-gets no prose diff; added and removed claims stay digest-only. Each toggle has a tooltip (`Show or
-hide the line diff of the two rationale texts` / `Show or hide the line diff of the two claimed
-files`). Prose bytes come from the answered comparison's two snapshots; claim bytes are read from
-both sides of the request through the capped reader, so a `to` revision's bytes come from the VCS
-rather than from a working-tree file.
+editor clears the viewer); clicking the open line again closes the viewer, as does the header's
+`✕` button or `Esc`. The open line is highlighted. The viewer's header names the path (or
+`rationale`), the `from → to` sides, a `wrap off`/`wrap on` toggle, and the `✕` close button;
+`⌥z`/`Alt+Z` toggles wrapping while the viewer is open. Long lines without wrapping scroll
+horizontally inside the centre pane and are clipped there rather than painting under the right
+rail. Rationale bytes come from the answered comparison's two snapshots; claim bytes are read
+from both sides of the answered comparison through the capped reader, so a `to` revision's bytes
+come from the VCS rather than from a working-tree file, and a pending recompute's newer request
+cannot leak the latest revision into the displayed comparison's facts. A claim path simply absent on one side is read as
+empty content, so a newly added or deleted file shows all added or all removed lines; other read
+failures (symlink, over-cap, conflict, missing repository) still refuse in red.
 
 Loads are lazy and start when a diff is shown; while one is pending the viewer says `loading
 diff…`, and a second diff opened meanwhile queues behind the in-flight load (closing the viewer
 drops a still-queued key; an in-flight load may still finish and cache its answer). The viewer
 fills the centre pane — it is not capped at 320px — with its own scroll container; soft wrapping
 starts off, long lines stay on one line and scroll horizontally (and vertically), and turning
-wrapping on constrains rows to the pane width so they wrap with vertical scrolling only. It shows:
+wrapping on constrains rows to the pane width so they wrap with vertical scrolling only. A
+wrapped row keeps its line-number/marker gutter as a fixed non-wrapping column and wraps only the
+line content beside it, so continuation lines stay aligned under the content. It shows:
 
 - a unified line diff with three context lines, hunk headers shaped `@@ -a,b +c,d @@`, and a
   right-aligned `old | new` gutter with a `+`, `−` or space marker before each line;
@@ -199,7 +205,7 @@ Working-tree-only affordances are disabled while the revision is shown:
   `Rationale` tab's `edit` button and a card's `open claims/rationale in editor` items are all
   live, resolving paths against the store root (a file the revision renamed may instead produce
   a `could not read …` notice). Saving writes the working-tree file and reloads/recomputes the
-  diff; it never alters the revision. Displayed prose still comes from the comparison's
+  diff; it never alters the revision. Displayed rationale still comes from the comparison's
   snapshot — the `to` side, or the `from` side for a removed card — rather than from disk.
 - A card's context menu disables only `validate store` under a revision basis; `copy id`,
   `centre on card` and the two editor items still work.
@@ -240,7 +246,7 @@ Navigation](interface-and-graph.md#diff-overlay).
   [Revision Basis](#revision-basis)).
 - A revision side with no `.deccy/nodes`, or a working tree with a stray file in `.deccy/nodes`, is
   refused with the loader's own refusal — the GUI does not invent an explanation.
-- Only text within the byte and line caps is diffed; over-cap prose or claim sides produce `too
+- Only text within the byte and line caps is diffed; over-cap rationale or claim sides produce `too
   large to diff (…)` or a refusal, and binary bytes produce `binary content differs (…)`. There
   is no free-text revision field: sides are picked from the history rows (working tree or one of
   the listed revisions), so every side this view can ask for is a revision the VCS listed.

@@ -154,7 +154,7 @@ Both search and filters use **spotlight semantics**: they highlight matching car
    - Title
    - `type` (`kind_type`)
    - Claimed file paths
-   *(Note: Rationale prose is not searched, and ghost cards never match a non-empty search query.)*
+   *(Note: Rationale is not searched, and ghost cards never match a non-empty search query.)*
 3. Every matching card receives a `2px` accent-blue border, while non-matching cards dim.
 4. Press `Enter` to select the next matching node, or `Shift-Enter` to select the previous matching node (wrapping around in store order).
 5. **Leaving Search vs. Clearing Search**:

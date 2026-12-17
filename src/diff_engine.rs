@@ -265,6 +265,93 @@ pub fn side_bytes_capped(
     Ok(bytes)
 }
 
+/// Like [`side_bytes_capped`], but a path that simply does not exist on this side is `Ok(None)`
+/// instead of an error. That lets an added or removed claim diff the file against an empty side,
+/// while every confinement, regular-file and size-cap rule still refuses as before.
+pub fn side_bytes_capped_or_absent(
+    root: &Path,
+    oracle: Option<&deccy::vcs::Oracle>,
+    side: &DiffSide,
+    path: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    match side {
+        DiffSide::WorkingTree => {
+            if working_tree_path_absent(root, path) {
+                return Ok(None);
+            }
+            side_bytes_capped(root, oracle, side, path, max_bytes).map(Some)
+        }
+        DiffSide::Revision(revision) => {
+            let oracle = oracle.ok_or_else(|| {
+                format!(
+                    "no repository to read {path} at {revision}: no .jj or .git with jj or git on PATH"
+                )
+            })?;
+            match oracle.file_at(revision, path) {
+                Ok(bytes) => {
+                    let size = bytes.len() as u64;
+                    if size > max_bytes {
+                        Err(over_cap(path, size, max_bytes))
+                    } else {
+                        Ok(Some(bytes))
+                    }
+                }
+                Err(refusal) if revision_path_absent(&refusal) => Ok(None),
+                Err(refusal) => Err(refusal.to_string()),
+            }
+        }
+    }
+}
+
+/// Whether a confined working-tree path is absent: every ordinary component before the end
+/// exists, and the first missing one is a genuine `NotFound`. Invalid shapes, symlinks, a
+/// non-directory parent and other I/O errors answer `false` so `side_bytes_capped` keeps
+/// producing its own refusal for them.
+fn working_tree_path_absent(root: &Path, path: &str) -> bool {
+    let relative = Path::new(path);
+    if relative.as_os_str().is_empty() || !relative.components().all(is_normal) {
+        return false;
+    }
+    let mut resolved = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        resolved.push(name);
+        if !resolved.starts_with(root) {
+            return false;
+        }
+        match fs::symlink_metadata(&resolved) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Whether the VCS refusal for `file_at` says the path is simply absent at that revision.
+/// Both backends report a missing path as a failed command with their own wording; anything
+/// else (a conflict, a broken tool, a non-revision) must keep travelling as a refusal.
+fn revision_path_absent(refusal: &deccy::refusal::Refusal) -> bool {
+    let mut text = refusal.reason.to_lowercase();
+    for line in &refusal.evidence {
+        text.push('\n');
+        text.push_str(&line.to_lowercase());
+    }
+    [
+        "no such path",
+        "does not exist",
+        "doesn't exist",
+        "no such file",
+        "exists on disk, but not in",
+        "not found in revision",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 /// The refusal one over-cap side answers with: the path, the size found and the ceiling asked for.
 fn over_cap(path: &str, size: u64, max_bytes: u64) -> String {
     format!(
@@ -633,8 +720,9 @@ mod tests {
 
     // Targeted imports: `use super::*` would also drag in the production doc aliases.
     use super::{
-        compute, from_snapshots, side_bytes, side_bytes_capped, text_diff, DiffError, DiffRequest,
-        DiffSide, LineKind, Mark, TextDiff, MAX_TEXT_BYTES, MAX_TEXT_LINES,
+        compute, from_snapshots, side_bytes, side_bytes_capped, side_bytes_capped_or_absent,
+        text_diff, DiffError, DiffRequest, DiffSide, LineKind, Mark, TextDiff, MAX_TEXT_BYTES,
+        MAX_TEXT_LINES,
     };
 
     static NEXT_STORE: AtomicUsize = AtomicUsize::new(0);
@@ -2698,6 +2786,109 @@ mod tests {
             .min()
             .unwrap_or(rest.len());
         &rest[..end]
+    }
+
+    /// A path absent from one side is `Ok(None)` so one-sided content diffs can treat it as
+    /// empty, while confinement, regular-file and size-cap refusals still stay errors.
+    #[test]
+    fn side_bytes_capped_or_absent_answers_none_only_for_a_missing_file() {
+        let store = Store::new("optional-working");
+        let root = store.path();
+        assert_eq!(
+            side_bytes_capped_or_absent(
+                root,
+                None,
+                &DiffSide::WorkingTree,
+                "gone.txt",
+                MAX_TEXT_BYTES as u64,
+            )
+            .expect("a missing working-tree file is absence, not an error"),
+            None
+        );
+
+        fs::write(root.join("there.txt"), b"there\n").expect("write the file");
+        assert_eq!(
+            side_bytes_capped_or_absent(
+                root,
+                None,
+                &DiffSide::WorkingTree,
+                "there.txt",
+                MAX_TEXT_BYTES as u64,
+            )
+            .expect("an existing file reads"),
+            Some(b"there\n".to_vec())
+        );
+
+        let over = vec![b'x'; MAX_TEXT_BYTES + 1];
+        fs::write(root.join("big.txt"), &over).expect("write the over-cap file");
+        assert!(
+            side_bytes_capped_or_absent(
+                root,
+                None,
+                &DiffSide::WorkingTree,
+                "big.txt",
+                MAX_TEXT_BYTES as u64,
+            )
+            .is_err(),
+            "an over-cap file is still a refusal, not absence"
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("there.txt"), root.join("alias.txt"))
+                .expect("write a symlink");
+            assert!(
+                side_bytes_capped_or_absent(
+                    root,
+                    None,
+                    &DiffSide::WorkingTree,
+                    "alias.txt",
+                    MAX_TEXT_BYTES as u64,
+                )
+                .is_err(),
+                "a symlink is still a refusal, not absence"
+            );
+        }
+    }
+
+    #[test]
+    fn side_bytes_capped_or_absent_reads_an_absent_revision_path_as_none() {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        let store = Store::new("optional-revision");
+        let root = store.path();
+        fs::write(root.join("present.txt"), b"present\n").expect("write the file");
+        git(root, &["init", "--initial-branch=main", "."]);
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-m", "first"]);
+        let oracle = deccy::vcs::open(root, &path_var())
+            .expect("open the oracle")
+            .expect("the fixture is a git repository");
+
+        assert_eq!(
+            side_bytes_capped_or_absent(
+                root,
+                Some(&oracle),
+                &DiffSide::Revision("HEAD".to_string()),
+                "present.txt",
+                MAX_TEXT_BYTES as u64,
+            )
+            .expect("a committed file reads"),
+            Some(b"present\n".to_vec())
+        );
+        assert_eq!(
+            side_bytes_capped_or_absent(
+                root,
+                Some(&oracle),
+                &DiffSide::Revision("HEAD".to_string()),
+                "absent.txt",
+                MAX_TEXT_BYTES as u64,
+            )
+            .expect("a path absent at the revision is absence, not an error"),
+            None
+        );
     }
 
     /// A working-tree side over the cap is refused before anything is read, and the refusal

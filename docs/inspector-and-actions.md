@@ -1,13 +1,13 @@
 # Inspector & CLI Actions
 
-The right-hand inspector rail (`380px` wide by default) is shown **only while a node is selected** — with nothing selected the graph takes the full width. It lets you examine the selected node's metadata, claims, pins, warnings, and rationale prose. Store maintenance actions and the diff toggle live in the top bar's **`actions`** dropdown instead of the rail.
+The right-hand inspector rail (`380px` wide by default) is shown **only while a node is selected** — with nothing selected the graph takes the full width. It lets you examine the selected node's metadata, claims, pins, warnings, and rationale. Store maintenance actions and the diff toggle live in the top bar's **`actions`** dropdown instead of the rail.
 
 ## Tab Bar & Warning Status Strip
 
 At the top of the right rail are two tabs spanning the rail's full width:
 
 - **`Details`** — Node ID, claimed files, connector pins, and kind/type metadata.
-- **`Rationale`** — Rendered rationale prose and an `edit` button for opening the rationale file in the built-in editor (working-tree canvas only).
+- **`Rationale`** — Rendered rationale and an `edit` button for opening the rationale file in the built-in editor (working-tree canvas only).
 
 (There is no `Diff` tab here: entering diff mode replaces the left side with the diff left pane — see [Diff View](diff-view.md) — and the toggle itself is in the top bar's `actions` dropdown.)
 
@@ -63,11 +63,11 @@ renamed it away. Leaving diff mode restores the working-tree model and its actio
 
 ## `Rationale` Tab
 
-When the answered `to` side of a diff is a revision, prose comes from the comparison's
+When the answered `to` side of a diff is a revision, rationale comes from the comparison's
 snapshot — the `to` side, or the `from` side for a removed card — rather than from disk. The
 `edit` button is still shown and opens the working-tree rationale file.
 
-With a working-tree basis, the `Rationale` tab displays the prose file referenced by the selected node's rationale pointer (resolved relative to `.deccy/`):
+With a working-tree basis, the `Rationale` tab displays the rationale file referenced by the selected node's rationale pointer (resolved relative to `.deccy/`):
 
 - **`edit` Button**: When the selected node has a rationale pointer, a right-aligned `edit` button appears at the top of the tab. Clicking it opens the rationale file in the built-in code editor.
 - **Markdown Rendering**: If the rationale path ends in `.md`, `.mdx`, or `.markdown` (case-insensitive), it renders as formatted dark-themed Markdown with selectable text, syntax-highlighted code blocks, and clickable links (which open in your system browser).

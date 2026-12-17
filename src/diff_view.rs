@@ -23,7 +23,7 @@ use gpui::component::resizable::{resizable_panel, v_resizable};
 use gpui::component::scroll::ScrollableElement as _;
 use gpui::component::Sizable as _;
 use gpui::prelude::*;
-use gpui::{canvas, div, font, point, px, Hsla, PathBuilder, Rgba, StyledText, TextRun};
+use gpui::{canvas, div, font, point, px, CursorStyle, Hsla, PathBuilder, Rgba, StyledText, TextRun};
 
 use crate::diff_engine;
 use crate::theme;
@@ -146,14 +146,19 @@ fn status_line(diff: Option<&DiffState>) -> (String, Rgba) {
     }
 }
 
-/// `from <side>` / `to <side>` for the two sides the live request names.
+/// `from <side>` / `to <side>` for the two sides of the answered comparison, falling back to
+/// the live request only while no answer has landed yet.
 pub(crate) fn side_labels(diff: Option<&DiffState>) -> (String, String) {
     let Some(diff) = diff else {
         return ("from".to_string(), "to".to_string());
     };
+    let (from, to) = match diff.result.as_deref() {
+        Some(result) => (&result.from, &result.to),
+        None => (&diff.request.from, &diff.request.to),
+    };
     (
-        format!("from {}", diff.request.from.label()),
-        format!("to {}", diff.request.to.label()),
+        format!("from {}", from.label()),
+        format!("to {}", to.label()),
     )
 }
 
@@ -207,7 +212,7 @@ fn counts_part(label: &str, counts: (usize, usize, usize)) -> Option<String> {
 }
 
 /// "title, claims +1 ~1, pins −1": the compact one-line summary of one changed node, fields in record order
-/// (kind, type, title, rationale), then prose, then claims, then pins; omitted parts leave no stray separators.
+/// (kind, type, title, rationale), then rationale, then claims, then pins; omitted parts leave no stray separators.
 #[allow(dead_code)] // the Diff tab body lands later, tests cover it now
 pub(crate) fn summarize(change: &deccy::diff::NodeChange) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -216,8 +221,8 @@ pub(crate) fn summarize(change: &deccy::diff::NodeChange) -> String {
             parts.push(name.to_string());
         }
     }
-    if change.prose.is_some() {
-        parts.push("prose".to_string());
+    if change.prose.is_some() && !parts.iter().any(|part| part == "rationale") {
+        parts.push("rationale".to_string());
     }
     if let Some(part) = counts_part(
         "claims",
@@ -234,7 +239,7 @@ pub(crate) fn summarize(change: &deccy::diff::NodeChange) -> String {
     parts.join(", ")
 }
 
-/// One detail row per changed fact, in this order: digest, then each field change, prose, claims, pins.
+/// One detail row per changed fact, in this order: digest, then each field change, rationale, claims, pins.
 /// Digests are abbreviated to their first 8 characters; ids in pin rows to their first 8 characters.
 #[allow(dead_code)] // the Diff tab body lands later, tests cover it now
 pub(crate) fn fact_lines(change: &deccy::diff::NodeChange) -> Vec<String> {
@@ -261,7 +266,7 @@ pub(crate) fn fact_lines(change: &deccy::diff::NodeChange) -> Vec<String> {
     }
     if let Some(prose) = change.prose.as_ref() {
         lines.push(format!(
-            "prose {} \u{2192} {} bytes",
+            "rationale {} \u{2192} {} bytes",
             prose.from_bytes, prose.to_bytes
         ));
     }
@@ -707,7 +712,7 @@ fn diff_body(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> Vec<gpui::A
 
 /// One fact line of a changed node: a claim/pin line takes its marker's colour (`theme::OK`,
 /// `theme::DANGER` or `theme::ACCENT`), and every other line — the digest, the field changes
-/// and the prose line — takes `theme::ACCENT`. The painted text is the [`fact_lines`] line
+/// and the rationale line — takes `theme::ACCENT`. The painted text is the [`fact_lines`] line
 /// unchanged.
 fn fact_line_element(index: usize, line: String) -> gpui::AnyElement {
     let colour = match line.split_once(' ') {
@@ -726,6 +731,71 @@ fn fact_line_element(index: usize, line: String) -> gpui::AnyElement {
         .text_size(px(theme::TEXT_SMALL))
         .text_color(colour)
         .into_any_element()
+}
+
+/// The node record one side of an answered comparison holds, if any.
+fn snapshot_node<'a>(
+    result: &'a diff_engine::DiffResult,
+    id: &str,
+    from: bool,
+) -> Option<&'a deccy::store::Node> {
+    let snapshot = if from {
+        &result.from_snapshot
+    } else {
+        &result.to_snapshot
+    };
+    snapshot.node(id).map(|entry| &entry.node)
+}
+
+/// The rationale bytes one side holds for `id`; an absent node or a null pointer is empty.
+fn rationale_bytes<'a>(
+    result: &'a diff_engine::DiffResult,
+    id: &str,
+    from: bool,
+) -> &'a [u8] {
+    snapshot_node(result, id, from)
+        .and_then(|node| node.rationale.as_deref())
+        .unwrap_or(&[])
+}
+
+/// Whether the two sides hold different rationale content for `id`, including when one side
+/// has no node at all and when the rationale pointer moved to a new file.
+fn rationale_differs(result: &diff_engine::DiffResult, id: &str) -> bool {
+    rationale_bytes(result, id, true) != rationale_bytes(result, id, false)
+}
+
+/// Facts for a node that exists on only one side: its rationale size against the empty side and
+/// every claim it records, marked added (`true`) or removed (`false`). The returned offsets
+/// name the rationale line and the claim paths in path order so the caller can wire clicks.
+fn one_sided_facts(
+    result: &diff_engine::DiffResult,
+    id: &str,
+    added: bool,
+) -> (Vec<String>, Option<usize>, Vec<String>) {
+    let Some(node) = snapshot_node(result, id, !added) else {
+        return (Vec::new(), None, Vec::new());
+    };
+    let mut lines = Vec::new();
+    let mut prose_line = None;
+    let prose = node.rationale.as_deref().unwrap_or(&[]);
+    if !prose.is_empty() {
+        prose_line = Some(lines.len());
+        lines.push(if added {
+            format!("rationale 0 \u{2192} {} bytes", prose.len())
+        } else {
+            format!("rationale {} \u{2192} 0 bytes", prose.len())
+        });
+    }
+    let mut claim_paths = Vec::new();
+    for (path, hash) in &node.record.claims {
+        claim_paths.push(path.clone());
+        lines.push(if added {
+            format!("claim + {path} {}", short(hash, 8))
+        } else {
+            format!("claim \u{2212} {path} {}", short(hash, 8))
+        });
+    }
+    (lines, prose_line, claim_paths)
 }
 
 /// The selected marked node's facts, pinned in their own scroll sub-block at the bottom of
@@ -749,18 +819,31 @@ fn diff_facts(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> gpui::AnyE
             if let Some(change) = result.graph.changed.iter().find(|entry| entry.id == id) {
                 let prose_at = 1 + change.fields.len();
                 let claims_at = prose_at + usize::from(change.prose.is_some());
+                let prose_toggle_at = if change.prose.is_some() {
+                    Some(prose_at)
+                } else if rationale_differs(&result, &id) {
+                    change
+                        .fields
+                        .iter()
+                        .position(|field| {
+                            matches!(field, deccy::diff::FieldChange::Rationale { .. })
+                        })
+                        .map(|index| 1 + index)
+                } else {
+                    None
+                };
                 for (index, line) in fact_lines(change).into_iter().enumerate() {
-                    block = block.child(fact_line_element(index, line));
-                    if change.prose.is_some() && index == prose_at {
-                        block = block.child(prose_diff_toggle(view, cx, &id));
-                    }
-                    if index >= claims_at && index - claims_at < change.claims.len() {
-                        if let deccy::diff::ClaimChange::Rehashed { path, .. } =
-                            &change.claims[index - claims_at]
-                        {
-                            block = block.child(claim_diff_toggle(view, cx, &id, path));
-                        }
-                    }
+                    let target = if prose_toggle_at == Some(index) {
+                        Some(prose_key(&id))
+                    } else if index >= claims_at && index - claims_at < change.claims.len() {
+                        Some(claim_key(&id, change.claims[index - claims_at].path()))
+                    } else {
+                        None
+                    };
+                    block = block.child(match target {
+                        Some(key) => clickable_fact_line(view, cx, index, line, key),
+                        None => fact_line_element(index, line),
+                    });
                 }
             }
         }
@@ -776,6 +859,21 @@ fn diff_facts(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> gpui::AnyE
                     .text_size(px(theme::TEXT_SMALL))
                     .text_color(*theme::OK),
                 );
+                let (lines, prose_line, claim_paths) = one_sided_facts(&result, &id, true);
+                let claims_at = lines.len() - claim_paths.len();
+                for (index, line) in lines.into_iter().enumerate() {
+                    let target = if prose_line == Some(index) {
+                        Some(prose_key(&id))
+                    } else if index >= claims_at && index - claims_at < claim_paths.len() {
+                        Some(claim_key(&id, &claim_paths[index - claims_at]))
+                    } else {
+                        None
+                    };
+                    block = block.child(match target {
+                        Some(key) => clickable_fact_line(view, cx, index, line, key),
+                        None => fact_line_element(index, line),
+                    });
+                }
             }
         }
         diff_engine::Mark::Removed => {
@@ -790,6 +888,21 @@ fn diff_facts(view: &mut AppView, cx: &mut gpui::Context<AppView>) -> gpui::AnyE
                     .text_size(px(theme::TEXT_SMALL))
                     .text_color(*theme::DANGER),
                 );
+                let (lines, prose_line, claim_paths) = one_sided_facts(&result, &id, false);
+                let claims_at = lines.len() - claim_paths.len();
+                for (index, line) in lines.into_iter().enumerate() {
+                    let target = if prose_line == Some(index) {
+                        Some(prose_key(&id))
+                    } else if index >= claims_at && index - claims_at < claim_paths.len() {
+                        Some(claim_key(&id, &claim_paths[index - claims_at]))
+                    } else {
+                        None
+                    };
+                    block = block.child(match target {
+                        Some(key) => clickable_fact_line(view, cx, index, line, key),
+                        None => fact_line_element(index, line),
+                    });
+                }
             }
         }
     }
@@ -1465,21 +1578,23 @@ fn viewer_is(view: &AppView, key: &str) -> bool {
     view.diff_text_viewer.as_deref() == Some(key)
 }
 
-/// The prose toggle of one changed node: it opens the centre viewer for the node's prose
-/// diff, or closes the viewer when that key is already open.
-fn prose_diff_toggle(
+/// A fact line that opens its content diff when clicked, or closes the viewer when its diff is
+/// already the open one. The line keeps the same id and colour as a plain fact line; clicking it
+/// (rather than a separate `show diff`/`hide diff` button) is the toggle.
+fn clickable_fact_line(
     view: &AppView,
     cx: &mut gpui::Context<AppView>,
-    id: &str,
+    index: usize,
+    line: String,
+    key: String,
 ) -> gpui::AnyElement {
-    let key = prose_key(id);
     let open = viewer_is(view, &key);
-    let click_key = key.clone();
-    Button::new(format!("diff-text:prose:{id}"))
-        .label(if open { "hide diff" } else { "show diff" })
-        .tooltip("Show or hide the line diff of the two rationale texts")
-        .ghost()
-        .small()
+    let click_key = key;
+    let mut row = div()
+        .id(format!("diff-fact-hit:{index}"))
+        .test_support()
+        .cursor(CursorStyle::PointingHand)
+        .hover(|style| style.bg(Rgba { a: 0.08, ..*theme::ACCENT }))
         .on_click(cx.listener(move |view, _, _, cx| {
             if viewer_is(view, &click_key) {
                 view.close_text_diff(cx);
@@ -1487,33 +1602,11 @@ fn prose_diff_toggle(
                 view.open_text_diff(click_key.clone(), cx);
             }
         }))
-        .into_any_element()
-}
-
-/// The toggle of one re-hashed claim: it opens the centre viewer for the claim's diff, or
-/// closes the viewer when that key is already open.
-fn claim_diff_toggle(
-    view: &AppView,
-    cx: &mut gpui::Context<AppView>,
-    id: &str,
-    path: &str,
-) -> gpui::AnyElement {
-    let key = claim_key(id, path);
-    let open = viewer_is(view, &key);
-    let click_key = key.clone();
-    Button::new(format!("diff-text:claim:{id}:{path}"))
-        .label(if open { "hide diff" } else { "show diff" })
-        .tooltip("Show or hide the line diff of the two claimed files")
-        .ghost()
-        .small()
-        .on_click(cx.listener(move |view, _, _, cx| {
-            if viewer_is(view, &click_key) {
-                view.close_text_diff(cx);
-            } else {
-                view.open_text_diff(click_key.clone(), cx);
-            }
-        }))
-        .into_any_element()
+        .child(fact_line_element(index, line));
+    if open {
+        row = row.bg(Rgba { a: 0.12, ..*theme::ACCENT });
+    }
+    row.into_any_element()
 }
 
 /// One unified diff, rendered: one row per line with an `old | new` gutter, a `+` / `−` / ` `
@@ -1578,30 +1671,62 @@ pub(crate) fn render_text_diff(key: &str, diff: &diff_engine::TextDiff, wrap: bo
             .new_no
             .map(|number| number.to_string())
             .unwrap_or_default();
-        let text = format!("{old:>4} | {new:>4} {marker} {}", line.text);
-        let run = TextRun {
-            len: text.len(),
-            font: font("Menlo"),
-            color: Hsla::from(color),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
+        let gutter = format!("{old:>4} | {new:>4} {marker} ");
+        let body = line.text.clone();
         let mut row = div().flex().flex_row().w_full();
         if let Some(tint) = tint {
             row = row.bg(tint);
         }
-        // In wrap mode the cell takes the remaining row width and may shrink below its
-        // single-line width, so the text wraps inside the pane instead of running past the
-        // right rail. Without wrap the cell keeps its content width and the scroll
-        // container scrolls horizontally.
-        let mut cell = div()
-            .min_w(px(0.))
-            .child(StyledText::new(text).with_runs(vec![run]));
         if wrap {
-            cell = cell.flex_1();
+            // The marker gutter stays a fixed, non-wrapping left column and only the content
+            // wraps in the shrinkable cell beside it, so continuation lines align under the
+            // content and the marker/gutter never drift into the wrapped text.
+            let gutter_run = TextRun {
+                len: gutter.len(),
+                font: font("Menlo"),
+                color: Hsla::from(color),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let body_run = TextRun {
+                len: body.len(),
+                font: font("Menlo"),
+                color: Hsla::from(color),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            rows.push(
+                row.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(StyledText::new(gutter).with_runs(vec![gutter_run])),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(StyledText::new(body).with_runs(vec![body_run])),
+                )
+                .into_any_element(),
+            );
+        } else {
+            let text = format!("{gutter}{body}");
+            let run = TextRun {
+                len: text.len(),
+                font: font("Menlo"),
+                color: Hsla::from(color),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            rows.push(
+                row.child(StyledText::new(text).with_runs(vec![run]))
+                    .into_any_element(),
+            );
         }
-        rows.push(row.child(cell).into_any_element());
     }
 
     let scroll = div()
@@ -3705,8 +3830,8 @@ mod tests {
         );
         assert_eq!(
             summarize(&change(vec![], Some(prose_change()), vec![], vec![])),
-            "prose",
-            "a node whose only difference is its prose summarizes to that one word"
+            "rationale",
+            "a node whose only difference is its rationale summarizes to that one word"
         );
         assert_eq!(
             summarize(&change(
@@ -3750,8 +3875,8 @@ mod tests {
                 vec![claim_added(), claim_removed(), claim_rehashed()],
                 vec![pin_added(), pin_added(), pin_removed(), pin_repinned()]
             )),
-            "kind, type, title, rationale, prose, claims +1 \u{2212}1 ~1, pins +2 \u{2212}1 ~1",
-            "fields come in record order, then prose, then claims, then pins"
+            "kind, type, title, rationale, claims +1 \u{2212}1 ~1, pins +2 \u{2212}1 ~1",
+            "fields come in record order, then rationale, then claims, then pins"
         );
     }
 
@@ -3807,7 +3932,7 @@ mod tests {
         );
         assert_eq!(
             fact_lines(&change(vec![], Some(prose_change()), vec![], vec![])),
-            vec![digest.clone(), "prose 12 \u{2192} 34 bytes".to_string()]
+            vec![digest.clone(), "rationale 12 \u{2192} 34 bytes".to_string()]
         );
         assert_eq!(
             fact_lines(&change(
@@ -3856,7 +3981,7 @@ mod tests {
                 "type \"a\" \u{2192} \"b\"".to_string(),
                 "title \"Before\" \u{2192} \"After\"".to_string(),
                 "rationale null \u{2192} \"r.md\"".to_string(),
-                "prose 12 \u{2192} 34 bytes".to_string(),
+                "rationale 12 \u{2192} 34 bytes".to_string(),
                 "claim + src/a.rs 1a2b3c4d".to_string(),
                 "claim \u{2212} src/a.rs 1a2b3c4d".to_string(),
                 "claim ~ src/a.rs 1a2b3c4d \u{2192} 5e6f7a8b".to_string(),
@@ -3864,7 +3989,7 @@ mod tests {
                 "pin \u{2212} tail lmlpxunw 1a2b3c4d".to_string(),
                 "pin ~ head lmlpxunw 1a2b3c4d \u{2192} 5e6f7a8b".to_string(),
             ],
-            "the whole detail list is digest, fields, prose, claims, pins"
+            "the whole detail list is digest, fields, rationale, claims, pins"
         );
     }
 
@@ -4832,7 +4957,7 @@ mod tests {
                 "type \"t\u{e9}xt\" \u{2192} \"\u{65e5}\u{672c}\u{8a9e}\"".to_string(),
                 "title \"\" \u{2192} \"na\u{ef}ve \u{2014} title\"".to_string(),
                 "rationale \"a b.md\" \u{2192} null".to_string(),
-                "prose 0 \u{2192} 1 bytes".to_string(),
+                "rationale 0 \u{2192} 1 bytes".to_string(),
                 "claim + my dir/a file.md \u{65e5}\u{672c}\u{8a9e}\u{65e5}\u{672c}\u{8a9e}\u{65e5}\u{672c}"
                     .to_string(),
                 "pin + tail \u{65e5}\u{672c}\u{8a9e}\u{65e5}\u{672c}\u{8a9e} abc".to_string(),
@@ -4841,7 +4966,7 @@ mod tests {
         );
         assert_eq!(
             summarize(&node),
-            "kind, type, title, rationale, prose, claims +1, pins +1",
+            "kind, type, title, rationale, claims +1, pins +1",
             "a flipped kind summarizes like any other field change"
         );
     }
@@ -8316,8 +8441,11 @@ mod tests {
             "the two wrap branches must set the text white-space explicitly: {render:?}"
         );
         assert!(
-            render.contains("min_w(px(0.))") && render.contains("cell = cell.flex_1()"),
-            "a wrapped row cell must be shrinkable and take the remaining row width: {render:?}"
+            render.contains("min_w(px(0.))")
+                && render.contains(".flex_1()")
+                && render.contains(".flex_none()")
+                && render.contains(".whitespace_nowrap()"),
+            "wrapped rows must keep the gutter fixed and let only the shrinkable body cell wrap: {render:?}"
         );
         assert!(
             render.contains("scroll.whitespace_nowrap().overflow_scrollbar()"),
@@ -8335,7 +8463,6 @@ mod tests {
         );
     }
 
-    /// Both toggles paint a visible `show diff` / `hide diff` label and a tooltip; a shared
     /// Whether `source` resets the `field` map or set, however it spells the reset.
     fn resets_field(source: &str, field: &str) -> bool {
         let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
@@ -10228,7 +10355,7 @@ mod tests {
         });
         diff_paint(&mut cx);
 
-        let toggle = format!("diff-text:{}", claim_key(&node, path));
+        let toggle = "diff-fact:1";
         cx.update(|window, cx| window.click(toggle, cx));
         cx.run_until_parked();
         diff_paint(&mut cx);
@@ -10255,6 +10382,436 @@ mod tests {
             }
             other => panic!("a re-hashed claim must diff to lines, got {other:?}"),
         }
+    }
+
+    /// Added and removed nodes, and a moved rationale pointer, all offer a prose content diff
+    /// from the snapshots: the absent side is empty and the moved pointer still has both byte
+    /// strings in the two snapshots.
+    #[gpui::test]
+    fn one_sided_and_moved_pointer_rationales_offer_content_diffs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt as _;
+        diff_init(cx);
+        let store = Store::new("prose-content-toggles");
+        let added = id('k');
+        let removed = id('m');
+        let moved = id('n');
+        let from = snapshot_of(vec![
+            judge2_prose_node(&removed, "Gone", "rationale/gone.md", b"gone prose\n"),
+            judge2_prose_node(&moved, "Before", "rationale/old.md", b"old prose\n"),
+        ]);
+        let to = snapshot_of(vec![
+            judge2_prose_node(&added, "New", "rationale/new.md", b"new prose\n"),
+            judge2_prose_node(&moved, "After", "rationale/new-place.md", b"new prose moved\n"),
+        ]);
+        let result = from_snapshots(
+            DiffSide::WorkingTree,
+            DiffSide::WorkingTree,
+            &from,
+            &to,
+        );
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            view.diff = Some(answered_state(result));
+            view.selected = Some(added.clone());
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+
+        let lines_of = |state: Option<TextDiffState>| match state {
+            Some(TextDiffState::Ready(diff_engine::TextDiff::Lines(lines))) => lines,
+            other => panic!("expected a line diff, got {other:?}"),
+        };
+
+        let added_toggle = format!("diff-fact:0");
+        assert!(
+            painted_id_present(&mut cx, &added_toggle),
+            "an added node must expose its rationale diff: {:?}",
+            diff_paths(&mut cx)
+        );
+        click_element(&mut cx, &added_toggle, gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert_eq!(
+            viewer_key_of(&view, &mut cx).as_deref(),
+            Some(prose_key(&added).as_str()),
+            "clicking the added rationale line opens its viewer: {:?}",
+            diff_paths(&mut cx)
+        );
+        let lines = lines_of(text_state_of(&view, &mut cx, &prose_key(&added)));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.kind == diff_engine::LineKind::Added
+                    && line.text.contains("new prose")),
+            "the added rationale diffs from the empty side: {lines:?}"
+        );
+
+        view.update(cx, |view, cx| {
+            view.selected = Some(removed.clone());
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        let removed_toggle = format!("diff-fact:0");
+        assert!(
+            painted_id_present(&mut cx, &removed_toggle),
+            "a removed node must expose its rationale diff: {:?}",
+            diff_paths(&mut cx)
+        );
+        click_element(&mut cx, &removed_toggle, gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let lines = lines_of(text_state_of(&view, &mut cx, &prose_key(&removed)));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.kind == diff_engine::LineKind::Removed
+                    && line.text.contains("gone prose")),
+            "the removed rationale diffs against the empty side: {lines:?}"
+        );
+
+        view.update(cx, |view, cx| {
+            view.selected = Some(moved.clone());
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        // The moved node also changed title, so the rationale field row is the third fact line
+        // (digest 0, title 1, rationale 2).
+        let moved_toggle = format!("diff-fact:2");
+        assert!(
+            painted_id_present(&mut cx, &moved_toggle),
+            "a moved rationale pointer must still expose its content diff: {:?}",
+            diff_paths(&mut cx)
+        );
+        click_element(&mut cx, &moved_toggle, gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let lines = lines_of(text_state_of(&view, &mut cx, &prose_key(&moved)));
+        assert!(
+            lines.iter().any(|line| line.kind == diff_engine::LineKind::Removed
+                && line.text.contains("old prose"))
+                && lines.iter().any(|line| line.kind == diff_engine::LineKind::Added
+                    && line.text.contains("new prose moved")),
+            "a moved rationale pointer diffs the two snapshots' content: {lines:?}"
+        );
+    }
+
+    /// Added claims (on an added node, and on a changed node) offer content diffs too, and a
+    /// missing side at a revision reads as empty so a newly added file shows all its lines.
+    #[gpui::test]
+    fn one_sided_claims_offer_content_diffs_against_the_absent_side(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt as _;
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let store = Store::new("claim-content-toggles");
+        fs::write(store.path().join("gone.txt"), b"gone file\n").expect("write gone file");
+        git(store.path(), &["init", "--initial-branch=main", "."]);
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "first"]);
+        let first = git(store.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        fs::remove_file(store.path().join("gone.txt")).expect("remove gone file");
+        fs::write(store.path().join("new.txt"), b"new file\n").expect("write new file");
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "second"]);
+        let second = git(store.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        let added = id('k');
+        let removed = id('m');
+        let from = snapshot_of(vec![claiming_node(
+            &removed,
+            "Gone",
+            claim_of("gone.txt", b"gone file\n"),
+        )]);
+        let to = snapshot_of(vec![claiming_node(
+            &added,
+            "New",
+            claim_of("new.txt", b"new file\n"),
+        )]);
+        let request = DiffRequest {
+            from: DiffSide::Revision(first),
+            to: DiffSide::Revision(second),
+        };
+        let result = from_snapshots(request.from.clone(), request.to.clone(), &from, &to);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            view.diff = Some(answered_state_for(request, result));
+            view.selected = Some(added.clone());
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+
+        let lines_of = |state: Option<TextDiffState>| match state {
+            Some(TextDiffState::Ready(diff_engine::TextDiff::Lines(lines))) => lines,
+            other => panic!("expected a line diff, got {other:?}"),
+        };
+
+        let added_toggle = "diff-fact:0";
+        assert!(
+            painted_id_present(&mut cx, &added_toggle),
+            "an added node's claim must expose a content diff: {:?}",
+            diff_paths(&mut cx)
+        );
+        click_element(&mut cx, &added_toggle, gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let lines = lines_of(text_state_of(&view, &mut cx, &claim_key(&added, "new.txt")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.kind == diff_engine::LineKind::Added
+                    && line.text.contains("new file")),
+            "the absent from side reads empty, showing the added file: {lines:?}"
+        );
+
+        view.update(cx, |view, cx| {
+            view.selected = Some(removed.clone());
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        let removed_toggle = "diff-fact:0";
+        assert!(
+            painted_id_present(&mut cx, &removed_toggle),
+            "a removed node's claim must expose a content diff: {:?}",
+            diff_paths(&mut cx)
+        );
+        click_element(&mut cx, &removed_toggle, gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let lines = lines_of(text_state_of(
+            &view,
+            &mut cx,
+            &claim_key(&removed, "gone.txt"),
+        ));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.kind == diff_engine::LineKind::Removed
+                    && line.text.contains("gone file")),
+            "the absent to side reads empty, showing the removed file: {lines:?}"
+        );
+    }
+
+    /// A changed node's added and removed claims each get a content diff, not only its
+    /// re-hashed claim, and a vanished side reads as empty.
+    #[gpui::test]
+    fn changed_node_added_and_removed_claims_offer_content_diffs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt as _;
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let store = Store::new("changed-claim-toggles");
+        let node = id('k');
+        fs::write(store.path().join("old.txt"), b"old file\n").expect("write old file");
+        git(store.path(), &["init", "--initial-branch=main", "."]);
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "first"]);
+        let first = git(store.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        fs::remove_file(store.path().join("old.txt")).expect("remove old file");
+        fs::write(store.path().join("new.txt"), b"new file\n").expect("write new file");
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "second"]);
+        let second = git(store.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        let from = snapshot_of(vec![claiming_node(
+            &node,
+            "Same",
+            claim_of("old.txt", b"old file\n"),
+        )]);
+        let to = snapshot_of(vec![claiming_node(
+            &node,
+            "Same",
+            claim_of("new.txt", b"new file\n"),
+        )]);
+        let request = DiffRequest {
+            from: DiffSide::Revision(first),
+            to: DiffSide::Revision(second),
+        };
+        let result = from_snapshots(request.from.clone(), request.to.clone(), &from, &to);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            view.diff = Some(answered_state_for(request, result));
+            view.selected = Some(node.clone());
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+
+        let lines_of = |state: Option<TextDiffState>| match state {
+            Some(TextDiffState::Ready(diff_engine::TextDiff::Lines(lines))) => lines,
+            other => panic!("expected a line diff, got {other:?}"),
+        };
+        for (offset, (path, needle, kind)) in [
+            ("new.txt", "new file", diff_engine::LineKind::Added),
+            ("old.txt", "old file", diff_engine::LineKind::Removed),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Fact lines are digest, then the claims in path order: new.txt at 1, old.txt at 2.
+            let toggle = format!("diff-fact:{}", 1 + offset);
+            assert!(
+                painted_id_present(&mut cx, &toggle),
+                "changed node claim {path} must expose a content diff: {:?}",
+                diff_paths(&mut cx)
+            );
+            click_element(&mut cx, &toggle, gpui::MouseButton::Left);
+            cx.run_until_parked();
+            diff_paint(&mut cx);
+            let lines = lines_of(text_state_of(&view, &mut cx, &claim_key(&node, path)));
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.kind == kind && line.text.contains(needle)),
+                "claim {path} must diff against its empty side: {lines:?}"
+            );
+        }
+    }
+
+    /// Previewing an intermediate history change must diff the claim bytes at that change's
+    /// parent and that change, never the newest revision or working-tree bytes.
+    #[gpui::test]
+    fn intermediate_revision_claim_diffs_load_that_revision_not_the_latest(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt as _;
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let store = Store::new("intermediate-claim-bytes");
+        let node = id('k');
+        let v1 = b"v1 content\n";
+        let v2 = b"v2 content\n";
+        let v3 = b"v3 content\n";
+        fs::write(store.path().join("claim.md"), v1).expect("write v1");
+        store.write(&revision_node(
+            &node,
+            "Same",
+            "rationale/claim.md",
+            b"prose\n",
+            Some(("claim.md", &deccy::canonical::blob_digest(v1))),
+        ));
+        git(store.path(), &["init", "--initial-branch=main", "."]);
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "first"]);
+        let first = git(store.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        fs::write(store.path().join("claim.md"), v2).expect("write v2");
+        store.write(&revision_node(
+            &node,
+            "Same",
+            "rationale/claim.md",
+            b"prose\n",
+            Some(("claim.md", &deccy::canonical::blob_digest(v2))),
+        ));
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "second"]);
+        let second = git(store.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        fs::write(store.path().join("claim.md"), v3).expect("write v3");
+        store.write(&revision_node(
+            &node,
+            "Same",
+            "rationale/claim.md",
+            b"prose\n",
+            Some(("claim.md", &deccy::canonical::blob_digest(v3))),
+        ));
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "third"]);
+
+        let (view, mut cx) = left_pane_view(cx, &store);
+        click_element(
+            &mut cx,
+            &format!("diff-history-row:{second}"),
+            gpui::MouseButton::Left,
+        );
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let request = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.diff.as_ref().map(|diff| diff.request.clone())
+            })
+        });
+        assert_eq!(
+            request,
+            Some(DiffRequest {
+                from: DiffSide::Revision(first),
+                to: DiffSide::Revision(second.clone()),
+            }),
+            "fixture: the intermediate row previews parent -> second"
+        );
+        view.update(cx, |view, cx| {
+            view.selected = Some(node.clone());
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        click_element(&mut cx, "diff-fact:1", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let lines = match text_state_of(&view, &mut cx, &claim_key(&node, "claim.md")) {
+            Some(TextDiffState::Ready(diff_engine::TextDiff::Lines(lines))) => lines,
+            other => panic!("expected intermediate claim line diff, got {other:?}"),
+        };
+        let texts: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+        assert!(
+            texts.iter().any(|text| text == "v1 content"),
+            "the parent revision's bytes must be the from side: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "v2 content"),
+            "the intermediate revision's bytes must be the to side: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "v3 content"),
+            "the latest revision/working-tree bytes must not leak in: {texts:?}"
+        );
+
+        // Even when the live request has already moved on to the newest working tree (a
+        // recompute is pending and the old answered result is still displayed), opening the
+        // claim line must read the answered result's sides, not the pending request.
+        view.update(cx, |view, cx| {
+            view.close_text_diff(cx);
+            if let Some(diff) = view.diff.as_mut() {
+                diff.request = DiffRequest {
+                    from: DiffSide::Revision(second.clone()),
+                    to: DiffSide::WorkingTree,
+                };
+                diff.text.clear();
+            }
+            view.selected = Some(node.clone());
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        click_element(&mut cx, "diff-fact:1", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let lines = match text_state_of(&view, &mut cx, &claim_key(&node, "claim.md")) {
+            Some(TextDiffState::Ready(diff_engine::TextDiff::Lines(lines))) => lines,
+            other => panic!("expected answered-result claim diff, got {other:?}"),
+        };
+        let texts: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+        assert!(
+            texts.iter().any(|text| text == "v1 content")
+                && texts.iter().any(|text| text == "v2 content"),
+            "the displayed intermediate result's own sides must be read: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "v3 content"),
+            "a pending request's newest/working-tree bytes must not leak in: {texts:?}"
+        );
     }
 
     /// A card that only exists on the from side is guarded like any other revision card, and
@@ -11324,13 +11881,13 @@ mod tests {
         let (store, result) = judge2_prose_changes("viewer-open", &[(&node, b"a\n", b"b\n")]);
         let (view, mut cx) = judge2_answered_view(cx, &store, result, node.clone());
         diff_paint(&mut cx);
-        // Facts block carries the show-diff button for the prose change.
-        let button = format!("diff-text:prose:{node}");
-        assert!(painted_id_present(&mut cx, &button), "the facts block must paint its show-diff button {button:?}: {:?}", diff_paths(&mut cx));
+        // The rationale fact line itself is the clickable toggle.
+        let line = "diff-fact:1";
+        assert!(painted_id_present(&mut cx, line), "the facts block must paint the rationale fact line {line:?}: {:?}", diff_paths(&mut cx));
         let key = prose_key(&node);
-        click_element(&mut cx, &button, gpui::MouseButton::Left);
+        click_element(&mut cx, line, gpui::MouseButton::Left);
         let viewer = cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.diff_text_viewer.clone()));
-        assert_eq!(viewer.as_deref(), Some(key.as_str()), "show diff opens the viewer for its key");
+        assert_eq!(viewer.as_deref(), Some(key.as_str()), "clicking the rationale line opens the viewer for its key");
         cx.run_until_parked();
         diff_paint(&mut cx);
         for id in ["diff-text-pane", "diff-text-title", "diff-text-close"] {
