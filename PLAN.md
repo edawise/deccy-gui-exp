@@ -321,7 +321,8 @@ gaps:    layer dx 110, row dy 28, margin 60
    drawn dashed with the id prefix and "missing". The edge into the connector is dashed red.
 5. **Bounds** for `f`: union of all rects plus margins; `f` sets the raw
    `zoom = min(pane.w/bw, pane.h/bh)` so the whole graph fits any pane size, then pans so the
-   graph's centre lands in the pane's centre.
+   graph's centre lands in the pane's centre. That same ratio is the wheel zoom-out floor, so
+   zooming out never hides part of the graph; zooming in stays unbounded.
 
 Unit tests (headless, synthetic `Model`):
 
@@ -458,7 +459,9 @@ Confirmed against the vendored source and examples (`~/.cargo/registry/src/*/gpu
 - there is **no** element transform/scale in `Style`, so zoom is manual: multiply every explicit
   `px(...)` — card width, height, font size, gaps, bezier control offsets, stroke width — by
   `zoom`. Every size therefore goes through `theme::scale`; never hard-code a px in the pane.
-  Fit-to-pane is unclamped so the full graph height/width always fits the pane.
+  `theme::scale` is linear (`value * zoom`) with no fixed clamp, so text, padding and strokes
+  track the card/header geometry at every zoom. Fit-to-pane is the raw ratio so the full graph
+  always fits the pane, and it is also the zoom-out floor; zoom-in is unbounded.
 - `canvas(|bounds, window, cx| T, |bounds, T, window, cx| ())` closures are `'static + FnOnce`:
   build the edge geometry into a `Vec<…>`, then `move` a clone into the paint closure. The canvas
   goes first in the pane's children so cards paint on top; both live in one `div().relative()`.
@@ -469,8 +472,9 @@ Confirmed against the vendored source and examples (`~/.cargo/registry/src/*/gpu
   `line_height` must scale with font size.
 - scroll: `.on_scroll_wheel(cx.listener(Self::on_scroll))` on the pane; `ScrollDelta::Pixels(p)` or
   `Lines(p)`. Plain scroll zooms at the cursor (`1.0025^dy`, with
-  `pan = cursor - (cursor - pan) * (new / old)`); shift or horizontal-only pans;
-  `ScrollDelta::Lines` scales by 12px.
+  `pan = cursor - (cursor - pan) * (new / old)`); zoom-out is floored at the current fit ratio
+  (snapping to the exact fit viewport when it reaches the floor) while zoom-in is unbounded;
+  shift or horizontal-only pans; `ScrollDelta::Lines` scales by 12px.
 - element event callbacks receive `&mut App`, not the view context: every handler is
   `cx.listener(Self::…)`, which yields `(&mut Self, &E, &mut Window, &mut Context<Self>)`.
 - pan: `on_mouse_down(MouseButton::Left, …)` sets `dragging`, `on_mouse_move` adds delta while
@@ -612,7 +616,7 @@ the `repin` button should prove.
 | **Metal toolchain missing** — hard blocker, big download | §2, verified with the smoke crate before any vis code exists |
 | gpui 0.x API drift | pin `=0.2.2`, copy signatures from the vendored examples, not from docs on the web |
 | first build 5–10 min, several hundred crates | one dependency tree; no UI kit, no `rfd`, no `image`; `opt-level = 1` in dev |
-| zoom without transforms | every size goes through `theme::scale`; card titles are one line, so nothing reflows |
+| zoom without transforms | every size goes through linear `theme::scale` (no clamp); card titles and grouped lane headers are one clipped line, so nothing reflows or spills |
 | canvas paint is `'static` | precompute `Vec<EdgeGeom>` and move a clone into the closure |
 | dropped `Task` cancels work | all tasks live in named `Option<Task<…>>` fields |
 | two actions racing one store | single-slot runner; buttons disabled while `task.is_some()` |
