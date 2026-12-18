@@ -1129,6 +1129,9 @@ pub(crate) fn render_diff_left_pane(
                 .ghost()
                 .outline()
                 .small()
+                .bg(Rgba { a: 0.18, ..*theme::ACCENT })
+                .text_color(*theme::ACCENT)
+                .border_color(*theme::ACCENT)
                 .on_click(cx.listener(|view, _, _, cx| {
                     if let Some(diff) = view.diff.as_mut() {
                         diff.history_target = if diff.history_target == Some(DiffTarget::From) {
@@ -1147,6 +1150,9 @@ pub(crate) fn render_diff_left_pane(
                 .ghost()
                 .outline()
                 .small()
+                .bg(Rgba { a: 0.18, ..*theme::PURPLE })
+                .text_color(*theme::PURPLE)
+                .border_color(*theme::PURPLE)
                 .on_click(cx.listener(|view, _, _, cx| {
                     if let Some(diff) = view.diff.as_mut() {
                         diff.history_target = if diff.history_target == Some(DiffTarget::To) {
@@ -13033,6 +13039,60 @@ mod tests {
         assert!(production.contains("diff-history-working-tree"), "the pinned working-tree row id must remain in production for the git/no-VCS path");
         // The pinned row is gated off when jj entries (change ids) are present.
         assert!(pane.contains("change_id"), "the pane must distinguish jj entries (change ids) from git when gating the pinned working-tree row: {pane:?}");
+    }
+
+    /// User follow-up source pin: the From/To target toggles are highlighted with the
+    /// same colours as the history rows they relocate -- From in the accent blue, To in
+    /// purple. A Button's painted colours have no headless probe, so the highlight
+    /// contract is pinned in source, alongside the id/label/tooltip/arming it must keep.
+    #[test]
+    fn from_to_target_buttons_highlight_with_the_history_row_tints() {
+        let production = production_source("diff_view.rs");
+        let pane = function_source(&production, "fn render_diff_left_pane(");
+
+        // The row tint the buttons must mirror: From accent, To purple, at the same alpha.
+        let row_tint_at = pane.find("let row_tint").expect("the history row tint closure");
+        let row_tint_end = row_tint_at + pane[row_tint_at..].find("};").expect("row tint closure end") + 2;
+        let row_tint = &pane[row_tint_at..row_tint_end];
+        assert!(
+            row_tint.contains("theme::ACCENT") && row_tint.contains("theme::PURPLE"),
+            "premise: the history rows tint From accent and To purple: {row_tint:?}"
+        );
+        assert!(
+            row_tint.contains("0.18"),
+            "premise: the history row tint alpha is 0.18: {row_tint:?}"
+        );
+
+        for (id, label, tooltip, target, colour, other) in [
+            ("diff-target-from", "From", "Relocate the from marker", "DiffTarget::From", "theme::ACCENT", "theme::PURPLE"),
+            ("diff-target-to", "To", "Relocate the to marker", "DiffTarget::To", "theme::PURPLE", "theme::ACCENT"),
+        ] {
+            let button = diff_button_source(&pane, id);
+
+            // The highlight: a background tint of the row colour at the row alpha, plus
+            // the matching ink and outline colour.
+            let bg_at = button.find(".bg(").unwrap_or_else(|| {
+                panic!("{id} must carry a background highlight matching its history row: {button:?}")
+            });
+            let bg = call_source(button, bg_at);
+            assert!(bg.contains(colour), "{id} background must tint with {colour}: {bg:?}");
+            assert!(!bg.contains(other), "{id} must not tint with the other side's colour: {bg:?}");
+            assert!(bg.contains("0.18"), "{id} background must use the history row's 0.18 tint: {bg:?}");
+            for method in [".text_color(", ".border_color("] {
+                let at = button.find(method).unwrap_or_else(|| {
+                    panic!("{id} must set {method} in {colour}: {button:?}")
+                });
+                let call = call_source(button, at);
+                assert!(call.contains(colour), "{id} {method} must use {colour}: {call:?}");
+                assert!(!call.contains(other), "{id} {method} must not use the other side's colour: {call:?}");
+            }
+
+            // Identity and behaviour are unchanged.
+            assert!(button.contains(&format!(".label(\"{label}\")")), "{id} keeps its {label:?} label: {button:?}");
+            assert!(button.contains(tooltip), "{id} keeps its tooltip: {button:?}");
+            assert!(button.contains(".on_click("), "{id} keeps its click handler: {button:?}");
+            assert!(button.contains(target), "{id} still arms {target}: {button:?}");
+        }
     }
 
     /// Toggling diff on/off twice must not corrupt the pane geometry: the left pane is
