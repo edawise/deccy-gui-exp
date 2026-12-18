@@ -12827,8 +12827,8 @@ mod tests {
         assert!(painted_id_present(&mut cx, "diff-left-pane"), "premise: diff left pane overlays the graph");
         assert!(diff_paths(&mut cx).iter().any(|p| p.contains("details-scroll")), "premise: rail details pane paints: {:?}", diff_paths(&mut cx));
 
-        // The fitted viewport may sit at MAX_ZOOM, where a zoom-in wheel is
-        // clamped to a no-op; start the control from zoom 1 so it can move.
+        // The fitted viewport may sit at an extreme zoom where a particular wheel
+        // step is a no-op; start the control from zoom 1 so it can move.
         view.update(cx, |view, cx| {
             let mut vp = view.viewport;
             vp.zoom = 1.;

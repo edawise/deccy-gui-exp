@@ -5787,6 +5787,36 @@ mod tests {
         assert!(fitted, "viewport must be fitted against the measured graph pane: {measured:?}");
     }
 
+    /// Fit-to-pane must not be capped: an empty graph has a 1x1 world bounds, so the
+    /// first fit needs a zoom far above the old 2.5 ceiling.
+    #[gpui::test]
+    fn stage2_first_fit_is_not_capped_at_the_old_zoom_ceiling(cx: &mut gpui::TestAppContext) {
+        init_stage2(cx);
+        let store = Store::new();
+        let (view, mut cx) = stage2_window!(cx, store);
+        draw_stage2(&mut cx, 4);
+        let measured = stage2_pane_size(&mut cx, &view);
+        let (bounds, zoom, pending) = view.read_with(cx, |view: &super::AppView, _| {
+            (
+                view.layout.as_ref().map(|layout| layout.bounds),
+                view.viewport.zoom,
+                view.fit_pending,
+            )
+        });
+        let bounds = bounds.expect("an empty store still projects a layout");
+        assert!(!pending, "the deferred first fit must complete");
+        let raw = (measured.0 / bounds.w.max(f32::EPSILON))
+            .min(measured.1 / bounds.h.max(f32::EPSILON));
+        assert!(
+            raw > 2.5,
+            "fixture must require zoom above the old ceiling: raw={raw} pane={measured:?} bounds={bounds:?}"
+        );
+        assert!(
+            (zoom - raw).abs() <= raw * 1e-4 + 1e-4,
+            "the first fit must use the raw ratio, got {zoom} expected {raw}"
+        );
+    }
+
     /// `f` after opening the drawer must centre against the painted graph
     /// underlay (Stage C), not against the drawer-shrunk overlay centre.
     #[gpui::test]

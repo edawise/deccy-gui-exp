@@ -21,8 +21,6 @@ const MARGIN: f32 = 60.;
 const BACK_BASE: f32 = 80.;
 const BACK_STEP: f32 = 16.;
 const BACK_THRESHOLD: f32 = 24.;
-const MIN_ZOOM: f32 = 0.05;
-const MAX_ZOOM: f32 = 2.5;
 /// Grouped (by-type) layout geometry.
 const LANE_GUTTER: f32 = 56.;
 const LANE_PAD_X: f32 = 20.;
@@ -124,15 +122,13 @@ pub struct EdgeGeom {
     pub flags: EdgeFlags,
 }
 
-/// Pure data for the pane's `f` key: the centre of the graph bounds and zoom limits.
-/// The pane computes the raw fit `(pane.w / bounds.w).min(pane.h / bounds.h)`, caps it at
-/// `max_zoom` without a lower clamp so the whole graph always fits, and pans so `centre`
-/// lands in the pane's centre. `min_zoom` is the global manual-zoom floor.
+/// Pure data for the pane's `f` key: the centre of the graph bounds.
+/// The pane computes the raw fit `(pane.w / bounds.w).min(pane.h / bounds.h)` with no
+/// floor or ceiling so the whole graph always fits, and pans so `centre` lands in the
+/// pane's centre.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ZoomToFit {
     pub centre: (f32, f32),
-    pub min_zoom: f32,
-    pub max_zoom: f32,
 }
 
 /// One structural type region: a disjoint lane (or compact cluster box) holding every card
@@ -601,8 +597,6 @@ fn build(model: &Model, positions: &BTreeMap<String, (f32, f32)>, hide: bool) ->
         bounds,
         zoom_to_fit: ZoomToFit {
             centre: (cx, cy),
-            min_zoom: MIN_ZOOM,
-            max_zoom: MAX_ZOOM,
         },
         lanes: Vec::new(),
     };
@@ -697,8 +691,6 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
             bounds,
             zoom_to_fit: ZoomToFit {
                 centre: (cx, cy),
-                min_zoom: MIN_ZOOM,
-                max_zoom: MAX_ZOOM,
             },
             lanes: Vec::new(),
         };
@@ -995,8 +987,6 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
         bounds,
         zoom_to_fit: ZoomToFit {
             centre: (cx, cy),
-            min_zoom: MIN_ZOOM,
-            max_zoom: MAX_ZOOM,
         },
         lanes,
     }
@@ -1161,8 +1151,6 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
             bounds,
             zoom_to_fit: ZoomToFit {
                 centre: (cx, cy),
-                min_zoom: MIN_ZOOM,
-                max_zoom: MAX_ZOOM,
             },
             lanes: Vec::new(),
         };
@@ -1460,8 +1448,6 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
         bounds,
         zoom_to_fit: ZoomToFit {
             centre: (cx, cy),
-            min_zoom: MIN_ZOOM,
-            max_zoom: MAX_ZOOM,
         },
         lanes,
     }
@@ -3681,20 +3667,40 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------------
-    // Global zoom floor: every layout mode shares 0.05 as its minimum zoom.
+    // Fit contract: every layout mode exposes only the graph centre, with no fixed
+    // zoom floor or ceiling anywhere in the layout/viewport contract.
 
     #[test]
-    fn every_layout_mode_uses_the_global_five_percent_zoom_floor() {
-        assert_eq!(MIN_ZOOM, 0.05, "the global layout zoom floor must be 0.05");
+    fn every_layout_mode_exposes_a_centre_only_zoom_to_fit() {
+        let source = include_str!("layout.rs");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("layout production source");
+        for forbidden in [
+            "const MIN_ZOOM",
+            "const MAX_ZOOM",
+            "pub min_zoom",
+            "pub max_zoom",
+            "min_zoom:",
+            "max_zoom:",
+        ] {
+            assert!(
+                !production.contains(forbidden),
+                "the layout contract must not keep a fixed zoom limit {forbidden:?}"
+            );
+        }
+
         let (input, _ids) = rich_grouped_model();
         for (name, result) in [
             ("flow", layout(&input)),
             ("lanes", layout_by_type(&input, false)),
             ("lanes hidden", layout_by_type(&input, true)),
+            ("clusters", layout_by_type_clusters(&input, false)),
+            ("clusters hidden", layout_by_type_clusters(&input, true)),
         ] {
-            assert_eq!(result.zoom_to_fit.min_zoom, 0.05, "{name} minimum zoom");
-            assert_eq!(result.zoom_to_fit.max_zoom, MAX_ZOOM, "{name} maximum zoom");
-            assert_eq!(result.zoom_to_fit.centre, result.bounds.centre(), "{name} fit centre");
+            let ZoomToFit { centre, .. } = result.zoom_to_fit;
+            assert_eq!(centre, result.bounds.centre(), "{name} fit centre");
         }
     }
 
@@ -4039,8 +4045,6 @@ mod tests {
         assert!(result.bounds.right() >= max_x + MARGIN - 0.01, "bounds must keep the right margin: {:?} vs max_x {max_x}", result.bounds);
         assert!(result.bounds.bottom() >= max_y + MARGIN - 0.01, "bounds must keep the bottom margin: {:?} vs max_y {max_y}", result.bounds);
         assert_eq!(result.zoom_to_fit.centre, result.bounds.centre(), "zoom centre must equal bounds centre");
-        assert_eq!(result.zoom_to_fit.min_zoom, 0.05, "clusters share the global 0.05 floor");
-        assert_eq!(result.zoom_to_fit.max_zoom, MAX_ZOOM);
     }
 
     #[test]
@@ -4097,6 +4101,5 @@ mod tests {
         assert!(result.edges.is_empty(), "empty model has no edges: {:#?}", result.edges);
         assert!(result.lanes.is_empty(), "empty model has no clusters: {:#?}", result.lanes);
         assert_eq!(result.zoom_to_fit.centre, result.bounds.centre());
-        assert_eq!(result.zoom_to_fit.min_zoom, 0.05);
     }
 }

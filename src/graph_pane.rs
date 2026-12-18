@@ -48,19 +48,15 @@ pub(crate) struct CardDrag {
     pub moved: bool,
 }
 
-/// World centre under the cursor: screen delta divided by zoom, with zoom clamped so a bad
-/// value cannot produce a non-finite position.
+/// World centre under the cursor: screen delta divided by zoom, with a bad zoom replaced by
+/// 1.0 so it cannot produce a non-finite position.
 pub(crate) fn drag_centre(
     start_centre: (f32, f32),
     press: (f32, f32),
     now: (f32, f32),
     zoom: f32,
 ) -> (f32, f32) {
-    let zoom = if zoom.is_finite() && zoom > 0.0 {
-        zoom.clamp(Viewport::MIN_ZOOM, Viewport::MAX_ZOOM)
-    } else {
-        1.0
-    };
+    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
     (
         start_centre.0 + (now.0 - press.0) / zoom,
         start_centre.1 + (now.1 - press.1) / zoom,
@@ -97,9 +93,6 @@ pub(crate) fn zoom_factor(dy: f32) -> f32 {
 }
 
 impl Viewport {
-    pub const MIN_ZOOM: f32 = 0.05;
-    pub const MAX_ZOOM: f32 = 2.5;
-
     pub fn new() -> Viewport {
         Viewport { pan: (0., 0.), zoom: 1. }
     }
@@ -126,12 +119,22 @@ impl Viewport {
             return;
         }
         let old = self.zoom;
-        let new = (old * factor).clamp(Viewport::MIN_ZOOM, Viewport::MAX_ZOOM);
+        let new = old * factor;
+        // Ignore a step whose zoom underflows to zero or overflows to infinity.
+        if !new.is_finite() || new <= 0.0 {
+            return;
+        }
         let ratio = new / old;
-        self.pan = (
+        let pan = (
             cursor.0 - (cursor.0 - self.pan.0) * ratio,
             cursor.1 - (cursor.1 - self.pan.1) * ratio,
         );
+        // The zoom itself may be finite while this pan arithmetic overflows; keep the
+        // previous, valid viewport rather than storing a non-finite pan.
+        if !pan.0.is_finite() || !pan.1.is_finite() {
+            return;
+        }
+        self.pan = pan;
         self.zoom = new;
     }
 
@@ -139,18 +142,10 @@ impl Viewport {
         let width = bounds.w.max(f32::EPSILON);
         let height = bounds.h.max(f32::EPSILON);
         let raw = (pane.0 / width).min(pane.1 / height);
-        let cap = if fit.max_zoom.is_finite() && fit.max_zoom > 0.0 {
-            fit.max_zoom
-        } else {
-            1.0
-        };
-        // Fit shows the whole graph: only the maximum caps the raw zoom. A degenerate
-        // pane or bounds falls back to a positive zoom so the viewport stays finite.
-        let zoom = if raw.is_finite() && raw > 0.0 {
-            raw.min(cap)
-        } else {
-            cap.min(1.0)
-        };
+        // Fit shows the whole graph at the raw ratio, with no floor or ceiling. A
+        // degenerate pane or bounds falls back to a positive zoom so the viewport
+        // stays finite.
+        let zoom = if raw.is_finite() && raw > 0.0 { raw } else { 1.0 };
         Viewport {
             pan: (
                 pane.0 * 0.5 - fit.centre.0 * zoom,
@@ -1547,6 +1542,42 @@ mod tests {
         ids.iter().map(|id| id.to_string()).collect()
     }
 
+    /// A `ZoomToFit` for `centre` with no fixed zoom limits. The struct-update base is
+    /// a real layout so this keeps compiling while the limit fields are removed.
+    fn zoom_to_fit(centre: (f32, f32)) -> ZoomToFit {
+        let base = crate::layout::layout(&synthetic_model(&[], &[])).zoom_to_fit;
+        ZoomToFit { centre, ..base }
+    }
+
+    /// The raw fit ratio, with the same epsilon guard the viewport uses for a zero dimension.
+    fn raw_fit(bounds: &Rect, pane: (f32, f32)) -> f32 {
+        let width = bounds.w.max(f32::EPSILON);
+        let height = bounds.h.max(f32::EPSILON);
+        (pane.0 / width).min(pane.1 / height)
+    }
+
+    #[test]
+    fn viewport_contract_has_no_fixed_zoom_limits() {
+        let source = include_str!("graph_pane.rs");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("graph pane production source");
+        for forbidden in [
+            "pub const MIN_ZOOM",
+            "pub const MAX_ZOOM",
+            "Viewport::MIN_ZOOM",
+            "Viewport::MAX_ZOOM",
+            "fit.min_zoom",
+            "fit.max_zoom",
+        ] {
+            assert!(
+                !production.contains(forbidden),
+                "the viewport contract must not keep a fixed zoom limit {forbidden:?}"
+            );
+        }
+    }
+
     #[test]
     fn new_is_identity_and_screen_world_roundtrip() {
         let identity = Viewport::new();
@@ -1618,98 +1649,188 @@ mod tests {
     }
 
     #[test]
-    fn zoom_clamps_to_min_and_max_and_keeps_anchor() {
+    fn manual_zoom_crosses_the_old_limits_without_clamping_and_keeps_the_anchor() {
         let cursor = (420., 260.);
         let mut view = Viewport::new();
         let anchor = view.world(cursor);
-        for step in 0..50 {
+        for step in 0..10 {
             view.zoom_at(cursor, 1.2);
             assert!(
-                view.zoom <= Viewport::MAX_ZOOM + EPS,
-                "zoom {zoom} exceeded max at step {step}",
-                zoom = view.zoom
+                view.zoom.is_finite() && view.zoom > 0.0,
+                "zoom must stay finite and positive at step {step}: {view:?}"
             );
-            let tol = if view.zoom == Viewport::MAX_ZOOM { 1e-2 } else { 1e-3 };
             close_point(
                 view.world(cursor),
                 anchor,
-                tol,
+                1e-2,
                 &format!("anchor after zoom-in {step}"),
             );
         }
-        close(view.zoom, Viewport::MAX_ZOOM, EPS, "50 zoom-ins stop at max");
-        let anchor_at_max = view.world(cursor);
-        for step in 0..50 {
-            view.zoom_at(cursor, 0.8);
+        assert!(
+            view.zoom > 2.5,
+            "manual zoom-in must pass the old 2.5 ceiling, got {}",
+            view.zoom
+        );
+
+        for step in 0..7 {
+            view.zoom_at(cursor, 0.5);
             assert!(
-                view.zoom >= Viewport::MIN_ZOOM - EPS,
-                "zoom {zoom} dropped below min at step {step}",
-                zoom = view.zoom
+                view.zoom.is_finite() && view.zoom > 0.0,
+                "zoom must stay finite and positive at zoom-out step {step}: {view:?}"
             );
-            let tol = if view.zoom == Viewport::MIN_ZOOM { 1e-2 } else { 1e-3 };
             close_point(
                 view.world(cursor),
-                anchor_at_max,
-                tol,
+                anchor,
+                1e-1,
                 &format!("anchor after zoom-out {step}"),
             );
         }
-        close(view.zoom, Viewport::MIN_ZOOM, EPS, "50 zoom-outs stop at min");
+        assert!(
+            view.zoom < 0.05,
+            "manual zoom-out must pass the old 0.05 floor, got {}",
+            view.zoom
+        );
+
+        // Keep zooming out far past any fixed floor: the state stays finite and positive.
+        for _ in 0..20 {
+            view.zoom_at(cursor, 0.5);
+        }
+        assert!(
+            view.zoom.is_finite() && view.zoom > 0.0,
+            "repeated zoom-out must stay finite and positive: {view:?}"
+        );
     }
 
     #[test]
-    fn fit_centres_bounds_and_caps_at_max_without_a_floor() {
-        fn check(bounds: Rect, pane: (f32, f32), min: f32, max: f32, expected_zoom: f32, label: &str) {
-            let fit = ZoomToFit {
-                centre: bounds.centre(),
-                min_zoom: min,
-                max_zoom: max,
-            };
+    fn zoom_at_ignores_invalid_and_unrepresentable_steps() {
+        for factor in [0.0f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut view = Viewport { pan: (120., -30.), zoom: 0.7 };
+            let before = view;
+            view.zoom_at((250., 180.), factor);
+            assert_eq!(view, before, "factor {factor} must leave the viewport untouched");
+        }
+
+        // `old * factor` is finite (f32::MAX) but the pan arithmetic overflows.
+        let mut view = Viewport { pan: (10., 20.), zoom: 1.0 };
+        let before = view;
+        view.zoom_at((250., 180.), f32::MAX);
+        assert_eq!(view, before, "a step that poisons pan must be ignored");
+
+        // A valid factor that underflows the zoom to zero must be ignored too.
+        let mut view = Viewport { pan: (10., 20.), zoom: f32::MIN_POSITIVE };
+        let before = view;
+        view.zoom_at((250., 180.), 1e-8);
+        assert_eq!(view, before, "a step that underflows zoom to zero must be ignored");
+    }
+
+    #[test]
+    fn fit_uses_the_raw_pane_ratio_without_a_floor_or_ceiling() {
+        fn check(bounds: Rect, pane: (f32, f32), label: &str) {
+            let fit = zoom_to_fit(bounds.centre());
             let view = Viewport::fit(&bounds, pane, &fit);
-            close(view.zoom, expected_zoom, 1e-3, &format!("{label}: zoom"));
+            let expected = raw_fit(&bounds, pane);
+            assert!(
+                expected.is_finite() && expected > 0.0,
+                "{label}: fixture must have a finite positive raw fit: {expected}"
+            );
+            close(
+                view.zoom,
+                expected,
+                expected.abs() * 1e-4 + 1e-6,
+                &format!("{label}: raw zoom"),
+            );
             close_point(
                 view.screen(fit.centre),
                 (pane.0 * 0.5, pane.1 * 0.5),
                 1e-3,
                 &format!("{label}: centre in pane"),
             );
+
+            let scaled_w = bounds.w * view.zoom;
+            let scaled_h = bounds.h * view.zoom;
+            let dim_tol = 1e-3 * pane.0.max(pane.1).max(1.0);
+            assert!(
+                (scaled_w - pane.0).abs() <= dim_tol || (scaled_h - pane.1).abs() <= dim_tol,
+                "{label}: the limiting pane dimension must be hit exactly: \
+                 scaled {scaled_w}x{scaled_h} for pane {pane:?}"
+            );
+
+            let corner_tol = 1e-3 * pane.0.max(pane.1).max(1.0);
+            for corner in [
+                (bounds.x, bounds.y),
+                (bounds.right(), bounds.y),
+                (bounds.x, bounds.bottom()),
+                (bounds.right(), bounds.bottom()),
+            ] {
+                let screen = view.screen(corner);
+                assert!(
+                    screen.0 >= -corner_tol
+                        && screen.0 <= pane.0 + corner_tol
+                        && screen.1 >= -corner_tol
+                        && screen.1 <= pane.1 + corner_tol,
+                    "{label}: corner {corner:?} must land inside {pane:?}, got {screen:?} at zoom {}",
+                    view.zoom
+                );
+            }
         }
 
-        let bounds = Rect { x: 100., y: 80., w: 1000., h: 600. };
-        check(bounds, (800., 500.), 0.05, 2.5, 0.8, "1000x600 in 800x500");
+        check(
+            Rect { x: 100., y: 80., w: 1000., h: 600. },
+            (800., 500.),
+            "width-limited",
+        );
+        check(
+            Rect { x: -30., y: 7., w: 600., h: 1000. },
+            (800., 500.),
+            "height-limited",
+        );
+        check(
+            Rect { x: 0., y: 0., w: 1000., h: 600. },
+            (1., 1.),
+            "tiny pane",
+        );
+        check(
+            Rect { x: -4., y: -9., w: 10., h: 10. },
+            (10000., 10000.),
+            "huge pane far above the old ceiling",
+        );
         check(
             Rect { x: -5000., y: -5000., w: 20000., h: 20000. },
             (800., 500.),
-            0.05,
-            2.5,
-            0.025,
-            "huge bounds fit fully below the floor instead of clamping",
+            "huge bounds far below the old floor",
+        );
+        check(
+            Rect { x: 1., y: 2., w: 3., h: 700. },
+            (900., 100.),
+            "odd aspect ratio",
         );
         check(
             Rect { x: 10., y: 20., w: 4., h: 2. },
             (800., 500.),
-            0.05,
-            2.5,
-            2.5,
-            "tiny bounds cap at max",
+            "tiny bounds far above the old ceiling",
         );
-        check(
-            Rect { x: 0., y: 0., w: 2000., h: 1000. },
-            (800., 500.),
-            0.6,
-            1.1,
-            0.4,
-            "fit ignores min_zoom (only max caps)",
-        );
-        check(
-            Rect { x: -2., y: 6., w: 2., h: 2. },
-            (800., 500.),
-            0.6,
-            1.1,
-            1.1,
-            "layout's max_zoom, not the constant",
-        );
-        check(bounds, (800., 500.), 0.05, 0.7, 0.7, "custom max below raw fit");
+    }
+
+    #[test]
+    fn fit_degenerate_panes_and_bounds_stay_finite_and_positive() {
+        for bounds in [
+            Rect { x: 0., y: 0., w: 0., h: 0. },
+            Rect { x: 3., y: -2., w: 1., h: 0. },
+            Rect { x: 5., y: -2., w: 0., h: 100. },
+        ] {
+            for pane in [(0., 0.), (0., 500.), (800., 0.), (1., 1.), (800., 500.)] {
+                let fit = zoom_to_fit(bounds.centre());
+                let view = Viewport::fit(&bounds, pane, &fit);
+                assert!(
+                    view.zoom.is_finite() && view.zoom > 0.0,
+                    "degenerate fit must stay finite and positive: bounds {bounds:?} pane {pane:?} -> {view:?}"
+                );
+                assert!(
+                    view.pan.0.is_finite() && view.pan.1.is_finite(),
+                    "degenerate fit pan must stay finite: bounds {bounds:?} pane {pane:?} -> {view:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1724,9 +1845,16 @@ mod tests {
         let layout = crate::layout::layout_by_type(&model, false);
         let pane = (320.0, 200.0);
         let view = Viewport::fit(&layout.bounds, pane, &layout.zoom_to_fit);
+        let expected = raw_fit(&layout.bounds, pane);
+        close(
+            view.zoom,
+            expected,
+            expected.abs() * 1e-4 + 1e-6,
+            "a wide grouped graph must fit at the raw ratio",
+        );
         assert!(
-            view.zoom < Viewport::MIN_ZOOM,
-            "a wide grouped graph must fit fully even below the floor: zoom={} bounds={:?}",
+            view.zoom < 0.05,
+            "fixture must need a zoom below the old floor: zoom={} bounds={:?}",
             view.zoom,
             layout.bounds
         );
@@ -1744,18 +1872,6 @@ mod tests {
                 view.zoom
             );
         }
-    }
-
-    #[test]
-    fn manual_zoom_out_stops_at_the_five_percent_floor() {
-        let mut view = Viewport { pan: (0., 0.), zoom: 0.35 };
-        let cursor = (120., 80.);
-        for _ in 0..100 {
-            view.zoom_at(cursor, 0.5);
-        }
-        close(view.zoom, 0.05, EPS, "manual zoom-out stops at the 0.05 floor");
-        view.zoom_at(cursor, 0.5);
-        close(view.zoom, 0.05, EPS, "a further zoom-out stays at the floor");
     }
 
     #[test]
@@ -1861,8 +1977,6 @@ mod tests {
             layout.bounds.h,
             layout.zoom_to_fit.centre.0,
             layout.zoom_to_fit.centre.1,
-            layout.zoom_to_fit.min_zoom,
-            layout.zoom_to_fit.max_zoom,
         ] {
             assert!(value.is_finite(), "layout produced a non-finite number: {value}");
         }
@@ -1875,13 +1989,15 @@ mod tests {
             assert!(screen.0.is_finite() && screen.1.is_finite(), "fit screen finite for {pane:?}");
             let world = view.world(screen);
             assert!(world.0.is_finite() && world.1.is_finite(), "fit inverse finite for {pane:?}");
-            assert!(
-                view.zoom <= layout.zoom_to_fit.max_zoom,
-                "fit zoom {zoom} must respect the max cap for {pane:?}",
-                zoom = view.zoom
-            );
+            assert!(view.zoom > 0., "fit must stay at a positive zoom for {pane:?}");
             if pane.0 > 0. && pane.1 > 0. {
-                assert!(view.zoom > 0., "a positive pane must fit at a positive zoom: {pane:?}");
+                let expected = raw_fit(&layout.bounds, pane);
+                close(
+                    view.zoom,
+                    expected,
+                    expected.abs() * 1e-4 + 1e-6,
+                    &format!("fit must use the raw ratio for {pane:?}"),
+                );
             }
         }
 
@@ -1895,25 +2011,23 @@ mod tests {
 
     #[test]
     fn zoom_at_non_positive_factors_stay_finite() {
-        for factor in [0.0f32, -1.0, f32::MIN_POSITIVE] {
-            let mut view = Viewport { pan: (120., -30.), zoom: Viewport::MIN_ZOOM };
-            let anchor = view.world((250., 180.));
+        for factor in [0.0f32, -1.0] {
+            let mut view = Viewport { pan: (120., -30.), zoom: 0.05 };
+            let before = view;
             view.zoom_at((250., 180.), factor);
-            assert!(
-                view.zoom.is_finite() && view.pan.0.is_finite() && view.pan.1.is_finite(),
-                "factor {factor} produced a non-finite viewport: {view:?}"
-            );
-            assert!(
-                (Viewport::MIN_ZOOM..=Viewport::MAX_ZOOM).contains(&view.zoom),
-                "factor {factor} left zoom outside clamp: {view:?}"
-            );
-            close_point(
-                view.world((250., 180.)),
-                anchor,
-                1e-2,
-                &format!("anchor is not lost for factor {factor}"),
-            );
+            assert_eq!(view, before, "factor {factor} must be ignored");
         }
+
+        let mut view = Viewport { pan: (120., -30.), zoom: 0.05 };
+        view.zoom_at((250., 180.), f32::MIN_POSITIVE);
+        assert!(
+            view.zoom.is_finite() && view.zoom > 0.0 && view.pan.0.is_finite() && view.pan.1.is_finite(),
+            "a tiny positive factor produced a non-finite viewport: {view:?}"
+        );
+        assert!(
+            view.zoom < 0.05,
+            "a valid tiny factor must not be floored at 0.05: {view:?}"
+        );
     }
 
     #[test]
@@ -2472,18 +2586,24 @@ mod tests {
         let unclamped = drag_centre(start, (0.0, 0.0), (35.0, 35.0), 0.1);
         close_point(unclamped, (450.0, 550.0), EPS, "zoom above the 0.05 floor scales unclamped");
         let low = drag_centre(start, (0.0, 0.0), (35.0, 35.0), 0.01);
-        close_point(low, (800.0, 900.0), EPS, "zoom below 0.05 must clamp to the floor");
+        close_point(low, (3600.0, 3700.0), 0.01, "zoom below 0.05 must stay unclamped");
+        let extreme_low = drag_centre(start, (0.0, 0.0), (35.0, 35.0), 0.0001);
+        close_point(extreme_low, (350100.0, 350200.0), 0.1, "any tiny positive zoom scales unclamped");
         let high = drag_centre(start, (0.0, 0.0), (25.0, 25.0), 10.0);
-        close_point(high, (110.0, 210.0), EPS, "zoom above 2.5 must clamp");
+        close_point(high, (102.5, 202.5), EPS, "zoom above 2.5 must stay unclamped");
         let nan = drag_centre(start, press, (40.0, 60.0), f32::NAN);
+        let zero = drag_centre(start, press, (40.0, 60.0), 0.0);
+        close_point(zero, (130.0, 240.0), EPS, "invalid zoom falls back to 1.0");
         for (label, point) in [
             ("zoom 1", zoom1),
             ("zoom 2", zoom2),
             ("still", still),
             ("backwards", backwards),
-            ("low clamp", low),
-            ("high clamp", high),
+            ("low zoom", low),
+            ("extreme low zoom", extreme_low),
+            ("high zoom", high),
             ("nan zoom", nan),
+            ("zero zoom fallback", zero),
         ] {
             assert!(
                 point.0.is_finite() && point.1.is_finite(),
@@ -5018,7 +5138,7 @@ mod tests {
     }
 
     /// Stage B (redraw discipline) B2: `on_scroll` must not notify when the scroll step
-    /// was clamped away (zoom already at MIN/MAX, non-finite factor). `Viewport` derives
+    /// leaves the viewport unchanged (factor 1, non-finite factor, zero pan delta). `Viewport` derives
     /// `PartialEq` (graph_pane.rs:28), so the handler captures `let before = self.viewport;`
     /// up front and notifies only under `if self.viewport != before`.
     #[test]
@@ -5268,11 +5388,11 @@ mod tests {
     }
 
     /// Judge (Stage B): behavioural `render_count` test. A notify-causing action
-    /// (select) must re-render; a scroll step clamped at MAX_ZOOM (viewport provably
-    /// unchanged, so `on_scroll` must not notify) and a plain mouse-move with no
-    /// drag must not re-render at all.
+    /// (select) must re-render; a no-op scroll step at an extreme zoom (factor 1,
+    /// viewport provably unchanged, so `on_scroll` must not notify) and a plain
+    /// mouse-move with no drag must not re-render at all.
     #[gpui::test]
-    fn judge_render_count_moves_on_select_not_on_clamped_scroll_or_plain_move(
+    fn judge_render_count_moves_on_select_not_on_noop_scroll_or_plain_move(
         cx: &mut gpui::TestAppContext,
     ) {
         let (root, view, mut visual) = stage4_two_card_store(cx);
@@ -5291,11 +5411,11 @@ mod tests {
         let baseline = count(&mut visual, &view);
         assert!(baseline > 0, "fixture: mounting must have rendered");
 
-        // Clamp the viewport at MAX_ZOOM, then draw so any render caused by the
-        // setup itself is inside the baseline.
+        // Park the viewport at an extreme zoom well above the old 2.5 ceiling,
+        // then draw so any render caused by the setup itself is inside the baseline.
         visual.update(|_, app| {
             view.update(app, |view, _cx| {
-                view.viewport.zoom = Viewport::MAX_ZOOM;
+                view.viewport.zoom = 1000.;
                 view.viewport.pan = (13., 7.);
             });
         });
@@ -5316,11 +5436,11 @@ mod tests {
             })
             .expect("the pane must have measured itself on prepaint");
 
-        // Zoom-in wheel at MAX_ZOOM: zoom_at clamps to the same zoom with ratio 1,
-        // so the viewport is unchanged and on_scroll must stay silent.
+        // A zero wheel delta gives zoom factor 1 at any zoom, so the viewport is
+        // unchanged (even at zoom 1000) and on_scroll must stay silent.
         visual.simulate_event(ScrollEvent {
             position: pane_bounds.center(),
-            delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            delta: ScrollDelta::Pixels(point(px(0.), px(0.))),
             ..Default::default()
         });
         visual.run_until_parked();
@@ -5330,15 +5450,15 @@ mod tests {
         assert_eq!(
             count(&mut visual, &view),
             baseline,
-            "a scroll clamped at MAX_ZOOM must not notify (render_count must not move)"
+            "a no-op scroll at extreme zoom must not notify (render_count must not move)"
         );
         assert_eq!(
             viewport_after_scroll,
             Viewport {
                 pan: (13., 7.),
-                zoom: Viewport::MAX_ZOOM
+                zoom: 1000.
             },
-            "fixture: the clamped scroll really left the viewport unchanged"
+            "fixture: the no-op scroll really left the viewport unchanged"
         );
 
         // Plain mouse-move, no button, at an empty corner of the pane: no drag, so
