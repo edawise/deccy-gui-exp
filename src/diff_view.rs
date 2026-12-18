@@ -36,6 +36,33 @@ pub(crate) enum DiffTarget {
     To,
 }
 
+/// One history-row tooltip: the row it belongs to, its title and short ids, and where it
+/// floats. The same value backs both the transient hover and the persistent pin; `key` is the
+/// row identity (`working-tree` or a revision) so a hover can be matched to its row.
+#[derive(Debug, Clone)]
+pub(crate) struct HistoryTooltip {
+    pub key: String,
+    pub title: String,
+    pub ids: Vec<String>,
+    pub anchor: gpui::Point<gpui::Pixels>,
+}
+
+impl HistoryTooltip {
+    fn new(
+        key: String,
+        title: String,
+        ids: Vec<String>,
+        anchor: gpui::Point<gpui::Pixels>,
+    ) -> Self {
+        Self {
+            key,
+            title,
+            ids,
+            anchor,
+        }
+    }
+}
+
 /// One impact category's row in the Diff tab: how many consequences appeared and went away, and
 /// the node a click should select when one is unambiguous.
 #[allow(dead_code)] // the Diff tab body lands later, tests cover it now
@@ -948,40 +975,19 @@ fn lane_colour(lane: usize) -> Rgba {
 /// Lane changes are cubic beziers with a vertical tangent at each end (see
 /// [`crate::revisions::branch_curve_controls`]): the branch leaves its lane
 /// travelling down it and lands in the next lane travelling down that one.
-/// The current row (`marker` carrying its revision and text) also paints its
-/// marker at the dot: `@` in green for jj's working-copy change, `HEAD` for
-/// git's current commit. The `working_copy` flag marks the current entry for
-/// both backends (jj's `@`, git's HEAD). The `@` is centred exactly on the dot
-/// — both axes — and replaces the diamond there, the way jj's own graph draws
-/// it as the node glyph; `HEAD` sits just right of the diamond. Both are
-/// vertically centred on the row, never top-anchored over the dot.
+/// The current row is conveyed by the whole-row highlight, not by a gutter
+/// marker: every row paints the same lane dot, with no `@`/`HEAD` text.
 fn history_gutter(
     row: &crate::revisions::HistoryRowGraph, lane_count: usize,
-    working_copy: bool,
-    marker: Option<(String, &'static str)>,
 ) -> gpui::AnyElement {
     #[derive(Clone)]
     struct GutterData {
         row: crate::revisions::HistoryRowGraph,
-        paint_dot: bool,
     }
     let dot_lane = row.dot_lane;
     let lanes = lane_count.max(dot_lane + 1);
-    let at_marker = matches!(marker, Some((_, "@")));
-    let data = GutterData {
-        row: row.clone(),
-        paint_dot: !at_marker,
-    };
+    let data = GutterData { row: row.clone() };
     let canvas_width = 6. + lanes as f32 * 10.;
-    let dot_x = 6. + dot_lane as f32 * 10.;
-    let (marker_left, marker_width) = match marker {
-        // Centred on the dot: a 12px box whose centre is the dot centre.
-        Some((_, "@")) => ((dot_x - 6.).max(0.), 12.),
-        // Just right of the diamond (which ends 3px right of the centre).
-        Some((_, _)) => (dot_x + 5., 30.),
-        None => (0., 0.),
-    };
-    let gutter_width = canvas_width.max(marker_left + marker_width);
     let lanes_canvas = canvas(
         move |_, _, _| data.clone(),
         move |bounds, data, window, _| {
@@ -1038,61 +1044,28 @@ fn history_gutter(
                     window.paint_path(path, lane_colour(lane));
                 }
             }
-            // The `@` marker is centred on this centre and takes the diamond's
-            // place, so only paint the diamond when no `@` will cover it.
-            if data.paint_dot {
-                let centre = at(data.row.dot_lane, mid);
-                let mut dot = PathBuilder::fill();
-                dot.move_to(centre + point(px(0.), px(-3.)));
-                dot.line_to(centre + point(px(3.), px(0.)));
-                dot.line_to(centre + point(px(0.), px(3.)));
-                dot.line_to(centre + point(px(-3.), px(0.)));
-                dot.close();
-                if let Ok(path) = dot.build() {
-                    window.paint_path(path, lane_colour(data.row.dot_lane));
-                }
+            let centre = at(data.row.dot_lane, mid);
+            let mut dot = PathBuilder::fill();
+            dot.move_to(centre + point(px(0.), px(-3.)));
+            dot.line_to(centre + point(px(3.), px(0.)));
+            dot.line_to(centre + point(px(0.), px(3.)));
+            dot.line_to(centre + point(px(-3.), px(0.)));
+            dot.close();
+            if let Ok(path) = dot.build() {
+                window.paint_path(path, lane_colour(data.row.dot_lane));
             }
         },
     )
     .w(px(canvas_width))
     .h(px(18.))
     .flex_none();
-    let mut gutter = div()
+    div()
         .relative()
         .flex_none()
-        .w(px(gutter_width))
+        .w(px(canvas_width))
         .h(px(18.))
-        .child(lanes_canvas);
-    if let Some((current_id, marker_text)) = marker {
-        let colour = if working_copy || marker_text == "@" {
-            *theme::OK
-        } else {
-            *theme::ACCENT
-        };
-        // A full-height box vertically centred on the row (the dot's centre
-        // row); `@` is also horizontally centred in its box, whose centre is
-        // the dot centre, while `HEAD` starts flush at the box's left edge.
-        let mut marker_box = div()
-            .flex()
-            .items_center()
-            .absolute()
-            .left(px(marker_left))
-            .top(px(0.))
-            .w(px(marker_width))
-            .h(px(18.));
-        if at_marker {
-            marker_box = marker_box.justify_center();
-        }
-        gutter = gutter.child(
-            marker_box.child(
-                Label::new(marker_text)
-                    .id(format!("diff-history-current:{current_id}"))
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(colour),
-            ),
-        );
-    }
-    gutter.into_any_element()
+        .child(lanes_canvas)
+        .into_any_element()
 }
 
 /// The diff left pane: header icon buttons over a vertical split whose top half is the VCS
@@ -1289,16 +1262,27 @@ pub(crate) fn render_diff_left_pane(
         "diff-history-scroll",
         item_sizes,
         move |_view, range, _window, cx| {
-            let wt_chip = |which: &str, colour: Rgba, id: String| {
-                Label::new(which.to_string())
-                    .id(id)
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(colour)
+            // Whole-row highlight: From is an accent tint, To purple, a row that is
+            // both stays purple, and an unassigned working-copy/working-tree row green.
+            let row_tint = |side: &diff_engine::DiffSide, working_copy: bool| -> Option<Rgba> {
+                let is_from = request.from == *side;
+                let is_to = request.to == *side;
+                let tint = |colour: Rgba| Some(Rgba { a: 0.18, ..colour });
+                match (is_from, is_to) {
+                    (true, true) => tint(*theme::PURPLE),
+                    (true, false) => tint(*theme::ACCENT),
+                    (false, true) => tint(*theme::PURPLE),
+                    (false, false) if working_copy => tint(*theme::OK),
+                    _ => None,
+                }
             };
             let mut history_rows: Vec<gpui::AnyElement> = Vec::new();
             for ix in range {
                 match &history_items[ix] {
                     HistoryItem::WorkingTree => {
+                        let tooltip_key = "working-tree".to_string();
+                        let tooltip_title = "working tree".to_string();
+                        let tooltip_ids: Vec<String> = Vec::new();
                         let mut wt_row = div()
                             .id("diff-history-working-tree")
                             .test_support()
@@ -1308,19 +1292,61 @@ pub(crate) fn render_diff_left_pane(
                             .h(px(19.))
                             .pb_1()
                             .gap_1()
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                let target = view
-                                    .diff
-                                    .as_ref()
-                                    .map(|diff| diff.history_target)
-                                    .unwrap_or(None);
-                                match target {
-                                    Some(target) => view.set_diff_side(
-                                        target,
-                                        diff_engine::DiffSide::WorkingTree,
-                                        cx,
-                                    ),
-                                    None => view.preview_working_tree(cx),
+                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, _, _, _| {
+                                view.history_row_press = true;
+                            }))
+                            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|view, _, _, _| {
+                                view.history_row_press = false;
+                            }))
+                            .on_hover(cx.listener({
+                                let key = tooltip_key.clone();
+                                let title = tooltip_title.clone();
+                                let ids = tooltip_ids.clone();
+                                move |view, hovered: &bool, window, cx| {
+                                    if *hovered {
+                                        view.history_hover = Some(HistoryTooltip::new(
+                                            key.clone(),
+                                            title.clone(),
+                                            ids.clone(),
+                                            window.mouse_position(),
+                                        ));
+                                    } else if view.history_hover.as_ref().is_some_and(|tip| tip.key == key) {
+                                        view.history_hover = None;
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener({
+                                let key = tooltip_key.clone();
+                                let title = tooltip_title.clone();
+                                let ids = tooltip_ids.clone();
+                                move |view, event: &gpui::ClickEvent, _, cx| {
+                                    view.history_hover = None;
+                                    let same = view.history_pin.as_ref().is_some_and(|tip| tip.key == key);
+                                    view.history_pin = if same {
+                                        None
+                                    } else {
+                                        Some(HistoryTooltip::new(
+                                            key.clone(),
+                                            title.clone(),
+                                            ids.clone(),
+                                            event.position(),
+                                        ))
+                                    };
+                                    let target = view
+                                        .diff
+                                        .as_ref()
+                                        .map(|diff| diff.history_target)
+                                        .unwrap_or(None);
+                                    match target {
+                                        Some(target) => view.set_diff_side(
+                                            target,
+                                            diff_engine::DiffSide::WorkingTree,
+                                            cx,
+                                        ),
+                                        None => view.preview_working_tree(cx),
+                                    }
+                                    cx.notify();
                                 }
                             }))
                             .child(
@@ -1328,19 +1354,8 @@ pub(crate) fn render_diff_left_pane(
                                     .text_size(px(theme::TEXT_SMALL))
                                     .text_color(*theme::TEXT),
                             );
-                        if request.from == diff_engine::DiffSide::WorkingTree {
-                            wt_row = wt_row.child(wt_chip(
-                                "F",
-                                *theme::ACCENT,
-                                "diff-history-from-chip:working-tree".to_string(),
-                            ));
-                        }
-                        if request.to == diff_engine::DiffSide::WorkingTree {
-                            wt_row = wt_row.child(wt_chip(
-                                "T",
-                                *theme::PURPLE,
-                                "diff-history-to-chip:working-tree".to_string(),
-                            ));
+                        if let Some(tint) = row_tint(&diff_engine::DiffSide::WorkingTree, true) {
+                            wt_row = wt_row.bg(tint);
                         }
                         history_rows.push(wt_row.into_any_element());
                     }
@@ -1376,19 +1391,7 @@ pub(crate) fn render_diff_left_pane(
                         let entry = &entries[index];
                         let revision = entry.revision.clone();
                         let parents = entry.parents.clone();
-                        // The current row's gutter marker: the entry `working_copy` names the
-                        // current working-copy/HEAD entry for both backends — jj's working-copy
-                        // change carries `@`, git's HEAD commit carries `HEAD` (from its
-                        // decorations, never merely because it is listed first). The gutter
-                        // paints it at the dot, before the description.
-                        let marker: Option<(String, &'static str)> = if entry.working_copy {
-                            Some((
-                                revision.clone(),
-                                if entry.change_id.is_some() { "@" } else { "HEAD" },
-                            ))
-                        } else {
-                            None
-                        };
+                        let working_copy = entry.working_copy;
                         // jj names its changes by change id; git only has the commit id.
                         let display_id = entry.change_id.as_deref().unwrap_or(&entry.revision);
                         let description = if entry.description.is_empty() {
@@ -1396,6 +1399,14 @@ pub(crate) fn render_diff_left_pane(
                         } else {
                             entry.description.clone()
                         };
+                        // The tooltip is title + short ids only: the change id when the
+                        // backend has one (jj), then the commit id.
+                        let tooltip_title = description.clone();
+                        let mut tooltip_ids = Vec::new();
+                        if let Some(change_id) = &entry.change_id {
+                            tooltip_ids.push(format!("change {}", short(change_id, 8)));
+                        }
+                        tooltip_ids.push(format!("commit {}", short(&entry.revision, 8)));
                         let mut row = div()
                             .id(format!("diff-history-row:{revision}"))
                             .test_support()
@@ -1404,42 +1415,78 @@ pub(crate) fn render_diff_left_pane(
                             .items_center()
                             .h(px(18.))
                             .gap_1()
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                let target = view
-                                    .diff
-                                    .as_ref()
-                                    .map(|diff| diff.history_target)
-                                    .unwrap_or(None);
-                                match target {
-                                    Some(target) => view.set_diff_side(
-                                        target,
-                                        diff_engine::DiffSide::Revision(revision.clone()),
-                                        cx,
-                                    ),
-                                    None => {
-                                        view.preview_history_revision(revision.clone(), parents.clone(), cx)
+                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, _, _, _| {
+                                view.history_row_press = true;
+                            }))
+                            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|view, _, _, _| {
+                                view.history_row_press = false;
+                            }))
+                            .on_hover(cx.listener({
+                                let key = revision.clone();
+                                let title = tooltip_title.clone();
+                                let ids = tooltip_ids.clone();
+                                move |view, hovered: &bool, window, cx| {
+                                    if *hovered {
+                                        view.history_hover = Some(HistoryTooltip::new(
+                                            key.clone(),
+                                            title.clone(),
+                                            ids.clone(),
+                                            window.mouse_position(),
+                                        ));
+                                    } else if view.history_hover.as_ref().is_some_and(|tip| tip.key == key) {
+                                        view.history_hover = None;
                                     }
+                                    cx.notify();
                                 }
                             }))
-                            .child(history_gutter(&graph.rows[index], lane_count, entry.working_copy, marker))
+                            .on_click(cx.listener({
+                                let key = revision.clone();
+                                let title = tooltip_title.clone();
+                                let ids = tooltip_ids.clone();
+                                let revision = revision.clone();
+                                let parents = parents.clone();
+                                move |view, event: &gpui::ClickEvent, _, cx| {
+                                    view.history_hover = None;
+                                    let same = view.history_pin.as_ref().is_some_and(|tip| tip.key == key);
+                                    view.history_pin = if same {
+                                        None
+                                    } else {
+                                        Some(HistoryTooltip::new(
+                                            key.clone(),
+                                            title.clone(),
+                                            ids.clone(),
+                                            event.position(),
+                                        ))
+                                    };
+                                    let target = view
+                                        .diff
+                                        .as_ref()
+                                        .map(|diff| diff.history_target)
+                                        .unwrap_or(None);
+                                    match target {
+                                        Some(target) => view.set_diff_side(
+                                            target,
+                                            diff_engine::DiffSide::Revision(revision.clone()),
+                                            cx,
+                                        ),
+                                        None => {
+                                            view.preview_history_revision(revision.clone(), parents.clone(), cx)
+                                        }
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(history_gutter(&graph.rows[index], lane_count))
                             .child(
                                 Label::new(format!("{} \u{b7} {description}", short(display_id, 8)))
                                     .text_size(px(theme::TEXT_SMALL))
                                     .text_color(*theme::TEXT),
                             );
-                        if request.from == diff_engine::DiffSide::Revision(entry.revision.clone()) {
-                            row = row.child(wt_chip(
-                                "F",
-                                *theme::ACCENT,
-                                format!("diff-history-from-chip:{}", entry.revision),
-                            ));
-                        }
-                        if request.to == diff_engine::DiffSide::Revision(entry.revision.clone()) {
-                            row = row.child(wt_chip(
-                                "T",
-                                *theme::PURPLE,
-                                format!("diff-history-to-chip:{}", entry.revision),
-                            ));
+                        if let Some(tint) = row_tint(
+                            &diff_engine::DiffSide::Revision(entry.revision.clone()),
+                            working_copy,
+                        ) {
+                            row = row.bg(tint);
                         }
                         history_rows.push(row.into_any_element());
                     }
@@ -1508,7 +1555,7 @@ pub(crate) fn render_diff_left_pane(
         .child(diff_facts(view, cx))
         .into_any_element();
 
-    div()
+    let mut left_pane = div()
         .id("diff-left-pane")
         .test_support()
         .flex_1()
@@ -1520,6 +1567,20 @@ pub(crate) fn render_diff_left_pane(
         .pt_2()
         .px_2()
         .bg(background)
+        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, _, _, cx| {
+            // A press anywhere in the pane dismisses a pinned history tooltip,
+            // except the row press whose click toggles it (the row sets the flag
+            // on press, so every ancestor press sees the same value).
+            if !view.history_row_press && view.history_pin.is_some() {
+                view.history_pin = None;
+                cx.notify();
+            }
+        }))
+        .on_mouse_up(gpui::MouseButton::Left, cx.listener(|view, _, _, _| {
+            // The release may land off the row that was pressed (drag-off):
+            // clear the flag here too so it can never wedge the pin.
+            view.history_row_press = false;
+        }))
         .child(
             div()
                 .flex_1()
@@ -1530,8 +1591,49 @@ pub(crate) fn render_diff_left_pane(
                         .child(resizable_panel().child(history_half))
                         .child(resizable_panel().child(changelist_half)),
                 ),
-        )
-        .into_any_element()
+        );
+    // One floating tooltip: a pinned row wins over whatever is hovered. The deferred
+    // anchored layer keeps it above the history scroll and snaps it into the window.
+    let tooltip = match (&view.history_pin, &view.history_hover) {
+        (Some(tip), _) => Some(("diff-history-pinned-tooltip", tip)),
+        (None, Some(tip)) => Some(("diff-history-hover-tooltip", tip)),
+        (None, None) => None,
+    };
+    if let Some((id, tip)) = tooltip {
+        let mut content = div()
+            .id(id)
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .bg(*theme::PANEL)
+            .border_1()
+            .border_color(*theme::BORDER)
+            .rounded(px(4.))
+            .px_2()
+            .py_1()
+            .child(
+                Label::new(tip.title.clone())
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::TEXT),
+            );
+        for line in &tip.ids {
+            content = content.child(
+                Label::new(line.clone())
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(*theme::MUTED),
+            );
+        }
+        left_pane = left_pane.child(gpui::deferred(
+            gpui::anchored()
+                .position(tip.anchor)
+                .anchor(gpui::Anchor::TopLeft)
+                .offset(point(px(12.), px(12.)))
+                .snap_to_window_with_margin(gpui::Edges::all(px(8.)))
+                .child(content),
+        ));
+    }
+    left_pane.into_any_element()
 }
 
 /// Cache keys for the two kinds of text diff; both are stable and unique per (node, path).
@@ -3347,12 +3449,11 @@ mod tests {
         assert!(!diff_snapshot(&view, cx).0, "an open editor must keep d");
     }
 
-    /// RED probe (user report: "editor is broken when diff is open"): the DEFAULT diff
-    /// (`from=parent revision`, `to=WorkingTree`) must let a claim-path click in Details
-    /// open the working-tree file, and the painted centre must actually be the editor
-    /// (`editor-body`) while the diff left pane stays mounted -- not merely `editor.is_some()`.
+    /// Requirement 5: in diff mode a claim-path click in Details opens that claim's
+    /// content diff in the centre text viewer, not the editor. The diff left pane stays
+    /// mounted and no `editor-body` paints.
     #[gpui::test]
-    fn probe_default_diff_claim_click_opens_and_paints_the_editor(cx: &mut gpui::TestAppContext) {
+    fn probe_default_diff_claim_click_opens_the_text_viewer_not_the_editor(cx: &mut gpui::TestAppContext) {
         if !git_available() {
             println!("skip: git is not on PATH");
             return;
@@ -3418,26 +3519,36 @@ mod tests {
         let opened = cx.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
                 (
-                    view.editor.as_ref().map(|s| s.path().to_path_buf()),
+                    view.editor.is_some(),
                     view.diff.is_some(),
-                    view.toast.clone(),
+                    view.diff_text_viewer.clone(),
                 )
             })
         });
-        assert_eq!(
-            opened.0.as_deref(),
-            Some(store.path().join("claim.md").as_path()),
-            "default diff: a claim click must open the working-tree claim file: {opened:?}"
+        assert!(
+            !opened.0,
+            "in diff mode a claim click must not open the editor: {opened:?}"
         );
-        assert!(opened.1, "diff mode must stay open behind the editor: {opened:?}");
+        assert!(opened.1, "diff mode must stay open behind the viewer: {opened:?}");
+        assert_eq!(
+            opened.2.as_deref(),
+            Some(claim_key(&node_id, "claim.md").as_str()),
+            "the claim click must open the claim's content diff: {opened:?}"
+        );
+        cx.run_until_parked();
+        diff_paint(&mut cx);
         let paths = diff_paths(&mut cx);
         assert!(
-            paths.iter().any(|p| p.contains("editor-body")),
-            "default diff: the painted editor-body must appear while the diff left pane is mounted: {paths:?}"
+            paths.iter().any(|p| p.contains("diff-text-pane")),
+            "the centre text-diff viewer must paint: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("editor-body")),
+            "the editor body must not paint for a claim click in diff mode: {paths:?}"
         );
         assert!(
             paths.iter().any(|p| p.contains("diff-changelist-scroll")),
-            "default diff: the diff left pane must still paint beside the editor: {paths:?}"
+            "default diff: the diff left pane must still paint beside the viewer: {paths:?}"
         );
     }
 
@@ -8655,7 +8766,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             text_state_of(&view, &mut cx, &key),
-            Some(TextDiffState::Ready(diff_engine::text_diff(b"a\n", b"b\n"))),
+            Some(TextDiffState::Ready(diff_engine::text_diff_full(b"a\n", b"b\n"))),
             "the stale retry still resolves the cache"
         );
         assert!(
@@ -9048,7 +9159,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn revision_basis_guards_actions_but_its_claim_editor_still_opens(cx: &mut gpui::TestAppContext) {
+    fn revision_basis_guards_actions_but_its_claim_opens_the_text_viewer(cx: &mut gpui::TestAppContext) {
         use gpui::test::TestWindowExt as _;
         if !git_available() {
             println!("skip: git is not on PATH");
@@ -9089,47 +9200,45 @@ mod tests {
         });
         diff_paint(&mut cx);
 
-        // RED (user report): a claim row click must open the editor even under a
-        // revision basis. The editor opens the working-tree file on disk (the claim
-        // path resolved from the model root), not the revision's bytes.
+        // Requirement 5: under a revision basis a claim-row click opens the claim's
+        // content diff in the centre viewer, not the editor.
         let at = claim_row_click_point(&view, &mut cx, &fixture.edited);
         cx.simulate_mouse_down(at, gpui::MouseButton::Left, Default::default());
         cx.simulate_mouse_up(at, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
         diff_paint(&mut cx);
         let opened = cx.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
                 (
-                    view.editor.as_ref().map(|s| s.path().to_path_buf()),
-                    view.toast.clone(),
+                    view.editor.is_some(),
+                    view.diff_text_viewer.clone(),
                     view.diff.is_some(),
                 )
             })
         });
-        assert_eq!(
-            opened.0.as_deref(),
-            Some(fixture.store.path().join("claim.md").as_path()),
-            "a claim row under a revision must open its working-tree claim file: {opened:?}"
-        );
         assert!(
-            opened
-                .1
-                .as_deref()
-                .is_some_and(|toast| toast.contains("editing ")),
-            "opening the claim under a revision must toast an editor: {opened:?}"
+            !opened.0,
+            "a claim row under a revision must not open the editor: {opened:?}"
         );
-        assert!(opened.2, "diff mode must stay open behind the editor: {opened:?}");
-        // The centre choice must actually paint the editor body while the diff left
-        // pane is mounted, not merely leave `editor.is_some()` true.
+        assert_eq!(
+            opened.1.as_deref(),
+            Some(claim_key(&fixture.edited, "claim.md").as_str()),
+            "a claim row under a revision must open its content diff: {opened:?}"
+        );
+        assert!(opened.2, "diff mode must stay open behind the viewer: {opened:?}");
         let paths = diff_paths(&mut cx);
         assert!(
-            paths.iter().any(|p| p.contains("editor-body")),
-            "under a revision the painted editor-body must appear beside the diff left pane: {paths:?}"
+            paths.iter().any(|p| p.contains("diff-text-pane")),
+            "under a revision the text-diff viewer must paint beside the diff left pane: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("editor-body")),
+            "under a revision no editor-body may paint for a claim-row click: {paths:?}"
         );
         assert!(
             paths.iter().any(|p| p.contains("diff-changelist-scroll")),
-            "under a revision the diff left pane must still paint beside the editor: {paths:?}"
+            "under a revision the diff left pane must still paint beside the viewer: {paths:?}"
         );
-
         // The row's menu keeps its copy command and must offer open-in-editor too.
         cx.simulate_mouse_down(at, gpui::MouseButton::Right, Default::default());
         cx.simulate_mouse_up(at, gpui::MouseButton::Right, Default::default());
@@ -9144,6 +9253,10 @@ mod tests {
             menu_texts.iter().any(|text| text == "open in editor"),
             "the revision claim menu must offer open in editor: {menu_texts:?}"
         );
+        cx.simulate_keystrokes("escape");
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| view.close_text_diff(cx));
+        diff_paint(&mut cx);
     }
 
     #[gpui::test]
@@ -10498,6 +10611,134 @@ mod tests {
         );
     }
 
+    /// Requirement 4: the centre viewer shows the FULL file with changes, not just the
+    /// hunks with three context lines. A change near the top of a 12-line prose file must
+    /// still paint line 12 as Context, with no hunk header in between.
+    #[gpui::test]
+    fn the_prose_viewer_shows_every_line_of_the_file_not_just_three_context_lines(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let store = self_store("prose-full-file");
+        let node = id('k');
+        let from: Vec<u8> = (1..=12)
+            .map(|n| format!("line {n}\n"))
+            .collect::<String>()
+            .into_bytes();
+        let mut to_lines: Vec<String> = (1..=12).map(|n| format!("line {n}")).collect();
+        to_lines[0] = "line 1 changed".to_string();
+        let to: Vec<u8> = (to_lines.join("\n") + "\n").into_bytes();
+        let result = prose_change_result(&node, "rationale/full.md", &from, &to);
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            view.diff = Some(answered_state(result));
+            cx.notify();
+        });
+        view.update(cx, |view, cx| view.open_text_diff(prose_key(&node), cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let lines = match text_state_of(&view, &mut cx, &prose_key(&node)) {
+            Some(TextDiffState::Ready(diff_engine::TextDiff::Lines(lines))) => lines,
+            other => panic!("expected a prose line diff, got {other:?}"),
+        };
+        assert!(
+            lines.iter().all(|line| line.kind != diff_engine::LineKind::Hunk),
+            "the full-file viewer must paint no hunk headers: {lines:?}"
+        );
+        let far = lines
+            .iter()
+            .find(|line| line.text == "line 12")
+            .unwrap_or_else(|| panic!("line 12, nine unchanged lines past the change, must still paint: {lines:?}"));
+        assert_eq!(far.kind, diff_engine::LineKind::Context);
+        assert_eq!(
+            (far.old_no, far.new_no),
+            (Some(12), Some(12)),
+            "far context keeps both sides' line numbers: {far:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.kind == diff_engine::LineKind::Added
+                && line.text == "line 1 changed"),
+            "the changed line still paints as added: {lines:?}"
+        );
+    }
+
+    /// Requirement 4 for a claim diff loaded through the Details fact toggle: a change near
+    /// the top of a 12-line claim file must still paint line 12 as Context, with no hunk
+    /// header, in the viewer.
+    #[gpui::test]
+    fn the_claim_viewer_shows_every_line_of_the_file_not_just_three_context_lines(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !git_available() {
+            println!("skip: git is not on PATH");
+            return;
+        }
+        diff_init(cx);
+        let store = Store::new("claim-full-file");
+        let node = id('k');
+        let v1: Vec<u8> = (1..=12)
+            .map(|n| format!("line {n}\n"))
+            .collect::<String>()
+            .into_bytes();
+        let mut to_lines: Vec<String> = (1..=12).map(|n| format!("line {n}")).collect();
+        to_lines[0] = "line 1 changed".to_string();
+        let v2: Vec<u8> = (to_lines.join("\n") + "\n").into_bytes();
+        fs::write(store.path().join("claim.md"), &v1).expect("write v1");
+        store.write(&revision_node(
+            &node,
+            "Same",
+            "rationale/claim.md",
+            b"prose\n",
+            Some(("claim.md", &deccy::canonical::blob_digest(&v1))),
+        ));
+        git(store.path(), &["init", "--initial-branch=main", "."]);
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "first"]);
+        fs::write(store.path().join("claim.md"), &v2).expect("write v2");
+        store.write(&revision_node(
+            &node,
+            "Same",
+            "rationale/claim.md",
+            b"prose\n",
+            Some(("claim.md", &deccy::canonical::blob_digest(&v2))),
+        ));
+        git(store.path(), &["add", "-A"]);
+        git(store.path(), &["commit", "-m", "second"]);
+        let second = git(store.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        let (view, mut cx) = left_pane_view(cx, &store);
+        click_element(
+            &mut cx,
+            &format!("diff-history-row:{second}"),
+            gpui::MouseButton::Left,
+        );
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        view.update(cx, |view, cx| {
+            view.selected = Some(node.clone());
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        click_element(&mut cx, "diff-fact:1", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let lines = match text_state_of(&view, &mut cx, &claim_key(&node, "claim.md")) {
+            Some(TextDiffState::Ready(diff_engine::TextDiff::Lines(lines))) => lines,
+            other => panic!("expected a claim line diff, got {other:?}"),
+        };
+        assert!(
+            lines.iter().all(|line| line.kind != diff_engine::LineKind::Hunk),
+            "the full-file viewer must paint no hunk headers: {lines:?}"
+        );
+        let far = lines
+            .iter()
+            .find(|line| line.text == "line 12")
+            .unwrap_or_else(|| panic!("line 12, nine unchanged lines past the change, must still paint: {lines:?}"));
+        assert_eq!(far.kind, diff_engine::LineKind::Context);
+        assert_eq!((far.old_no, far.new_no), (Some(12), Some(12)));
+    }
+
     /// Added claims (on an added node, and on a changed node) offer content diffs too, and a
     /// missing side at a revision reads as empty so a newly added file shows all its lines.
     #[gpui::test]
@@ -11439,40 +11680,22 @@ mod tests {
         assert!(listed.contains(&fixture.first), "the first revision is listed: {listed:?}");
         assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", fixture.first)), "a history row paints for the first revision");
         assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", fixture.second)), "a history row paints for the second revision");
-        // Judge round: the marker lands on the actual HEAD commit (by revision,
-        // from its git decoration), not merely on the newest listed entry.
+        // Requirement 1: no gutter @/HEAD current marker paints any more; the current
+        // row is conveyed by a whole-row highlight, which has no headless colour probe.
         let head = git(fixture.store.path(), &["rev-parse", "HEAD"]).trim().to_string();
         assert_eq!(head, fixture.second, "the fixture's HEAD is the second commit");
-        assert!(painted_id_present(&mut cx, &format!("diff-history-current:{head}")), "the actual HEAD commit ({head}) carries the HEAD marker");
-        assert!(diff_element_strings(&mut cx, &format!("diff-history-current:{head}")).contains("HEAD"), "the git current marker reads HEAD");
-        // HEAD is vertically centred on the row and starts clear of the diamond
-        // (lane 0's dot centre is 6px in, the diamond ends at 9px) — not slapped
-        // across the dot.
-        let head_row = diff_element(&mut cx, &format!("diff-history-row:{head}"))
-            .unwrap_or_else(|| panic!("the HEAD row must paint: {:?}", diff_paths(&mut cx)));
-        let head_marker = diff_element(&mut cx, &format!("diff-history-current:{head}"))
-            .unwrap_or_else(|| panic!("the HEAD marker must paint: {:?}", diff_paths(&mut cx)));
-        let head_dy = head_marker.bounds().center().y.as_f32() - head_row.bounds().center().y.as_f32();
-        assert!(
-            head_dy.abs() <= 1.5,
-            "HEAD centre must sit on the row's centre line: dy={head_dy} row={:?} marker={:?}",
-            head_row.bounds(),
-            head_marker.bounds()
-        );
-        let head_dx = head_marker.bounds().origin.x.as_f32() - head_row.bounds().origin.x.as_f32();
-        assert!(
-            head_dx >= 9.,
-            "HEAD must start clear of lane 0's diamond (ends at 9px): dx={head_dx} row={:?} marker={:?}",
-            head_row.bounds(),
-            head_marker.bounds()
-        );
-        assert!(!painted_id_present(&mut cx, &format!("diff-history-current:{}", fixture.first)), "a non-HEAD commit carries no HEAD marker");
-        // Stage A: the HEAD marker lives in the gutter column, BEFORE the description
-        // — it no longer appends after the title on the row.
+        for revision in [&fixture.first, &fixture.second] {
+            assert!(
+                !painted_id_present(&mut cx, &format!("diff-history-current:{revision}")),
+                "no @/HEAD current marker id may paint for {revision}: {:?}",
+                diff_paths(&mut cx)
+            );
+        }
         let texts = diff_painted_texts(&mut cx);
-        let head_at = texts.iter().position(|t| t.trim() == "HEAD").expect("the HEAD marker paints");
-        let desc_at = texts.iter().position(|t| t.contains("second subject")).expect("the newest row's description paints");
-        assert!(head_at < desc_at, "HEAD must paint in the gutter, before the description: HEAD at {head_at}, description at {desc_at}: {texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.trim() == "HEAD" || t.trim() == "@"),
+            "no @/HEAD marker text may paint: {texts:?}"
+        );
 
         // With no marker armed, a row click previews that change against its parent:
         // the second change's parent is the first change.
@@ -11505,7 +11728,13 @@ mod tests {
         });
         assert_eq!(after_from.0, DiffSide::Revision(fixture.second.clone()), "an armed From click assigns From");
         assert_eq!(after_from.1, None, "assigning a marker disarms it");
-        assert!(painted_id_present(&mut cx, &format!("diff-history-from-chip:{}", fixture.second)), "the From chip paints on the assigned row");
+        assert!(
+            !painted_id_present(&mut cx, &format!("diff-history-from-chip:{}", fixture.second)),
+            "no F chip may paint: the From side is a whole-row highlight: {:?}",
+            diff_paths(&mut cx)
+        );
+        let texts = diff_painted_texts(&mut cx);
+        assert!(!texts.iter().any(|t| t.trim() == "F"), "no F chip text may paint: {texts:?}");
 
         // Arm the To marker and relocate it to the first change.
         click_element(&mut cx, "diff-target-to", gpui::MouseButton::Left);
@@ -11523,15 +11752,38 @@ mod tests {
         });
         assert_eq!(after_to.0, DiffSide::Revision(fixture.first.clone()), "an armed To click assigns To");
         assert_eq!(after_to.1, None, "assigning the to marker disarms it");
-        assert!(painted_id_present(&mut cx, &format!("diff-history-to-chip:{}", fixture.first)), "the To chip paints on the assigned row");
+        assert!(
+            !painted_id_present(&mut cx, &format!("diff-history-to-chip:{}", fixture.first)),
+            "no T chip may paint: the To side is a whole-row highlight: {:?}",
+            diff_paths(&mut cx)
+        );
+        let texts = diff_painted_texts(&mut cx);
+        assert!(!texts.iter().any(|t| t.trim() == "T"), "no T chip text may paint: {texts:?}");
 
         // Swap moves the chips to the opposite rows.
         click_element(&mut cx, "diff-swap", gpui::MouseButton::Left);
         cx.run_until_parked();
         diff_paint(&mut cx);
-        assert!(painted_id_present(&mut cx, &format!("diff-history-from-chip:{}", fixture.first)), "after swap the From chip is on the first revision");
-        assert!(painted_id_present(&mut cx, &format!("diff-history-to-chip:{}", fixture.second)), "after swap the To chip is on the second revision");
-        assert!(!painted_id_present(&mut cx, &format!("diff-history-from-chip:{}", fixture.second)), "after swap no From chip remains on the second revision");
+        let swapped = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.request.from.clone(), diff.request.to.clone())
+            })
+        });
+        assert_eq!(
+            swapped,
+            (DiffSide::Revision(fixture.first.clone()), DiffSide::Revision(fixture.second.clone())),
+            "swap exchanges the sides"
+        );
+        for revision in [&fixture.first, &fixture.second] {
+            for chip in ["from", "to"] {
+                assert!(
+                    !painted_id_present(&mut cx, &format!("diff-history-{chip}-chip:{revision}")),
+                    "after swap no {chip} chip may paint for {revision}: {:?}",
+                    diff_paths(&mut cx)
+                );
+            }
+        }
         // Swap exchanges the sides only: the marker arming stays where it was (none).
         let target_after_swap = cx.update(|_, app| {
             view.read_with(app, |view: &AppView, _| view.diff.as_ref().expect("diff on").history_target)
@@ -11550,12 +11802,290 @@ mod tests {
         cx.run_until_parked();
         diff_paint(&mut cx);
         assert!(painted_id_present(&mut cx, &format!("diff-history-row:{side}")), "the side-branch tip is listed: {:?}", diff_paths(&mut cx));
-        assert!(painted_id_present(&mut cx, &format!("diff-history-current:{head}")), "the HEAD marker stays on the actual HEAD commit ({head})");
-        assert!(!painted_id_present(&mut cx, &format!("diff-history-current:{side}")), "the HEAD marker must not land on the side tip ({side}) merely because it is listed");
+        assert!(!painted_id_present(&mut cx, &format!("diff-history-current:{head}")), "no HEAD marker paints on the actual HEAD commit ({head}) either");
+        assert!(!painted_id_present(&mut cx, &format!("diff-history-current:{side}")), "no current marker lands on the side tip ({side})");
     }
 
+    /// Hover a painted history row: its tooltip carries the title and the short ids only.
     #[gpui::test]
-    fn history_rows_show_jj_change_ids_and_the_green_at_marker(cx: &mut gpui::TestAppContext) {
+    fn hovering_a_history_row_shows_a_title_and_short_ids_tooltip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let fixture = revision_fixture("history-hover-tooltip");
+        let (view, mut cx) = left_pane_view(cx, &fixture.store);
+        let row = format!("diff-history-row:{}", fixture.first);
+        let at = diff_element_center(&mut cx, &row);
+        cx.simulate_mouse_move(at, None, Default::default());
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let hovered = diff_element_strings(&mut cx, "diff-history-hover-tooltip");
+        assert!(
+            hovered.contains("first subject"),
+            "the hover tooltip must carry the change title: {hovered:?}"
+        );
+        assert!(
+            hovered.contains(&fixture.first[..8]),
+            "the hover tooltip must carry the short commit id: {hovered:?}"
+        );
+        for unwanted in ["author", "parents", "committed"] {
+            assert!(
+                !hovered.to_lowercase().contains(unwanted),
+                "the hover tooltip must not carry {unwanted:?}: {hovered:?}"
+            );
+        }
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_none(),
+            "hovering must not pin the tooltip: {:?}",
+            diff_paths(&mut cx)
+        );
+        // Leaving the row drops the transient tooltip again.
+        cx.simulate_mouse_move(
+            gpui::point(gpui::px(2.), gpui::px(2.)),
+            None,
+            Default::default(),
+        );
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "diff-history-hover-tooltip").is_none(),
+            "the hover tooltip leaves with the pointer: {:?}",
+            diff_paths(&mut cx)
+        );
+        // The working-tree row's tooltip is just its name.
+        let wt = diff_element_center(&mut cx, "diff-history-working-tree");
+        cx.simulate_mouse_move(wt, None, Default::default());
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let wt_tip = diff_element_strings(&mut cx, "diff-history-hover-tooltip");
+        assert!(
+            wt_tip.contains("working tree"),
+            "the working-tree row names itself: {wt_tip:?}"
+        );
+        drop(view);
+    }
+
+    /// A jj row's tooltip names both the 8-char change id and the commit id; a git row
+    /// (covered above) only has the commit id.
+    #[gpui::test]
+    fn a_jj_history_hover_tooltip_shows_change_and_commit_ids(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let store = self_store("history-jj-tooltip");
+        let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        let head = "c".repeat(40);
+        let change = "z".repeat(32);
+        view.update(cx, |view, cx| {
+            let mut state = DiffState::new(self_request());
+            state.revisions = Some(Ok(vec![crate::revisions::HistoryEntry {
+                revision: head.clone(),
+                description: "wip change".to_string(),
+                change_id: Some(change.clone()),
+                parents: vec!["b".repeat(40)],
+                working_copy: true,
+            }]));
+            view.diff = Some(state);
+            cx.notify();
+        });
+        diff_paint(&mut cx);
+        let at = diff_element_center(&mut cx, &format!("diff-history-row:{head}"));
+        cx.simulate_mouse_move(at, None, Default::default());
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let hovered = diff_element_strings(&mut cx, "diff-history-hover-tooltip");
+        assert!(hovered.contains("wip change"), "the title paints: {hovered:?}");
+        assert!(
+            hovered.contains(&change[..8]),
+            "the short change id paints for a jj row: {hovered:?}"
+        );
+        assert!(
+            hovered.contains(&head[..8]),
+            "the short commit id paints for a jj row: {hovered:?}"
+        );
+    }
+
+    /// Clicking a row pins its tooltip: it survives the pointer leaving and a repaint,
+    /// suppresses the duplicate hover tooltip, and is dismissed by a second click on the
+    /// row, a click elsewhere, Escape, or leaving diff mode. The click still previews.
+    #[gpui::test]
+    fn clicking_a_history_row_pins_its_tooltip_until_dismissed(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let fixture = revision_fixture("history-pinned-tooltip");
+        let (view, mut cx) = left_pane_view(cx, &fixture.store);
+        let row = format!("diff-history-row:{}", fixture.second);
+        let at = diff_element_center(&mut cx, &row);
+        cx.simulate_mouse_move(at, None, Default::default());
+        cx.simulate_mouse_down(at, gpui::MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(at, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+
+        // The click still performs today's preview behaviour.
+        let previewed = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff mode stays on");
+                (diff.request.from.clone(), diff.request.to.clone())
+            })
+        });
+        assert_eq!(
+            previewed,
+            (
+                DiffSide::Revision(fixture.first.clone()),
+                DiffSide::Revision(fixture.second.clone())
+            ),
+            "pinning must not swallow the row click's preview"
+        );
+
+        // Pointer leaves the row and the frame repaints: the pinned tooltip remains.
+        cx.simulate_mouse_move(
+            gpui::point(gpui::px(2.), gpui::px(2.)),
+            None,
+            Default::default(),
+        );
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let pinned = diff_element_strings(&mut cx, "diff-history-pinned-tooltip");
+        assert!(
+            pinned.contains("second subject") && pinned.contains(&fixture.second[..8]),
+            "the pinned tooltip keeps the title and short id after the pointer leaves: {pinned:?}"
+        );
+        // A recompute (a new answer for the same comparison) must not drop the pin.
+        view.update(cx, |view, cx| view.refresh_diff(cx));
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let repinned = diff_element_strings(&mut cx, "diff-history-pinned-tooltip");
+        assert!(
+            repinned.contains("second subject") && repinned.contains(&fixture.second[..8]),
+            "the pinned tooltip survives a recompute answer: {repinned:?}"
+        );
+        // While pinned on this row, hovering it must not paint a duplicate hover tooltip.
+        cx.simulate_mouse_move(at, None, Default::default());
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "diff-history-hover-tooltip").is_none(),
+            "a pinned row suppresses the duplicate hover tooltip: {:?}",
+            diff_paths(&mut cx)
+        );
+
+        // Clicking another row switches the pin.
+        click_element(
+            &mut cx,
+            &format!("diff-history-row:{}", fixture.first),
+            gpui::MouseButton::Left,
+        );
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let switched = diff_element_strings(&mut cx, "diff-history-pinned-tooltip");
+        assert!(
+            switched.contains("first subject") && switched.contains(&fixture.first[..8]),
+            "clicking another row switches the pin: {switched:?}"
+        );
+        assert!(
+            !switched.contains("second subject"),
+            "the old pin's title is gone after switching: {switched:?}"
+        );
+
+        // Clicking the same row again dismisses it.
+        click_element(
+            &mut cx,
+            &format!("diff-history-row:{}", fixture.first),
+            gpui::MouseButton::Left,
+        );
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_none(),
+            "clicking the pinned row again dismisses the pin: {:?}",
+            diff_paths(&mut cx)
+        );
+
+        // Pin again, then click elsewhere (the History title) to dismiss.
+        click_element(&mut cx, &row, gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(diff_element(&mut cx, "diff-history-pinned-tooltip").is_some(), "fixture: pinned again");
+        let elsewhere = diff_element_center(&mut cx, "diff-history-title");
+        cx.simulate_mouse_down(elsewhere, gpui::MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(elsewhere, gpui::MouseButton::Left, Default::default());
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_none(),
+            "clicking elsewhere dismisses the pin: {:?}",
+            diff_paths(&mut cx)
+        );
+
+        // Pin again, then Escape dismisses it without leaving diff mode.
+        click_element(&mut cx, &row, gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(diff_element(&mut cx, "diff-history-pinned-tooltip").is_some(), "fixture: pinned again");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_none(),
+            "Escape dismisses the pin: {:?}",
+            diff_paths(&mut cx)
+        );
+        let still_diffing = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.diff.is_some())
+        });
+        assert!(still_diffing, "Escape keeps diff mode on when it only dismissed a pin");
+
+        // Pin again, then leaving diff mode clears it.
+        click_element(&mut cx, &row, gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(diff_element(&mut cx, "diff-history-pinned-tooltip").is_some(), "fixture: pinned again");
+        view.update(cx, |view, cx| view.close_diff(cx));
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_none(),
+            "close_diff clears the pinned tooltip: {:?}",
+            diff_paths(&mut cx)
+        );
+    }
+
+    /// A press on a row that releases off it must not wedge the pin: the row's
+    /// press flag is cleared by its own mouse-up, so a later click elsewhere must
+    /// still dismiss the pinned tooltip.
+    #[gpui::test]
+    fn a_press_released_off_the_row_does_not_wedge_the_pinned_tooltip(cx: &mut gpui::TestAppContext) {
+        diff_init(cx);
+        let fixture = revision_fixture("history-pin-press-off-row");
+        let (view, mut cx) = left_pane_view(cx, &fixture.store);
+        let row = format!("diff-history-row:{}", fixture.second);
+        click_element(&mut cx, &row, gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_some(),
+            "fixture: the row is pinned: {:?}",
+            diff_paths(&mut cx)
+        );
+
+        // Press on the row but release on the History title: a drag off the row.
+        let row_at = diff_element_center(&mut cx, &row);
+        let elsewhere = diff_element_center(&mut cx, "diff-history-title");
+        cx.simulate_mouse_down(row_at, gpui::MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(elsewhere, gpui::MouseButton::Left, Default::default());
+        diff_paint(&mut cx);
+
+        // A full click elsewhere must still dismiss the pin.
+        cx.simulate_mouse_down(elsewhere, gpui::MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(elsewhere, gpui::MouseButton::Left, Default::default());
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_none(),
+            "a click elsewhere must dismiss the pin even after a press released off the row: {:?}",
+            diff_paths(&mut cx)
+        );
+        drop(view);
+    }
+
+
+    #[gpui::test]
+    fn history_rows_show_jj_change_ids_without_a_gutter_current_marker(cx: &mut gpui::TestAppContext) {
         diff_init(cx);
         let store = self_store("history-jj-current");
         let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
@@ -11585,43 +12115,31 @@ mod tests {
         let texts = diff_painted_texts(&mut cx);
         assert!(texts.iter().any(|t| t.contains("zzzzzzzz") && t.contains("wip change")), "a jj row shows the short change id, not the commit id: {texts:?}");
         assert!(!texts.iter().any(|t| t.contains("cccccccc")), "the commit id short form must not paint for a jj row: {texts:?}");
-        assert!(painted_id_present(&mut cx, &format!("diff-history-current:{head}")), "the current jj change carries the @ marker");
-        assert!(diff_element_strings(&mut cx, &format!("diff-history-current:{head}")).contains('@'), "the jj current marker is @");
-        // The @ is centred on the dot, not slapped over it: lane 0's dot centre
-        // is 6px from the row's left edge (the gutter is the row's first child)
-        // and on the row's centre line.
-        let row = diff_element(&mut cx, &format!("diff-history-row:{head}"))
-            .unwrap_or_else(|| panic!("the @ row must paint: {:?}", diff_paths(&mut cx)));
-        let at = diff_element(&mut cx, &format!("diff-history-current:{head}"))
-            .unwrap_or_else(|| panic!("the @ marker must paint: {:?}", diff_paths(&mut cx)));
-        let dx = at.bounds().center().x.as_f32() - row.bounds().origin.x.as_f32();
+        // Requirement 1: the jj working-copy row no longer paints an @ marker; the
+        // working-copy highlight is a whole-row background with no headless probe.
         assert!(
-            (dx - 6.).abs() <= 1.5,
-            "@ centre must sit on lane 0's dot (6px from the row's left edge): dx={dx} row={:?} at={:?}",
-            row.bounds(),
-            at.bounds()
+            !painted_id_present(&mut cx, &format!("diff-history-current:{head}")),
+            "the current jj change must not paint a gutter current marker: {:?}",
+            diff_paths(&mut cx)
         );
-        let dy = at.bounds().center().y.as_f32() - row.bounds().center().y.as_f32();
         assert!(
-            dy.abs() <= 1.5,
-            "@ centre must sit on the row's centre line: dy={dy} row={:?} at={:?}",
-            row.bounds(),
-            at.bounds()
+            !texts.iter().any(|t| t.trim() == "@"),
+            "no @ marker text may paint for a jj row: {texts:?}"
+        );
+        assert!(
+            painted_id_present(&mut cx, &format!("diff-history-row:{head}")),
+            "the jj working-copy row still paints: {:?}",
+            diff_paths(&mut cx)
         );
         // Stage A: with jj entries present there is NO separate pinned working-tree
         // row — jj's working tree is the @ change itself, already in the graph.
         assert!(!painted_id_present(&mut cx, "diff-history-working-tree"), "a jj history must not paint the pinned working-tree row: {:?}", diff_paths(&mut cx));
-        // Stage A: @ is painted IN THE TREE (the gutter at the dot), i.e. before the
-        // description — not as a Label appended after the title.
-        let at_at = texts.iter().position(|t| t.trim() == "@").expect("the @ marker paints");
-        let desc_at = texts.iter().position(|t| t.contains("wip change")).expect("the jj description paints");
-        assert!(at_at < desc_at, "@ must paint in the gutter, before the description: @ at {at_at}, description at {desc_at}: {texts:?}");
-        // Only the working-copy change carries the marker.
+        // Only the working-copy change carries the current state; the other row does not.
         assert!(!painted_id_present(&mut cx, &format!("diff-history-current:{}", "b".repeat(40))), "a non-working-copy jj change carries no current marker");
     }
 
     #[gpui::test]
-    fn the_working_tree_row_is_pinned_and_chips_when_a_side_is_the_working_tree(
+    fn the_working_tree_row_is_pinned_and_highlighted_when_a_side_is_the_working_tree(
         cx: &mut gpui::TestAppContext,
     ) {
         diff_init(cx);
@@ -11631,7 +12149,14 @@ mod tests {
         assert!(painted_id_present(&mut cx, "diff-history-working-tree"), "the pinned working-tree row paints above the graph");
         let paths = diff_paths(&mut cx);
         assert!(!paths.iter().any(|p| p.contains("diff-history-row:")), "a no-VCS store has no revision rows: {paths:?}");
-        assert!(painted_id_present(&mut cx, "diff-history-from-chip:working-tree"), "the default From side is the working tree here, so its chip paints on the WT row");
+        // Requirement 1: the From side is a whole-row highlight, not an F chip.
+        assert!(
+            !painted_id_present(&mut cx, "diff-history-from-chip:working-tree"),
+            "no F chip may paint on the WT row: {:?}",
+            diff_paths(&mut cx)
+        );
+        let texts = diff_painted_texts(&mut cx);
+        assert!(!texts.iter().any(|t| t.trim() == "F"), "no F chip text may paint: {texts:?}");
 
         click_element(&mut cx, "diff-history-working-tree", gpui::MouseButton::Left);
         cx.run_until_parked();
@@ -12040,12 +12565,16 @@ mod tests {
         assert!(gutter.contains("outgoing_lanes"), "the gutter must paint lanes branching out of the dot: {gutter:?}");
         assert!(gutter.contains("cubic_bezier_to"), "branches must be real cubic curves, not chords: {gutter:?}");
         assert!(gutter.contains("branch_curve_controls"), "branches must use the vertical-tangent curve: {gutter:?}");
-        assert!(gutter.contains("justify_center()"), "the @ marker must centre on the dot, not slap over it: {gutter:?}");
-        assert!(gutter.contains("paint_dot"), "the @ marker must replace the diamond at the dot: {gutter:?}");
-        // Stage A: the gutter takes the working-copy flag and paints "@" at the dot.
-        assert!(gutter.contains("working_copy") || gutter.contains("working-copy"), "history_gutter must take an is-working-copy flag: {gutter:?}");
-        assert!(gutter.contains("\"@\""), "history_gutter must paint the @ marker at the dot: {gutter:?}");
-        assert!(pane.contains("working_copy"), "each history row must pass its entry's working-copy flag to the gutter: {pane:?}");
+        // Requirement 1: the gutter paints the lane dot for every row and carries no
+        // @/HEAD current marker any more; the current row is a whole-row highlight.
+        assert!(
+            !gutter.contains("diff-history-current:") && !gutter.contains("\"@\"") && !gutter.contains("\"HEAD\""),
+            "the gutter must paint no @/HEAD current marker: {gutter:?}"
+        );
+        assert!(
+            !pane.contains("diff-history-from-chip:") && !pane.contains("diff-history-to-chip:"),
+            "the row builder must paint no F/T chips: {pane:?}"
+        );
     }
 
     /// Stage D1 source pin: the history rows render through `v_virtual_list` under
@@ -12463,19 +12992,44 @@ mod tests {
         assert!(painted_id_present(&mut cx, &format!("diff-history-row:{}", revision(120))), "Stage D judge: still at history bottom after extra wheel");
     }
 
-    /// Stage A source pin: the current marker (`@` for jj's working copy, `HEAD` for
-    /// git) is painted by the gutter at the dot — the row builder must not append a
-    /// `@`/`HEAD` Label after the description any more. The pinned working-tree row
-    /// id stays in production source for the git/no-VCS path.
+    /// Requirement 1 source pin: F/T chips and the @/HEAD gutter current markers are
+    /// gone; From/To/working-copy state is a whole-row background highlight instead.
+    /// Row colour has no headless probe, so the tint contract is pinned in source.
     #[test]
-    fn the_current_marker_lives_in_the_gutter_not_after_the_description() {
+    fn history_rows_highlight_whole_rows_and_paint_no_chips_or_current_markers() {
         let production = production_source("diff_view.rs");
         let pane = function_source(&production, "fn render_diff_left_pane(");
         let gutter = function_source(&production, "fn history_gutter(");
-        assert!(gutter.contains("diff-history-current:"), "the diff-history-current id must sit on the gutter/@ element: {gutter:?}");
-        assert!(!pane.contains("diff-history-current:"), "the row builder must not mint the current-marker id (it belongs to the gutter): {pane:?}");
-        assert!(!pane.contains("Label::new(marker)"), "the row must not append a marker Label after the description: {pane:?}");
-        assert!(gutter.contains("\"@\""), "the gutter must paint the @ marker: {gutter:?}");
+        for banned in [
+            "diff-history-from-chip:",
+            "diff-history-to-chip:",
+            "diff-history-current:",
+        ] {
+            assert!(
+                !production.contains(banned),
+                "the old per-side chip/current-marker contract must be gone: {banned:?}"
+            );
+        }
+        assert!(
+            !gutter.contains("\"@\"") && !gutter.contains("\"HEAD\""),
+            "the gutter must paint no @/HEAD current marker text: {gutter:?}"
+        );
+        assert!(
+            !pane.contains("Label::new(\"F\")") && !pane.contains("Label::new(\"T\")"),
+            "the row builder must paint no F/T chip labels: {pane:?}"
+        );
+        // The from and to sides tint the whole row: the row element itself takes a
+        // background keyed on the request sides, in the accent and purple tints.
+        assert!(
+            pane.contains("request.from") && pane.contains("request.to"),
+            "the row highlight must be keyed on the from/to sides: {pane:?}"
+        );
+        for tint in ["theme::ACCENT", "theme::PURPLE", "theme::OK"] {
+            assert!(
+                pane.contains(tint),
+                "whole-row highlighting must use {tint} for from/to/working-copy: {pane:?}"
+            );
+        }
         assert!(production.contains("diff-history-working-tree"), "the pinned working-tree row id must remain in production for the git/no-VCS path");
         // The pinned row is gated off when jj entries (change ids) are present.
         assert!(pane.contains("change_id"), "the pane must distinguish jj entries (change ids) from git when gating the pinned working-tree row: {pane:?}");
@@ -14005,16 +14559,21 @@ mod tests {
             "diff-history-title",
             "diff-changelist-title",
             "diff-history-row:",
-            "diff-history-from-chip:",
-            "diff-history-to-chip:",
-            "diff-history-from-chip:working-tree",
-            "diff-history-to-chip:working-tree",
-            // Stage A: the current-marker id survives, now on the gutter/@ element.
-            "diff-history-current:",
+            // Requirement 2/3: hover and pinned tooltips are observable elements.
+            "diff-history-hover-tooltip",
+            "diff-history-pinned-tooltip",
         ] {
             assert!(production.contains(id), "production must paint {id:?}");
         }
-        for banned in ["diff-from-popover", "diff-to-popover", "render_revision_picker", "picker_content"] {
+        for banned in [
+            "diff-from-popover",
+            "diff-to-popover",
+            "render_revision_picker",
+            "picker_content",
+            "diff-history-from-chip:",
+            "diff-history-to-chip:",
+            "diff-history-current:",
+        ] {
             assert!(!production.contains(banned), "the deleted popover picker must not remain ({banned:?} found)");
         }
         let panels = production_source("panels.rs");

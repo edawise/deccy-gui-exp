@@ -18,7 +18,7 @@ use gpui::*;
 
 use crate::actions::{self, Action, Run};
 use crate::diff_engine;
-use crate::diff_view::{DiffState, TextDiffState};
+use crate::diff_view::{DiffState, HistoryTooltip, TextDiffState};
 use crate::graph_pane::{self, CanvasCacheKey, CanvasDraws, Viewport};
 use crate::layout::{self, Layout};
 use crate::model::{LoadError, Model};
@@ -102,6 +102,14 @@ pub struct AppView {
     /// `v_virtual_list` mints a fresh handle per call, so the history scroll
     /// position lives here across repaints.
     pub(crate) history_scroll: VirtualListScrollHandle,
+    /// The history row under the pointer, shown as a transient title+ids tooltip.
+    pub(crate) history_hover: Option<HistoryTooltip>,
+    /// The history row whose tooltip was pinned by a click; it survives pointer leave,
+    /// repaints and recomputes until dismissed.
+    pub(crate) history_pin: Option<HistoryTooltip>,
+    /// Set by a history row's mouse-down so the root press handler knows not to
+    /// dismiss the pin before the row's click toggles it.
+    pub(crate) history_row_press: bool,
     /// The text-diff cache key the centre viewer is showing, if any.
     pub(crate) diff_text_viewer: Option<String>,
     /// Whether the centre text-diff viewer soft-wraps long lines instead of scrolling
@@ -239,7 +247,7 @@ fn text_load(
 /// Read one text diff's two sides and diff them; a refusal travels verbatim into the state.
 fn load_text_diff(load: TextLoad) -> TextDiffState {
     match load {
-        TextLoad::Prose { from, to } => TextDiffState::Ready(diff_engine::text_diff(&from, &to)),
+        TextLoad::Prose { from, to } => TextDiffState::Ready(diff_engine::text_diff_full(&from, &to)),
         TextLoad::Claim {
             root,
             path_var,
@@ -276,7 +284,7 @@ fn load_text_diff(load: TextLoad) -> TextDiffState {
                 Ok(None) => Vec::new(),
                 Err(text) => return TextDiffState::Failed(text),
             };
-            TextDiffState::Ready(diff_engine::text_diff(&from_bytes, &to_bytes))
+            TextDiffState::Ready(diff_engine::text_diff_full(&from_bytes, &to_bytes))
         }
     }
 }
@@ -370,6 +378,9 @@ impl AppView {
             shell,
             diff_split,
             history_scroll: VirtualListScrollHandle::new(),
+            history_hover: None,
+            history_pin: None,
+            history_row_press: false,
             diff_text_viewer: None,
             diff_text_wrap: false,
             panes_left_shown: false,
@@ -800,6 +811,9 @@ impl AppView {
     /// Leave diff mode, dropping the state and the in-flight compute.
     pub(crate) fn close_diff(&mut self, cx: &mut Context<Self>) {
         self.diff_text_viewer = None;
+        self.history_hover = None;
+        self.history_pin = None;
+        self.history_row_press = false;
         self.diff = None;
         self.diff_task = None;
         self.diff_text_task = None;
@@ -1646,6 +1660,19 @@ impl AppView {
             return;
         }
 
+        // A pinned history tooltip takes the first Escape, without leaving diff mode.
+        if key == "escape"
+            && !modifiers.platform
+            && !modifiers.alt
+            && !modifiers.control
+            && self.history_pin.is_some()
+        {
+            self.history_pin = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
         if key == "z"
             && modifiers.alt
             && !modifiers.platform
@@ -2209,6 +2236,15 @@ impl Render for AppView {
             .text_color(*theme::TEXT)
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
+                // A press on a history row must not dismiss its pin before the row's
+                // click toggles it; any other press dismisses the pinned tooltip. The
+                // row sets the flag on press, so consume it here when the event reaches
+                // the root: a stale flag can never wedge the pin.
+                let pressed_row = std::mem::take(&mut view.history_row_press);
+                if !pressed_row && view.history_pin.is_some() {
+                    view.history_pin = None;
+                    cx.notify();
+                }
                 // Toolbar/rail/footer presses stop any card drag whose release missed the pane.
                 view.card_drag = None;
                 if view.terminal_focused {
@@ -2228,6 +2264,11 @@ impl Render for AppView {
                     view.blur_search(window, cx);
                     cx.notify();
                 }
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|view, _, _, _| {
+                // A release outside the pressed element still ends the press: drop the
+                // history-row flag so a later press elsewhere can dismiss a pinned tooltip.
+                view.history_row_press = false;
             }))
             .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(|view: &mut AppView, _: &Quit, _window, cx| view.request_quit(cx)))
@@ -2272,6 +2313,14 @@ impl Render for AppView {
                             .id("panels-overlay")
                             .absolute()
                             .inset_0()
+                            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                                // Any press in the panels dismisses a pinned history
+                                // tooltip, except the row press whose click toggles it.
+                                if !view.history_row_press && view.history_pin.is_some() {
+                                    view.history_pin = None;
+                                    cx.notify();
+                                }
+                            }))
                             .child(
                                 v_resizable("shell")
                                 .with_state(&self.shell)
