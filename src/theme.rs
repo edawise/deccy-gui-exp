@@ -53,12 +53,11 @@ pub const MIN_GRAPH_W: f32 = 320.;
 /// Smallest usable height for the shell's centre group beside the drawer.
 pub const MIN_CENTER_H: f32 = 120.;
 
-pub const MIN_ZOOM: f32 = 0.35;
-pub const MAX_ZOOM: f32 = 2.5;
-
-/// Scale one explicit px value by a clamped zoom.
+/// Scale one explicit px value linearly by zoom, with no fixed clamp: text,
+/// padding and strokes track card/header geometry at every zoom. An unusable
+/// zoom (non-finite or non-positive) falls back to the unscaled value.
 pub fn scale(value: f32, zoom: f32) -> f32 {
-    value * zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+    if zoom.is_finite() && zoom > 0.0 { value * zoom } else { value }
 }
 
 fn hsla(color: Rgba) -> Hsla {
@@ -211,6 +210,60 @@ mod tests {
     use super::*;
     use gpui::component::highlighter::HighlightTheme;
     use gpui::TestAppContext;
+
+    /// Zoom is not clamped in the theme: explicit px values scale linearly with
+    /// zoom at both extremes, so text/padding/borders track card and header
+    /// geometry instead of wrapping/overflowing tiny boxes.
+    #[test]
+    fn scale_is_linear_across_extreme_zooms() {
+        for value in [1., 4., 6., 11., 13., 16., 44.] {
+            for zoom in [0.001, 0.01, 0.1, 0.35, 0.5, 1., 2.5, 4., 10., 100.] {
+                let actual = scale(value, zoom);
+                let expected = value * zoom;
+                let tolerance = expected.abs() * 1e-5 + 1e-6;
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "scale({value}, {zoom}) must be linear: expected {expected}, got {actual}"
+                );
+                assert!(actual.is_finite(), "scale({value}, {zoom}) must stay finite: {actual}");
+            }
+        }
+    }
+
+    /// Judge (review): an unusable zoom (NaN/infinite/zero/negative) falls back to
+    /// the unscaled value instead of poisoning geometry, while finite extreme zooms
+    /// stay exactly linear.
+    #[test]
+    fn scale_falls_back_for_unusable_zoom_and_stays_linear_at_extremes() {
+        for zoom in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
+            assert_eq!(
+                scale(13., zoom),
+                13.,
+                "scale must fall back to the unscaled value for zoom {zoom}"
+            );
+        }
+        for (value, zoom) in [(1., 1e-30), (13., 1e-6), (1., 1e30), (0., f32::MAX)] {
+            let actual = scale(value, zoom);
+            assert_eq!(actual, value * zoom, "scale({value}, {zoom}) must be linear");
+            assert!(actual.is_finite(), "scale({value}, {zoom}) must stay finite: {actual}");
+        }
+    }
+
+    /// There are no fixed zoom limits left in the theme (nor a clamp around zoom).
+    #[test]
+    fn theme_has_no_fixed_zoom_limits() {
+        let source = include_str!("theme.rs");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("theme production source");
+        for forbidden in ["MIN_ZOOM", "MAX_ZOOM", "zoom.clamp("] {
+            assert!(
+                !production.contains(forbidden),
+                "the theme must not keep a fixed zoom limit {forbidden:?}: {production:?}"
+            );
+        }
+    }
 
     /// These constants survive the resizable-group migration as initial sizes and clamps.
     /// Frozen diff-layout constants: the left pane's initial width and the three
