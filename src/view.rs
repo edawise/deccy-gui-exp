@@ -26,7 +26,7 @@ use crate::model::{LoadError, Model};
 use crate::model::Level;
 use crate::panels::{self, DetailTab, DrawerTab, Filters, SearchState};
 use crate::revisions;
-use crate::settings;
+use crate::settings::{self, GroupLayout};
 use crate::terminal;
 use crate::theme;
 use crate::watch::{self, debounce_interval};
@@ -84,6 +84,7 @@ pub struct AppView {
     pub(crate) actions_open: bool,
     pub(crate) hide_connectors: bool,
     pub(crate) group_by_type: bool,
+    pub(crate) group_layout: GroupLayout,
     pub(crate) settings: crate::settings::Settings,
     pub(crate) settings_open: bool,
     pub(crate) search: SearchState,
@@ -360,6 +361,7 @@ impl AppView {
             actions_open: false,
             hide_connectors: false,
             group_by_type: true,
+            group_layout: GroupLayout::Lanes,
             settings: crate::settings::Settings::default(),
             settings_open: false,
             search: SearchState::default(),
@@ -442,6 +444,7 @@ impl AppView {
         self.settings = merged;
         self.hide_connectors = self.settings.hide_evaluation;
         self.group_by_type = self.settings.group_by_type;
+        self.group_layout = self.settings.group_layout;
         if added {
             if let Some(parent) = settings_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -460,7 +463,14 @@ impl AppView {
         self.layout_rev += 1;
         self.layout = self.model.as_ref().map(|model| {
             if self.group_by_type {
-                crate::layout::layout_by_type(model, self.hide_connectors)
+                match self.group_layout {
+                    GroupLayout::Lanes => {
+                        crate::layout::layout_by_type(model, self.hide_connectors)
+                    }
+                    GroupLayout::Clusters => {
+                        crate::layout::layout_by_type_clusters(model, self.hide_connectors)
+                    }
+                }
             } else {
                 layout::layout_visible(model, &self.positions, self.hide_connectors)
             }
@@ -569,6 +579,17 @@ impl AppView {
     pub(crate) fn toggle_group_by_type(&mut self, cx: &mut Context<Self>) {
         self.group_by_type = !self.group_by_type;
         self.settings.group_by_type = self.group_by_type;
+        self.persist_settings();
+        self.card_drag = None;
+        self.rebuild_layout();
+        self.fit_pending = true;
+        cx.notify();
+    }
+
+    /// Choose lanes or clusters for grouped mode, persist it best effort and refit.
+    pub(crate) fn set_group_layout(&mut self, layout: GroupLayout, cx: &mut Context<Self>) {
+        self.group_layout = layout;
+        self.settings.group_layout = layout;
         self.persist_settings();
         self.card_drag = None;
         self.rebuild_layout();
@@ -6559,6 +6580,105 @@ mod tests {
             !toggle.contains("Settings::default()"),
             "toggling must persist the merged settings, not a fresh default: {toggle:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Group layout mode (lanes vs clusters): view state, settings load, rebuild branch and
+    // the setter. Source pins in the established style; the geometric behaviour lives in
+    // the layout contract tests.
+
+    #[test]
+    fn group_layout_field_defaults_lanes_and_applies_from_settings() {
+        let view = production_source("view.rs");
+        let app_view = brace_block(&view, "pub struct AppView {");
+        assert!(
+            app_view.contains("group_layout: GroupLayout"),
+            "AppView must own the group_layout view state: {app_view:?}"
+        );
+        let new = function_source(&view, "pub fn new(");
+        assert!(
+            new.contains("group_layout: GroupLayout::Lanes")
+                || new.contains("group_layout: crate::settings::GroupLayout::Lanes")
+                || new.contains("group_layout: Default::default()"),
+            "AppView::new must initialise group_layout to Lanes: {new:?}"
+        );
+        let apply = function_source(&view, "fn apply_settings_to(");
+        assert!(
+            apply.lines().any(|line| {
+                line.contains("group_layout") && line.contains("settings.group_layout")
+            }),
+            "apply_settings_to must copy settings.group_layout into the view: {apply:?}"
+        );
+    }
+
+    #[test]
+    fn rebuild_layout_chooses_lanes_or_clusters_for_grouped_mode() {
+        let view = production_source("view.rs");
+        let rebuild = function_source(&view, "fn rebuild_layout(");
+        assert!(
+            rebuild.contains("self.group_by_type"),
+            "rebuild_layout must still branch on group_by_type: {rebuild:?}"
+        );
+        assert!(
+            rebuild.contains("self.group_layout"),
+            "the grouped branch must choose by self.group_layout: {rebuild:?}"
+        );
+        assert!(
+            rebuild.contains("layout_by_type("),
+            "lanes mode must still call layout_by_type: {rebuild:?}"
+        );
+        assert!(
+            rebuild.contains("layout_by_type_clusters("),
+            "clusters mode must call layout_by_type_clusters: {rebuild:?}"
+        );
+        assert!(
+            rebuild.contains("GroupLayout::Lanes")
+                || rebuild.contains("GroupLayout::Clusters")
+                || rebuild.contains("Lanes =>")
+                || rebuild.contains("Clusters =>"),
+            "the branch must name the layout mode(s): {rebuild:?}"
+        );
+        assert!(
+            rebuild.contains("layout_visible(model, &self.positions")
+                || rebuild.contains("layout_visible(model,&self.positions"),
+            "the ungrouped branch must keep the flow layout exactly as now: {rebuild:?}"
+        );
+    }
+
+    #[test]
+    fn set_group_layout_updates_state_persists_clears_drag_rebuilds_refits_and_notifies() {
+        let view = production_source("view.rs");
+        let setter = function_source(&view, "fn set_group_layout(");
+        let compact: String = setter.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(
+            compact.contains("self.group_layout=layout") || compact.contains("self.group_layout="),
+            "set_group_layout must update the view state from its argument: {setter:?}"
+        );
+        assert!(
+            setter.contains("settings.group_layout"),
+            "set_group_layout must sync self.settings.group_layout: {setter:?}"
+        );
+        assert!(
+            setter.contains("persist_settings("),
+            "set_group_layout must persist the choice best effort: {setter:?}"
+        );
+        assert!(
+            !setter.contains(".unwrap(") && !setter.contains(".expect("),
+            "persisting the layout choice must never panic: {setter:?}"
+        );
+        assert!(
+            setter.contains("card_drag = None") || setter.contains("card_drag.take("),
+            "changing the layout must clear an active card drag: {setter:?}"
+        );
+        assert!(
+            setter.contains("rebuild_layout("),
+            "changing the layout must rebuild: {setter:?}"
+        );
+        assert!(
+            setter.contains("fit_pending = true"),
+            "changing the layout must request a refit: {setter:?}"
+        );
+        assert!(setter.contains("cx.notify()"), "changing the layout must notify: {setter:?}");
     }
 }
 

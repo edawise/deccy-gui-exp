@@ -800,9 +800,12 @@ pub(crate) fn render_actions_menu(
 pub(crate) fn render_settings(view: Entity<AppView>, cx: &mut App) -> Dialog {
     let hide_connectors = view.read(cx).hide_connectors;
     let group_by_type = view.read(cx).group_by_type;
+    let group_layout = view.read(cx).group_layout;
     let close_view = view.clone();
     let switch_view = view.clone();
     let group_switch_view = view.clone();
+    let lanes_view = view.clone();
+    let clusters_view = view.clone();
     let file_view = view.clone();
     let footer_view = view.clone();
     Dialog::new(cx)
@@ -851,6 +854,44 @@ pub(crate) fn render_settings(view: Entity<AppView>, cx: &mut App) -> Dialog {
                         view.toggle_group_by_type(cx);
                     });
                 }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    Button::new("group-layout-lanes")
+                        .label("lanes")
+                        .tooltip("Arrange grouped nodes in aligned type lanes")
+                        .ghost()
+                        .small()
+                        .selected(group_layout == settings::GroupLayout::Lanes)
+                        .on_click(move |_, _, cx| {
+                            let view = lanes_view.clone();
+                            cx.stop_propagation();
+                            view.update(cx, |view, cx| {
+                                view.terminal_focused = false;
+                                view.set_group_layout(settings::GroupLayout::Lanes, cx);
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("group-layout-clusters")
+                        .label("clusters")
+                        .tooltip("Arrange grouped nodes in compact type clusters")
+                        .ghost()
+                        .small()
+                        .selected(group_layout == settings::GroupLayout::Clusters)
+                        .on_click(move |_, _, cx| {
+                            let view = clusters_view.clone();
+                            cx.stop_propagation();
+                            view.update(cx, |view, cx| {
+                                view.terminal_focused = false;
+                                view.set_group_layout(settings::GroupLayout::Clusters, cx);
+                            });
+                        }),
+                ),
         )
         .child(
             div()
@@ -7777,6 +7818,55 @@ fn later() {}
         assert!(
             read_at < switch_at || modal[switch_at..].contains("group_by_type"),
             "the grouping state must feed the switch (read before it or checked from it): {modal:?}"
+        );
+    }
+
+    /// The settings dialog exposes the group layout mode as two buttons (lanes / clusters),
+    /// each selected from the view's current mode and dispatching `set_group_layout` while
+    /// stopping propagation. The existing switches stay.
+    #[test]
+    fn settings_dialog_has_lanes_and_clusters_group_layout_buttons() {
+        let panels = stage_c_production("panels.rs");
+        let modal = stage_c_fn(&panels, "fn render_settings(");
+        assert!(
+            modal.contains("group_layout"),
+            "render_settings must read the view's group_layout state: {modal:?}"
+        );
+        for (button_id, label) in [("group-layout-lanes", "lanes"), ("group-layout-clusters", "clusters")] {
+            let needle = format!("Button::new(\"{button_id}\")");
+            let at = modal
+                .find(&needle)
+                .unwrap_or_else(|| panic!("missing {needle} in render_settings: {modal:?}"));
+            let rest = &modal[at..];
+            let end = [rest.find("Button::new("), rest.find("Switch::new(")]
+                .into_iter()
+                .flatten()
+                .map(|offset| at + offset)
+                .filter(|&end| end > at)
+                .min()
+                .unwrap_or(modal.len());
+            let segment = &modal[at..end.max(at + 500).min(modal.len())];
+            for one in [
+                format!(".label(\"{label}\")"),
+                ".selected(".to_string(),
+                "stop_propagation".to_string(),
+                "set_group_layout(".to_string(),
+            ] {
+                assert!(
+                    segment.contains(&one),
+                    "the {button_id} button must contain {one:?}: {segment:?}"
+                );
+            }
+        }
+        assert!(
+            modal.contains("Switch::new(\"setting-hide-connectors\")")
+                && modal.contains(".label(\"hide connectors\")"),
+            "the hide-connectors switch must keep working: {modal:?}"
+        );
+        assert!(
+            modal.contains("Switch::new(\"setting-group-by-type\")")
+                && modal.contains(".label(\"group nodes by type\")"),
+            "the group-by-type switch must keep working: {modal:?}"
         );
     }
 
