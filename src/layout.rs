@@ -3,7 +3,7 @@
 //! No gpui types live here. `layout()` returns world coordinates; the pane applies
 //! `screen = world * zoom + pan`. The tests below are the gate.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::model::Model;
 
@@ -21,7 +21,7 @@ const MARGIN: f32 = 60.;
 const BACK_BASE: f32 = 80.;
 const BACK_STEP: f32 = 16.;
 const BACK_THRESHOLD: f32 = 24.;
-const MIN_ZOOM: f32 = 0.35;
+const MIN_ZOOM: f32 = 0.05;
 const MAX_ZOOM: f32 = 2.5;
 /// Grouped (by-type) layout geometry.
 const LANE_GUTTER: f32 = 56.;
@@ -32,6 +32,16 @@ const LANE_HEADER_GAP: f32 = 22.;
 const LANE_BOTTOM_PAD: f32 = 24.;
 const CHANNEL_OFFSET: f32 = 28.;
 const BELOW_LANE_OFFSET: f32 = 28.;
+/// Clustered grouped layout geometry: compact per-type boxes tiled in a grid.
+const CLUSTER_PAD: f32 = 16.;
+const CLUSTER_HEADER_TOP: f32 = 12.;
+const CLUSTER_HEADER_GAP: f32 = 18.;
+const CLUSTER_ROW_GAP: f32 = 20.;
+const CLUSTER_CARD_GAP: f32 = 20.;
+const CLUSTER_GRID_GAP_X: f32 = 48.;
+const CLUSTER_GRID_GAP_Y: f32 = 48.;
+/// Clearance used by the orthogonal router around every card.
+const ROUTE_GAP: f32 = 12.;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -114,9 +124,10 @@ pub struct EdgeGeom {
     pub flags: EdgeFlags,
 }
 
-/// Pure data for the pane's `f` key: the centre of the graph bounds and the zoom clamp.
-/// The pane computes `zoom = (pane.w / bounds.w).min(pane.h / bounds.h).clamp(min_zoom, max_zoom)`
-/// and pans so `centre` lands in the pane's centre.
+/// Pure data for the pane's `f` key: the centre of the graph bounds and zoom limits.
+/// The pane computes the raw fit `(pane.w / bounds.w).min(pane.h / bounds.h)`, caps it at
+/// `max_zoom` without a lower clamp so the whole graph always fits, and pans so `centre`
+/// lands in the pane's centre. `min_zoom` is the global manual-zoom floor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ZoomToFit {
     pub centre: (f32, f32),
@@ -124,8 +135,8 @@ pub struct ZoomToFit {
     pub max_zoom: f32,
 }
 
-/// One structural type lane: a disjoint column holding every card of one exact
-/// `kind_type` (or, for `None`, every untyped/ghost card).
+/// One structural type region: a disjoint lane (or compact cluster box) holding every card
+/// of one exact `kind_type` (or, for `None`, every untyped/ghost card).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lane {
     pub kind_type: Option<String>,
@@ -946,6 +957,471 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
         .collect();
 
     // Bounds enclose cards, lanes, headers and routed paths, plus a margin.
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    let mut include = |x: f32, y: f32| {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    };
+    for card in &cards {
+        include(card.rect.x, card.rect.y);
+        include(card.rect.right(), card.rect.bottom());
+    }
+    for lane in &lanes {
+        include(lane.rect.x, lane.rect.y);
+        include(lane.rect.right(), lane.rect.bottom());
+        include(lane.header.x, lane.header.y);
+        include(lane.header.right(), lane.header.bottom());
+    }
+    for edge in &edges {
+        for point in &edge.path {
+            include(point.0, point.1);
+        }
+    }
+    let bounds = Rect {
+        x: min_x - MARGIN,
+        y: min_y - MARGIN,
+        w: max_x - min_x + 2. * MARGIN,
+        h: max_y - min_y + 2. * MARGIN,
+    };
+    let (cx, cy) = bounds.centre();
+    Layout {
+        cards,
+        edges,
+        bounds,
+        zoom_to_fit: ZoomToFit {
+            centre: (cx, cy),
+            min_zoom: MIN_ZOOM,
+            max_zoom: MAX_ZOOM,
+        },
+        lanes,
+    }
+}
+
+/// Sort candidate router coordinates and collapse near-duplicates.
+fn route_coordinates(mut values: Vec<f32>) -> Vec<f32> {
+    values.retain(|value| value.is_finite());
+    values.sort_by(|left, right| left.total_cmp(right));
+    values.dedup_by(|left, right| (*left - *right).abs() <= 0.01);
+    values
+}
+
+fn point_inside_any(point: (f32, f32), obstacles: &[Rect]) -> bool {
+    obstacles.iter().any(|rect| {
+        point.0 > rect.x
+            && point.0 < rect.right()
+            && point.1 > rect.y
+            && point.1 < rect.bottom()
+    })
+}
+
+/// True when an axis-aligned segment passes through a rect's strict interior.
+fn segment_crosses_any(start: (f32, f32), end: (f32, f32), obstacles: &[Rect]) -> bool {
+    let min_x = start.0.min(end.0);
+    let max_x = start.0.max(end.0);
+    let min_y = start.1.min(end.1);
+    let max_y = start.1.max(end.1);
+    obstacles.iter().any(|rect| {
+        if (start.1 - end.1).abs() <= f32::EPSILON {
+            start.1 > rect.y
+                && start.1 < rect.bottom()
+                && min_x.max(rect.x) < max_x.min(rect.right())
+        } else {
+            start.0 > rect.x
+                && start.0 < rect.right()
+                && min_y.max(rect.y) < max_y.min(rect.bottom())
+        }
+    })
+}
+
+/// Shortest orthogonal path on the candidate-coordinate grid, avoiding card interiors.
+fn route_on_grid(
+    start: (f32, f32),
+    end: (f32, f32),
+    xs: &[f32],
+    ys: &[f32],
+    obstacles: &[Rect],
+) -> Option<Vec<(f32, f32)>> {
+    let nx = xs.len();
+    let ny = ys.len();
+    let index_of = |values: &[f32], value: f32| {
+        values
+            .iter()
+            .position(|candidate| (*candidate - value).abs() <= 0.01)
+    };
+    let start_x = index_of(xs, start.0)?;
+    let start_y = index_of(ys, start.1)?;
+    let end_x = index_of(xs, end.0)?;
+    let end_y = index_of(ys, end.1)?;
+    let start_index = start_y * nx + start_x;
+    let end_index = end_y * nx + end_x;
+    let mut previous = vec![usize::MAX; nx * ny];
+    let mut seen = vec![false; nx * ny];
+    seen[start_index] = true;
+    let mut queue = VecDeque::from([start_index]);
+    while let Some(index) = queue.pop_front() {
+        if index == end_index {
+            let mut path = Vec::new();
+            let mut cursor = end_index;
+            loop {
+                path.push((xs[cursor % nx], ys[cursor / nx]));
+                if cursor == start_index {
+                    break;
+                }
+                cursor = previous[cursor];
+            }
+            path.reverse();
+            return Some(path);
+        }
+        let x = index % nx;
+        let y = index / nx;
+        let mut neighbours = Vec::with_capacity(4);
+        if x > 0 {
+            neighbours.push((x - 1, y));
+        }
+        if x + 1 < nx {
+            neighbours.push((x + 1, y));
+        }
+        if y > 0 {
+            neighbours.push((x, y - 1));
+        }
+        if y + 1 < ny {
+            neighbours.push((x, y + 1));
+        }
+        for (next_x, next_y) in neighbours {
+            let next_index = next_y * nx + next_x;
+            if seen[next_index] {
+                continue;
+            }
+            let point = (xs[next_x], ys[next_y]);
+            if point_inside_any(point, obstacles)
+                || segment_crosses_any((xs[x], ys[y]), point, obstacles)
+            {
+                continue;
+            }
+            seen[next_index] = true;
+            previous[next_index] = index;
+            queue.push_back(next_index);
+        }
+    }
+    None
+}
+
+/// Grouped layout as compact per-type clusters tiled in a balanced 2D grid. The
+/// visible ids, `kind_type` grouping keys/membership and global dependency `rank`
+/// values are exactly the lane projection's; only the geometry differs. Every
+/// `Lane` is a bounded box with a reserved header and its members packed in rows by
+/// ascending rank then id, and every `EdgeGeom` carries a full orthogonal path.
+pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
+    // Visible ids and edge plans exactly as in the flow/lane layouts.
+    let mut ids: BTreeSet<String> = model
+        .nodes
+        .iter()
+        .filter(|(_, node)| !hide || node.kind != deccy::record::Kind::Connector)
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.extend(model.ghosts.keys().cloned());
+    let plans = if hide {
+        condensed_plans(model)
+    } else {
+        plain_plans(model)
+    };
+
+    let mut predecessors: BTreeMap<String, BTreeSet<String>> =
+        ids.iter().map(|id| (id.clone(), BTreeSet::new())).collect();
+    let mut successors: BTreeMap<String, BTreeSet<String>> =
+        ids.iter().map(|id| (id.clone(), BTreeSet::new())).collect();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for plan in &plans {
+        if plan.from == plan.to || !ids.contains(&plan.from) || !ids.contains(&plan.to) {
+            continue;
+        }
+        pairs.push((plan.from.clone(), plan.to.clone()));
+        successors
+            .get_mut(&plan.from)
+            .expect("edge source was initialised")
+            .insert(plan.to.clone());
+        predecessors
+            .get_mut(&plan.to)
+            .expect("edge target was initialised")
+            .insert(plan.from.clone());
+    }
+    let ranks = rank(&ids, &pairs, &predecessors, &successors);
+
+    if ids.is_empty() {
+        let bounds = bounds_of(&[]);
+        let (cx, cy) = bounds.centre();
+        return Layout {
+            cards: Vec::new(),
+            edges: Vec::new(),
+            bounds,
+            zoom_to_fit: ZoomToFit {
+                centre: (cx, cy),
+                min_zoom: MIN_ZOOM,
+                max_zoom: MAX_ZOOM,
+            },
+            lanes: Vec::new(),
+        };
+    }
+
+    // The same grouping key rule as the lane projection: ghosts and
+    // empty/whitespace-only kind_type values are untyped.
+    let key_of = |id: &str| -> Option<String> {
+        if model.ghosts.contains_key(id) {
+            None
+        } else {
+            let kind_type = &model.nodes[id].kind_type;
+            if kind_type.trim().is_empty() {
+                None
+            } else {
+                Some(kind_type.clone())
+            }
+        }
+    };
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    let mut has_untyped = false;
+    for id in &ids {
+        match key_of(id) {
+            Some(kind_type) => {
+                named.insert(kind_type);
+            }
+            None => has_untyped = true,
+        }
+    }
+    let mut lane_keys: Vec<Option<String>> = named.into_iter().map(Some).collect();
+    if has_untyped {
+        lane_keys.push(None);
+    }
+    let mut lane_members: Vec<Vec<String>> = vec![Vec::new(); lane_keys.len()];
+    for id in &ids {
+        let key = key_of(id);
+        let index = lane_keys
+            .iter()
+            .position(|candidate| candidate == &key)
+            .expect("lane key was collected from the visible ids");
+        lane_members[index].push(id.clone());
+    }
+
+    // Per-cluster rows: ascending rank, then id inside each rank row.
+    let rows_by_lane: Vec<Vec<(usize, Vec<String>)>> = lane_members
+        .iter()
+        .map(|members| {
+            let mut by_rank: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+            for member in members {
+                by_rank
+                    .entry(ranks[member])
+                    .or_default()
+                    .push(member.clone());
+            }
+            by_rank
+                .into_iter()
+                .map(|(rank_value, mut row)| {
+                    row.sort();
+                    (rank_value, row)
+                })
+                .collect()
+        })
+        .collect();
+    let row_width = |row: &[String]| -> f32 {
+        row.iter().map(|id| card_size(model, id).0).sum::<f32>()
+            + CLUSTER_CARD_GAP * row.len().saturating_sub(1) as f32
+    };
+    let row_height = |row: &[String]| -> f32 {
+        row.iter()
+            .map(|id| card_size(model, id).1)
+            .fold(0.0_f32, f32::max)
+    };
+
+    let widths: Vec<f32> = rows_by_lane
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .map(|(_, row)| row_width(row))
+                .fold(0.0_f32, f32::max)
+                + 2. * CLUSTER_PAD
+        })
+        .collect();
+    let heights: Vec<f32> = rows_by_lane
+        .iter()
+        .map(|rows| {
+            let content: f32 = rows
+                .iter()
+                .map(|(_, row)| row_height(row))
+                .sum::<f32>()
+                + CLUSTER_ROW_GAP * rows.len().saturating_sub(1) as f32;
+            CLUSTER_HEADER_TOP + LANE_HEADER_H + CLUSTER_HEADER_GAP + content + LANE_BOTTOM_PAD
+        })
+        .collect();
+
+    // Balanced 2D grid: ceil(sqrt(n)) columns, row-major in lane-key order.
+    let count = lane_keys.len();
+    let columns = ((count as f32).sqrt().ceil() as usize).max(1);
+    let row_count = count.div_ceil(columns);
+    let mut column_widths = vec![0.0_f32; columns];
+    for (index, width) in widths.iter().enumerate() {
+        let column = index % columns;
+        column_widths[column] = column_widths[column].max(*width);
+    }
+    let mut column_x = vec![0.0_f32; columns];
+    let mut cursor_x = MARGIN;
+    for (column, width) in column_widths.iter().enumerate() {
+        column_x[column] = cursor_x;
+        cursor_x += width + CLUSTER_GRID_GAP_X;
+    }
+    let mut row_heights = vec![0.0_f32; row_count];
+    for (index, height) in heights.iter().enumerate() {
+        let row = index / columns;
+        row_heights[row] = row_heights[row].max(*height);
+    }
+    let mut row_y = vec![0.0_f32; row_count];
+    let mut cursor_y = MARGIN;
+    for (row, height) in row_heights.iter().enumerate() {
+        row_y[row] = cursor_y;
+        cursor_y += height + CLUSTER_GRID_GAP_Y;
+    }
+
+    let mut lanes: Vec<Lane> = Vec::with_capacity(count);
+    let mut cards: Vec<Card> = Vec::new();
+    let mut rects: BTreeMap<String, Rect> = BTreeMap::new();
+    for (index, key) in lane_keys.iter().enumerate() {
+        let rect = Rect {
+            x: column_x[index % columns],
+            y: row_y[index / columns],
+            w: widths[index],
+            h: heights[index],
+        };
+        let header = Rect {
+            x: rect.x + 8.,
+            y: rect.y + CLUSTER_HEADER_TOP,
+            w: (rect.w - 16.).max(1.),
+            h: LANE_HEADER_H,
+        };
+        let mut member_y = header.bottom() + CLUSTER_HEADER_GAP;
+        for (_, row) in &rows_by_lane[index] {
+            let height = row_height(row);
+            let mut member_x = rect.x + CLUSTER_PAD;
+            for id in row {
+                let (w, h) = card_size(model, id);
+                let card_rect = Rect {
+                    x: member_x,
+                    y: member_y,
+                    w,
+                    h,
+                };
+                rects.insert(id.clone(), card_rect);
+                cards.push(Card {
+                    id: id.clone(),
+                    rect: card_rect,
+                    rank: ranks[id],
+                    ghost: model.ghosts.contains_key(id),
+                });
+                member_x += w + CLUSTER_CARD_GAP;
+            }
+            member_y += height + CLUSTER_ROW_GAP;
+        }
+        lanes.push(Lane {
+            kind_type: key.clone(),
+            label: match key {
+                Some(kind_type) => kind_type.clone(),
+                None => "untyped".to_string(),
+            },
+            rect,
+            header,
+            members: lane_members[index].clone(),
+        });
+    }
+    cards.sort_by(|left, right| {
+        left.rank
+            .cmp(&right.rank)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    // Orthogonal routing grid: card boundaries plus clearances, with guaranteed
+    // outside corridors for back/cycle edges.
+    let lane_min_x = lanes.iter().map(|lane| lane.rect.x).fold(f32::MAX, f32::min);
+    let lane_min_y = lanes.iter().map(|lane| lane.rect.y).fold(f32::MAX, f32::min);
+    let lane_max_x = lanes.iter().map(|lane| lane.rect.right()).fold(f32::MIN, f32::max);
+    let lane_max_y = lanes.iter().map(|lane| lane.rect.bottom()).fold(f32::MIN, f32::max);
+    let outside_x = lane_max_x + 2. * ROUTE_GAP;
+    let outside_y = (lane_min_y + lane_max_y) * 0.5;
+    let mut xs = vec![lane_min_x - 2. * ROUTE_GAP, outside_x];
+    let mut ys = vec![
+        lane_min_y - 2. * ROUTE_GAP,
+        outside_y,
+        lane_max_y + 2. * ROUTE_GAP,
+    ];
+    for card in &cards {
+        let rect = card.rect;
+        xs.extend([
+            rect.x - ROUTE_GAP,
+            rect.x,
+            rect.x + rect.w * 0.5,
+            rect.right(),
+            rect.right() + ROUTE_GAP,
+        ]);
+        ys.extend([
+            rect.y - ROUTE_GAP,
+            rect.y,
+            rect.y + rect.h * 0.5,
+            rect.bottom(),
+            rect.bottom() + ROUTE_GAP,
+        ]);
+    }
+    let xs = route_coordinates(xs);
+    let ys = route_coordinates(ys);
+    let obstacles: Vec<Rect> = cards.iter().map(|card| card.rect).collect();
+
+    let mut edges: Vec<EdgeGeom> = Vec::new();
+    for plan in &plans {
+        let (Some(from), Some(to)) = (rects.get(&plan.from), rects.get(&plan.to)) else {
+            continue;
+        };
+        let start = (from.x + from.w * 0.5, from.bottom());
+        let end = (to.x + to.w * 0.5, to.y);
+        let from_rank = ranks[&plan.from];
+        let to_rank = ranks[&plan.to];
+        let back = plan.flags.cycle
+            || to_rank <= from_rank
+            || to.y < from.bottom() + BACK_THRESHOLD;
+        let path = if back {
+            let waypoint = (outside_x, outside_y);
+            match (
+                route_on_grid(start, waypoint, &xs, &ys, &obstacles),
+                route_on_grid(waypoint, end, &xs, &ys, &obstacles),
+            ) {
+                (Some(mut first), Some(second)) => {
+                    first.extend(second.into_iter().skip(1));
+                    first
+                }
+                _ => vec![start, (start.0, outside_y), waypoint, (end.0, outside_y), end],
+            }
+        } else {
+            route_on_grid(start, end, &xs, &ys, &obstacles)
+                .unwrap_or_else(|| vec![start, (start.0, end.1), end])
+        };
+        let c1 = path.get(1).copied().unwrap_or(start);
+        let c2 = path
+            .get(path.len().saturating_sub(2))
+            .copied()
+            .unwrap_or(end);
+        edges.push(EdgeGeom {
+            from: plan.from.clone(),
+            to: plan.to.clone(),
+            start,
+            c1,
+            c2,
+            end,
+            path,
+            back,
+            flags: plan.flags,
+        });
+    }
+
+    // Bounds cover cards, clusters, headers and every routed path, plus a margin.
     let mut min_x = f32::MAX;
     let mut min_y = f32::MAX;
     let mut max_x = f32::MIN;
@@ -3204,4 +3680,423 @@ mod tests {
         assert!(hidden.edges.iter().all(|l| !l.path.is_empty()));
     }
 
+    // ---------------------------------------------------------------------------------
+    // Global zoom floor: every layout mode shares 0.05 as its minimum zoom.
+
+    #[test]
+    fn every_layout_mode_uses_the_global_five_percent_zoom_floor() {
+        assert_eq!(MIN_ZOOM, 0.05, "the global layout zoom floor must be 0.05");
+        let (input, _ids) = rich_grouped_model();
+        for (name, result) in [
+            ("flow", layout(&input)),
+            ("lanes", layout_by_type(&input, false)),
+            ("lanes hidden", layout_by_type(&input, true)),
+        ] {
+            assert_eq!(result.zoom_to_fit.min_zoom, 0.05, "{name} minimum zoom");
+            assert_eq!(result.zoom_to_fit.max_zoom, MAX_ZOOM, "{name} maximum zoom");
+            assert_eq!(result.zoom_to_fit.centre, result.bounds.centre(), "{name} fit centre");
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Clustered grouped layout. The projection itself is the contract under test; the
+    // source pin below keeps the entry point in place while the behavioural helpers
+    // encode the full geometric contract for the implementation step.
+    // RED note: these tests call `layout_by_type_clusters`, which the plan adds. Until
+    // that production entry point exists the test target intentionally does not compile;
+    // the rest of the suite is red independently (see the named failures in the report).
+
+    #[test]
+    fn layout_by_type_clusters_is_a_public_projection_reusing_the_grouped_inputs() {
+        let source = include_str!("layout.rs");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("layout production source");
+        let at = production
+            .find("pub fn layout_by_type_clusters(")
+            .unwrap_or_else(|| panic!("layout must expose `pub fn layout_by_type_clusters(model, hide)`: {production:?}"));
+        let open = at + production[at..].find('{').expect("layout_by_type_clusters body");
+        let mut depth = 0usize;
+        let mut end = production.len();
+        for (offset, ch) in production[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = &production[at..end];
+        for needle in ["kind_type", "rank", "Lane", "EdgeGeom"] {
+            assert!(
+                body.contains(needle),
+                "layout_by_type_clusters must build on the grouped inputs and carry {needle:?}: {body:?}"
+            );
+        }
+    }
+
+    fn cluster_many_type_model() -> (Model, BTreeMap<&'static str, String>) {
+        let ids: BTreeMap<&'static str, String> = BTreeMap::from([
+            ("a1", id('z')),
+            ("a2", id('y')),
+            ("b1", id('x')),
+            ("b2", id('w')),
+            ("c1", id('v')),
+            ("c2", id('u')),
+            ("d1", id('t')),
+            ("e1", id('s')),
+            ("f1", id('r')),
+            ("ghost", id('q')),
+            ("untyped", id('p')),
+            ("blank", id('o')),
+            ("link", id('n')),
+        ]);
+        let ghost_id = ids["ghost"].clone();
+        let input = model(
+            vec![
+                typed_decision(&ids["a1"], "alpha"),
+                typed_decision(&ids["a2"], "alpha"),
+                typed_decision(&ids["b1"], "beta"),
+                typed_connector(&ids["b2"], "beta", &[&ids["a1"]], &[&ids["c1"]]),
+                typed_decision(&ids["c1"], "gamma"),
+                typed_decision(&ids["c2"], "gamma"),
+                typed_decision(&ids["d1"], "delta"),
+                typed_decision(&ids["e1"], "epsilon"),
+                typed_decision(&ids["f1"], "zeta"),
+                typed_decision(&ids["untyped"], ""),
+                typed_decision(&ids["blank"], "   "),
+                typed_connector(&ids["link"], "link-type", &[], &[]),
+            ],
+            vec![
+                edge(&ghost_id, &ids["a1"]),
+                edge(&ids["a1"], &ids["a2"]),
+                edge(&ids["a2"], &ids["b1"]),
+                edge(&ids["b1"], &ids["b2"]),
+                edge(&ids["b2"], &ids["c1"]),
+                edge(&ids["c1"], &ids["c2"]),
+                edge(&ids["c2"], &ids["d1"]),
+                edge(&ids["d1"], &ids["e1"]),
+                edge(&ids["e1"], &ids["f1"]),
+                edge(&ids["a1"], &ids["f1"]),
+                edge(&ids["f1"], &ids["untyped"]),
+                edge(&ids["untyped"], &ids["blank"]),
+            ],
+            vec![Ghost {
+                id: ghost_id.clone(),
+                short: ghost_id[..8].to_string(),
+                pinned_by: vec![ids["a1"].clone()],
+            }],
+        );
+        (input, ids)
+    }
+
+    fn cluster_cycle_model() -> Model {
+        let (a, b, c) = (id('z'), id('y'), id('x'));
+        let mut closing = edge(&c, &a);
+        closing.cycle = true;
+        model(
+            vec![
+                typed_decision(&a, "alpha"),
+                typed_decision(&b, "beta"),
+                typed_decision(&c, "gamma"),
+            ],
+            vec![edge(&a, &b), edge(&b, &c), closing, edge(&b, &b)],
+            Vec::new(),
+        )
+    }
+
+    fn close_point(actual: (f32, f32), expected: (f32, f32), what: &str) {
+        assert!(
+            (actual.0 - expected.0).abs() <= 0.01 && (actual.1 - expected.1).abs() <= 0.01,
+            "{what}: expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    fn distinct_positions(values: impl Iterator<Item = f32>) -> usize {
+        let mut seen: Vec<f32> = Vec::new();
+        for value in values {
+            if !seen.iter().any(|other| (other - value).abs() <= 0.01) {
+                seen.push(value);
+            }
+        }
+        seen.len()
+    }
+
+    /// Every invariant the clustered projection promises: identical grouping keys and
+    /// membership to the lane projection, compact disjoint cluster boxes tiled in a
+    /// deterministic 2D grid with reserved headers, row-packed members by rank then id,
+    /// no card overlap, flow ranks/sizes/edge facts preserved, orthogonal full edge
+    /// polylines that never cross a card, back edges looping outside every cluster, and
+    /// bounds/zoom accounting.
+    fn assert_clustered_invariants(input: &Model, result: &Layout, hide: bool) {
+        let mut expected_cards: BTreeSet<String> = input
+            .nodes
+            .iter()
+            .filter(|(_, node)| !hide || node.kind != deccy::record::Kind::Connector)
+            .map(|(card_id, _)| card_id.clone())
+            .collect();
+        expected_cards.extend(input.ghosts.keys().cloned());
+        let actual_cards: BTreeSet<String> = result.cards.iter().map(|card| card.id.clone()).collect();
+        assert_eq!(actual_cards, expected_cards, "clustered cards must be exactly the visible nodes plus ghosts: {:#?}", result.cards);
+        assert_eq!(result.cards.len(), expected_cards.len(), "every visible node/ghost gets exactly one card");
+
+        // Same grouping keys, labels and membership as the lane projection.
+        let lanes = layout_by_type(input, hide);
+        let lane_keys: Vec<Option<String>> = lanes.lanes.iter().map(|lane| lane.kind_type.clone()).collect();
+        let cluster_keys: Vec<Option<String>> = result.lanes.iter().map(|lane| lane.kind_type.clone()).collect();
+        assert_eq!(cluster_keys, lane_keys, "clusters must use the same keys in the same order as lanes");
+        for (cluster, lane) in result.lanes.iter().zip(lanes.lanes.iter()) {
+            let cluster_members: BTreeSet<String> = cluster.members.iter().cloned().collect();
+            let lane_members: BTreeSet<String> = lane.members.iter().cloned().collect();
+            assert_eq!(cluster_members, lane_members, "cluster membership must match lane membership for {:?}", cluster.kind_type);
+            assert_eq!(cluster_members.len(), cluster.members.len(), "a cluster must not repeat members: {cluster:?}");
+            assert_eq!(cluster.label, lane.label, "cluster labels must match lane labels");
+            assert!(!cluster.members.is_empty(), "a cluster must not be empty: {cluster:?}");
+        }
+
+        // Compact boxes: header reserved at the top, every member wholly below it inside.
+        for cluster in &result.lanes {
+            assert!(contains_rect(&cluster.rect, &cluster.header), "header must sit inside its cluster: {cluster:?}");
+            assert!(cluster.header.y >= cluster.rect.y - 0.01, "header inside top: {cluster:?}");
+            assert!(cluster.header.bottom() <= cluster.rect.bottom() + 0.01, "header inside bottom: {cluster:?}");
+            for member in &cluster.members {
+                let card = rect_of(result, member);
+                assert!(contains_rect(&cluster.rect, &card), "card {member} {card:?} must sit wholly inside cluster {:?}", cluster.rect);
+                assert!(card.y >= cluster.header.bottom() - 0.01, "card {member} must sit below the cluster header: {card:?} vs {:?}", cluster.header);
+            }
+        }
+
+        // Cluster boxes are disjoint with gaps, and no two cards overlap.
+        for (index, left) in result.lanes.iter().enumerate() {
+            for right in result.lanes.iter().skip(index + 1) {
+                assert!(!overlaps(&left.rect, &right.rect), "cluster boxes must be disjoint: {:?} vs {:?}", left.rect, right.rect);
+            }
+        }
+        for (index, left) in result.cards.iter().enumerate() {
+            for right in result.cards.iter().skip(index + 1) {
+                assert!(!overlaps(&left.rect, &right.rect), "cards must not overlap: {} {:?} vs {} {:?}", left.id, left.rect, right.id, right.rect);
+            }
+        }
+
+        // Deterministic balanced 2D tiling, row-major in lane-key order.
+        let mut previous: Option<Rect> = None;
+        for cluster in &result.lanes {
+            if let Some(previous) = previous {
+                if (cluster.rect.y - previous.y).abs() <= 0.01 {
+                    assert!(
+                        cluster.rect.x > previous.x + 0.01,
+                        "clusters in one row must advance left-to-right in key order: {previous:?} then {:?}", cluster.rect
+                    );
+                } else {
+                    assert!(
+                        cluster.rect.y > previous.y + 0.01,
+                        "grid rows must advance downward in key order: {previous:?} then {:?}", cluster.rect
+                    );
+                }
+            }
+            previous = Some(cluster.rect);
+        }
+        if result.lanes.len() >= 4 {
+            let columns = distinct_positions(result.lanes.iter().map(|lane| lane.rect.x));
+            let rows = distinct_positions(result.lanes.iter().map(|lane| lane.rect.y));
+            assert!(columns >= 2, "a grid of {} clusters must be genuinely 2D (columns), not one column", result.lanes.len());
+            assert!(rows >= 2, "a grid of {} clusters must be genuinely 2D (rows), not one row", result.lanes.len());
+            let expected = (result.lanes.len() as f32).sqrt().ceil() as usize;
+            assert!(
+                columns <= expected + 1 && rows <= expected + 1,
+                "the grid should stay roughly square: n={} expected~{expected} columns={columns} rows={rows}",
+                result.lanes.len()
+            );
+        }
+
+        // Members are packed in rows by ascending global rank; within a row, id order
+        // goes left-to-right and cards share the row's top.
+        for cluster in &result.lanes {
+            let mut by_rank: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+            for member in &cluster.members {
+                by_rank.entry(rank_of(result, member)).or_default().push(member.clone());
+            }
+            let mut previous_bottom: Option<f32> = None;
+            for (rank, row) in &by_rank {
+                let rects: Vec<Rect> = row.iter().map(|member| rect_of(result, member)).collect();
+                for rect in &rects {
+                    if let Some(bottom) = previous_bottom {
+                        assert!(rect.y >= bottom - 0.01, "rank {rank} row must sit below the previous row: {rect:?} vs {bottom}");
+                    }
+                }
+                let mut sorted_ids = row.clone();
+                sorted_ids.sort();
+                let mut by_x = row.clone();
+                by_x.sort_by(|left, right| rect_of(result, left).x.total_cmp(&rect_of(result, right).x));
+                assert_eq!(by_x, sorted_ids, "within one cluster row, id order must go left-to-right: rank {rank} {row:?}");
+                for pair in rects.windows(2) {
+                    assert!(pair[0].right() <= pair[1].x + 0.01, "row cards must not overlap: {:?} vs {:?}", pair[0], pair[1]);
+                    assert!((pair[0].y - pair[1].y).abs() <= 0.01, "one rank row must share a top: {:?} vs {:?}", pair[0], pair[1]);
+                }
+                previous_bottom = Some(rects.iter().map(|rect| rect.bottom()).fold(f32::MIN, f32::max));
+            }
+        }
+
+        // Flow ranks, sizes and ghost flags are preserved.
+        let flow = layout_visible(input, &BTreeMap::new(), hide);
+        for card in &result.cards {
+            let flow_card = flow.cards.iter().find(|candidate| candidate.id == card.id).unwrap_or_else(|| panic!("no flow card for {}", card.id));
+            assert_eq!(card.rank, flow_card.rank, "clustered rank must equal the flow rank for {}", card.id);
+            assert_eq!((card.rect.w, card.rect.h), (flow_card.rect.w, flow_card.rect.h), "clustered size must equal the flow size for {}", card.id);
+            assert_eq!(card.ghost, flow_card.ghost, "ghost flag for {}", card.id);
+        }
+
+        // Full orthogonal edge paths from source bottom-centre to target top-centre.
+        for line in &result.edges {
+            let from = rect_of(result, &line.from);
+            let to = rect_of(result, &line.to);
+            assert!(line.path.len() >= 2, "path must include start and end: {line:?}");
+            close_point(line.path[0], (from.x + from.w * 0.5, from.bottom()), "path starts at source bottom-centre");
+            close_point(*line.path.last().expect("path end"), (to.x + to.w * 0.5, to.y), "path ends at target top-centre");
+            close_point(line.start, line.path[0], "start field matches path");
+            close_point(line.end, *line.path.last().expect("path end"), "end field matches path");
+            for pair in line.path.windows(2) {
+                assert!(
+                    pair[0].0 == pair[1].0 || pair[0].1 == pair[1].1,
+                    "every clustered segment must be axis-aligned: {:?} -> {:?} in {line:?}",
+                    pair[0], pair[1]
+                );
+            }
+            for card in &result.cards {
+                assert!(
+                    !path_crosses_card(&line.path, &card.rect),
+                    "edge {} -> {} must not cross card {} {:?}: {:?}",
+                    line.from, line.to, card.id, card.rect, line.path
+                );
+            }
+            let from_rank = rank_of(result, &line.from);
+            let to_rank = rank_of(result, &line.to);
+            if !line.back {
+                assert!(from_rank < to_rank, "forward edge {} -> {} must go from lower to higher rank: {from_rank} -> {to_rank}", line.from, line.to);
+            } else {
+                assert!(
+                    line.path.iter().any(|point| result.lanes.iter().all(|lane| !point_in_rect(*point, &lane.rect))),
+                    "back/cycle edge {} -> {} must loop outside every cluster: {:?}",
+                    line.from, line.to, line.path
+                );
+            }
+        }
+        // EdgeFlags has no Ord, so carry its fields explicitly in the set key. `back` is
+        // layout-dependent (a cluster packing may route a rank-increasing edge sideways),
+        // so only the flags themselves are required to match the flow projection.
+        let edge_facts = |layout: &Layout| -> BTreeSet<(String, String, bool, bool, bool, bool)> {
+            layout
+                .edges
+                .iter()
+                .map(|line| {
+                    (
+                        line.from.clone(),
+                        line.to.clone(),
+                        line.flags.stale,
+                        line.flags.unpinned,
+                        line.flags.dangling,
+                        line.flags.cycle,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(edge_facts(result), edge_facts(&flow), "clusters must preserve edge pairs and flags");
+
+        // Bounds enclose cards, cluster rects/headers and edge paths, plus the margin.
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        let mut include = |x: f32, y: f32| {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        };
+        for card in &result.cards {
+            include(card.rect.x, card.rect.y);
+            include(card.rect.right(), card.rect.bottom());
+        }
+        for lane in &result.lanes {
+            include(lane.rect.x, lane.rect.y);
+            include(lane.rect.right(), lane.rect.bottom());
+            include(lane.header.x, lane.header.y);
+            include(lane.header.right(), lane.header.bottom());
+        }
+        for line in &result.edges {
+            for point in &line.path {
+                include(point.0, point.1);
+            }
+        }
+        assert!(result.bounds.x <= min_x - MARGIN + 0.01, "bounds must keep the left margin: {:?} vs min_x {min_x}", result.bounds);
+        assert!(result.bounds.y <= min_y - MARGIN + 0.01, "bounds must keep the top margin: {:?} vs min_y {min_y}", result.bounds);
+        assert!(result.bounds.right() >= max_x + MARGIN - 0.01, "bounds must keep the right margin: {:?} vs max_x {max_x}", result.bounds);
+        assert!(result.bounds.bottom() >= max_y + MARGIN - 0.01, "bounds must keep the bottom margin: {:?} vs max_y {max_y}", result.bounds);
+        assert_eq!(result.zoom_to_fit.centre, result.bounds.centre(), "zoom centre must equal bounds centre");
+        assert_eq!(result.zoom_to_fit.min_zoom, 0.05, "clusters share the global 0.05 floor");
+        assert_eq!(result.zoom_to_fit.max_zoom, MAX_ZOOM);
+    }
+
+    #[test]
+    fn clustered_layout_tiles_compact_type_clusters_in_a_two_dimensional_grid() {
+        let (input, _ids) = cluster_many_type_model();
+        let result = layout_by_type_clusters(&input, false);
+        assert_clustered_invariants(&input, &result, false);
+        assert_eq!(result.lanes.len(), 8, "alpha, beta, gamma, delta, epsilon, zeta, link-type + untyped: {:#?}", result.lanes);
+        let tallest = result.lanes.iter().map(|lane| lane.rect.h).fold(0.0_f32, f32::max);
+        assert!(tallest < result.bounds.h, "clusters must be compact bounded boxes, not full-height lanes: {tallest} vs bounds {}", result.bounds.h);
+        assert_eq!(result, layout_by_type_clusters(&input, false), "clustered layout must be deterministic");
+    }
+
+    #[test]
+    fn clustered_hidden_connectors_reflow_with_the_same_membership_as_lanes() {
+        let (input, _ids) = cluster_many_type_model();
+        let shown = layout_by_type_clusters(&input, true);
+        assert_clustered_invariants(&input, &shown, true);
+        let lanes = layout_by_type(&input, true);
+        let cluster_keys: Vec<Option<String>> = shown.lanes.iter().map(|lane| lane.kind_type.clone()).collect();
+        let lane_keys: Vec<Option<String>> = lanes.lanes.iter().map(|lane| lane.kind_type.clone()).collect();
+        assert_eq!(cluster_keys, lane_keys, "hidden connector types must reflow exactly like lanes");
+        assert!(
+            !shown.lanes.iter().any(|lane| lane.kind_type.as_deref() == Some("link-type")),
+            "a hidden connector-only type must leave no phantom cluster: {:#?}",
+            shown.lanes
+        );
+    }
+
+    #[test]
+    fn clustered_back_cycle_and_self_loops_route_outside_the_clusters() {
+        let input = cluster_cycle_model();
+        let result = layout_by_type_clusters(&input, false);
+        assert_clustered_invariants(&input, &result, false);
+        assert!(result.edges.iter().any(|line| line.flags.cycle), "fixture must keep a cycle edge: {:#?}", result.edges);
+        let self_loop = result
+            .edges
+            .iter()
+            .find(|line| line.from == line.to)
+            .expect("self-loop edge");
+        assert!(self_loop.back, "a self-loop must be classified back: {self_loop:?}");
+        assert!(
+            self_loop.path.iter().any(|point| result.lanes.iter().all(|lane| !point_in_rect(*point, &lane.rect))),
+            "the self-loop must channel outside every cluster: {:?}",
+            self_loop.path
+        );
+    }
+
+    #[test]
+    fn clustered_empty_model_has_no_cards_edges_or_clusters() {
+        let input = model(vec![], vec![], vec![]);
+        let result = layout_by_type_clusters(&input, false);
+        assert!(result.cards.is_empty(), "empty model has no cards: {:#?}", result.cards);
+        assert!(result.edges.is_empty(), "empty model has no edges: {:#?}", result.edges);
+        assert!(result.lanes.is_empty(), "empty model has no clusters: {:#?}", result.lanes);
+        assert_eq!(result.zoom_to_fit.centre, result.bounds.centre());
+        assert_eq!(result.zoom_to_fit.min_zoom, 0.05);
+    }
 }
