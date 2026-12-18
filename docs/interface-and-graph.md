@@ -16,7 +16,7 @@
 
 - Drag the vertical divider between the center pane and the right rail to adjust the inspector width. With no node selected the rail is hidden and the graph takes the full width.
 - When the drawer is open, drag its top border to adjust its height.
-- **Viewport Stability**: Dragging a pane divider or toggling the drawer never alters your graph zoom or pan. The graph viewport changes only when you explicitly fit (`f`), centre (`Enter`), reset moved cards (`reset`), toggle `hide connectors`, toggle `group nodes by type`, load the store for the first time, or enter/leave diff mode or change either diff side (see [Diff Overlay](#diff-overlay)).
+- **Viewport Stability**: Dragging a pane divider or toggling the drawer never alters your graph zoom or pan. The graph viewport changes only when you explicitly fit (`f`), centre (`Enter`), reset moved cards (`reset`), toggle `hide connectors`, toggle `group nodes by type`, switch between `lanes` and `clusters`, load the store for the first time, or enter/leave diff mode or change either diff side (see [Diff Overlay](#diff-overlay)).
 - Both `f` (fit) and `Enter` (centre on selection) account for the current positions of the right rail and bottom drawer splitters.
 - Pane sizes are session-only and reset to their defaults on restart.
 
@@ -46,14 +46,14 @@ By default (`groupByType: true`) the graph uses the **grouped-by-type layout**; 
 
 In grouped mode:
 
-- **Type lanes**: Cards sit in disjoint vertical columns — lanes — by their exact node `type`, with named types sorted ascending and a final `untyped` lane holding untyped decisions and ghost cards. Each lane has a very subtle fill and border, tinted from that type's color in `nodeColors` (muted when the type is untyped or has no valid color), painted behind the cards and edges.
-- **Lane headers**: Every lane is headed by a non-interactive label showing the type name and its member count (for example `text · 12`), so grouping is readable from the text alone, not from color alone. Headers never intercept clicks, drags, or panning.
-- **Global ranks**: Dependency ranks are still computed globally and flow top to bottom as aligned horizontal bands across all lanes, so a card's vertical position keeps its dependency depth regardless of its type lane.
-- **Orthogonal edges**: Edges are routed as right-angled polylines that travel down from the source, across in the gap between ranks, and into the target through the gutter beside the source lane (back-edges and cycles loop around the outside of all lanes instead). They carry the same colors, dashing, and arrowheads as flow edges; the arrowhead follows the final segment into the target.
-- **Width/zoom tradeoff**: More types means more lanes means a wider graph, so at fit-to-pane the graph appears smaller than the flow layout would. Turn grouping off when width matters more than type grouping.
-- **No free dragging**: Cards cannot be dragged in grouped mode — pressing a card selects it as usual, but the automatic lane placement always wins. Manual positions made in flow mode are kept in memory while grouped and are restored when you toggle back to flow.
+- **Type groups**: Cards are grouped by their exact node `type`, with named types sorted ascending and a final `untyped` group holding untyped decisions and ghost cards. Each group has a very subtle fill and border, tinted from that type's color in `nodeColors` (muted when the type is untyped or has no valid color), painted behind the cards and edges.
+- **Group headers**: Every group is headed by a non-interactive label showing the type name and its member count (for example `text · 12`), so grouping is readable from the text alone, not from color alone. Headers never intercept clicks, drags, or panning.
+- **Layout modes (`groupLayout`)**: Choose `lanes` or `clusters` with the two buttons in the settings dialog. `lanes` (the default) draws disjoint vertical columns with aligned global-rank bands across lanes. `clusters` draws one compact box per type, with members packed in rows by ascending rank then id, and tiles the boxes in a balanced 2D grid (about `ceil(sqrt(n))` columns, row-major in type order). Both keep the same grouping keys, membership, and global ranks.
+- **Global ranks**: Dependency ranks are still computed globally and flow top to bottom, so a card's position keeps its dependency depth regardless of its type group.
+- **Orthogonal edges**: Edges are routed as right-angled polylines from source bottom-centre to target top-centre. In `lanes` they travel down from the source, across in the gap between ranks, and into the target through the gutter beside the source lane; in `clusters` they route around the packed boxes. Forward edges run from lower to higher rank, while back-edges and cycles loop outside every group. They carry the same colors, dashing, and arrowheads as flow edges; the arrowhead follows the final segment into the target.
+- **No free dragging**: Cards cannot be dragged in grouped mode — pressing a card selects it as usual, but the automatic grouped placement always wins. Manual positions made in flow mode are kept in memory while grouped and are restored when you toggle back to flow.
 
-Toggling `group nodes by type` (or `hide connectors`) in the settings dialog rebuilds the layout and refits the graph to the pane; the two toggles compose, so hidden connector types leave no lane behind. Grouped rendering works the same under `hide connectors`, the diff overlay, and search/filter dimming.
+Toggling `group nodes by type`, switching between `lanes` and `clusters`, or toggling `hide connectors` in the settings dialog rebuilds the layout and refits the graph to the pane; the toggles compose, so hidden connector types leave no group behind. Grouped rendering works the same under `hide connectors`, the diff overlay, and search/filter dimming.
 
 ### Node Cards
 
@@ -121,8 +121,8 @@ Ghost cards do not have hover popovers, and no popover opens while you are dragg
 
 - **Pan with Mouse**: Click and drag empty space on the graph canvas.
 - **Pan with Wheel / Trackpad**: Hold `Shift` while scrolling, or perform a purely horizontal scroll gesture.
-- **Zoom**: Scroll the mouse wheel or trackpad vertically over the graph. Scrolling up (away from you) zooms in; scrolling down zooms out. Zooming is anchored at the cursor when the cursor is inside the graph pane, or at the pane centre otherwise, and clamped between **`0.35×`** and **`2.5×`**.
-- **Fit to Pane (`f`)**: Press `f` at any time to zoom and pan so the entire graph fits centered inside the current graph pane.
+- **Zoom**: Scroll the mouse wheel or trackpad vertically over the graph. Scrolling up (away from you) zooms in; scrolling down zooms out. Zooming is anchored at the cursor when the cursor is inside the graph pane, or at the pane centre otherwise, and clamped between **`0.05×`** and **`2.5×`**.
+- **Fit to Pane (`f`)**: Press `f` at any time to zoom and pan so the entire graph fits centered inside the current graph pane. Fit is not limited by the manual `0.05×` floor: for a very large graph it may zoom out further so every node stays visible.
 - **Centre on Node (`Enter`)**: With a node selected (and search inactive), press `Enter` — or right-click any card and choose `centre on card` — to pan the selected card to the center of the pane without changing your current zoom level.
 
 ### Selecting Nodes & Neighbourhood Spotlight
