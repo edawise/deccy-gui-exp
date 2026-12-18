@@ -321,8 +321,9 @@ gaps:    layer dx 110, row dy 28, margin 60
    drawn dashed with the id prefix and "missing". The edge into the connector is dashed red.
 5. **Bounds** for `f`: union of all rects plus margins; `f` sets the raw
    `zoom = min(pane.w/bw, pane.h/bh)` so the whole graph fits any pane size, then pans so the
-   graph's centre lands in the pane's centre. That same ratio is the wheel zoom-out floor, so
-   zooming out never hides part of the graph; zooming in stays unbounded.
+   graph's centre lands in the pane's centre. Wheel zoom-out uses a looser relative floor,
+   0.8× that same ratio: it may shrink a little past fit but not vanish, stays cursor-anchored
+   (no snap or re-centre), and zooming in stays unbounded.
 
 Unit tests (headless, synthetic `Model`):
 
@@ -461,7 +462,8 @@ Confirmed against the vendored source and examples (`~/.cargo/registry/src/*/gpu
   `zoom`. Every size therefore goes through `theme::scale`; never hard-code a px in the pane.
   `theme::scale` is linear (`value * zoom`) with no fixed clamp, so text, padding and strokes
   track the card/header geometry at every zoom. Fit-to-pane is the raw ratio so the full graph
-  always fits the pane, and it is also the zoom-out floor; zoom-in is unbounded.
+  always fits the pane; manual zoom-out is floored at 0.8× that ratio (a looser, dynamic limit),
+  and zoom-in is unbounded.
 - `canvas(|bounds, window, cx| T, |bounds, T, window, cx| ())` closures are `'static + FnOnce`:
   build the edge geometry into a `Vec<…>`, then `move` a clone into the paint closure. The canvas
   goes first in the pane's children so cards paint on top; both live in one `div().relative()`.
@@ -472,8 +474,9 @@ Confirmed against the vendored source and examples (`~/.cargo/registry/src/*/gpu
   `line_height` must scale with font size.
 - scroll: `.on_scroll_wheel(cx.listener(Self::on_scroll))` on the pane; `ScrollDelta::Pixels(p)` or
   `Lines(p)`. Plain scroll zooms at the cursor (`1.0025^dy`, with
-  `pan = cursor - (cursor - pan) * (new / old)`); zoom-out is floored at the current fit ratio
-  (snapping to the exact fit viewport when it reaches the floor) while zoom-in is unbounded;
+  `pan = cursor - (cursor - pan) * (new / old)`); zoom-out is floored at 0.8× the current fit
+  ratio (no snapping or re-centring; at or below the floor an out-step is a no-op) while zoom-in
+  is unbounded;
   shift or horizontal-only pans; `ScrollDelta::Lines` scales by 12px.
 - element event callbacks receive `&mut App`, not the view context: every handler is
   `cx.listener(Self::…)`, which yields `(&mut Self, &E, &mut Window, &mut Context<Self>)`.

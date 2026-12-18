@@ -121,7 +121,7 @@ Ghost cards do not have hover popovers, and no popover opens while you are dragg
 
 - **Pan with Mouse**: Click and drag empty space on the graph canvas.
 - **Pan with Wheel / Trackpad**: Hold `Shift` while scrolling, or perform a purely horizontal scroll gesture.
-- **Zoom**: Scroll the mouse wheel or trackpad vertically over the graph. Scrolling up (away from you) zooms in; scrolling down zooms out. Zooming is anchored at the cursor when the cursor is inside the graph pane, or at the pane centre otherwise. Zoom-in is unbounded; zoom-out stops at the current fit-to-pane ratio, so the whole graph stays visible in the current pane (repeated zoom-out there does nothing).
+- **Zoom**: Scroll the mouse wheel or trackpad vertically over the graph. Scrolling up (away from you) zooms in; scrolling down zooms out. Zooming is anchored at the cursor when the cursor is inside the graph pane, or at the pane centre otherwise. Zoom-in is unbounded. Zoom-out stops at a looser floor slightly beyond fit-to-pane (about 0.8× the fit-to-pane ratio), so the view can shrink a little past the whole graph but never disappears; manual zoom never snaps or re-centres the viewport, and repeated zoom-out at the floor does nothing. Press `f` to fit the graph exactly and centred.
 - **Fit to Pane (`f`)**: Press `f` at any time to zoom and pan so the entire graph fits centered inside the current graph pane. Fit always uses the raw pane-to-graph ratio, so the whole graph fits for any pane size, however large or small.
 - **Centre on Node (`Enter`)**: With a node selected (and search inactive), press `Enter` — or right-click any card and choose `centre on card` — to pan the selected card to the center of the pane without changing your current zoom level.
 
