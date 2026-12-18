@@ -92,6 +92,10 @@ pub(crate) fn zoom_factor(dy: f32) -> f32 {
     1.0025f32.powf(-dy)
 }
 
+/// Manual zoom-out may shrink this fraction of the fit ratio past fit-to-pane.
+/// It is relative to the current layout and pane, never a fixed absolute zoom.
+const ZOOM_OUT_SLACK: f32 = 0.8;
+
 impl Viewport {
     pub fn new() -> Viewport {
         Viewport { pan: (0., 0.), zoom: 1. }
@@ -162,6 +166,16 @@ impl Viewport {
         let height = bounds.h.max(f32::EPSILON);
         let raw = (pane.0 / width).min(pane.1 / height);
         if raw.is_finite() && raw > 0.0 { raw } else { 1.0 }
+    }
+
+    /// The looser floor for manual zoom-out: a little beyond fit-to-pane
+    /// (`fit_zoom * ZOOM_OUT_SLACK`), so wheel zoom-out never snaps to fit.
+    /// Like `fit_zoom` it is dynamic in the layout bounds and pane size and
+    /// falls back to a finite positive ratio for degenerate inputs.
+    pub fn zoom_out_floor(bounds: &Rect, pane: (f32, f32)) -> f32 {
+        let fit = Self::fit_zoom(bounds, pane);
+        let floor = fit * ZOOM_OUT_SLACK;
+        if floor.is_finite() && floor > 0.0 { floor } else { fit }
     }
 
     pub fn fit(bounds: &Rect, pane: (f32, f32), fit: &ZoomToFit) -> Viewport {
@@ -514,45 +528,21 @@ impl AppView {
             }
             ScrollIntent::Zoom(dy) => {
                 let factor = zoom_factor(dy);
-                // Validate the wheel factor before the floor branch: an infinite
-                // delta underflows to 0 and a NaN delta is NaN. Ignoring the whole
-                // step keeps the viewport untouched instead of treating it as a
-                // crossing of the fit floor.
+                // Validate the wheel factor first: an infinite delta underflows to
+                // 0 and a NaN delta is NaN. Ignoring the whole step keeps the
+                // viewport untouched.
                 if factor.is_finite() && factor > 0.0 {
                     let anchor = zoom_anchor(local, pane_wh);
-                    // The zoom-out floor is the fit of the CURRENT graph in the CURRENT
-                    // pane, so it tracks layout mode and resizing. Copy the three values
-                    // out before mutating the viewport.
-                    let fit_floor = self.layout.as_ref().map(|layout| {
-                        (
-                            Viewport::fit_zoom(&layout.bounds, pane_wh),
-                            layout.bounds,
-                            layout.zoom_to_fit,
-                        )
-                    });
-                    match fit_floor {
-                        Some((floor, bounds, fit)) if factor < 1.0 => {
-                            // At or below the floor a zoom-out step is a no-op: never
-                            // snap back UP to the floor (that would be a zoom-in).
-                            // From above the floor, a step that would reach/cross it
-                            // snaps to the exact fit viewport (whole graph inside and
-                            // centred); otherwise the step is cursor-anchored.
-                            if self.viewport.zoom > floor {
-                                if self.viewport.zoom * factor <= floor {
-                                    self.viewport = Viewport::fit(&bounds, pane_wh, &fit);
-                                } else {
-                                    self.viewport.zoom_at(anchor, factor, floor);
-                                }
-                            }
-                        }
-                        Some((floor, _, _)) => {
-                            self.viewport.zoom_at(anchor, factor, floor);
-                        }
-                        None => {
-                            // No layout to fit: zoom-out stays unbounded but guarded.
-                            self.viewport.zoom_at(anchor, factor, 0.0);
-                        }
-                    }
+                    // The floor comes from the CURRENT layout and measured pane, so
+                    // it tracks layout mode and resizing. Without a layout there is
+                    // no fit-derived floor and zoom-out stays unbounded.
+                    let floor = match self.layout.as_ref() {
+                        Some(layout) => Viewport::zoom_out_floor(&layout.bounds, pane_wh),
+                        None => 0.0,
+                    };
+                    // One cursor-anchored step: zoom_at clamps zoom-out at the
+                    // floor (no-op at or below it) and leaves zoom-in unbounded.
+                    self.viewport.zoom_at(anchor, factor, floor);
                 }
             }
         }
@@ -1618,6 +1608,32 @@ mod tests {
         (pane.0 / width).min(pane.1 / height)
     }
 
+    /// Frozen relative zoom-out slack: the floor sits 20% further out than fit.
+    const CONTRACT_ZOOM_OUT_SLACK: f32 = 0.8;
+
+    /// Oracle for the frozen contract, used by the on_scroll behaviour tests. The
+    /// production helper is pinned to exactly this relationship by
+    /// `zoom_out_floor_is_the_looser_fit_ratio_across_panes`.
+    fn contract_zoom_out_floor(bounds: &Rect, pane: (f32, f32)) -> f32 {
+        Viewport::fit_zoom(bounds, pane) * CONTRACT_ZOOM_OUT_SLACK
+    }
+
+    /// Red-phase probe: until the production `Viewport::zoom_out_floor` exists, calls
+    /// resolve here and fail loudly at runtime instead of breaking the whole test
+    /// binary at compile time. Once the inherent method exists it wins method
+    /// resolution and the same test exercises production code.
+    #[allow(dead_code)]
+    trait ZoomOutFloorProbe {
+        fn zoom_out_floor(bounds: &Rect, pane: (f32, f32)) -> f32;
+    }
+
+    #[allow(dead_code)]
+    impl ZoomOutFloorProbe for Viewport {
+        fn zoom_out_floor(_bounds: &Rect, _pane: (f32, f32)) -> f32 {
+            panic!("Viewport::zoom_out_floor is missing from production code")
+        }
+    }
+
     #[test]
     fn viewport_contract_has_no_fixed_zoom_limits() {
         let source = include_str!("graph_pane.rs");
@@ -1659,6 +1675,23 @@ mod tests {
         assert!(
             stage_b_compact(zoom_at).contains("min_zoom:f32"),
             "Viewport::zoom_at must take a dynamic `min_zoom: f32` floor: {zoom_at:?}"
+        );
+    }
+
+    /// `Viewport::zoom_out_floor` exposes the looser relative floor and derives it
+    /// from `fit_zoom` so it stays dynamic (no fixed absolute zoom limit).
+    #[test]
+    fn viewport_exposes_zoom_out_floor_from_fit_zoom() {
+        let production = stage_b_production();
+        let compact = stage_b_compact(&production);
+        assert!(
+            compact.contains("pubfnzoom_out_floor(bounds:&Rect,pane:(f32,f32))->f32"),
+            "Viewport must expose `zoom_out_floor(bounds: &Rect, pane: (f32, f32)) -> f32`: {production:?}"
+        );
+        let body = stage4_brace_block(&production, "pub fn zoom_out_floor(");
+        assert!(
+            body.contains("fit_zoom("),
+            "zoom_out_floor must derive from fit_zoom so it tracks layout and pane size: {body:?}"
         );
     }
 
@@ -2053,6 +2086,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The looser zoom-out floor is exactly 0.8 * the current fit ratio for
+    /// wide/tall/tiny/huge panes in every layout mode, so it stays dynamic and
+    /// always sits further out than fit (never a fixed absolute limit).
+    #[test]
+    fn zoom_out_floor_is_the_looser_fit_ratio_across_panes() {
+        let mut model = synthetic_model(&[], &[]);
+        let ids: Vec<String> = (0..18).map(|index| format!("{index:032}")).collect();
+        for (index, id) in ids.iter().enumerate() {
+            let mut node = node(id);
+            node.kind_type = format!("type-{:02}", index % 4);
+            model.nodes.insert(id.clone(), node);
+        }
+        let layouts = [
+            ("flow", crate::layout::layout(&model)),
+            ("lanes", crate::layout::layout_by_type(&model, false)),
+            ("clusters", crate::layout::layout_by_type_clusters(&model, false)),
+        ];
+        let panes = [
+            ("wide", (1600., 320.)),
+            ("tall", (240., 1400.)),
+            ("tiny", (1., 1.)),
+            ("huge", (1e6, 1e6)),
+            ("degenerate", (0., 0.)),
+        ];
+        for (name, layout) in layouts {
+            for (pane_name, pane) in panes {
+                let fit = Viewport::fit_zoom(&layout.bounds, pane);
+                let floor = Viewport::zoom_out_floor(&layout.bounds, pane);
+                assert!(
+                    floor.is_finite() && floor > 0.0,
+                    "{name}/{pane_name}: the zoom-out floor must stay finite and positive: {floor}"
+                );
+                close(
+                    floor,
+                    fit * CONTRACT_ZOOM_OUT_SLACK,
+                    fit.abs() * 1e-5 + 1e-6,
+                    &format!("{name}/{pane_name} zoom-out floor"),
+                );
+                assert!(
+                    floor < fit,
+                    "{name}/{pane_name}: the floor must be looser than fit: {floor} < {fit}"
+                );
+            }
+        }
+        // Pane size still drives the floor: a larger pane raises it, exactly like fit.
+        let bounds = crate::layout::layout(&model).bounds;
+        assert!(
+            Viewport::zoom_out_floor(&bounds, (800., 500.))
+                > Viewport::zoom_out_floor(&bounds, (320., 200.)),
+            "the floor must track the pane size instead of a fixed limit"
+        );
     }
 
     #[test]
@@ -5358,11 +5444,11 @@ mod tests {
         );
     }
 
-    /// Wheel zoom-out is floored by the current fit ratio and, once the step
-    /// reaches the floor, snaps to the exact fit viewport (whole graph inside and
-    /// centred) instead of a cursor-anchored scale below it. Zoom-in is untouched.
+    /// Wheel zoom-out uses the looser dynamic floor (`zoom_out_floor`, fit * 0.8)
+    /// and stays cursor-anchored: manual zoom never snaps to the centred
+    /// `Viewport::fit` viewport. Only layout changes / `fit_pending` may refit.
     #[test]
-    fn on_scroll_zoom_out_uses_the_current_fit_floor_and_refits() {
+    fn on_scroll_zoom_out_uses_the_looser_floor_without_snapping() {
         let production = stage_b_production();
         let start = production.find("fn on_scroll(").expect("AppView::on_scroll");
         let end = production[start..]
@@ -5370,17 +5456,31 @@ mod tests {
             .map(|offset| start + offset)
             .unwrap_or(production.len());
         let body = &production[start..end];
-        let floor_at = body.find("fit_zoom(").unwrap_or_else(|| {
-            panic!("on_scroll must compute the zoom-out floor with Viewport::fit_zoom: {body:?}")
+        let floor_at = body.find("zoom_out_floor(").unwrap_or_else(|| {
+            panic!(
+                "on_scroll must compute the zoom-out floor with Viewport::zoom_out_floor: {body:?}"
+            )
         });
         let zoom_at = body.find("zoom_at(").expect("on_scroll still zooms");
         assert!(
             floor_at < zoom_at,
-            "the fit floor must be computed before the zoom step: {body:?}"
+            "the dynamic floor must be computed before the zoom step: {body:?}"
         );
         assert!(
-            body.contains("Viewport::fit(") || body.contains("Self::fit(") || body.contains("::fit("),
-            "crossing the floor must snap to the exact fit viewport: {body:?}"
+            !body.contains("Viewport::fit(") && !body.contains("Self::fit("),
+            "manual zoom must not snap to the exact fit viewport: {body:?}"
+        );
+        assert!(
+            !body.contains("self.viewport =") && !body.contains("self.viewport="),
+            "manual zoom must only call zoom_at, never replace the viewport/pan: {body:?}"
+        );
+        assert!(
+            !body.contains("self.viewport.pan =") && !body.contains("self.viewport.zoom ="),
+            "manual zoom must not replace the pan or zoom fields directly: {body:?}"
+        );
+        assert!(
+            !body.contains("centred_on("),
+            "manual zoom must not re-centre the viewport: {body:?}"
         );
         assert!(
             body.contains("graph_pane_bounds") && body.contains("pane_size("),
@@ -5743,110 +5843,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Behavioural floor: zooming out from above the fit ratio lands on the exact
-    /// `Viewport::fit` of the current bounds/pane, so all four bounds corners are
-    /// inside and centred, not merely cursor-anchored at a smaller scale.
+    /// Behavioural floor: zooming out across the looser floor clamps the zoom to
+    /// `zoom_out_floor` while keeping the cursor-anchored pan. It must NOT land on
+    /// the centred `Viewport::fit` viewport.
     #[gpui::test]
-    fn on_scroll_zoom_out_snaps_to_fit_at_the_floor(cx: &mut gpui::TestAppContext) {
-        let (root, view, mut visual) = stage4_two_card_store(cx);
-        visual.update(|window, app| {
-            window.draw(app).clear(app);
-        });
-        visual.run_until_parked();
-        let (bounds, fit, pane_bounds) = visual.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let layout = view.layout.as_ref().expect("layout");
-                (
-                    layout.bounds,
-                    layout.zoom_to_fit,
-                    view.graph_pane_bounds.expect("pane bounds measured"),
-                )
-            })
-        });
-        let pane = (fx(pane_bounds.size.width), fx(pane_bounds.size.height));
-        let expected = Viewport::fit(&bounds, pane, &fit);
-        assert!(
-            expected.zoom.is_finite() && expected.zoom > 0.0,
-            "fixture: fit must be a usable floor: {expected:?}"
-        );
-        // Park well above the floor and off-centre so plain cursor anchoring
-        // cannot accidentally produce the fit viewport.
-        visual.update(|_, app| {
-            view.update(app, |view, _cx| {
-                view.viewport = Viewport {
-                    pan: (17., -23.),
-                    zoom: expected.zoom * 8.0,
-                };
-            });
-        });
-        visual.simulate_event(ScrollEvent {
-            position: pane_bounds.center(),
-            delta: ScrollDelta::Pixels(point(px(0.), px(2000.))),
-            ..Default::default()
-        });
-        visual.run_until_parked();
-        let after = visual.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| view.viewport)
-        });
-        assert_eq!(
-            after, expected,
-            "a zoom-out crossing the floor must snap to the exact fit viewport"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Repeating zoom-out at the fit floor is a no-op: the viewport is unchanged
-    /// and `on_scroll` does not notify (render_count stays put).
-    #[gpui::test]
-    fn on_scroll_zoom_out_at_the_fit_floor_is_a_noop(cx: &mut gpui::TestAppContext) {
-        let (root, view, mut visual) = stage4_two_card_store(cx);
-        visual.update(|window, app| {
-            window.draw(app).clear(app);
-        });
-        visual.run_until_parked();
-        let (bounds, fit, pane_bounds) = visual.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| {
-                let layout = view.layout.as_ref().expect("layout");
-                (
-                    layout.bounds,
-                    layout.zoom_to_fit,
-                    view.graph_pane_bounds.expect("pane bounds measured"),
-                )
-            })
-        });
-        let pane = (fx(pane_bounds.size.width), fx(pane_bounds.size.height));
-        let floor_view = Viewport::fit(&bounds, pane, &fit);
-        visual.update(|_, app| {
-            view.update(app, |view, _cx| view.viewport = floor_view);
-        });
-        let count = |visual: &mut gpui::VisualTestContext,
-                     view: &gpui::Entity<AppView>| {
-            visual.update(|_, app| view.read_with(app, |view: &AppView, _| view.render_count))
-        };
-        let baseline = count(&mut visual, &view);
-        visual.simulate_event(ScrollEvent {
-            position: pane_bounds.center(),
-            delta: ScrollDelta::Pixels(point(px(0.), px(2000.))),
-            ..Default::default()
-        });
-        visual.run_until_parked();
-        let after = visual.update(|_, app| {
-            view.read_with(app, |view: &AppView, _| view.viewport)
-        });
-        assert_eq!(after, floor_view, "zoom-out at the floor must leave the viewport unchanged");
-        assert_eq!(
-            count(&mut visual, &view),
-            baseline,
-            "zoom-out at the floor must not notify"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Judge (review): once the pane grows (or the layout changes), the current zoom
-    /// can sit BELOW the new fit floor. A zoom-out step must then be a no-op: it must
-    /// never snap the viewport back UP to the floor (that is a zoom-in).
-    #[gpui::test]
-    fn on_scroll_zoom_out_below_the_fit_floor_does_not_zoom_in(
+    fn on_scroll_zoom_out_clamps_to_the_looser_floor_and_keeps_the_anchor(
         cx: &mut gpui::TestAppContext,
     ) {
         let (root, view, mut visual) = stage4_two_card_store(cx);
@@ -5865,12 +5866,140 @@ mod tests {
             })
         });
         let pane = (fx(pane_bounds.size.width), fx(pane_bounds.size.height));
-        let floor_view = Viewport::fit(&bounds, pane, &fit);
+        let fit_zoom = Viewport::fit_zoom(&bounds, pane);
+        let floor = contract_zoom_out_floor(&bounds, pane);
+        assert!(
+            floor.is_finite() && floor > 0.0 && floor < fit_zoom,
+            "fixture: the looser floor must be usable and below fit: floor={floor} fit={fit_zoom}"
+        );
+        let fit_view = Viewport::fit(&bounds, pane, &fit);
+        let old = Viewport { pan: (17., -23.), zoom: floor * 8.0 };
+        visual.update(|_, app| {
+            view.update(app, |view, _cx| view.viewport = old);
+        });
+        let centre = pane_bounds.center();
+        let local = (
+            fx(centre.x) - fx(pane_bounds.origin.x),
+            fx(centre.y) - fx(pane_bounds.origin.y),
+        );
+        let anchor = zoom_anchor(local, pane);
+        let ratio = floor / old.zoom;
+        let expected_pan = (
+            anchor.0 - (anchor.0 - old.pan.0) * ratio,
+            anchor.1 - (anchor.1 - old.pan.1) * ratio,
+        );
+        visual.simulate_event(ScrollEvent {
+            position: centre,
+            delta: ScrollDelta::Pixels(point(px(0.), px(2000.))),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+        let after = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.viewport)
+        });
+        close(
+            after.zoom,
+            floor,
+            floor * 1e-5 + 1e-6,
+            "crossing the looser floor clamps the zoom",
+        );
+        close_point(
+            after.pan,
+            expected_pan,
+            1e-3,
+            "crossing the floor keeps the cursor anchor",
+        );
+        assert_ne!(after, fit_view, "manual zoom must not snap to the fit viewport");
+        assert!(
+            (after.pan.0 - fit_view.pan.0).abs() > 1e-3
+                || (after.pan.1 - fit_view.pan.1).abs() > 1e-3,
+            "the clamped pan must not be the centred fit pan: after={after:?} fit={fit_view:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Repeating zoom-out at the looser floor is a no-op: the viewport is unchanged
+    /// and `on_scroll` does not notify (render_count stays put).
+    #[gpui::test]
+    fn on_scroll_zoom_out_at_the_looser_floor_is_a_noop(cx: &mut gpui::TestAppContext) {
+        let (root, view, mut visual) = stage4_two_card_store(cx);
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+        });
+        visual.run_until_parked();
+        let (bounds, pane_bounds) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let layout = view.layout.as_ref().expect("layout");
+                (
+                    layout.bounds,
+                    view.graph_pane_bounds.expect("pane bounds measured"),
+                )
+            })
+        });
+        let pane = (fx(pane_bounds.size.width), fx(pane_bounds.size.height));
+        let floor_view = Viewport {
+            pan: (17., -23.),
+            zoom: contract_zoom_out_floor(&bounds, pane),
+        };
+        visual.update(|_, app| {
+            view.update(app, |view, _cx| view.viewport = floor_view);
+        });
+        let count = |visual: &mut gpui::VisualTestContext,
+                     view: &gpui::Entity<AppView>| {
+            visual.update(|_, app| view.read_with(app, |view: &AppView, _| view.render_count))
+        };
+        let baseline = count(&mut visual, &view);
+        visual.simulate_event(ScrollEvent {
+            position: pane_bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(2000.))),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+        let after = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.viewport)
+        });
+        assert_eq!(after, floor_view, "zoom-out at the looser floor must leave the viewport unchanged");
+        assert_eq!(
+            count(&mut visual, &view),
+            baseline,
+            "zoom-out at the floor must not notify"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Judge (review): once the pane grows (or the layout changes), the current zoom
+    /// can sit BELOW the new looser floor. A zoom-out step must then be a no-op: it
+    /// must never snap the viewport back UP to the floor (that is a zoom-in).
+    #[gpui::test]
+    fn on_scroll_zoom_out_below_the_looser_floor_does_not_zoom_in(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, view, mut visual) = stage4_two_card_store(cx);
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+        });
+        visual.run_until_parked();
+        let (bounds, pane_bounds) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let layout = view.layout.as_ref().expect("layout");
+                (
+                    layout.bounds,
+                    view.graph_pane_bounds.expect("pane bounds measured"),
+                )
+            })
+        });
+        let pane = (fx(pane_bounds.size.width), fx(pane_bounds.size.height));
+        let floor = contract_zoom_out_floor(&bounds, pane);
         // Simulate a viewport left below the floor by a pane/layout change.
-        let below = Viewport { pan: (11., -13.), zoom: floor_view.zoom * 0.5 };
+        let below = Viewport { pan: (11., -13.), zoom: floor * 0.5 };
         visual.update(|_, app| {
             view.update(app, |view, _cx| view.viewport = below);
         });
+        let count = |visual: &mut gpui::VisualTestContext,
+                     view: &gpui::Entity<AppView>| {
+            visual.update(|_, app| view.read_with(app, |view: &AppView, _| view.render_count))
+        };
+        let baseline = count(&mut visual, &view);
         visual.simulate_event(ScrollEvent {
             position: pane_bounds.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(2000.))),
@@ -5882,7 +6011,12 @@ mod tests {
         });
         assert_eq!(
             after, below,
-            "a zoom-out below the fit floor must be a no-op, not a snap back up to the floor"
+            "a zoom-out below the looser floor must be a no-op, not a snap back up to the floor"
+        );
+        assert_eq!(
+            count(&mut visual, &view),
+            baseline,
+            "a zoom-out below the looser floor must not notify"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -5890,7 +6024,7 @@ mod tests {
     /// Judge (review): an unusable wheel delta (infinite, so the zoom factor
     /// underflows to 0) must be ignored atomically like `Viewport::zoom_at`
     /// ignores an invalid factor -- it must not be treated as a crossing of the
-    /// fit floor.
+    /// looser floor.
     #[gpui::test]
     fn on_scroll_ignores_a_non_finite_zoom_delta(cx: &mut gpui::TestAppContext) {
         let (root, view, mut visual) = stage4_two_card_store(cx);
@@ -5898,19 +6032,18 @@ mod tests {
             window.draw(app).clear(app);
         });
         visual.run_until_parked();
-        let (bounds, fit, pane_bounds) = visual.update(|_, app| {
+        let (bounds, pane_bounds) = visual.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
                 let layout = view.layout.as_ref().expect("layout");
                 (
                     layout.bounds,
-                    layout.zoom_to_fit,
                     view.graph_pane_bounds.expect("pane bounds measured"),
                 )
             })
         });
         let pane = (fx(pane_bounds.size.width), fx(pane_bounds.size.height));
-        let floor_view = Viewport::fit(&bounds, pane, &fit);
-        let start = Viewport { pan: (17., -23.), zoom: floor_view.zoom * 4.0 };
+        let floor = contract_zoom_out_floor(&bounds, pane);
+        let start = Viewport { pan: (17., -23.), zoom: floor * 4.0 };
         visual.update(|_, app| {
             view.update(app, |view, _cx| view.viewport = start);
         });
@@ -5927,26 +6060,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Judge (review): zoom-in from the fit floor still works and is not clamped.
+    /// Judge (review): zoom-in from the looser floor still works and is not clamped.
     #[gpui::test]
-    fn on_scroll_zoom_in_from_the_fit_floor_is_unbounded(cx: &mut gpui::TestAppContext) {
+    fn on_scroll_zoom_in_from_the_looser_floor_is_unbounded(cx: &mut gpui::TestAppContext) {
         let (root, view, mut visual) = stage4_two_card_store(cx);
         visual.update(|window, app| {
             window.draw(app).clear(app);
         });
         visual.run_until_parked();
-        let (bounds, fit, pane_bounds) = visual.update(|_, app| {
+        let (bounds, pane_bounds) = visual.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
                 let layout = view.layout.as_ref().expect("layout");
                 (
                     layout.bounds,
-                    layout.zoom_to_fit,
                     view.graph_pane_bounds.expect("pane bounds measured"),
                 )
             })
         });
         let pane = (fx(pane_bounds.size.width), fx(pane_bounds.size.height));
-        let floor_view = Viewport::fit(&bounds, pane, &fit);
+        let floor_view = Viewport {
+            pan: (17., -23.),
+            zoom: contract_zoom_out_floor(&bounds, pane),
+        };
         visual.update(|_, app| {
             view.update(app, |view, _cx| view.viewport = floor_view);
         });
@@ -5961,13 +6096,59 @@ mod tests {
         });
         assert!(
             after.zoom > floor_view.zoom,
-            "zoom-in from the floor must raise the zoom: {} -> {}",
+            "zoom-in from the looser floor must raise the zoom: {} -> {}",
             floor_view.zoom,
             after.zoom
         );
         assert!(
             after.zoom.is_finite() && after.pan.0.is_finite() && after.pan.1.is_finite(),
-            "zoom-in from the floor must stay finite: {after:?}"
+            "zoom-in from the looser floor must stay finite: {after:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With no layout there is no fit-derived floor: zoom-out stays unbounded
+    /// (guarded by a 0.0 floor) instead of inventing a fixed absolute limit.
+    #[gpui::test]
+    fn on_scroll_zoom_out_without_a_layout_is_unbounded(cx: &mut gpui::TestAppContext) {
+        let (root, view, mut visual) = stage4_two_card_store(cx);
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+        });
+        visual.run_until_parked();
+        let pane_bounds = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.graph_pane_bounds.expect("pane bounds measured")
+            })
+        });
+        let start = Viewport { pan: (5., -7.), zoom: 0.05 };
+        visual.update(|_, app| {
+            view.update(app, |view, _cx| {
+                view.layout = None;
+                view.viewport = start;
+            });
+        });
+        visual.simulate_event(ScrollEvent {
+            position: pane_bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(2000.))),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+        let after = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| view.viewport)
+        });
+        assert!(
+            after.zoom < start.zoom,
+            "without a layout zoom-out must stay unbounded: {} -> {}",
+            start.zoom,
+            after.zoom
+        );
+        assert!(
+            after.zoom.is_finite()
+                && after.zoom > 0.0
+                && after.pan.0.is_finite()
+                && after.pan.1.is_finite(),
+            "without a layout the viewport must stay finite: {after:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
