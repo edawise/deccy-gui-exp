@@ -1328,29 +1328,37 @@ pub(crate) fn render_diff_left_pane(
                                 let ids = tooltip_ids.clone();
                                 move |view, event: &gpui::ClickEvent, _, cx| {
                                     view.history_hover = None;
-                                    let same = view.history_pin.as_ref().is_some_and(|tip| tip.key == key);
-                                    view.history_pin = if same {
-                                        None
-                                    } else {
-                                        Some(HistoryTooltip::new(
-                                            key.clone(),
-                                            title.clone(),
-                                            ids.clone(),
-                                            event.position(),
-                                        ))
-                                    };
                                     let target = view
                                         .diff
                                         .as_ref()
                                         .map(|diff| diff.history_target)
                                         .unwrap_or(None);
                                     match target {
+                                        // Relocating an armed marker assigns that side and
+                                        // disarms it, but leaves the tooltip alone: pinning
+                                        // only applies to an ordinary (unarmed) row click.
                                         Some(target) => view.set_diff_side(
                                             target,
                                             diff_engine::DiffSide::WorkingTree,
                                             cx,
                                         ),
-                                        None => view.preview_working_tree(cx),
+                                        None => {
+                                            let same = view
+                                                .history_pin
+                                                .as_ref()
+                                                .is_some_and(|tip| tip.key == key);
+                                            view.history_pin = if same {
+                                                None
+                                            } else {
+                                                Some(HistoryTooltip::new(
+                                                    key.clone(),
+                                                    title.clone(),
+                                                    ids.clone(),
+                                                    event.position(),
+                                                ))
+                                            };
+                                            view.preview_working_tree(cx)
+                                        }
                                     }
                                     cx.notify();
                                 }
@@ -1453,30 +1461,40 @@ pub(crate) fn render_diff_left_pane(
                                 let parents = parents.clone();
                                 move |view, event: &gpui::ClickEvent, _, cx| {
                                     view.history_hover = None;
-                                    let same = view.history_pin.as_ref().is_some_and(|tip| tip.key == key);
-                                    view.history_pin = if same {
-                                        None
-                                    } else {
-                                        Some(HistoryTooltip::new(
-                                            key.clone(),
-                                            title.clone(),
-                                            ids.clone(),
-                                            event.position(),
-                                        ))
-                                    };
                                     let target = view
                                         .diff
                                         .as_ref()
                                         .map(|diff| diff.history_target)
                                         .unwrap_or(None);
                                     match target {
+                                        // Relocating an armed marker assigns that side and
+                                        // disarms it, but leaves the tooltip alone: pinning
+                                        // only applies to an ordinary (unarmed) row click.
                                         Some(target) => view.set_diff_side(
                                             target,
                                             diff_engine::DiffSide::Revision(revision.clone()),
                                             cx,
                                         ),
                                         None => {
-                                            view.preview_history_revision(revision.clone(), parents.clone(), cx)
+                                            let same = view
+                                                .history_pin
+                                                .as_ref()
+                                                .is_some_and(|tip| tip.key == key);
+                                            view.history_pin = if same {
+                                                None
+                                            } else {
+                                                Some(HistoryTooltip::new(
+                                                    key.clone(),
+                                                    title.clone(),
+                                                    ids.clone(),
+                                                    event.position(),
+                                                ))
+                                            };
+                                            view.preview_history_revision(
+                                                revision.clone(),
+                                                parents.clone(),
+                                                cx,
+                                            )
                                         }
                                     }
                                     cx.notify();
@@ -12048,6 +12066,187 @@ mod tests {
         assert!(
             diff_element(&mut cx, "diff-history-pinned-tooltip").is_none(),
             "close_diff clears the pinned tooltip: {:?}",
+            diff_paths(&mut cx)
+        );
+    }
+
+    /// Tooltip persistence does not apply while a From marker is armed: the armed
+    /// row click relocates From and disarms it, but must not pin (or switch) the
+    /// history tooltip. An unarmed row click still pins, as before.
+    #[gpui::test]
+    fn an_armed_from_row_click_relocates_without_pinning_the_tooltip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let fixture = revision_fixture("armed-from-no-pin");
+        let (view, mut cx) = left_pane_view(cx, &fixture.store);
+        let second = format!("diff-history-row:{}", fixture.second);
+        let first = format!("diff-history-row:{}", fixture.first);
+
+        // Regression/fixture: with no marker armed the row click still pins.
+        click_element(&mut cx, &second, gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_some(),
+            "an unarmed row click still pins its tooltip: {:?}",
+            diff_paths(&mut cx)
+        );
+
+        // Arming From (a press in the pane) dismisses that pin, as before.
+        click_element(&mut cx, "diff-target-from", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let armed = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.diff.as_ref().expect("diff on").history_target
+            })
+        });
+        assert_eq!(armed, Some(DiffTarget::From), "clicking From arms the from marker");
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_none(),
+            "arming a marker leaves no pinned tooltip: {:?}",
+            diff_paths(&mut cx)
+        );
+
+        // The armed click relocates From, disarms the marker, and pins nothing.
+        click_element(&mut cx, &first, gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let after = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff on");
+                (diff.request.from.clone(), diff.history_target)
+            })
+        });
+        assert_eq!(
+            after.0,
+            DiffSide::Revision(fixture.first.clone()),
+            "an armed From row click assigns From"
+        );
+        assert_eq!(after.1, None, "assigning the from marker disarms it");
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_none(),
+            "an armed From row click must not pin the history tooltip: {:?}",
+            diff_paths(&mut cx)
+        );
+    }
+
+    /// The same rule for the To marker: relocating To must not pin the tooltip.
+    #[gpui::test]
+    fn an_armed_to_row_click_relocates_without_pinning_the_tooltip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let fixture = revision_fixture("armed-to-no-pin");
+        let (view, mut cx) = left_pane_view(cx, &fixture.store);
+        let second = format!("diff-history-row:{}", fixture.second);
+
+        click_element(&mut cx, "diff-target-to", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let armed = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.diff.as_ref().expect("diff on").history_target
+            })
+        });
+        assert_eq!(armed, Some(DiffTarget::To), "clicking To arms the to marker");
+
+        click_element(&mut cx, &second, gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let after = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff on");
+                (diff.request.to.clone(), diff.history_target)
+            })
+        });
+        assert_eq!(
+            after.0,
+            DiffSide::Revision(fixture.second.clone()),
+            "an armed To row click assigns To"
+        );
+        assert_eq!(after.1, None, "assigning the to marker disarms it");
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_none(),
+            "an armed To row click must not pin the history tooltip: {:?}",
+            diff_paths(&mut cx)
+        );
+    }
+
+    /// The working-tree row follows the same rule as revision rows: an armed
+    /// From/To click assigns that side and disarms it without pinning, while an
+    /// unarmed click still pins the row's own tooltip.
+    #[gpui::test]
+    fn an_armed_working_tree_row_click_relocates_without_pinning_the_tooltip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        diff_init(cx);
+        let fixture = revision_fixture("armed-wt-no-pin");
+        let (view, mut cx) = left_pane_view(cx, &fixture.store);
+
+        // Unarmed: the working-tree row still pins its tooltip.
+        click_element(&mut cx, "diff-history-working-tree", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_some(),
+            "an unarmed working-tree row click still pins its tooltip: {:?}",
+            diff_paths(&mut cx)
+        );
+
+        // Armed From: arming dismisses the pin, and the row click only relocates.
+        click_element(&mut cx, "diff-target-from", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_none(),
+            "arming From dismisses the working-tree pin: {:?}",
+            diff_paths(&mut cx)
+        );
+        click_element(&mut cx, "diff-history-working-tree", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let after_from = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff on");
+                (diff.request.from.clone(), diff.history_target)
+            })
+        });
+        assert_eq!(
+            after_from.0,
+            DiffSide::WorkingTree,
+            "an armed From working-tree click assigns From"
+        );
+        assert_eq!(after_from.1, None, "assigning the from marker disarms it");
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_none(),
+            "an armed From working-tree click must not pin the history tooltip: {:?}",
+            diff_paths(&mut cx)
+        );
+
+        // Armed To: the same rule for the other marker.
+        click_element(&mut cx, "diff-target-to", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        click_element(&mut cx, "diff-history-working-tree", gpui::MouseButton::Left);
+        cx.run_until_parked();
+        diff_paint(&mut cx);
+        let after_to = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let diff = view.diff.as_ref().expect("diff on");
+                (diff.request.to.clone(), diff.history_target)
+            })
+        });
+        assert_eq!(
+            after_to.0,
+            DiffSide::WorkingTree,
+            "an armed To working-tree click assigns To"
+        );
+        assert_eq!(after_to.1, None, "assigning the to marker disarms it");
+        assert!(
+            diff_element(&mut cx, "diff-history-pinned-tooltip").is_none(),
+            "an armed To working-tree click must not pin the history tooltip: {:?}",
             diff_paths(&mut cx)
         );
     }
