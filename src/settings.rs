@@ -5,11 +5,20 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+/// How grouped-by-type nodes are arranged: aligned lanes or compact clusters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GroupLayout {
+    #[default]
+    Lanes,
+    Clusters,
+}
+
 /// A merged settings document. Unknown top-level keys are kept verbatim for re-emission.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub hide_evaluation: bool,
     pub group_by_type: bool,
+    pub group_layout: GroupLayout,
     pub node_colors: BTreeMap<String, String>,
     extra: Map<String, Value>,
 }
@@ -19,6 +28,7 @@ impl Default for Settings {
         Self {
             hide_evaluation: false,
             group_by_type: true,
+            group_layout: GroupLayout::default(),
             node_colors: BTreeMap::new(),
             extra: Map::new(),
         }
@@ -48,6 +58,19 @@ pub fn parse(text: &str) -> Result<Settings, String> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err("groupByType must be a boolean".into()),
     };
+    let group_layout = match fields.get("groupLayout") {
+        None => GroupLayout::default(),
+        Some(Value::String(value)) => match value.as_str() {
+            "lanes" => GroupLayout::Lanes,
+            "clusters" => GroupLayout::Clusters,
+            other => {
+                return Err(format!(
+                    "groupLayout must be \"lanes\" or \"clusters\", got {other:?}"
+                ))
+            }
+        },
+        Some(_) => return Err("groupLayout must be a string (\"lanes\" or \"clusters\")".into()),
+    };
     let node_colors = match fields.get("nodeColors") {
         None => BTreeMap::new(),
         Some(Value::Object(colors)) => colors
@@ -61,9 +84,20 @@ pub fn parse(text: &str) -> Result<Settings, String> {
     };
     let extra = fields
         .into_iter()
-        .filter(|(key, _)| key != "hideEvaluation" && key != "groupByType" && key != "nodeColors")
+        .filter(|(key, _)| {
+            key != "hideEvaluation"
+                && key != "groupByType"
+                && key != "groupLayout"
+                && key != "nodeColors"
+        })
         .collect();
-    Ok(Settings { hide_evaluation, group_by_type, node_colors, extra })
+    Ok(Settings {
+        hide_evaluation,
+        group_by_type,
+        group_layout,
+        node_colors,
+        extra,
+    })
 }
 
 /// Render stable, pretty settings with known fields first and unknown keys kept after.
@@ -71,6 +105,16 @@ pub fn render(settings: &Settings) -> String {
     let mut fields: Vec<(String, Value)> = Vec::new();
     fields.push(("hideEvaluation".into(), Value::Bool(settings.hide_evaluation)));
     fields.push(("groupByType".into(), Value::Bool(settings.group_by_type)));
+    fields.push((
+        "groupLayout".into(),
+        Value::String(
+            match settings.group_layout {
+                GroupLayout::Lanes => "lanes",
+                GroupLayout::Clusters => "clusters",
+            }
+            .to_string(),
+        ),
+    ));
     fields.push((
         "nodeColors".into(),
         Value::Object(
@@ -337,13 +381,170 @@ mod tests {
     fn render_is_stable_pretty_json_with_sorted_colours() {
         assert_eq!(
             super::render(&settings("{}")),
-            "{\n  \"hideEvaluation\": false,\n  \"groupByType\": true,\n  \"nodeColors\": {}\n}\n"
+            "{\n  \"hideEvaluation\": false,\n  \"groupByType\": true,\n  \"groupLayout\": \"lanes\",\n  \"nodeColors\": {}\n}\n"
         );
 
         let parsed = settings(r##"{"nodeColors":{"z":"#222222","a":"#111111"},"hideEvaluation":true}"##);
-        let expected = "{\n  \"hideEvaluation\": true,\n  \"groupByType\": true,\n  \"nodeColors\": {\n    \"a\": \"#111111\",\n    \"z\": \"#222222\"\n  }\n}\n";
+        let expected = "{\n  \"hideEvaluation\": true,\n  \"groupByType\": true,\n  \"groupLayout\": \"lanes\",\n  \"nodeColors\": {\n    \"a\": \"#111111\",\n    \"z\": \"#222222\"\n  }\n}\n";
         assert_eq!(super::render(&parsed), expected);
         assert_eq!(super::render(&settings(&super::render(&parsed))), expected);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Group layout mode (lanes vs clusters). The enum/field/default live in production,
+    // so the shape is pinned from source; parsing/rendering is exercised behaviourally.
+
+    fn production_source() -> &'static str {
+        include_str!("settings.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("settings production source before the test module")
+    }
+
+    #[test]
+    fn group_layout_enum_field_and_defaults_are_declared() {
+        let production = production_source();
+        let enum_at = production
+            .find("pub enum GroupLayout")
+            .unwrap_or_else(|| panic!("settings must declare `pub enum GroupLayout`: {production:?}"));
+        let before = &production[..enum_at];
+        let derive = before
+            .lines()
+            .rev()
+            .find(|line| line.trim_start().starts_with("#[derive"))
+            .expect("GroupLayout must derive its traits");
+        for trait_name in ["Clone", "Copy", "Debug", "PartialEq", "Eq", "Default"] {
+            assert!(
+                derive.contains(trait_name),
+                "GroupLayout must derive {trait_name}: {derive:?}"
+            );
+        }
+        let enum_body = &production[enum_at..];
+        let enum_body = &enum_body[..enum_body.find('}').expect("end of GroupLayout enum")];
+        assert!(enum_body.contains("Lanes"), "GroupLayout must have a Lanes variant: {enum_body:?}");
+        assert!(
+            enum_body.contains("Clusters"),
+            "GroupLayout must have a Clusters variant: {enum_body:?}"
+        );
+        let default_is_lanes = enum_body.contains("#[default]")
+            && enum_body
+                .split("#[default]")
+                .nth(1)
+                .is_some_and(|rest| rest.trim_start().starts_with("Lanes"))
+            || production
+                .find("impl Default for GroupLayout")
+                .is_some_and(|at| production[at..].contains("Lanes"));
+        assert!(default_is_lanes, "GroupLayout::default() must be Lanes");
+
+        assert!(
+            production.contains("pub group_layout: GroupLayout"),
+            "Settings must own `pub group_layout: GroupLayout`"
+        );
+        let default_at = production
+            .find("impl Default for Settings")
+            .expect("Settings Default impl");
+        let default_body = &production[default_at..];
+        let default_body = &default_body[..default_body.find('}').expect("end of Settings Default impl")];
+        assert!(
+            default_body.contains("group_layout: GroupLayout::default()")
+                || default_body.contains("group_layout: GroupLayout::Lanes"),
+            "Settings::default() must set group_layout to Lanes: {default_body:?}"
+        );
+    }
+
+    #[test]
+    fn group_layout_parses_missing_as_lanes_and_rejects_bad_values_naming_the_field() {
+        // The missing-field arm and the exact accepted strings are source-pinned because
+        // the parsed field itself is production state.
+        let production = production_source();
+        let parse_at = production.find("pub fn parse(").expect("parse function");
+        let parse = &production[parse_at..];
+        let field_at = parse
+            .find("\"groupLayout\"")
+            .unwrap_or_else(|| panic!("parse must handle the groupLayout key: {parse:?}"));
+        let window = &parse[field_at..(field_at + 1200).min(parse.len())];
+        assert!(
+            window.contains("None =>") && (window.contains("Lanes") || window.contains("default()")),
+            "a missing groupLayout must default to Lanes: {window:?}"
+        );
+        assert!(
+            production.contains("\"lanes\"") && production.contains("\"clusters\""),
+            "parse must accept exactly the strings lanes and clusters: {production:?}"
+        );
+
+        for text in [
+            r##"{"groupLayout":"grid"}"##,
+            r##"{"groupLayout":"Lanes"}"##,
+            r##"{"groupLayout":""}"##,
+            r##"{"groupLayout":true}"##,
+            r##"{"groupLayout":1}"##,
+            r##"{"groupLayout":null}"##,
+            r##"{"groupLayout":[]}"##,
+            r##"{"groupLayout":{}}"##,
+        ] {
+            match super::parse(text) {
+                Ok(_) => panic!("groupLayout must reject {text:?}"),
+                Err(error) => assert!(
+                    error.contains("groupLayout"),
+                    "error for {text:?} must name groupLayout, got {error:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn group_layout_renders_after_group_by_type_and_round_trips_as_a_known_field() {
+        for value in ["lanes", "clusters"] {
+            let text = format!(
+                r##"{{"nodeColors":{{"A":"#112233"}},"groupByType":false,"groupLayout":"{value}","zz":1}}"##
+            );
+            let parsed = settings(&text);
+            let rendered = super::render(&parsed);
+            let group_at = rendered.find("\"groupByType\":").expect("groupByType in rendered");
+            let layout_at = rendered.find("\"groupLayout\":").expect("groupLayout in rendered");
+            let colors_at = rendered.find("\"nodeColors\":").expect("nodeColors in rendered");
+            let unknown_at = rendered.find("\"zz\":").expect("unknown key in rendered");
+            assert!(
+                group_at < layout_at && layout_at < colors_at && colors_at < unknown_at,
+                "order must be hideEvaluation < groupByType < groupLayout < nodeColors < unknown keys: {rendered:?}"
+            );
+            assert_eq!(
+                rendered.matches("\"groupLayout\":").count(),
+                1,
+                "groupLayout must be emitted exactly once as a known field: {rendered:?}"
+            );
+            assert!(
+                rendered.contains(&format!("\"groupLayout\": \"{value}\"")),
+                "groupLayout={value} must render its value: {rendered:?}"
+            );
+            assert_eq!(
+                super::render(&settings(&rendered)),
+                rendered,
+                "groupLayout={value} must round-trip stably: {rendered:?}"
+            );
+        }
+
+        // A merely similar key is unknown: preserved verbatim and does not set the setting.
+        let parsed = settings(r##"{"groupLayoutX":"clusters"}"##);
+        let rendered = super::render(&parsed);
+        assert!(rendered.contains("\"groupLayoutX\": \"clusters\""), "similar unknown key preserved: {rendered:?}");
+        assert!(
+            rendered.contains("\"groupLayout\": \"lanes\""),
+            "groupLayoutX must not change the groupLayout default (lanes): {rendered:?}"
+        );
+
+        // Merging a type must not drop the chosen layout.
+        let (merged, _) = super::merge(settings(r##"{"groupLayout":"clusters"}"##), ["new".into()]);
+        let merged_rendered = super::render(&merged);
+        assert!(
+            merged_rendered.contains("\"groupLayout\": \"clusters\""),
+            "merge must preserve groupLayout=clusters: {merged_rendered:?}"
+        );
+        assert!(
+            merged_rendered.find("\"groupLayout\":").expect("groupLayout")
+                < merged_rendered.find("\"nodeColors\":").expect("nodeColors"),
+            "merge must keep groupLayout as a known field before nodeColors: {merged_rendered:?}"
+        );
     }
 
     #[test]
