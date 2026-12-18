@@ -1139,6 +1139,8 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
     for claim in &node.claims {
         let claim_path = view.root.join(&claim.path);
         let click_claim_path = claim_path.clone();
+        let click_claim_node = id.to_string();
+        let click_claim_key_path = claim.path.clone();
         let mut row = div().flex().flex_col().gap_1().pb_1();
         row = row.child(
             div()
@@ -1149,7 +1151,19 @@ fn render_details(view: &AppView, cx: &Context<AppView>) -> AnyElement {
                 .cursor(CursorStyle::PointingHand)
                 .hover(|s| s.text_color(*theme::ACCENT).underline())
                 .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
-                    view.open_editor(click_claim_path.clone(), window, cx);
+                    // In diff mode the claim path opens that claim's content diff in the
+                    // centre viewer; outside diff mode it keeps opening the editor.
+                    if view.diff.is_some() {
+                        view.open_text_diff(
+                            crate::diff_view::claim_key(
+                                &click_claim_node,
+                                &click_claim_key_path,
+                            ),
+                            cx,
+                        );
+                    } else {
+                        view.open_editor(click_claim_path.clone(), window, cx);
+                    }
                 }))
                 .child(claim.path.clone()),
         );

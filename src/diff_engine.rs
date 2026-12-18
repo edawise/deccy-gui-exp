@@ -574,6 +574,47 @@ pub fn text_diff(from: &[u8], to: &[u8]) -> TextDiff {
     TextDiff::Lines(unified_lines(from_text, to_text))
 }
 
+/// Diff two byte strings as text, keeping every line of both sides.
+///
+/// Unlike [`text_diff`], this is the whole file rather than hunks: every unchanged line is a
+/// [`LineKind::Context`] line carrying both 1-based numbers, and there is no
+/// [`LineKind::Hunk`] header and no three-line truncation around a change. Added and removed
+/// lines are numbered exactly as in [`text_diff`]. Either side being invalid UTF-8 is
+/// [`TextDiff::Binary`]; either side being over [`MAX_TEXT_BYTES`] or [`MAX_TEXT_LINES`] is
+/// [`TextDiff::TooLarge`].
+#[allow(dead_code)] // pure diff contract; the diff pane lands later, tests cover it now
+pub fn text_diff_full(from: &[u8], to: &[u8]) -> TextDiff {
+    // The classification is identical to `text_diff`: binary before size, then the caps.
+    let (Ok(from_text), Ok(to_text)) = (std::str::from_utf8(from), std::str::from_utf8(to)) else {
+        return TextDiff::Binary {
+            from_bytes: from.len(),
+            to_bytes: to.len(),
+        };
+    };
+    if over_text_cap(from_text) || over_text_cap(to_text) {
+        return TextDiff::TooLarge {
+            from_bytes: from.len(),
+            to_bytes: to.len(),
+        };
+    }
+    let diff = similar::TextDiff::from_lines(from_text, to_text);
+    let mut lines = Vec::new();
+    for change in diff.iter_all_changes() {
+        let kind = match change.tag() {
+            similar::ChangeTag::Equal => LineKind::Context,
+            similar::ChangeTag::Insert => LineKind::Added,
+            similar::ChangeTag::Delete => LineKind::Removed,
+        };
+        lines.push(DiffLine {
+            kind,
+            old_no: change.old_index().map(|index| index + 1),
+            new_no: change.new_index().map(|index| index + 1),
+            text: line_text(change.value()),
+        });
+    }
+    TextDiff::Lines(lines)
+}
+
 /// Whether one side is over either text cap; a side exactly at a cap is still diffed as text.
 fn over_text_cap(text: &str) -> bool {
     text.len() > MAX_TEXT_BYTES || line_count(text) > MAX_TEXT_LINES
@@ -721,8 +762,8 @@ mod tests {
     // Targeted imports: `use super::*` would also drag in the production doc aliases.
     use super::{
         compute, from_snapshots, side_bytes, side_bytes_capped, side_bytes_capped_or_absent,
-        text_diff, DiffError, DiffRequest, DiffSide, LineKind, Mark, TextDiff, MAX_TEXT_BYTES,
-        MAX_TEXT_LINES,
+        text_diff, text_diff_full, DiffError, DiffRequest, DiffSide, LineKind, Mark, TextDiff,
+        MAX_TEXT_BYTES, MAX_TEXT_LINES,
     };
 
     static NEXT_STORE: AtomicUsize = AtomicUsize::new(0);
@@ -1343,6 +1384,117 @@ mod tests {
                 "a context line is numbered the same on both sides"
             );
         }
+    }
+
+    /// The full-file diff keeps every line of both sides: no hunk headers and no
+    /// three-line truncation, with context numbered on both sides all the way to the end.
+    #[test]
+    fn text_diff_full_keeps_every_line_with_no_hunk_headers() {
+        let from: String = (1..=20).map(|line| format!("l{line}\n")).collect();
+        let to: String = (1..=20)
+            .map(|line| if line == 2 { "l2-new\n".to_string() } else { format!("l{line}\n") })
+            .collect();
+        let result = text_diff_full(from.as_bytes(), to.as_bytes());
+        let lines = all_lines(&result);
+        assert!(
+            lines.iter().all(|(kind, _, _, _)| *kind != LineKind::Hunk),
+            "the full-file diff has no hunk header: {lines:?}"
+        );
+        assert_eq!(
+            lines.len(),
+            21,
+            "20 context-or-change lines plus one replacement line: {lines:?}"
+        );
+        assert_eq!(lines[0], (LineKind::Context, Some(1), Some(1), "l1".to_string()));
+        assert_eq!(lines[1], (LineKind::Removed, Some(2), None, "l2".to_string()));
+        assert_eq!(lines[2], (LineKind::Added, None, Some(2), "l2-new".to_string()));
+        assert_eq!(
+            lines.last().unwrap(),
+            &(LineKind::Context, Some(20), Some(20), "l20".to_string()),
+            "the last line, far past the change, is still there"
+        );
+    }
+
+    /// Pure insertions, pure removals and replacements number both sides exactly as the
+    /// hunk-based diff numbers its content lines.
+    #[test]
+    fn text_diff_full_numbers_each_kind_like_text_diff() {
+        for (from, to) in [
+            (&b"a\nb\n"[..], &b"a\nb\nc\n"[..]),
+            (&b"a\nb\nc\n"[..], &b"a\nc\n"[..]),
+            (&b"a\nb\nc\n"[..], &b"a\nB\nC\n"[..]),
+        ] {
+            let full = content_lines(&text_diff_full(from, to));
+            let hunks = content_lines(&text_diff(from, to));
+            assert_eq!(full, hunks, "full and hunk diffs agree on content lines");
+        }
+    }
+
+    /// Empty and identical sides: all-added, all-removed, both-empty and identical all keep
+    /// every line and never invent a line.
+    #[test]
+    fn text_diff_full_handles_empty_and_identical_sides() {
+        assert_eq!(all_lines(&text_diff_full(b"", b"")), vec![]);
+        assert_eq!(
+            all_lines(&text_diff_full(b"", b"a\nb\n")),
+            vec![
+                (LineKind::Added, None, Some(1), "a".to_string()),
+                (LineKind::Added, None, Some(2), "b".to_string()),
+            ]
+        );
+        assert_eq!(
+            all_lines(&text_diff_full(b"a\nb\n", b"")),
+            vec![
+                (LineKind::Removed, Some(1), None, "a".to_string()),
+                (LineKind::Removed, Some(2), None, "b".to_string()),
+            ]
+        );
+        let identical = all_lines(&text_diff_full(b"one\ntwo\n", b"one\ntwo\n"));
+        assert_eq!(
+            identical,
+            vec![
+                (LineKind::Context, Some(1), Some(1), "one".to_string()),
+                (LineKind::Context, Some(2), Some(2), "two".to_string()),
+            ]
+        );
+    }
+
+    /// CRLF and a lone CR tokenise the same way as the hunk-based diff: the same line texts
+    /// (the `\r` of a CRLF kept) and the same numbers.
+    #[test]
+    fn text_diff_full_tokenizes_crlf_and_lone_cr_like_text_diff() {
+        for (from, to) in [
+            (&b"a\r\nb\r\n"[..], &b"a\r\nB\r\n"[..]),
+            (&b"a\rb\r"[..], &b"a\rB\r"[..]),
+            (&b"a\r\nb\n"[..], &b"a\nb\r\n"[..]),
+        ] {
+            assert_eq!(
+                all_lines(&text_diff_full(from, to)),
+                content_lines(&text_diff(from, to)),
+                "full and hunk diffs tokenise {from:?} -> {to:?} the same way"
+            );
+        }
+    }
+
+    /// The full-file diff classifies binary and oversized sides exactly like the hunk diff.
+    #[test]
+    fn text_diff_full_classifies_binary_and_oversized_like_text_diff() {
+        let binary = [0xff, 0xfe, 0x00];
+        assert_eq!(text_diff_full(&binary, b"x\n"), text_diff(&binary, b"x\n"));
+        assert_eq!(
+            text_diff_full(b"x\n", &binary),
+            text_diff(b"x\n", &binary)
+        );
+        let oversized = "x".repeat(MAX_TEXT_BYTES + 1);
+        assert_eq!(
+            text_diff_full(oversized.as_bytes(), b"x\n"),
+            text_diff(oversized.as_bytes(), b"x\n")
+        );
+        let many_lines = "x\n".repeat(MAX_TEXT_LINES + 1);
+        assert_eq!(
+            text_diff_full(many_lines.as_bytes(), b"x\n"),
+            text_diff(many_lines.as_bytes(), b"x\n")
+        );
     }
 
     #[test]

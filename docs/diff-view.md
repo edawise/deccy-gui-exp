@@ -50,10 +50,18 @@ marker armed; clicking the armed toggle again disarms it. Rows are:
   shared dot the same way — the rows stack edge to edge, so there are no gaps or per-row
   breaks in the lines. The 8-character id — the jj **change id** when
   jj supplied one, otherwise the commit id — and its first description line (`(no description)`
-  when blank). The current change/commit carries its marker **in the graph gutter at the dot**,
-  not beside the title: a green `@` on jj's working-copy change, `HEAD` on git's HEAD commit
-  (wherever it falls in the full graph). A row that is the current `from` or `to` side
-  carries an `F` or `T` chip; the working-tree row's chips work the same way.
+  when blank). There is no `@`/`HEAD` gutter marker and no `F`/`T` chip: the whole row is
+  highlighted instead. A row that is the `from` side is tinted accent blue, the `to` side
+  purple (a row that is both stays purple), and an unassigned working-copy/working-tree row
+  green; `from`/`to` wins over the working-copy tint.
+
+Hovering a history row shows a small tooltip with its title and short ids only (the 8-character
+change id when jj supplied one, then the 8-character commit id); the working-tree row shows
+`working tree`. Clicking a row pins that same tooltip: it survives the pointer leaving, repaints
+and recomputes, and is dismissed by clicking the row again, clicking another row (which switches
+the pin), clicking elsewhere, `Esc` (without leaving diff mode), or leaving diff mode. While a row
+is pinned its hover tooltip is suppressed. The click still performs its usual side assignment or
+preview.
 
 Clicking a row while a marker is armed relocates that marker to the row (the working-tree row
 relocates it to the working tree) and recomputes; the marker is then disarmed, so the next click
@@ -147,10 +155,10 @@ wrapping on constrains rows to the pane width so they wrap with vertical scrolli
 wrapped row keeps its line-number/marker gutter as a fixed non-wrapping column and wraps only the
 line content beside it, so continuation lines stay aligned under the content. It shows:
 
-- a unified line diff with three context lines, hunk headers shaped `@@ -a,b +c,d @@`, and a
-  right-aligned `old | new` gutter with a `+`, `−` or space marker before each line;
-- added rows tinted green (`#34d399`), removed rows tinted red (`#fb7185`), hunk headers in accent
-  blue (`#38bdf8`), in Menlo;
+- the **full file** on both sides in one continuous unified listing, with no hunk headers and no
+  three-line truncation: unchanged lines are context carrying both old and new line numbers, and
+  a right-aligned `old | new` gutter carries a `+`, `−` or space marker before each line;
+- added rows tinted green (`#34d399`) and removed rows tinted red (`#fb7185`), in Menlo;
 - one muted line instead of a diff for a binary or over-limit side: `binary content differs
   (<N> → <M> bytes)` for non-UTF-8 bytes, or `too large to diff (<N> → <M> bytes)` when a side
   exceeds a cap.
@@ -201,12 +209,14 @@ Working-tree-only affordances are disabled while the revision is shown:
 
 - The top bar's `actions` dropdown has no action rows under a revision basis; instead a muted
   note reads exactly `this diff shows a revision — actions need the working tree`.
-- The editor still opens on a revision basis: claim rows, their `open in editor` menu item, the
-  `Rationale` tab's `edit` button and a card's `open claims/rationale in editor` items are all
-  live, resolving paths against the store root (a file the revision renamed may instead produce
-  a `could not read …` notice). Saving writes the working-tree file and reloads/recomputes the
-  diff; it never alters the revision. Displayed rationale still comes from the comparison's
-  snapshot — the `to` side, or the `from` side for a removed card — rather than from disk.
+- The editor still opens on a revision basis from a claim row's `open in editor` menu item, the
+  `Rationale` tab's `edit` button and a card's `open claims/rationale in editor` items, resolving
+  paths against the store root (a file the revision renamed may instead produce a
+  `could not read …` notice). A left click on a claim path in `Details` opens that claim's
+  content diff in the centre viewer while diff mode is on (and the editor when it is off).
+  Saving writes the working-tree file and reloads/recomputes the diff; it never alters the
+  revision. Displayed rationale still comes from the comparison's snapshot — the `to` side, or
+  the `from` side for a removed card — rather than from disk.
 - A card's context menu disables only `validate store` under a revision basis; `copy id`,
   `centre on card` and the two editor items still work.
 
