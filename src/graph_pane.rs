@@ -22,7 +22,7 @@ use crate::panels::{
     card_badges, diff_edge_alpha, diff_edge_mark, diff_mark, dim_level, Filters, node_dimmed,
     search_ring, visible_neighbours, DimLevel,
 };
-use crate::settings;
+use crate::settings::{self, GroupLayout};
 use crate::theme;
 use crate::view::AppView;
 
@@ -97,7 +97,7 @@ pub(crate) fn zoom_factor(dy: f32) -> f32 {
 }
 
 impl Viewport {
-    pub const MIN_ZOOM: f32 = 0.35;
+    pub const MIN_ZOOM: f32 = 0.05;
     pub const MAX_ZOOM: f32 = 2.5;
 
     pub fn new() -> Viewport {
@@ -138,7 +138,19 @@ impl Viewport {
     pub fn fit(bounds: &Rect, pane: (f32, f32), fit: &ZoomToFit) -> Viewport {
         let width = bounds.w.max(f32::EPSILON);
         let height = bounds.h.max(f32::EPSILON);
-        let zoom = (pane.0 / width).min(pane.1 / height).clamp(fit.min_zoom, fit.max_zoom);
+        let raw = (pane.0 / width).min(pane.1 / height);
+        let cap = if fit.max_zoom.is_finite() && fit.max_zoom > 0.0 {
+            fit.max_zoom
+        } else {
+            1.0
+        };
+        // Fit shows the whole graph: only the maximum caps the raw zoom. A degenerate
+        // pane or bounds falls back to a positive zoom so the viewport stays finite.
+        let zoom = if raw.is_finite() && raw > 0.0 {
+            raw.min(cap)
+        } else {
+            cap.min(1.0)
+        };
         Viewport {
             pan: (
                 pane.0 * 0.5 - fit.centre.0 * zoom,
@@ -232,6 +244,7 @@ pub(crate) struct CanvasCacheKey {
     selected: Option<String>,
     hide_connectors: bool,
     group_by_type: bool,
+    group_layout: GroupLayout,
     search_query: String,
     filters: Filters,
     diff_overlay: bool,
@@ -715,6 +728,7 @@ pub(crate) fn render_pane(
         selected: view.selected.clone(),
         hide_connectors: view.hide_connectors,
         group_by_type: view.group_by_type,
+        group_layout: view.group_layout,
         search_query: view.search.query.clone(),
         filters: view.filters,
         diff_overlay: view.diff.as_ref().is_some_and(|diff| diff.overlay),
@@ -1644,7 +1658,7 @@ mod tests {
     }
 
     #[test]
-    fn fit_centres_bounds_and_clamps() {
+    fn fit_centres_bounds_and_caps_at_max_without_a_floor() {
         fn check(bounds: Rect, pane: (f32, f32), min: f32, max: f32, expected_zoom: f32, label: &str) {
             let fit = ZoomToFit {
                 centre: bounds.centre(),
@@ -1662,30 +1676,30 @@ mod tests {
         }
 
         let bounds = Rect { x: 100., y: 80., w: 1000., h: 600. };
-        check(bounds, (800., 500.), 0.35, 2.5, 0.8, "1000x600 in 800x500");
+        check(bounds, (800., 500.), 0.05, 2.5, 0.8, "1000x600 in 800x500");
         check(
             Rect { x: -5000., y: -5000., w: 20000., h: 20000. },
             (800., 500.),
-            0.35,
+            0.05,
             2.5,
-            0.35,
-            "huge bounds clamp to min",
+            0.025,
+            "huge bounds fit fully below the floor instead of clamping",
         );
         check(
             Rect { x: 10., y: 20., w: 4., h: 2. },
             (800., 500.),
-            0.35,
+            0.05,
             2.5,
             2.5,
-            "tiny bounds clamp to max",
+            "tiny bounds cap at max",
         );
         check(
             Rect { x: 0., y: 0., w: 2000., h: 1000. },
             (800., 500.),
             0.6,
             1.1,
-            0.6,
-            "layout's min_zoom, not the constant",
+            0.4,
+            "fit ignores min_zoom (only max caps)",
         );
         check(
             Rect { x: -2., y: 6., w: 2., h: 2. },
@@ -1695,7 +1709,53 @@ mod tests {
             1.1,
             "layout's max_zoom, not the constant",
         );
-        check(bounds, (800., 500.), 0.35, 0.7, 0.7, "custom max below raw fit");
+        check(bounds, (800., 500.), 0.05, 0.7, 0.7, "custom max below raw fit");
+    }
+
+    #[test]
+    fn fit_keeps_a_wide_grouped_graph_fully_inside_a_small_pane() {
+        let mut model = synthetic_model(&[], &[]);
+        let ids: Vec<String> = (0..40).map(|index| format!("{index:032}")).collect();
+        for (index, id) in ids.iter().enumerate() {
+            let mut node = node(id);
+            node.kind_type = format!("type-{index:02}");
+            model.nodes.insert(id.clone(), node);
+        }
+        let layout = crate::layout::layout_by_type(&model, false);
+        let pane = (320.0, 200.0);
+        let view = Viewport::fit(&layout.bounds, pane, &layout.zoom_to_fit);
+        assert!(
+            view.zoom < Viewport::MIN_ZOOM,
+            "a wide grouped graph must fit fully even below the floor: zoom={} bounds={:?}",
+            view.zoom,
+            layout.bounds
+        );
+        let bounds = layout.bounds;
+        for corner in [
+            (bounds.x, bounds.y),
+            (bounds.x + bounds.w, bounds.y),
+            (bounds.x, bounds.y + bounds.h),
+            (bounds.x + bounds.w, bounds.y + bounds.h),
+        ] {
+            let screen = view.screen(corner);
+            assert!(
+                screen.0 >= -EPS && screen.0 <= pane.0 + EPS && screen.1 >= -EPS && screen.1 <= pane.1 + EPS,
+                "corner {corner:?} must land inside {pane:?}, got {screen:?} at zoom {}",
+                view.zoom
+            );
+        }
+    }
+
+    #[test]
+    fn manual_zoom_out_stops_at_the_five_percent_floor() {
+        let mut view = Viewport { pan: (0., 0.), zoom: 0.35 };
+        let cursor = (120., 80.);
+        for _ in 0..100 {
+            view.zoom_at(cursor, 0.5);
+        }
+        close(view.zoom, 0.05, EPS, "manual zoom-out stops at the 0.05 floor");
+        view.zoom_at(cursor, 0.5);
+        close(view.zoom, 0.05, EPS, "a further zoom-out stays at the floor");
     }
 
     #[test]
@@ -1816,10 +1876,13 @@ mod tests {
             let world = view.world(screen);
             assert!(world.0.is_finite() && world.1.is_finite(), "fit inverse finite for {pane:?}");
             assert!(
-                (view.zoom >= layout.zoom_to_fit.min_zoom && view.zoom <= layout.zoom_to_fit.max_zoom),
-                "fit zoom {zoom} inside clamp for {pane:?}",
+                view.zoom <= layout.zoom_to_fit.max_zoom,
+                "fit zoom {zoom} must respect the max cap for {pane:?}",
                 zoom = view.zoom
             );
+            if pane.0 > 0. && pane.1 > 0. {
+                assert!(view.zoom > 0., "a positive pane must fit at a positive zoom: {pane:?}");
+            }
         }
 
         let one_card = crate::layout::layout(&synthetic_model(&[&id('a')], &[]));
@@ -2406,8 +2469,10 @@ mod tests {
         let backwards = drag_centre(start, press, (-10.0, -5.0), 1.0);
         close_point(backwards, (80.0, 175.0), EPS, "negative screen delta moves backwards");
 
-        let low = drag_centre(start, (0.0, 0.0), (35.0, 35.0), 0.1);
-        close_point(low, (200.0, 300.0), EPS, "zoom below 0.35 must clamp");
+        let unclamped = drag_centre(start, (0.0, 0.0), (35.0, 35.0), 0.1);
+        close_point(unclamped, (450.0, 550.0), EPS, "zoom above the 0.05 floor scales unclamped");
+        let low = drag_centre(start, (0.0, 0.0), (35.0, 35.0), 0.01);
+        close_point(low, (800.0, 900.0), EPS, "zoom below 0.05 must clamp to the floor");
         let high = drag_centre(start, (0.0, 0.0), (25.0, 25.0), 10.0);
         close_point(high, (110.0, 210.0), EPS, "zoom above 2.5 must clamp");
         let nan = drag_centre(start, press, (40.0, 60.0), f32::NAN);
@@ -5010,6 +5075,7 @@ mod tests {
             // so the grouping state must be part of the key even though
             // toggling also bumps layout_rev.
             "group_by_type: bool",
+            "group_layout: GroupLayout",
             "search_query: String",
             "diff_overlay: bool",
             "diff_generation: u64",
@@ -5907,10 +5973,14 @@ mod tests {
             "lane draws must be assigned into CanvasDraws: lanes@{lanes_at} assembly@{assembly_at}"
         );
         let key_at = pane.find("CanvasCacheKey {").expect("cache key construction");
-        let key_window = &pane[key_at..(key_at + 700).min(pane.len())];
+        let key_window = &pane[key_at..(key_at + 1400).min(pane.len())];
         assert!(
             key_window.contains("group_by_type"),
             "the constructed CanvasCacheKey must include the grouping state: {key_window:?}"
+        );
+        assert!(
+            key_window.contains("group_layout"),
+            "the constructed CanvasCacheKey must include the group layout mode: {key_window:?}"
         );
         let paint = stage_b_fn_body(&production, "fn paint_canvas(");
         let lane_paint_at = paint
