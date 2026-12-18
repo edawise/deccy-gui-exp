@@ -106,7 +106,7 @@ Each entry in `nodeColors` matches a node's `type` field — the word after the 
 
 During a background reload, the current graph remains on screen until the new model is ready. Once applied:
 
-- **Viewport (Zoom & Pan)**: Preserved across both automatic watcher reloads and manual reloads (`r` / `reload`).
+- **Viewport (Zoom & Pan)**: Preserved across both automatic watcher reloads and manual reloads (`r` / `reload`). Zoom has no fixed floor or ceiling: fit-to-pane always fits the whole graph for any pane size, and manual zoom can move freely in either direction.
 - **Selection**: Preserved if the selected node ID still exists in the reloaded store (and its rationale/details refresh automatically); cleared if the node was removed.
 - **Manual Card Positions**: In the flow layout (`groupByType: false`), any card you dragged to a custom position keeps its position as long as its ID remains in the store. Positions for deleted IDs are dropped. While grouped mode is on, manual positions are kept in memory but ignored, and toggling back to flow restores them.
 

@@ -319,8 +319,9 @@ gaps:    layer dx 110, row dy 28, margin 60
    the incoming direction (for the straight case: pointing +x).
 4. **Ghosts** (dangling pins) sit one layer left of their connector, in that layer's order by id,
    drawn dashed with the id prefix and "missing". The edge into the connector is dashed red.
-5. **Bounds** for `f`: union of all rects plus margins; `f` sets `zoom = min(pane.w/bw, pane.h/bh)`
-   clamped to `0.35..=2.5`, then pans so the graph's centre lands in the pane's centre.
+5. **Bounds** for `f`: union of all rects plus margins; `f` sets the raw
+   `zoom = min(pane.w/bw, pane.h/bh)` so the whole graph fits any pane size, then pans so the
+   graph's centre lands in the pane's centre.
 
 Unit tests (headless, synthetic `Model`):
 
@@ -457,7 +458,7 @@ Confirmed against the vendored source and examples (`~/.cargo/registry/src/*/gpu
 - there is **no** element transform/scale in `Style`, so zoom is manual: multiply every explicit
   `px(...)` — card width, height, font size, gaps, bezier control offsets, stroke width — by
   `zoom`. Every size therefore goes through `theme::scale`; never hard-code a px in the pane.
-  Clamp to `0.35..=2.5`.
+  Fit-to-pane is unclamped so the full graph height/width always fits the pane.
 - `canvas(|bounds, window, cx| T, |bounds, T, window, cx| ())` closures are `'static + FnOnce`:
   build the edge geometry into a `Vec<…>`, then `move` a clone into the paint closure. The canvas
   goes first in the pane's children so cards paint on top; both live in one `div().relative()`.
