@@ -21,7 +21,7 @@ use gpui::component::switch::Switch;
 use gpui::component::tab::{Tab, TabBar};
 use gpui::component::tag::{Tag, TagVariant};
 use gpui::component::text::{TextView, TextViewStyle};
-use gpui::component::{input::Input as TextInput, label::Label};
+use gpui::component::{input::{Input as TextInput, Textarea}, label::Label};
 use gpui::component::{
     Disableable as _, ElementExt as _, Selectable as _, Sizable as _, WindowExt as _,
 };
@@ -48,9 +48,14 @@ pub(crate) enum DrawerTab {
     #[default]
     Terminal,
     Outputs,
+    Agent,
 }
 
-const DRAWER_TABS: [DrawerTab; 2] = [DrawerTab::Terminal, DrawerTab::Outputs];
+const DRAWER_TABS: [DrawerTab; 3] = [
+    DrawerTab::Terminal,
+    DrawerTab::Outputs,
+    DrawerTab::Agent,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Filters {
@@ -216,10 +221,16 @@ pub(crate) fn dim_level(view: &AppView, model: &Model, id: &str) -> DimLevel {
     let search_miss = !view.search.is_empty()
         && !search_matches(model, &view.search.query).contains(id);
     let filter_miss = view.filters.any_active() && !view.filters.matches(model, id);
-    let neighbourhood = view
-        .selected
-        .as_deref()
-        .map(|selected| visible_neighbours(model, selected, view.hide_connectors));
+    let selected_ids = view.selected_ids();
+    let neighbourhood = if selected_ids.is_empty() {
+        None
+    } else {
+        let mut union = BTreeSet::new();
+        for selected in &selected_ids {
+            union.extend(visible_neighbours(model, selected, view.hide_connectors));
+        }
+        Some(union)
+    };
     let outside = neighbourhood.as_ref().is_some_and(|set| !set.contains(id));
     let inside = neighbourhood.as_ref().is_some_and(|set| set.contains(id));
     let overlay_on = view
@@ -714,20 +725,31 @@ pub(crate) fn render_actions_menu(
             });
         })
         .content(move |_, _, cx| {
-            let (model, selected, deccy_bin, action_task, diff, working_tree) =
-                view_entity.read_with(cx, |view, _| {
-                    let deccy_bin = view.deccy_bin.clone();
-                    let action_task = view.action_task.as_ref().map(|_| ());
-                    let diff = view.diff.as_ref().map(|_| ());
-                    (
-                        view.model.clone(),
-                        view.selected.clone(),
-                        deccy_bin,
-                        action_task,
-                        diff,
-                        view.shows_working_tree(),
-                    )
-                });
+            let (
+                model,
+                selected,
+                selected_ids,
+                deccy_bin,
+                action_task,
+                agent_running,
+                diff,
+                working_tree,
+            ) = view_entity.read_with(cx, |view, _| {
+                let deccy_bin = view.deccy_bin.clone();
+                let action_task = view.action_task.as_ref().map(|_| ());
+                let agent_running = view.agent_is_running();
+                let diff = view.diff.as_ref().map(|_| ());
+                (
+                    view.model.clone(),
+                    view.selected.clone(),
+                    view.selected_ids(),
+                    deccy_bin,
+                    action_task,
+                    agent_running,
+                    diff,
+                    view.shows_working_tree(),
+                )
+            });
             let mut menu = div().w(px(200.)).flex().flex_col().gap(px(4.));
             if model.is_none() {
                 menu = menu.child(
@@ -744,22 +766,38 @@ pub(crate) fn render_actions_menu(
                         .child("this diff shows a revision — actions need the working tree"),
                 );
             } else if let Some(model) = &model {
+                if working_tree && diff.is_none() && !selected_ids.is_empty() {
+                    let ask_count = selected_ids.len();
+                    let ask_view = view_entity.clone();
+                    menu = menu.child(
+                        Button::new("ask-agent")
+                            .label(format!("ask agent ({ask_count})…"))
+                            .tooltip("Ask a CLI agent about the selected nodes")
+                            .ghost()
+                            .outline()
+                            .small()
+                            .on_click(move |_, window, cx| {
+                                ask_view.update(cx, |view, cx| {
+                                    view.actions_open = false;
+                                    view.open_agent_composer(window, cx);
+                                });
+                            }),
+                    );
+                }
                 let actions = crate::actions::available_actions(model, selected.as_deref());
                 for (index, action) in actions.iter().enumerate() {
-                    let click_action = action.clone();
+                    let chosen = action.clone();
                     let row_view = view_entity.clone();
                     menu = menu.child(
                         Button::new(("action", index))
                             .label(action.label())
                             .tooltip(action.label())
-                            .ghost()
-                            .outline()
-                            .small()
-                            .disabled(deccy_bin.is_none() || action_task.is_some())
+                            .ghost().outline().small()
+                            .disabled(deccy_bin.is_none() || action_task.is_some() || agent_running)
                             .on_click(move |_, _, cx| {
-                                let click_action = click_action.clone();
+                                let chosen = chosen.clone();
                                 row_view.update(cx, move |view, cx| {
-                                    view.start_actions(vec![click_action.clone()], cx);
+                                    view.start_actions(vec![chosen.clone()], cx);
                                     view.actions_open = false;
                                     cx.notify();
                                 });
@@ -793,6 +831,154 @@ pub(crate) fn render_actions_menu(
             menu.child(diff_button)
         })
         .into_any_element()
+}
+
+/// Agent composer dialog: selected nodes, multiline note, command preview and inline errors.
+pub(crate) fn render_agent_composer(view: Entity<AppView>, cx: &mut App) -> Dialog {
+    let (note, rows, template, stored_error, blocker) = view.read_with(cx, |view, cx| {
+        let note = view.agent_composer_note();
+        let rows = view.agent_composer_rows();
+        let template = view.agent_composer_command_template();
+        let stored_error = view.agent_composer_error();
+        let note_text = note
+            .as_ref()
+            .map(|note| note.read(cx).value().to_string())
+            .unwrap_or_default();
+        let selected = view.selected_ids().len();
+        let blocker = crate::agent_ui::run_blocker(
+            selected,
+            &note_text,
+            view.settings.agent.as_ref(),
+            view.settings.agent_error.as_deref(),
+            view.agent_is_running(),
+            view.action_task.is_some(),
+        );
+        (note, rows, template, stored_error, blocker)
+    });
+    let error = blocker.clone().or(stored_error);
+    let close_view = view.clone();
+    let mut dialog = Dialog::new(cx)
+        .title("ask agent")
+        .w(px(480.))
+        .centered()
+        .overlay(true)
+        .overlay_closable(true)
+        .keyboard(true)
+        .close_button(true)
+        .on_close(move |_, _, cx| {
+            let view = close_view.clone();
+            cx.defer(move |cx| {
+                view.update(cx, |view, cx| {
+                    view.agent_composer = None;
+                    view.terminal_focused = false;
+                    cx.notify();
+                });
+            });
+        });
+    if rows.is_empty() {
+        dialog = dialog.child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::MUTED)
+                .child("no nodes selected"),
+        );
+    }
+    for (index, row) in rows.iter().enumerate() {
+        let id = row.id.clone();
+        let remove_view = view.clone();
+        dialog = dialog.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            Label::new(row.short.clone())
+                                .font_family("Menlo")
+                                .text_size(px(theme::TEXT_MONO))
+                                .text_color(*theme::MUTED),
+                        )
+                        .child(
+                            Label::new(row.title.clone())
+                                .text_size(px(theme::TEXT_SMALL))
+                                .text_color(*theme::TEXT),
+                        ),
+                )
+                .child(
+                    Button::new(("agent-remove", index))
+                        .label("×")
+                        .tooltip("Remove this node from the agent prompt")
+                        .ghost()
+                        .small()
+                        .on_click(move |_, _, cx| {
+                            let id = id.clone();
+                            remove_view.update(cx, |view, cx| {
+                                view.select_toggle(id, cx);
+                                cx.notify();
+                            });
+                        }),
+                ),
+        );
+    }
+    if let Some(note) = &note {
+        dialog = dialog.child(Textarea::new(note).h(px(120.)).w_full());
+    }
+    if let Some(template) = &template {
+        dialog = dialog.child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(theme::TEXT_MONO))
+                .text_color(*theme::MUTED)
+                .child(format!("command: {template}")),
+        );
+    }
+    if let Some(error) = &error {
+        dialog = dialog.child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::DANGER)
+                .child(error.clone()),
+        );
+    }
+    let can_run = blocker.is_none() && note.is_some();
+    let cancel_view = view.clone();
+    let run_view = view;
+    dialog = dialog.child(
+        div()
+            .flex()
+            .justify_end()
+            .gap_2()
+            .child(
+                Button::new("agent-cancel")
+                    .label("cancel")
+                    .tooltip("Close the agent composer without running")
+                    .ghost()
+                    .small()
+                    .on_click(move |_, window, cx| {
+                        let view = cancel_view.clone();
+                        view.update(cx, |view, cx| view.close_agent_composer(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("agent-run")
+                    .label("run agent")
+                    .tooltip("Run the configured agent on the selected nodes")
+                    .primary()
+                    .small()
+                    .disabled(!can_run || blocker.is_some())
+                    .on_click(move |_, window, cx| {
+                        let view = run_view.clone();
+                        view.update(cx, |view, cx| {
+                            let _ = view.submit_agent(window, cx);
+                        });
+                    }),
+            ),
+    );
+    dialog
 }
 
 /// Session-only settings dialog. The dialog shell owns the dimmed backdrop, Escape and
@@ -1400,6 +1586,10 @@ pub(crate) fn render_drawer(
                 .label("Outputs")
                 .child(div().id("drawer-tab-outputs").w_0().h_0())
                 .small(),
+            Tab::new()
+                .label("Agent")
+                .child(div().id("drawer-tab-agent").w_0().h_0())
+                .small(),
         ])
         .selected_index(selected)
         .on_click(cx.listener(|view, index: &usize, window, cx| {
@@ -1773,6 +1963,82 @@ pub(crate) fn render_drawer(
             }
             outputs.into_any_element()
         }
+        DrawerTab::Agent => {
+            let template = view.agent_command_template();
+            let status = view.agent_status();
+            let mut pane = div()
+                .id("drawer-agent")
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .pb_1();
+            if let Some(template) = template {
+                pane = pane.child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(px(theme::TEXT_MONO))
+                        .text_color(*theme::MUTED)
+                        .child(format!("$ {template}")),
+                );
+            }
+            if let Some(status) = status {
+                let (status_label, status_color) = match status {
+                    crate::agent_ui::AgentStatus::Running => (status.label(), *theme::WARN),
+                    crate::agent_ui::AgentStatus::Exited {
+                        code: Some(0),
+                        cancelled: false,
+                    } => (status.label(), *theme::OK),
+                    crate::agent_ui::AgentStatus::Exited { .. } => {
+                        (status.label(), *theme::DANGER)
+                    }
+                };
+                let mut header = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_size(px(theme::TEXT_SMALL))
+                            .text_color(status_color)
+                            .child(status_label),
+                    );
+                if view.agent_is_running() {
+                    header = header.child(
+                        Button::new("agent-cancel-run")
+                            .label("Cancel")
+                            .tooltip("Cancel the running agent")
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.cancel_agent(cx);
+                            })),
+                    );
+                }
+                pane = pane.child(header);
+                if view.agent_log_truncated() {
+                    pane = pane.child(
+                        div()
+                            .text_size(px(theme::TEXT_SMALL))
+                            .text_color(*theme::MUTED)
+                            .child("output truncated (oldest lines dropped)"),
+                    );
+                }
+                pane = pane.child(render_agent_overflow_y_scroll_body(view.agent_log_text()));
+            } else {
+                pane = pane.child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::MUTED)
+                        .child("no agent run yet"),
+                );
+            }
+            pane.into_any_element()
+        }
     };
 
     div()
@@ -1788,6 +2054,20 @@ pub(crate) fn render_drawer(
         .text_size(px(theme::TEXT_MONO))
         .child(tabs)
         .child(body)
+        .into_any_element()
+}
+
+/// Scrollable monospace body for the Agent drawer tab.
+fn render_agent_overflow_y_scroll_body(text: String) -> AnyElement {
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scrollbar()
+        .id("drawer-agent-log")
+        .font_family("Menlo")
+        .text_size(px(theme::TEXT_MONO))
+        .text_color(*theme::TEXT)
+        .child(text)
         .into_any_element()
 }
 
@@ -3673,6 +3953,7 @@ mod tests {
             "Tab::new()",
             "\"drawer-tab-terminal\"",
             "\"drawer-tab-outputs\"",
+            "\"drawer-tab-agent\"",
             "view.drawer_tab = tab",
             "view.terminal_focused = false",
             "if tab != DrawerTab::Terminal",
@@ -3685,11 +3966,22 @@ mod tests {
         }
         let terminal_at = drawer.find("DrawerTab::Terminal").expect("terminal tab arm");
         let outputs_at = drawer.find("DrawerTab::Outputs").expect("outputs tab arm");
-        assert!(terminal_at < outputs_at, "terminal arm must precede outputs arm");
-        let outputs = &drawer[outputs_at..];
+        let agent_at = drawer.find("DrawerTab::Agent =>").expect("agent tab arm");
+        assert!(
+            terminal_at < outputs_at && outputs_at < agent_at,
+            "terminal, outputs and agent arms must stay in order"
+        );
+        let outputs = &drawer[outputs_at..agent_at];
         assert!(
             outputs.contains("for run in &view.runs") || outputs.contains("render_outputs("),
             "the outputs arm must keep the run log: {outputs:?}"
+        );
+        let agent_arm = &drawer[agent_at..];
+        assert!(
+            agent_arm.contains("no agent run yet")
+                && agent_arm.contains("cancel_agent(")
+                && agent_arm.contains("agent_log_text("),
+            "the agent tab arm must render empty state, cancel and agent log: {agent_arm:?}"
         );
         assert!(
             production.contains("for run in &view.runs") || production.contains("view.runs.iter()"),
@@ -7268,13 +7560,16 @@ fn later() {}
             content.contains(".label(action.label())"),
             "each action row label must be action.label(): {content:?}"
         );
-        let disabled_at = content.find(".disabled(").expect("action row disabled state");
+        let row_at = content.find(".label(action.label())").expect("action row");
+        let disabled_at = content[row_at..]
+            .find(".disabled(")
+            .map(|offset| row_at + offset)
+            .expect("action row disabled state");
         let disabled = &content[disabled_at..(disabled_at + 160).min(content.len())];
         assert!(
             disabled.contains("deccy_bin.is_none()") && disabled.contains("action_task.is_some()"),
             "action rows must be disabled when deccy_bin.is_none() || action_task.is_some(): {disabled:?}"
         );
-        let row_at = content.find(".label(action.label())").expect("action row");
         let row = &content[row_at..(row_at + 700).min(content.len())];
         assert!(
             row.contains("start_actions(vec!["),
@@ -8583,5 +8878,95 @@ fn later() {}
                 "Added endpoint still outranks the repinned hop: a -> {to} stays Added"
             );
         }
+    }
+
+    /// Stage B1: each selected node contributes its visible neighbourhood to the
+    /// bright set, so an extra selected node's neighbours stay bright while a lone
+    /// primary keeps the existing single-selection dimming exactly.
+    #[gpui::test]
+    fn stage_b1_dimming_uses_the_union_of_all_selected_neighbourhoods(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        stage5_init(cx);
+        let store = TempStore::new("stage-b1-selected-dim-union");
+        let (a, b, c, d, e) = overlay_fixture(&store);
+        let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+        let model = cx.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.model.clone().expect("fixture loads")
+            })
+        });
+        let level = |cx: &mut gpui::VisualTestContext, id: &str| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| dim_level(view, &model, id))
+            })
+        };
+        let dimmed = |cx: &mut gpui::VisualTestContext, id: &str| {
+            cx.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| node_dimmed(view, &model, id))
+            })
+        };
+        let strong = |cx: &mut gpui::VisualTestContext, id: &str| {
+            let value = level(cx, id);
+            value != DimLevel::Bright && value != DimLevel::Dim
+        };
+
+        // A single primary (a) keeps today's behavior: a and its direct connector
+        // neighbour c stay Bright; b, d and e are outside its neighbourhood.
+        view.update(cx, |view, cx| view.select(a.clone(), cx));
+        assert_eq!(level(&mut cx, &a), DimLevel::Bright, "primary a is bright");
+        assert_eq!(level(&mut cx, &c), DimLevel::Bright, "neighbour connector c is bright");
+        for id in [&b, &d, &e] {
+            assert!(strong(&mut cx, id), "outside a's lone neighbourhood ({id})");
+            assert!(dimmed(&mut cx, id), "node_dimmed mirrors the strong level ({id})");
+        }
+
+        // Platform-modifier click adds b: primary b with extra a. The union of both
+        // visible neighbourhoods is {a, b, c}; b is no longer dimmed even though it
+        // is outside primary a's own neighbourhood.
+        view.update(cx, |view, cx| view.select_toggle(b.clone(), cx));
+        view.read_with(cx, |view: &AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(b.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone(), b.clone()]);
+        });
+        for id in [&a, &b, &c] {
+            assert_eq!(
+                level(&mut cx, id),
+                DimLevel::Bright,
+                "union of selected neighbourhoods keeps {id} bright"
+            );
+            assert!(!dimmed(&mut cx, id), "{id} must not be dimmed in the union");
+        }
+        for id in [&d, &e] {
+            assert!(strong(&mut cx, id), "outside the union ({id})");
+            assert!(dimmed(&mut cx, id), "node_dimmed mirrors the strong level ({id})");
+        }
+
+        // Dropping the extra shrinks the union back to the primary's own
+        // neighbourhood: a is outside b's neighbourhood again.
+        view.update(cx, |view, cx| view.select_toggle(a.clone(), cx));
+        view.read_with(cx, |view: &AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(b.as_str()));
+            assert_eq!(view.selected_ids(), vec![b.clone()]);
+        });
+        assert_eq!(level(&mut cx, &b), DimLevel::Bright, "primary b stays bright");
+        assert_eq!(level(&mut cx, &c), DimLevel::Bright, "b's neighbour c stays bright");
+        assert!(strong(&mut cx, &a), "a is outside lone primary b's neighbourhood");
+        assert!(strong(&mut cx, &d) && strong(&mut cx, &e));
+
+        // Overlay priority stays intact over the union: marked d stays Bright even
+        // outside, unmarked e outside stays strongest, and union members stay Bright.
+        view.update(cx, |view, cx| view.select_toggle(a.clone(), cx));
+        let result = overlay_result(&[(&d, crate::diff_engine::Mark::Added)]);
+        view.update(cx, |view, cx| {
+            view.diff = Some(overlay_state(Some(result), true));
+            cx.notify();
+        });
+        assert_eq!(level(&mut cx, &a), DimLevel::Bright, "union member a");
+        assert_eq!(level(&mut cx, &b), DimLevel::Bright, "primary b");
+        assert_eq!(level(&mut cx, &c), DimLevel::Bright, "union member c");
+        assert_eq!(level(&mut cx, &d), DimLevel::Bright, "marked outside stays bright");
+        assert!(strong(&mut cx, &e), "unmarked outside stays strongest under overlay");
+        assert_ne!(level(&mut cx, &e), DimLevel::Bright);
     }
 }

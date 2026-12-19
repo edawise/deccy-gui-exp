@@ -230,7 +230,7 @@ fn run_from_output(label: &str, argv: Vec<String>, result: std::io::Result<Outpu
 impl AppView {
     /// Start one action slot. A second click while a task is in flight is a no-op.
     pub(crate) fn start_actions(&mut self, actions: Vec<Action>, cx: &mut Context<Self>) {
-        if self.action_task.is_some() {
+        if self.action_task.is_some() || self.agent_is_running() {
             return;
         }
         let Some(bin) = self.deccy_bin.clone() else {

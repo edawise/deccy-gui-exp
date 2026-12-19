@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::input::{InputEvent, InputState};
+use gpui::component::input::{InputEvent, InputState, TextareaState};
 use gpui::component::label::Label;
 use gpui::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui::component::VirtualListScrollHandle;
@@ -17,6 +18,8 @@ use gpui::prelude::*;
 use gpui::*;
 
 use crate::actions::{self, Action, Run};
+use crate::agent_run::{AgentEvent, AgentLog, AgentSession};
+use crate::agent_ui::{self, AgentNodeRow, AgentStatus, QuitDecision};
 use crate::diff_engine;
 use crate::diff_view::{DiffState, HistoryTooltip, TextDiffState};
 use crate::graph_pane::{self, CanvasCacheKey, CanvasDraws, Viewport};
@@ -26,6 +29,7 @@ use crate::model::{LoadError, Model};
 use crate::model::Level;
 use crate::panels::{self, DetailTab, DrawerTab, Filters, SearchState};
 use crate::revisions;
+use crate::selection::Selection;
 use crate::settings::{self, GroupLayout};
 use crate::terminal;
 use crate::theme;
@@ -33,10 +37,25 @@ use crate::watch::{self, debounce_interval};
 
 gpui::actions!(deccy_gui, [Quit, SaveEditor, CloseEditor, ToggleWrap]);
 
+pub(crate) const AGENT_QUIT_NOTICE: &str = "agent running — ⌘q again to quit";
+
+pub(crate) struct AgentComposer {
+    pub(crate) note: Entity<TextareaState>,
+    pub(crate) error: Option<String>,
+    pub(crate) _sub: Option<Subscription>,
+}
+
 pub struct AppView {
     pub(crate) root: PathBuf,
     pub(crate) deccy_bin: Option<PathBuf>,
     pub(crate) action_task: Option<Task<()>>,
+    pub(crate) agent_composer: Option<AgentComposer>,
+    pub(crate) agent_quit_armed: bool,
+    pub(crate) agent_session: Option<AgentSession>,
+    pub(crate) agent_status: Option<AgentStatus>,
+    pub(crate) agent_log: AgentLog,
+    pub(crate) agent_command: Option<String>,
+    pub(crate) agent_task: Option<Task<()>>,
     pub(crate) running: Option<String>,
     pub(crate) runs: Vec<Run>,
     pub(crate) drawer_open: bool,
@@ -65,6 +84,10 @@ pub struct AppView {
     pub(crate) render_count: usize,
     pub(crate) viewport: Viewport,
     pub(crate) selected: Option<String>,
+    /// Extra selected ids and the shift-range anchor alongside the primary
+    /// `selected`. Reconciled with direct assignments to `selected` on every read
+    /// and mutation, so existing single-selection paths keep working.
+    pub(crate) selection: Selection,
     /// Measured bounds of the graph pane surface, recorded on prepaint so scroll
     /// zoom can anchor on the pane-local cursor; `None` until the first paint.
     pub(crate) graph_pane_bounds: Option<Bounds<Pixels>>,
@@ -337,6 +360,13 @@ impl AppView {
             root,
             deccy_bin,
             action_task: None,
+            agent_composer: None,
+            agent_quit_armed: false,
+            agent_session: None,
+            agent_status: None,
+            agent_log: AgentLog::new(),
+            agent_command: None,
+            agent_task: None,
             running: None,
             runs: Vec::new(),
             drawer_open: false,
@@ -360,6 +390,7 @@ impl AppView {
             render_count: 0,
             viewport: Viewport::new(),
             selected: None,
+            selection: Selection::new(),
             graph_pane_bounds: None,
             drag: None,
             positions: BTreeMap::new(),
@@ -544,23 +575,25 @@ impl AppView {
         }
     }
 
-    /// Drop a selection the rebuilt displayed model no longer holds, with its extras.
+    /// Drop selected ids the rebuilt displayed model no longer holds, with their extras.
     ///
     /// Every path that rebuilds `self.model` through `display_model()` owes this rule: an id
     /// that left the displayed model would otherwise leave the rail, the neighbourhood and the
-    /// dimming reading a node that is not on the canvas. `apply_load` and
-    /// `toggle_hide_connectors` already drop such a selection; a selection that survived the
-    /// rebuild — and `None` — are left untouched, extras included.
-    fn drop_selection_that_left_the_displayed_model(&mut self) {
-        let left = self.selected.as_ref().is_some_and(|id| {
-            !self
-                .model
-                .as_ref()
-                .is_some_and(|model| model.nodes.contains_key(id))
-        });
-        if left {
-            self.selected = None;
-            self.clear_extras();
+    /// dimming reading a node that is not on the canvas. Retaining against the visible order
+    /// promotes the earliest remaining selected id in store order, or clears everything when
+    /// none remains; a selection that survived the rebuild is left untouched.
+    fn drop_selection_that_left_the_displayed_model(&mut self, cx: &mut Context<Self>) {
+        self.sync_selection_from_selected();
+        let before = self.selected.clone();
+        let order = self.visible_order();
+        self.selection.retain(&order);
+        self.selected = self.selection.primary.clone();
+        if self.selected.is_none() {
+            if before.is_some() {
+                self.clear_extras();
+            }
+        } else if self.selected != before {
+            self.refresh_extras(cx);
         }
     }
 
@@ -569,15 +602,37 @@ impl AppView {
         self.hide_connectors = !self.hide_connectors;
         self.settings.hide_evaluation = self.hide_connectors;
         self.persist_settings();
-        let selected_is_connector = self.selected.as_deref().is_some_and(|id| {
-            self.model
-                .as_ref()
-                .and_then(|model| model.nodes.get(id))
-                .is_some_and(|node| node.kind == deccy::record::Kind::Connector)
-        });
-        if self.hide_connectors && selected_is_connector {
-            self.selected = None;
-            self.clear_extras();
+        if self.hide_connectors {
+            // Reconcile the selection against the visible order even when no selected id is a
+            // connector: a hidden connector can still be the anchor while no longer selected.
+            // retain drops hidden extras and clears any hidden anchor, while a selection that
+            // survives the visible order is left untouched (no prose refresh or churn).
+            self.sync_selection_from_selected();
+            let before = self.selected.clone();
+            let order = self.visible_order();
+            self.selection.retain(&order);
+            self.selected = self.selection.primary.clone();
+            if self.selected.is_none() {
+                if before.is_some() {
+                    self.clear_extras();
+                }
+            } else if self.selected != before {
+                self.refresh_extras(cx);
+            }
+            debug_assert!(
+                !self.selected_ids().iter().any(|id| {
+                    self.model
+                        .as_ref()
+                        .and_then(|model| model.nodes.get(id))
+                        .is_some_and(|node| node.kind == deccy::record::Kind::Connector)
+                }) && !self.selection.anchor().is_some_and(|id| {
+                    self.model
+                        .as_ref()
+                        .and_then(|model| model.nodes.get(id))
+                        .is_some_and(|node| node.kind == deccy::record::Kind::Connector)
+                }),
+                "hiding connectors must drop a selected hidden Connector and any Connector anchor"
+            );
         }
         self.rebuild_layout();
         self.fit_pending = true;
@@ -699,6 +754,275 @@ impl AppView {
         cx.notify();
     }
 
+    /// Open the agent composer dialog, closing competing overlays/modes first.
+    pub(crate) fn open_agent_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+        let note = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("note for the agent…")
+        });
+        let sub = cx.subscribe(&note, |view, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let Some(composer) = view.agent_composer.as_mut() {
+                    composer.error = None;
+                }
+                cx.notify();
+            }
+        });
+        self.agent_composer = Some(AgentComposer {
+            note,
+            error: None,
+            _sub: Some(sub),
+        });
+        self.actions_open = false;
+        self.filters_open = false;
+        self.search.active = false;
+        self.settings_open = false;
+        self.terminal_focused = false;
+        let view = cx.entity();
+        window.open_dialog(cx, move |_, _, cx| {
+            panels::render_agent_composer(view.clone(), cx)
+        });
+        cx.notify();
+    }
+
+    /// Clear the composer state and dismiss its dialog when one is mounted.
+    pub(crate) fn close_agent_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_composer = None;
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+        self.terminal_focused = false;
+        cx.notify();
+    }
+
+    pub(crate) fn agent_composer_note(&self) -> Option<Entity<TextareaState>> {
+        self.agent_composer.as_ref().map(|composer| composer.note.clone())
+    }
+
+    pub(crate) fn agent_composer_error(&self) -> Option<String> {
+        self.agent_composer
+            .as_ref()
+            .and_then(|composer| composer.error.clone())
+    }
+
+    pub(crate) fn agent_composer_rows(&self) -> Vec<AgentNodeRow> {
+        let Some(model) = self.working_model() else {
+            return Vec::new();
+        };
+        agent_ui::composer_rows(model, &self.selected_ids())
+    }
+
+    fn set_agent_composer_error(&mut self, error: Option<String>) {
+        if let Some(composer) = self.agent_composer.as_mut() {
+            composer.error = error;
+        }
+    }
+
+    pub(crate) fn clear_agent_composer_error(&mut self) {
+        self.set_agent_composer_error(None);
+    }
+
+    pub(crate) fn agent_is_running(&self) -> bool {
+        self.agent_status.is_some_and(|status| status.is_running())
+    }
+
+    pub(crate) fn agent_status(&self) -> Option<AgentStatus> {
+        self.agent_status
+    }
+
+    pub(crate) fn agent_log_text(&self) -> String {
+        self.agent_log.text()
+    }
+
+    pub(crate) fn agent_log_truncated(&self) -> bool {
+        self.agent_log.is_truncated()
+    }
+
+    pub(crate) fn agent_command_template(&self) -> Option<String> {
+        if let Some(template) = &self.agent_command {
+            return Some(template.clone());
+        }
+        self.settings
+            .agent
+            .as_ref()
+            .map(|config| agent_ui::command_preview(&config.command))
+    }
+
+    /// The composer preview always follows the currently configured agent command,
+    /// not the last-run template retained for the Agent drawer header.
+    pub(crate) fn agent_composer_command_template(&self) -> Option<String> {
+        self.settings
+            .agent
+            .as_ref()
+            .map(|config| agent_ui::command_preview(&config.command))
+    }
+
+    /// Validate the composer, build the prompt, and spawn the configured CLI agent.
+    pub(crate) fn submit_agent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(note) = self.agent_composer_note() else {
+            return Err("agent composer is not open".to_string());
+        };
+        let note_text = note.read(cx).value().to_string();
+        let selected_ids = self.selected_ids();
+        let blocker = agent_ui::run_blocker(
+            selected_ids.len(),
+            &note_text,
+            self.settings.agent.as_ref(),
+            self.settings.agent_error.as_deref(),
+            self.agent_is_running(),
+            self.action_task.is_some(),
+        );
+        if let Some(error) = blocker {
+            self.set_agent_composer_error(Some(error.clone()));
+            cx.notify();
+            return Err(error);
+        }
+        let Some(model) = self.working_model().cloned() else {
+            let error = "no store loaded".to_string();
+            self.set_agent_composer_error(Some(error.clone()));
+            cx.notify();
+            return Err(error);
+        };
+        let prompt = match crate::agent::build_prompt(&model, &selected_ids, &note_text) {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                self.set_agent_composer_error(Some(error.clone()));
+                cx.notify();
+                return Err(error);
+            }
+        };
+        let Some(config) = self.settings.agent.clone() else {
+            let error = agent_ui::run_blocker(
+                1,
+                "note",
+                None,
+                self.settings.agent_error.as_deref(),
+                false,
+                false,
+            )
+            .unwrap_or_else(|| "agent is not configured".to_string());
+            self.set_agent_composer_error(Some(error.clone()));
+            cx.notify();
+            return Err(error);
+        };
+        let template = agent_ui::command_preview(&config.command);
+        let invocation = match config.invocation(&prompt) {
+            Ok(invocation) => invocation,
+            Err(error) => {
+                self.set_agent_composer_error(Some(error.clone()));
+                cx.notify();
+                return Err(error);
+            }
+        };
+        let session =
+            match AgentSession::spawn(&self.root, &invocation.argv, invocation.stdin.clone()) {
+                Ok(session) => session,
+                Err(error) => {
+                    self.set_agent_composer_error(Some(error.clone()));
+                    cx.notify();
+                    return Err(error);
+                }
+            };
+
+        self.agent_session = Some(session);
+        self.agent_status = Some(AgentStatus::Running);
+        self.agent_log = AgentLog::new();
+        self.agent_command = Some(template);
+        if self.notice.as_deref() == Some(AGENT_QUIT_NOTICE) {
+            self.notice = None;
+        }
+        self.agent_quit_armed = false;
+        self.close_agent_composer(window, cx);
+        self.drawer_open = true;
+        self.drawer_tab = DrawerTab::Agent;
+        self.actions_open = false;
+        self.terminal_focused = false;
+        self.agent_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                let running = this
+                    .update(cx, |view, cx| {
+                        view.pump_agent(cx);
+                        view.agent_is_running()
+                    })
+                    .unwrap_or(false);
+                if !running {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+        Ok(())
+    }
+
+    /// Drain available agent events without blocking, finalizing on exit or disconnect.
+    pub(crate) fn pump_agent(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        let mut exited: Option<(Option<i32>, bool)> = None;
+        loop {
+            let result = match self.agent_session.as_ref() {
+                Some(session) => session.try_recv(),
+                None => break,
+            };
+            match result {
+                Ok(AgentEvent::Output { stream, text }) => {
+                    self.agent_log.push(stream, &text);
+                    changed = true;
+                }
+                Ok(AgentEvent::Exited { code, cancelled }) => {
+                    exited = Some((code, cancelled));
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    exited = Some((None, false));
+                    break;
+                }
+            }
+        }
+        if let Some((code, cancelled)) = exited {
+            self.agent_log.finish();
+            self.agent_status = Some(AgentStatus::Exited { code, cancelled });
+            self.agent_quit_armed = false;
+            if self.notice.as_deref() == Some(AGENT_QUIT_NOTICE) {
+                self.notice = None;
+            }
+            self.agent_session = None;
+            self.reload(cx);
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Ask the running agent process to terminate; the exit event finalizes status.
+    pub(crate) fn cancel_agent(&mut self, cx: &mut Context<Self>) {
+        if !self.agent_is_running() {
+            return;
+        }
+        if let Some(session) = self.agent_session.as_ref() {
+            session.cancel();
+            cx.notify();
+        }
+    }
+
     /// Coalesced background reload. The old model stays on screen until the new one is ready.
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
         if !self.reload_state.request() {
@@ -729,6 +1053,7 @@ impl AppView {
                 self.model = Some(model);
                 self.error = None;
                 self.notice = None;
+                self.clear_agent_composer_error();
                 // A watcher that failed while the store was absent gets another chance now.
                 if self.watcher.is_none() {
                     self.watch_failed = false;
@@ -769,20 +1094,18 @@ impl AppView {
                         model.nodes.contains_key(id) || model.ghosts.contains_key(id)
                     }) || removed.contains(id)
                 });
-                let keep = self.selected.as_ref().is_some_and(|id| {
-                    self.model
-                        .as_ref()
-                        .is_some_and(|model| model.nodes.contains_key(id))
-                });
-                if !keep {
-                    self.selected = None;
+                self.sync_selection_from_selected();
+                let order = self.visible_order();
+                self.selection.retain(&order);
+                self.selected = self.selection.primary.clone();
+                if self.selected.is_none() {
                     self.clear_extras();
                 }
                 // Keep the manual centres (the layout_with(...) case) through the toggle-aware
                 // projection rather than bypassing it.
                 self.rebuild_layout();
                 self.fit_pending = false;
-                if keep {
+                if self.selected.is_some() {
                     self.refresh_extras(cx);
                 }
                 // A live comparison must follow the store it was answered from.
@@ -819,6 +1142,11 @@ impl AppView {
             from: diff_engine::DiffSide::WorkingTree,
             to: diff_engine::DiffSide::WorkingTree,
         }));
+        // Multi-selection is a working-tree-only affordance; entering diff mode keeps only
+        // the primary/focused node.
+        self.sync_selection_from_selected();
+        self.selection.drop_extras();
+        self.selected = self.selection.primary.clone();
         // The user asked for this comparison, so the graph refits when its answer lands, and
         // the augmented projection is what the pane must frame from the first frame on.
         self.diff_refit = true;
@@ -848,7 +1176,7 @@ impl AppView {
         // The overlay's cards leave with the comparison: the working tree is displayed again,
         // and a selection that named one of those cards leaves with them.
         self.display_model();
-        self.drop_selection_that_left_the_displayed_model();
+        self.drop_selection_that_left_the_displayed_model(cx);
         self.rebuild_layout();
         self.fit_pending = true;
         self.fit_hold = true;
@@ -1088,7 +1416,7 @@ impl AppView {
             // them again — and a selection naming a card the new projection dropped goes too.
             // Only a compute the user asked for refits the graph.
             self.display_model();
-            self.drop_selection_that_left_the_displayed_model();
+            self.drop_selection_that_left_the_displayed_model(cx);
             self.rebuild_layout();
             if std::mem::take(&mut self.diff_refit) {
                 self.fit_pending = true;
@@ -1437,22 +1765,44 @@ impl AppView {
         cx.notify();
     }
 
-    /// `⌘q` follows the same confirm-then-proceed rule as `Esc`.
+    /// `⌘q` follows the same confirm-then-proceed rule as `Esc`, and guards a running agent.
     fn request_quit(&mut self, cx: &mut Context<Self>) {
-        let decision = self
+        let (dirty, warned) = self
+            .editor
+            .as_ref()
+            .map(|session| (session.is_dirty(), session.warn()))
+            .unwrap_or((false, false));
+        let editor_decision = self
             .editor
             .as_ref()
             .map(|session| crate::editor::quit_action(session.is_dirty(), session.warn()));
-        match decision {
-            Some(crate::editor::Esc::Warn) => {
-                if let Some(session) = self.editor.as_mut() {
-                    session.arm_warning();
+        match agent_ui::quit_decision(
+            dirty,
+            warned,
+            self.agent_is_running(),
+            self.agent_quit_armed,
+        ) {
+            QuitDecision::Warn => match editor_decision {
+                Some(crate::editor::Esc::Warn) => {
+                    if let Some(session) = self.editor.as_mut() {
+                        session.arm_warning();
+                    }
+                    self.notice = Some(crate::editor::UNSAVED_QUIT_NOTICE.into());
+                    self.toast = None;
+                    cx.notify();
                 }
-                self.notice = Some(crate::editor::UNSAVED_QUIT_NOTICE.into());
-                self.toast = None;
-                cx.notify();
+                None | Some(crate::editor::Esc::Close) => {
+                    self.agent_quit_armed = true;
+                    self.notice = Some(AGENT_QUIT_NOTICE.into());
+                    self.toast = None;
+                    cx.notify();
+                }
+            },
+            QuitDecision::Quit => cx.quit(),
+            QuitDecision::KillAndQuit => {
+                self.cancel_agent(cx);
+                cx.quit();
             }
-            None | Some(crate::editor::Esc::Close) => cx.quit(),
         }
     }
 
@@ -1516,6 +1866,121 @@ impl AppView {
             self.viewport = self.viewport.centred_on(&rect, Self::pane_size(self, window, cx));
             cx.notify();
         }
+    }
+
+    /// The visible graph-node order shared by every selection operation: `model.order`
+    /// filtered to real nodes (ghosts/unknowns excluded) and, while connectors are hidden,
+    /// excluding connector nodes.
+    pub(crate) fn visible_order(&self) -> Vec<String> {
+        let Some(model) = self.model.as_ref() else {
+            return Vec::new();
+        };
+        model
+            .order
+            .iter()
+            .filter(|id| {
+                let Some(node) = model.nodes.get(*id) else {
+                    return false;
+                };
+                !self.hide_connectors || node.kind != deccy::record::Kind::Connector
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Reconcile the multi-selection state with a direct assignment to `self.selected`.
+    /// A changed primary is treated as a fresh single selection so direct test/setup
+    /// assignments never inherit stale extras or anchors.
+    pub(crate) fn sync_selection_from_selected(&mut self) {
+        if self.selection.primary != self.selected {
+            self.selection.primary = self.selected.clone();
+            self.selection.extras.clear();
+            self.selection.anchor = self.selected.clone();
+        }
+        if self.selected.is_none() {
+            self.selection.clear();
+        }
+    }
+
+    /// A read-only view of the selection with `self.selected` as the authoritative primary.
+    fn effective_selection(&self) -> Selection {
+        let mut selection = self.selection.clone();
+        if selection.primary != self.selected {
+            selection.primary = self.selected.clone();
+            selection.extras.clear();
+            selection.anchor = self.selected.clone();
+        }
+        if self.selected.is_none() {
+            selection.clear();
+        }
+        selection
+    }
+
+    /// Selected ids in stable visible/store order (extras included).
+    pub(crate) fn selected_ids(&self) -> Vec<String> {
+        let order = self.visible_order();
+        self.effective_selection().ids_in_order(&order)
+    }
+
+    /// Whether `id` is the primary or an extra selected node.
+    pub(crate) fn is_selected(&self, id: &str) -> bool {
+        self.effective_selection().contains(id)
+    }
+
+    /// Plain selection: replace the whole selection with an eligible node and anchor there.
+    /// An ineligible id (unknown, ghost or hidden connector) is a no-op.
+    pub(crate) fn select_toggle(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.diff.is_some() {
+            self.select(id, cx);
+            return;
+        }
+        self.sync_selection_from_selected();
+        let order = self.visible_order();
+        if !order.iter().any(|item| item == &id) {
+            return;
+        }
+        self.clear_agent_composer_error();
+        let before = self.selected.clone();
+        self.selection.toggle(&id, &order);
+        self.selected = self.selection.primary.clone();
+        if self.selected.is_none() {
+            self.clear_extras();
+        } else if self.selected != before {
+            self.refresh_extras(cx);
+        }
+        cx.notify();
+    }
+
+    /// Shift-range selection from the anchor to `id`, unioned with the current selection.
+    pub(crate) fn select_extend(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.diff.is_some() {
+            self.select(id, cx);
+            return;
+        }
+        self.sync_selection_from_selected();
+        let order = self.visible_order();
+        if !order.iter().any(|item| item == &id) {
+            return;
+        }
+        self.clear_agent_composer_error();
+        let before = self.selected.clone();
+        self.selection.extend(&id, &order);
+        self.selected = self.selection.primary.clone();
+        if self.selected.is_none() {
+            self.clear_extras();
+        } else if self.selected != before {
+            self.refresh_extras(cx);
+        }
+        cx.notify();
+    }
+
+    /// Drop the whole selection (primary, extras and anchor) and its prose extras.
+    pub(crate) fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selection.clear();
+        self.selected = None;
+        self.clear_extras();
+        self.clear_agent_composer_error();
+        cx.notify();
     }
 
     pub(crate) fn clear_extras(&mut self) {
@@ -1794,7 +2259,9 @@ impl AppView {
         match action {
             Intent::Search => self.focus_search(window, cx),
             Intent::Escape => {
-                if self.diff_text_viewer.is_some() {
+                if self.agent_composer.is_some() {
+                    self.close_agent_composer(window, cx);
+                } else if self.diff_text_viewer.is_some() {
                     self.close_text_diff(cx);
                 } else if self.settings_open {
                     self.settings_open = false;
@@ -1808,8 +2275,7 @@ impl AppView {
                 } else if self.actions_open {
                     self.actions_open = false;
                 } else {
-                    self.selected = None;
-                    self.clear_extras();
+                    self.clear_selection(cx);
                 }
                 cx.notify();
             }
@@ -1876,7 +2342,13 @@ impl Render for AppView {
         if self.search_sub.is_none() {
             self.search_sub = Some(cx.subscribe(&self.search_input, Self::on_search_input));
         }
-        let (feedback, feedback_color) = if let Some(toast) = &self.toast {
+        let (feedback, feedback_color) = if self.agent_is_running() {
+            if let Some(notice) = &self.notice {
+                (notice.clone(), *theme::DANGER)
+            } else {
+                ("running agent".to_string(), *theme::WARN)
+            }
+        } else if let Some(toast) = &self.toast {
             (toast.clone(), *theme::ACCENT)
         } else if let Some(label) = &self.running {
             (format!("running {label}"), *theme::WARN)
@@ -3149,10 +3621,15 @@ mod tests {
             .expect("the Escape arm must check the filter menu before deselecting");
         let deselect = arm
             .find("self.selected = None")
+            .or_else(|| arm.find("self.selected.take()"))
+            .or_else(|| arm.find("clear_selection("))
             .expect("the Escape arm must still deselect when no menu is open");
+        let composer_close = arm
+            .find("agent_composer")
+            .expect("the Escape arm must close the Stage C2 agent composer first");
         assert!(
-            close < deselect,
-            "`filters_open` at {close} must precede `self.selected = None` at {deselect}: {arm:?}"
+            composer_close < close && close < deselect,
+            "`agent_composer` at {composer_close} must precede `filters_open` at {close}, which must precede `self.selected = None` at {deselect}: {arm:?}"
         );
         let actions_close = arm
             .find("actions_open")
@@ -3446,10 +3923,16 @@ mod tests {
             "fit_pending = true",
             "cx.notify()",
             "Connector",
-            "selected = None",
         ] {
             assert!(toggle.contains(needle), "toggle_hide_connectors must do {needle:?}: {toggle:?}");
         }
+        assert!(
+            toggle.contains("selected = None")
+                || toggle.contains("selected.take()")
+                || toggle.contains("clear_selection(")
+                || toggle.contains("retain("),
+            "toggle_hide_connectors must reconcile the selection when hiding connectors: {toggle:?}"
+        );
 
         let panels = production_source("panels.rs");
         let toolbar = function_source(&panels, "fn render_toolbar(");
@@ -3515,12 +3998,19 @@ mod tests {
             }
         }
         let arm = &arm[..end];
+        let composer = arm
+            .find("agent_composer")
+            .expect("Escape must close the Stage C2 agent composer first");
         let settings = arm.find("settings_open").expect("Escape must close settings");
         let filters = arm.find("filters_open").expect("Escape must close filters");
-        let selected = arm.find("selected = None").expect("Escape must still deselect");
+        let selected = arm
+            .find("selected = None")
+            .or_else(|| arm.find("selected.take()"))
+            .or_else(|| arm.find("clear_selection("))
+            .expect("Escape must still deselect");
         assert!(
-            settings < filters && filters < selected,
-            "Escape order settings < filters < selection, got {settings} / {filters} / {selected}: {arm:?}"
+            composer < settings && settings < filters && filters < selected,
+            "Escape order composer < settings < filters < selection, got {composer} / {settings} / {filters} / {selected}: {arm:?}"
         );
         if let Some(search) = arm.find("search.clear(") {
             assert!(
@@ -3589,15 +4079,25 @@ mod tests {
         for needle in [
             "\"drawer-tab-terminal\"",
             "\"drawer-tab-outputs\"",
+            "\"drawer-tab-agent\"",
             "match view.drawer_tab",
         ] {
             assert!(drawer.contains(needle), "render_drawer must contain {needle:?}");
         }
         let terminal_at = drawer.find("DrawerTab::Terminal").expect("terminal match arm");
         let outputs_at = drawer.find("DrawerTab::Outputs").expect("outputs match arm");
-        assert!(terminal_at < outputs_at, "terminal tab must precede outputs tab");
+        let agent_at = drawer.find("DrawerTab::Agent =>").expect("agent match arm");
+        assert!(
+            terminal_at < outputs_at && outputs_at < agent_at,
+            "terminal tab must precede outputs tab, which precedes agent tab"
+        );
         let terminal_arm = &drawer[terminal_at..outputs_at];
-        let outputs_arm = &drawer[outputs_at..];
+        let outputs_arm = &drawer[outputs_at..agent_at];
+        let agent_arm = &drawer[agent_at..];
+        assert!(
+            !agent_arm.contains("\"terminal-pane\""),
+            "the agent tab must not mount the terminal pane: {agent_arm:?}"
+        );
         assert!(
             terminal_arm.contains("\"terminal-pane\"") || terminal_arm.contains("terminal_pane"),
             "only the terminal tab may mount the terminal pane: {terminal_arm:?}"
@@ -6450,7 +6950,11 @@ mod tests {
         let escape = on_key.find("Intent::Escape =>").expect("Escape arm in on_key");
         let arm = &on_key[escape..];
         let actions_at = arm.find("actions_open = false").expect("Escape must close actions_open");
-        let deselect_at = arm.find("self.selected = None").expect("Escape must still deselect");
+        let deselect_at = arm
+            .find("self.selected = None")
+            .or_else(|| arm.find("self.selected.take()"))
+            .or_else(|| arm.find("clear_selection("))
+            .expect("Escape must still deselect");
         assert!(
             actions_at < deselect_at,
             "Escape actions_open=false at {actions_at} must precede deselect at {deselect_at}: {arm:?}"
@@ -6759,6 +7263,661 @@ mod tests {
         );
         assert!(setter.contains("cx.notify()"), "changing the layout must notify: {setter:?}");
     }
+    // ---------------------------------------------------------------------------------------
+    // Stage B1: multi-node graph selection (primary stays `view.selected`).
+
+    /// A four-card working-tree store: decisions `a`, `b`, `c` in store order, a connector
+    /// `conn` pinned between `a` and `b`, and a dangling pin whose target is a ghost `ghost`.
+    struct SelectionFixture {
+        a: String,
+        b: String,
+        c: String,
+        conn: String,
+        ghost: String,
+    }
+
+    fn selection_fixture(store: &Store) -> SelectionFixture {
+        let a = "x".repeat(32);
+        let b = "y".repeat(32);
+        let c = "z".repeat(32);
+        let conn = "w".repeat(32);
+        let ghost = "q".repeat(32);
+        let zero = "0".repeat(64);
+        for (id, title) in [(&a, "A"), (&b, "B"), (&c, "C")] {
+            fs::write(
+                store.root.join(".deccy/nodes").join(format!("{id}.json")),
+                format!(
+                    "{{\"claims\":{{}},\"id\":\"{id}\",\"kind\":\"decision\",\"rationale\":null,\"title\":\"{title}\",\"type\":\"text\"}}\n"
+                ),
+            )
+            .expect("write decision fixture");
+        }
+        fs::write(
+            store.root.join(".deccy/nodes").join(format!("{conn}.json")),
+            format!(
+                "{{\"claims\":{{}},\"id\":\"{conn}\",\"kind\":\"connector\",\"rationale\":null,\"title\":\"Check\",\"type\":\"non-contradiction\",\"head\":[{{\"at\":\"{zero}\",\"id\":\"{a}\"}}],\"tail\":[{{\"at\":\"{zero}\",\"id\":\"{ghost}\"}},{{\"at\":\"{zero}\",\"id\":\"{b}\"}}]}}\n"
+            ),
+        )
+        .expect("write connector fixture");
+        SelectionFixture { a, b, c, conn, ghost }
+    }
+
+    #[gpui::test]
+    fn stage_b1_toggle_click_builds_multi_selection_and_promotes_in_store_order(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_stage2(cx);
+        let store = Store::new();
+        let fixture = selection_fixture(&store);
+        let (view, mut cx) = stage2_window!(cx, store);
+        let order = view.read_with(cx, |view: &super::AppView, _| {
+            let model = view.model.as_ref().expect("fixture must load");
+            (model.order.clone(), model.ghosts.contains_key(&fixture.ghost))
+        });
+        assert!(
+            order.1,
+            "fixture must contain the dangling-pin ghost: {:?}",
+            order.0
+        );
+        let (a, b, c) = (fixture.a, fixture.b, fixture.c);
+        let (ghost, unknown) = (fixture.ghost, "p".repeat(32));
+
+        // Plain selection is single and anchors there; unknown/ghost ids never select.
+        view.update(cx, |view, cx| view.select(a.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone()]);
+            assert!(view.is_selected(&a));
+            assert!(!view.is_selected(&b));
+        });
+        view.update(cx, |view, cx| view.select(ghost.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()), "ghost click must not select");
+            assert_eq!(view.selected_ids(), vec![a.clone()]);
+        });
+        view.update(cx, |view, cx| view.select(unknown.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()), "unknown click must not select");
+        });
+
+        // Toggling adds, makes the new node primary, and keeps the old primary as an extra.
+        view.update(cx, |view, cx| view.select_toggle(b.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(b.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone(), b.clone()]);
+            assert!(view.is_selected(&a) && view.is_selected(&b));
+            assert!(!view.is_selected(&c));
+        });
+
+        view.update(cx, |view, cx| view.select_toggle(c.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(c.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone(), b.clone(), c.clone()]);
+        });
+
+        // Removing a non-primary extra leaves the primary alone.
+        view.update(cx, |view, cx| view.select_toggle(b.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(c.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone(), c.clone()]);
+            assert!(!view.is_selected(&b));
+        });
+
+        // Removing the primary promotes the earliest remaining selected node in store order.
+        view.update(cx, |view, cx| view.select_toggle(c.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone()]);
+        });
+
+        // Removing the last selected node clears primary and extras; ghost/unknown toggles no-op.
+        view.update(cx, |view, cx| view.select_toggle(a.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected, None);
+            assert!(view.selected_ids().is_empty());
+            assert!(!view.is_selected(&a));
+        });
+        view.update(cx, |view, cx| view.select_toggle(ghost.clone(), cx));
+        view.update(cx, |view, cx| view.select_toggle(unknown.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected, None);
+            assert!(view.selected_ids().is_empty());
+        });
+
+        // Direct select(id) remains single-selection and clears extras.
+        view.update(cx, |view, cx| {
+            view.select(a.clone(), cx);
+            view.select_toggle(c.clone(), cx);
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected_ids(), vec![a.clone(), c.clone()]);
+        });
+        view.update(cx, |view, cx| view.select(b.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(b.as_str()));
+            assert_eq!(view.selected_ids(), vec![b.clone()], "select(id) clears extras");
+        });
+    }
+
+    #[gpui::test]
+    fn stage_b1_shift_click_extends_visible_store_order_union_and_ignores_ghosts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_stage2(cx);
+        let store = Store::new();
+        let fixture = selection_fixture(&store);
+        let (view, mut cx) = stage2_window!(cx, store);
+        let (a, b, c) = (fixture.a, fixture.b, fixture.c);
+
+        view.update(cx, |view, cx| view.select(a.clone(), cx));
+        view.update(cx, |view, cx| view.select_extend(c.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(c.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone(), b.clone(), c.clone()]);
+        });
+
+        // A new plain click resets the anchor and extras; extension then runs from there.
+        view.update(cx, |view, cx| view.select(b.clone(), cx));
+        view.update(cx, |view, cx| view.select_extend(a.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone(), b.clone()]);
+        });
+
+        // Ineligible ghost/unknown shift clicks do not change the selection.
+        view.update(cx, |view, cx| view.select_extend(fixture.ghost.clone(), cx));
+        view.update(cx, |view, cx| view.select_extend("p".repeat(32), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone(), b.clone()]);
+        });
+    }
+
+    #[gpui::test]
+    fn stage_b1_hide_connectors_drops_hidden_connectors_and_promotes_or_clears(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_stage2(cx);
+        let store = Store::new();
+        let fixture = selection_fixture(&store);
+        let (view, mut cx) = stage2_window!(cx, store);
+        let (a, conn) = (fixture.a, fixture.conn);
+
+        // Select decision a plus connector; connector becomes primary.
+        view.update(cx, |view, cx| {
+            view.select(a.clone(), cx);
+            view.select_toggle(conn.clone(), cx);
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(conn.as_str()));
+            assert!(view.selected_ids().contains(&a));
+            assert!(view.selected_ids().contains(&conn));
+        });
+
+        // Hiding connectors drops the connector and promotes remaining decision a.
+        view.update(cx, |view, cx| view.toggle_hide_connectors(cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone()]);
+            assert!(!view.is_selected(&conn));
+        });
+
+        // Hidden connectors are not selectable by plain/toggle/extend while hidden.
+        view.update(cx, |view, cx| view.select_toggle(conn.clone(), cx));
+        view.update(cx, |view, cx| view.select_extend(conn.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert!(!view.is_selected(&conn));
+            assert_eq!(view.selected_ids(), vec![a.clone()]);
+        });
+
+        // Show connectors again, select only the connector, then hide: no remaining
+        // node to promote, so the whole selection clears.
+        view.update(cx, |view, cx| view.toggle_hide_connectors(cx));
+        view.update(cx, |view, cx| view.select(conn.clone(), cx));
+        view.update(cx, |view, cx| view.toggle_hide_connectors(cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected, None);
+            assert!(view.selected_ids().is_empty());
+            assert!(!view.is_selected(&conn));
+        });
+    }
+
+    #[gpui::test]
+    fn stage_b1_escape_and_clear_selection_drop_all_selected_nodes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt;
+        init_stage2(cx);
+        let store = Store::new();
+        let fixture = selection_fixture(&store);
+        let (view, mut cx) = stage2_window!(cx, store);
+        let (a, b) = (fixture.a, fixture.b);
+        view.update(cx, |view, cx| {
+            view.select(a.clone(), cx);
+            view.select_toggle(b.clone(), cx);
+        });
+        draw_stage2(&mut cx, 2);
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected_ids(), vec![a.clone(), b.clone()]);
+        });
+        cx.update(|window, cx| window.press("escape", cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected, None, "Escape must clear the primary selection");
+            assert!(view.selected_ids().is_empty(), "Escape must clear extras too");
+            assert!(!view.is_selected(&a) && !view.is_selected(&b));
+        });
+
+        // The shared clear helper drops every selected node and the prose extras.
+        view.update(cx, |view, cx| {
+            view.select(a.clone(), cx);
+            view.select_toggle(b.clone(), cx);
+        });
+        view.update(cx, |view, cx| view.clear_selection(cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected, None);
+            assert!(view.selected_ids().is_empty());
+            assert!(view.prose.is_none() && view.prose_view.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn stage_b1_diff_mode_clears_extras_and_modifier_clicks_stay_single(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_stage2(cx);
+        let store = Store::new();
+        let fixture = selection_fixture(&store);
+        let (view, mut cx) = stage2_window!(cx, store);
+        let (a, b, c) = (fixture.a, fixture.b, fixture.c);
+        view.update(cx, |view, cx| {
+            view.select(a.clone(), cx);
+            view.select_toggle(b.clone(), cx);
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected_ids(), vec![a.clone(), b.clone()]);
+        });
+
+        // Entering diff mode keeps only the primary.
+        view.update(cx, |view, cx| view.toggle_diff(cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert!(view.diff.is_some(), "fixture must enter diff mode");
+            assert_eq!(view.selected.as_deref(), Some(b.as_str()));
+            assert_eq!(view.selected_ids(), vec![b.clone()], "diff mode drops extras");
+        });
+
+        // Platform-modifier click in diff mode behaves like plain single select
+        // (the safe pre-Stage-B1 behavior): it replaces primary and creates no extras.
+        view.update(cx, |view, cx| view.select_toggle(c.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(c.as_str()));
+            assert_eq!(view.selected_ids(), vec![c.clone()]);
+            assert!(!view.is_selected(&a) && !view.is_selected(&b));
+        });
+        // Shift-extension also degrades to plain single select in diff mode.
+        view.update(cx, |view, cx| view.select_extend(a.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone()]);
+        });
+        view.update(cx, |view, cx| view.close_diff(cx));
+    }
+
+    #[gpui::test]
+    fn stage_b1_reload_reconciles_selection_and_promotes_or_clears(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_stage2(cx);
+        let store = Store::new();
+        let fixture = selection_fixture(&store);
+        let (view, mut cx) = stage2_window!(cx, store);
+        let (a, b, c) = (fixture.a, fixture.b, fixture.c);
+        view.update(cx, |view, cx| {
+            view.select(a.clone(), cx);
+            view.select_toggle(b.clone(), cx);
+            view.select_toggle(c.clone(), cx);
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(c.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone(), b.clone(), c.clone()]);
+        });
+
+        // Drop an extra: it leaves the selection, primary stays.
+        fs::remove_file(store.root.join(".deccy/nodes").join(format!("{b}.json")))
+            .expect("remove b");
+        let fresh = Model::load(&store.root).expect("reload without b");
+        view.update(cx, |view, cx| view.apply_load(Ok(fresh), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(c.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone(), c.clone()]);
+            assert!(!view.is_selected(&b));
+        });
+
+        // Drop the primary: promote the earliest remaining selected node in store order.
+        fs::remove_file(store.root.join(".deccy/nodes").join(format!("{c}.json")))
+            .expect("remove c");
+        let fresh = Model::load(&store.root).expect("reload without c");
+        view.update(cx, |view, cx| view.apply_load(Ok(fresh), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone()]);
+        });
+
+        // Drop the last selected node: everything clears (no extras without primary).
+        fs::remove_file(store.root.join(".deccy/nodes").join(format!("{a}.json")))
+            .expect("remove a");
+        let fresh = Model::load(&store.root).expect("reload without a");
+        view.update(cx, |view, cx| view.apply_load(Ok(fresh), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected, None);
+            assert!(view.selected_ids().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn stage_b1_keyboard_navigation_and_search_cycling_clear_extras(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt;
+        init_stage2(cx);
+        let store = Store::new();
+        let fixture = selection_fixture(&store);
+        let (view, mut cx) = stage2_window!(cx, store);
+        let (a, b, c) = (fixture.a.clone(), fixture.b.clone(), fixture.c.clone());
+        let conn = fixture.conn.clone();
+
+        // j advances in store order through select(id), which clears extras.
+        view.update(cx, |view, cx| {
+            view.select(a.clone(), cx);
+            view.select_toggle(b.clone(), cx);
+        });
+        draw_stage2(&mut cx, 2);
+        cx.update(|window, cx| window.press("j", cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(c.as_str()), "j moves from b to c");
+            assert_eq!(view.selected_ids(), vec![c.clone()], "j clears extras");
+        });
+
+        // k also remains single-selection. The fixture's connector is the last card in
+        // visible store order (decisions sort before connectors), so k from a wraps there.
+        view.update(cx, |view, cx| view.select_toggle(a.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone(), c.clone()]);
+        });
+        cx.update(|window, cx| window.press("k", cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(conn.as_str()), "k wraps from a to the last visible card");
+            assert_eq!(view.selected_ids(), vec![conn.clone()], "k clears extras");
+        });
+
+        // Search match cycling also goes through single-selection select(id).
+        view.update(cx, |view, cx| {
+            view.select(a.clone(), cx);
+            view.select_toggle(b.clone(), cx);
+            view.search.query = "zzzz".to_string();
+        });
+        view.update(cx, |view, cx| view.cycle_search(true, cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(c.as_str()));
+            assert_eq!(view.selected_ids(), vec![c.clone()], "search cycling clears extras");
+        });
+    }
+
+    #[gpui::test]
+    fn stage_b1_direct_assignment_and_ghost_rejection_keep_selection_invariants(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_stage2(cx);
+        let store = Store::new();
+        let fixture = selection_fixture(&store);
+        let (view, mut cx) = stage2_window!(cx, store);
+        let (a, b, c) = (fixture.a, fixture.b, fixture.c);
+        let ghost = fixture.ghost;
+        let unknown = "p".repeat(32);
+
+        // Build a three-node selection: plain a anchors there, toggle b then c.
+        view.update(cx, |view, cx| {
+            view.select(a.clone(), cx);
+            view.select_toggle(b.clone(), cx);
+            view.select_toggle(c.clone(), cx);
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(c.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone(), b.clone(), c.clone()]);
+            assert_eq!(view.selection.anchor(), Some(a.as_str()));
+            assert_eq!(view.selection.extras().len(), 2);
+        });
+
+        // Ghost and unknown ids are rejected by every selection operation without
+        // touching the current multi-selection or its anchor.
+        for ineligible in [ghost.clone(), unknown.clone()] {
+            view.update(cx, |view, cx| {
+                view.select(ineligible.clone(), cx);
+                view.select_toggle(ineligible.clone(), cx);
+                view.select_extend(ineligible.clone(), cx);
+            });
+            view.read_with(cx, |view: &super::AppView, _| {
+                assert_eq!(view.selected.as_deref(), Some(c.as_str()));
+                assert_eq!(view.selected_ids(), vec![a.clone(), b.clone(), c.clone()]);
+                assert_eq!(view.selection.anchor(), Some(a.as_str()));
+                assert_eq!(view.selection.extras().len(), 2);
+            });
+        }
+
+        // A direct assignment to `view.selected` is read as a fresh single selection
+        // (no stale extras), and the next mutation syncs the internal anchor there too.
+        view.update(cx, |view, _| {
+            view.selected = Some(b.clone());
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected_ids(), vec![b.clone()]);
+            assert!(view.is_selected(&b));
+            assert!(!view.is_selected(&a) && !view.is_selected(&c));
+        });
+        view.update(cx, |view, cx| view.select_extend(c.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(c.as_str()));
+            assert_eq!(view.selected_ids(), vec![b.clone(), c.clone()]);
+            assert_eq!(view.selection.anchor(), Some(b.as_str()));
+            assert!(
+                !view.is_selected(&a),
+                "a direct assignment must not let the previous selection's anchor leak into the range"
+            );
+        });
+
+        // Direct assignment to None hides the stale internal selection and the next
+        // operation starts clean rather than resurrecting old extras.
+        view.update(cx, |view, _| {
+            view.selected = None;
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected, None);
+            assert!(view.selected_ids().is_empty());
+            assert!(!view.is_selected(&b) && !view.is_selected(&c));
+        });
+        view.update(cx, |view, cx| view.select_toggle(a.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone()]);
+            assert!(view.selection.extras().is_empty());
+            assert_eq!(view.selection.anchor(), Some(a.as_str()));
+        });
+
+        // Plain select(id) on the current primary still clears extras and re-anchors.
+        view.update(cx, |view, cx| {
+            view.select_toggle(b.clone(), cx);
+            view.select_toggle(c.clone(), cx);
+        });
+        view.update(cx, |view, cx| view.select(c.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(c.as_str()));
+            assert_eq!(view.selected_ids(), vec![c.clone()]);
+            assert!(view.selection.extras().is_empty());
+            assert_eq!(view.selection.anchor(), Some(c.as_str()));
+        });
+    }
+
+    #[gpui::test]
+    fn stage_b1_clear_paths_drop_real_prose_extras_and_selection_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt;
+        init_stage2(cx);
+        let store = Store::new();
+        let fixture = selection_fixture(&store);
+        let (a, c) = (fixture.a, fixture.c);
+        // Give c real prose so `prose` is distinguishable from its empty default.
+        fs::create_dir_all(store.root.join(".deccy/rationale")).expect("create rationale dir");
+        fs::write(store.root.join(".deccy/rationale/c.md"), b"c prose\n")
+            .expect("write rationale fixture");
+        fs::write(
+            store.root.join(".deccy/nodes").join(format!("{c}.json")),
+            format!(
+                "{{\"claims\":{{}},\"id\":\"{c}\",\"kind\":\"decision\",\"rationale\":\"rationale/c.md\",\"title\":\"C\",\"type\":\"text\"}}\n"
+            ),
+        )
+        .expect("rewrite c with rationale");
+        let (view, mut cx) = stage2_window!(cx, store);
+
+        view.update(cx, |view, cx| {
+            view.select(a.clone(), cx);
+            view.select_toggle(c.clone(), cx);
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected_ids(), vec![a.clone(), c.clone()]);
+            assert!(
+                view.prose.as_deref().is_some_and(|text| text.contains("c prose")),
+                "fixture: the selected primary carries prose: {:?}",
+                view.prose
+            );
+        });
+
+        // Escape clears primary, extras, anchor and the prose extras with them.
+        draw_stage2(&mut cx, 2);
+        cx.update(|window, cx| window.press("escape", cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected, None);
+            assert!(view.selected_ids().is_empty());
+            assert!(view.selection.extras().is_empty());
+            assert_eq!(view.selection.anchor(), None);
+            assert!(view.prose.is_none() && view.prose_view.is_none());
+        });
+
+        // A reload that drops the primary and its extra clears the prose extras too.
+        view.update(cx, |view, cx| {
+            view.select(a.clone(), cx);
+            view.select_toggle(c.clone(), cx);
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert!(view.prose.is_some(), "fixture: prose loaded again");
+        });
+        fs::remove_file(store.root.join(".deccy/nodes").join(format!("{c}.json")))
+            .expect("remove c");
+        fs::remove_file(store.root.join(".deccy/nodes").join(format!("{a}.json")))
+            .expect("remove a");
+        let fresh = Model::load(&store.root).expect("reload without a or c");
+        view.update(cx, |view, cx| view.apply_load(Ok(fresh), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected, None);
+            assert!(view.selected_ids().is_empty());
+            assert!(view.selection.extras().is_empty());
+            assert_eq!(view.selection.anchor(), None);
+            assert!(view.prose.is_none() && view.prose_view.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn stage_b1_hide_connectors_drops_a_hidden_extra_and_clears_any_hidden_anchor(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_stage2(cx);
+        let store = Store::new();
+        let fixture = selection_fixture(&store);
+        let (view, mut cx) = stage2_window!(cx, store);
+        let (a, b, conn) = (fixture.a, fixture.b, fixture.conn);
+
+        // Decision primary with a connector extra: hiding drops the extra and keeps a,
+        // and clears the anchor that named the now-hidden connector.
+        view.update(cx, |view, cx| {
+            view.select(conn.clone(), cx);
+            view.select_toggle(a.clone(), cx);
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone(), conn.clone()]);
+            assert_eq!(view.selection.anchor(), Some(conn.as_str()));
+        });
+        view.update(cx, |view, cx| view.toggle_hide_connectors(cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone()]);
+            assert!(view.selection.extras().is_empty());
+            assert_eq!(view.selection.anchor(), None);
+        });
+        view.update(cx, |view, cx| view.toggle_hide_connectors(cx));
+
+        // Anchor on a connector that is no longer selected: hiding connectors still
+        // reconciles the anchor, so showing connectors again cannot resurrect a range
+        // through the previously hidden connector.
+        view.update(cx, |view, cx| {
+            view.select(conn.clone(), cx);
+            view.select_toggle(a.clone(), cx);
+            view.select_toggle(conn.clone(), cx);
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone()]);
+            assert_eq!(view.selection.anchor(), Some(conn.as_str()));
+        });
+        view.update(cx, |view, cx| view.toggle_hide_connectors(cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(a.as_str()));
+            assert_eq!(view.selected_ids(), vec![a.clone()]);
+            assert_eq!(
+                view.selection.anchor(),
+                None,
+                "hiding connectors must clear a hidden anchor even when no selected node is a connector"
+            );
+        });
+        view.update(cx, |view, cx| view.toggle_hide_connectors(cx));
+        view.update(cx, |view, cx| view.select_extend(b.clone(), cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(view.selected.as_deref(), Some(b.as_str()));
+            assert_eq!(
+                view.selected_ids(),
+                vec![a.clone(), b.clone()],
+                "a hidden anchor must not resurrect a range through the connector"
+            );
+        });
+    }
+
+    #[test]
+    fn stage_b1_escape_and_hide_connectors_source_accepts_selection_clear_helpers() {
+        let source = production_source("view.rs");
+        let on_key = function_source(&source, "fn on_key(");
+        let escape = on_key.find("Intent::Escape =>").expect("Escape arm in on_key");
+        let arm = &on_key[escape..];
+        let deselect = arm
+            .find("self.selected = None")
+            .or_else(|| arm.find("clear_selection("))
+            .expect("Escape must clear the selection (primary and extras)");
+        let filters = arm.find("filters_open").expect("Escape checks filters first");
+        assert!(filters < deselect, "filters still close before selection clears: {arm:?}");
+
+        let toggle = function_source(&source, "fn toggle_hide_connectors(");
+        assert!(
+            toggle.contains("Connector") && toggle.contains("hide_connectors"),
+            "toggle_hide_connectors must still identify hidden connectors: {toggle:?}"
+        );
+        assert!(
+            toggle.contains("selected = None")
+                || toggle.contains("clear_selection(")
+                || toggle.contains("retain(")
+                || toggle.contains("drop_hidden"),
+            "toggle_hide_connectors must reconcile the selection when hiding connectors: {toggle:?}"
+        );
+    }
+
 }
 
 #[cfg(test)]

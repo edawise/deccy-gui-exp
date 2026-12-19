@@ -1,4 +1,7 @@
 mod actions;
+mod agent;
+mod agent_run;
+mod agent_ui;
 mod diff_engine;
 mod diff_view;
 mod editor;
@@ -8,11 +11,15 @@ mod model;
 mod panels;
 mod prose;
 mod revisions;
+mod selection;
 mod settings;
 mod terminal;
 mod theme;
 mod view;
 mod watch;
+
+#[cfg(test)]
+mod agent_ui_tests;
 
 use std::env;
 use std::fs;
