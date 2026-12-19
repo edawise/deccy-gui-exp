@@ -20,6 +20,12 @@ pub struct Settings {
     pub group_by_type: bool,
     pub group_layout: GroupLayout,
     pub node_colors: BTreeMap<String, String>,
+    pub agent: Option<crate::agent::AgentConfig>,
+    pub agent_error: Option<String>,
+    /// Raw invalid `agent` JSON, preserved verbatim for re-emission.
+    agent_raw: Option<Value>,
+    /// Unknown fields inside a valid `agent` object, preserved for re-emission.
+    agent_extra: Map<String, Value>,
     extra: Map<String, Value>,
 }
 
@@ -30,6 +36,10 @@ impl Default for Settings {
             group_by_type: true,
             group_layout: GroupLayout::default(),
             node_colors: BTreeMap::new(),
+            agent: None,
+            agent_error: None,
+            agent_raw: None,
+            agent_extra: Map::new(),
             extra: Map::new(),
         }
     }
@@ -38,6 +48,43 @@ impl Default for Settings {
 /// The store's settings file lives beside its `.deccy/nodes` directory.
 pub fn path(root: &Path) -> PathBuf {
     root.join(".deccy").join("settings.json")
+}
+
+fn parse_agent(
+    value: &Value,
+) -> Result<(crate::agent::AgentConfig, Map<String, Value>), String> {
+    let fields = match value {
+        Value::Object(fields) => fields,
+        _ => {
+            return Err(
+                "agent must be a JSON object with a \"command\" array of strings".into(),
+            )
+        }
+    };
+    let command = match fields.get("command") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| match item {
+                Value::String(text) => Ok(text.clone()),
+                _ => Err(format!("agent.command[{index}] must be a string")),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("agent.command must be an array of strings".into()),
+        None => {
+            return Err("agent.command is required and must be an array of strings".into())
+        }
+    };
+    let config = crate::agent::AgentConfig { command };
+    config
+        .validate()
+        .map_err(|error| format!("agent command is invalid: {error}"))?;
+    let extra = fields
+        .iter()
+        .filter(|(key, _)| key.as_str() != "command")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    Ok((config, extra))
 }
 
 /// Parse a settings document. Missing fields default; any wrong type is an error.
@@ -82,6 +129,13 @@ pub fn parse(text: &str) -> Result<Settings, String> {
             .collect::<Result<_, _>>()?,
         Some(_) => return Err("nodeColors must be a JSON object".into()),
     };
+    let (agent, agent_error, agent_raw, agent_extra) = match fields.get("agent") {
+        None => (None, None, None, Map::new()),
+        Some(value) => match parse_agent(value) {
+            Ok((config, extras)) => (Some(config), None, None, extras),
+            Err(error) => (None, Some(error), Some(value.clone()), Map::new()),
+        },
+    };
     let extra = fields
         .into_iter()
         .filter(|(key, _)| {
@@ -89,6 +143,7 @@ pub fn parse(text: &str) -> Result<Settings, String> {
                 && key != "groupByType"
                 && key != "groupLayout"
                 && key != "nodeColors"
+                && key != "agent"
         })
         .collect();
     Ok(Settings {
@@ -96,6 +151,10 @@ pub fn parse(text: &str) -> Result<Settings, String> {
         group_by_type,
         group_layout,
         node_colors,
+        agent,
+        agent_error,
+        agent_raw,
+        agent_extra,
         extra,
     })
 }
@@ -125,6 +184,26 @@ pub fn render(settings: &Settings) -> String {
                 .collect(),
         ),
     ));
+    if let Some(config) = &settings.agent {
+        let mut agent = Map::new();
+        agent.insert(
+            "command".into(),
+            Value::Array(
+                config
+                    .command
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+        for (key, value) in &settings.agent_extra {
+            agent.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        fields.push(("agent".into(), Value::Object(agent)));
+    } else if let Some(raw) = &settings.agent_raw {
+        fields.push(("agent".into(), raw.clone()));
+    }
     fields.extend(settings.extra.iter().map(|(key, value)| (key.clone(), value.clone())));
 
     let mut out = String::from("{\n");
@@ -215,6 +294,8 @@ pub fn color_for<'a>(settings: &'a Settings, kind_type: &str) -> Option<&'a str>
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+
+    use serde_json::Value;
 
     fn settings(text: &str) -> super::Settings {
         super::parse(text).expect("parse settings fixture")
@@ -613,6 +694,363 @@ mod tests {
         assert_eq!(super::color_for(&parsed, "Text"), Some("raw-value"));
         assert_eq!(super::color_for(&parsed, "TEXT"), None);
         assert_eq!(super::color_for(&parsed, "missing"), None);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Optional CLI-agent configuration. Parsing a bad agent must not poison visual settings.
+    // `Settings` exposes `pub agent: Option<crate::agent::AgentConfig>` and
+    // `pub agent_error: Option<String>`; raw invalid JSON is preserved for re-emission.
+
+    #[test]
+    fn agent_missing_is_accepted_and_not_injected_by_render() {
+        let parsed = settings("{}");
+        assert_eq!(parsed.agent, None);
+        assert_eq!(parsed.agent_error, None);
+        assert_eq!(super::Settings::default().agent, None);
+        assert_eq!(super::Settings::default().agent_error, None);
+        let rendered = super::render(&parsed);
+        assert!(
+            !rendered.contains("\"agent\""),
+            "render must not inject an agent key when none was configured: {rendered:?}"
+        );
+
+        // A merely similar key is unknown, not the agent setting.
+        let parsed = settings(r##"{"hideEvaluation":true,"agentExtra":{"command":["x"]}}"##);
+        assert_eq!(parsed.agent, None);
+        assert_eq!(parsed.agent_error, None);
+        assert!(parsed.hide_evaluation);
+        let rendered = super::render(&parsed);
+        assert!(!rendered.contains("\"agent\":"), "agentExtra must not become agent: {rendered:?}");
+        assert!(rendered.contains("\"agentExtra\""), "unknown agentExtra stays verbatim: {rendered:?}");
+    }
+
+    #[test]
+    fn valid_agent_parses_renders_round_trips_and_survives_merge() {
+        let commands = [
+            vec!["simple-agent".to_string()],
+            vec![
+                "agent".to_string(),
+                "--stdin".to_string(),
+                "--model".to_string(),
+                "fast mode".to_string(),
+            ],
+            vec!["agent".to_string(), "{prompt}".to_string()],
+            vec![
+                "/opt/bin/agent".to_string(),
+                "--prompt".to_string(),
+                "{prompt}".to_string(),
+                "--quiet".to_string(),
+            ],
+        ];
+        for command in commands {
+            let document = serde_json::json!({
+                "hideEvaluation": true,
+                "groupByType": false,
+                "groupLayout": "clusters",
+                "nodeColors": { "Keep": "#112233" },
+                "agent": { "command": command },
+            });
+            let parsed = settings(&document.to_string());
+            assert_eq!(parsed.agent_error, None, "valid command {command:?} must not report an error");
+            let expected = crate::agent::AgentConfig {
+                command: command.clone(),
+            };
+            assert_eq!(parsed.agent, Some(expected.clone()));
+            assert!(parsed.hide_evaluation);
+            assert!(!parsed.group_by_type);
+            assert_eq!(parsed.group_layout, super::GroupLayout::Clusters);
+            assert_eq!(parsed.node_colors.get("Keep").map(String::as_str), Some("#112233"));
+
+            let rendered = super::render(&parsed);
+            assert_eq!(
+                rendered.matches("\"agent\":").count(),
+                1,
+                "valid agent must render exactly once as a known field: {rendered:?}"
+            );
+            let rendered_value: Value = serde_json::from_str(&rendered).expect("rendered settings JSON");
+            assert_eq!(
+                rendered_value.get("agent"),
+                Some(&serde_json::json!({ "command": command })),
+                "valid agent must render its command verbatim: {rendered:?}"
+            );
+            let reparsed = settings(&rendered);
+            assert_eq!(reparsed.agent, Some(expected.clone()));
+            assert_eq!(reparsed.agent_error, None);
+            assert_eq!(
+                super::render(&reparsed),
+                rendered,
+                "valid agent must round-trip stably: {rendered:?}"
+            );
+
+            let (merged, added) = super::merge(parsed, ["NewType".into()]);
+            assert!(added, "merge must add the missing node type colour");
+            assert_eq!(merged.agent, Some(expected.clone()), "merge must preserve a valid agent");
+            assert_eq!(merged.agent_error, None);
+            assert!(merged.node_colors.contains_key("NewType"));
+            let merged_rendered = super::render(&merged);
+            let merged_value: Value =
+                serde_json::from_str(&merged_rendered).expect("merged rendered settings JSON");
+            assert_eq!(
+                merged_value.get("agent"),
+                Some(&serde_json::json!({ "command": command })),
+                "merge plus render must leave a valid agent unchanged: {merged_rendered:?}"
+            );
+            let after_merge = settings(&merged_rendered);
+            assert_eq!(after_merge.agent, Some(expected));
+            assert_eq!(after_merge.agent_error, None);
+        }
+    }
+
+    #[test]
+    fn invalid_agent_is_reported_separately_and_visual_settings_still_parse() {
+        let invalid_agents = [
+            serde_json::json!(42),
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({ "command": [] }),
+            serde_json::json!({ "command": "agent" }),
+            serde_json::json!({ "command": ["agent", 7] }),
+            serde_json::json!({ "command": [""] }),
+            serde_json::json!({ "command": ["   "] }),
+            serde_json::json!({ "command": ["agent", "{prompt}", "{prompt}"] }),
+        ];
+        for agent_value in invalid_agents {
+            let document = serde_json::json!({
+                "hideEvaluation": true,
+                "groupByType": false,
+                "groupLayout": "clusters",
+                "nodeColors": { "Text": "#abcdef" },
+                "agent": agent_value.clone(),
+            });
+            let parsed = match super::parse(&document.to_string()) {
+                Ok(parsed) => parsed,
+                Err(error) => panic!(
+                    "invalid agent {agent_value} must be reported separately, not fail parse: {error}"
+                ),
+            };
+            let error = parsed
+                .agent_error
+                .as_deref()
+                .unwrap_or_else(|| panic!("invalid agent {agent_value} must set agent_error"));
+            assert!(!error.is_empty(), "agent_error must explain why {agent_value} is invalid");
+            assert!(
+                error.to_lowercase().contains("agent"),
+                "agent_error must name the setting for {agent_value}: {error:?}"
+            );
+            assert_eq!(parsed.agent, None, "invalid agent {agent_value} must not produce an AgentConfig");
+            assert!(parsed.hide_evaluation, "hideEvaluation must survive invalid agent {agent_value}");
+            assert!(!parsed.group_by_type, "groupByType must survive invalid agent {agent_value}");
+            assert_eq!(parsed.group_layout, super::GroupLayout::Clusters);
+            assert_eq!(
+                parsed.node_colors.get("Text").map(String::as_str),
+                Some("#abcdef"),
+                "nodeColors must survive invalid agent {agent_value}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_agent_raw_value_survives_render_and_merge_while_other_fields_update() {
+        let invalid_agents = [
+            serde_json::json!(42),
+            serde_json::json!({ "command": [] }),
+            serde_json::json!({ "command": ["agent", 7] }),
+            serde_json::json!({ "command": ["agent", "{prompt}", "{prompt}"] }),
+        ];
+        for agent_value in invalid_agents {
+            let original = serde_json::json!({
+                "hideEvaluation": true,
+                "groupByType": false,
+                "nodeColors": { "Existing": "#010203" },
+                "agent": agent_value.clone(),
+            });
+            let parsed = settings(&original.to_string());
+            let original_error = parsed
+                .agent_error
+                .clone()
+                .unwrap_or_else(|| panic!("invalid agent {agent_value} must set agent_error"));
+            assert_eq!(parsed.agent, None);
+
+            let rendered = super::render(&parsed);
+            let value: Value = serde_json::from_str(&rendered).expect("rendered settings JSON");
+            assert_eq!(
+                value.get("agent"),
+                Some(&agent_value),
+                "render must preserve the raw invalid agent value, not drop or rewrite it: {rendered:?}"
+            );
+            let reparsed = settings(&rendered);
+            assert_eq!(reparsed.agent, None);
+            assert_eq!(
+                reparsed.agent_error,
+                Some(original_error.clone()),
+                "re-parsing rendered invalid agent must report the same error: {rendered:?}"
+            );
+            assert!(reparsed.hide_evaluation);
+            assert!(!reparsed.group_by_type);
+
+            let (merged, added) = super::merge(reparsed, ["MissingType".into()]);
+            assert!(added);
+            assert_eq!(merged.agent, None);
+            assert_eq!(
+                merged.agent_error,
+                Some(original_error.clone()),
+                "merge must carry the agent error alongside the raw value"
+            );
+            let merged_rendered = super::render(&merged);
+            let merged_value: Value =
+                serde_json::from_str(&merged_rendered).expect("merged rendered settings JSON");
+            assert_eq!(
+                merged_value.get("agent"),
+                Some(&agent_value),
+                "merge plus render must preserve the raw invalid agent value: {merged_rendered:?}"
+            );
+            assert_eq!(merged_value["nodeColors"]["Existing"], "#010203");
+            assert!(
+                merged_value["nodeColors"].get("MissingType").is_some(),
+                "normal merge must still add the missing node colour: {merged_rendered:?}"
+            );
+            assert_eq!(merged_value["hideEvaluation"], true);
+            assert_eq!(merged_value["groupByType"], false);
+            let round_trip = settings(&merged_rendered);
+            assert_eq!(round_trip.agent_error, merged.agent_error);
+            assert_eq!(
+                round_trip.node_colors.get("MissingType"),
+                merged.node_colors.get("MissingType")
+            );
+        }
+    }
+
+    #[test]
+    fn valid_agent_preserves_unknown_nested_fields_and_top_level_keys_across_render_and_merge() {
+        let original = r##"{
+            "zz": {"nested": true},
+            "hideEvaluation": true,
+            "agent": {
+                "mode": "fast",
+                "command": ["agent", "--flag", "value with spaces"],
+                "template": "{prompt}",
+                "env": {"A": "B"},
+                "timeout": 30
+            },
+            "nodeColors": {"Keep": "#112233"},
+            "groupLayout": "clusters"
+        }"##;
+        let parsed = settings(original);
+        assert_eq!(parsed.agent_error, None, "unknown nested agent fields must not invalidate it");
+        let expected = crate::agent::AgentConfig {
+            command: vec![
+                "agent".to_string(),
+                "--flag".to_string(),
+                "value with spaces".to_string(),
+            ],
+        };
+        assert_eq!(parsed.agent, Some(expected.clone()));
+        assert!(parsed.hide_evaluation);
+        assert_eq!(parsed.group_layout, super::GroupLayout::Clusters);
+
+        let rendered = super::render(&parsed);
+        assert_eq!(
+            rendered.matches("\"agent\":").count(),
+            1,
+            "agent must render exactly once even with unknown nested fields: {rendered:?}"
+        );
+        let value: Value = serde_json::from_str(&rendered).expect("rendered JSON");
+        assert_eq!(
+            value.get("agent"),
+            Some(&serde_json::json!({
+                "command": ["agent", "--flag", "value with spaces"],
+                "mode": "fast",
+                "template": "{prompt}",
+                "env": {"A": "B"},
+                "timeout": 30,
+            })),
+            "valid agent unknown nested fields must round-trip verbatim: {rendered:?}"
+        );
+        assert_eq!(
+            value.get("zz"),
+            Some(&serde_json::json!({"nested": true})),
+            "unknown top-level keys must survive alongside a valid agent: {rendered:?}"
+        );
+        assert_eq!(value.get("hideEvaluation"), Some(&Value::Bool(true)));
+
+        let reparsed = settings(&rendered);
+        assert_eq!(reparsed.agent, Some(expected.clone()));
+        assert_eq!(reparsed.agent_error, None);
+        assert_eq!(super::render(&reparsed), rendered, "valid agent with extras must round-trip stably");
+
+        let (merged, added) = super::merge(reparsed, ["NewType".into()]);
+        assert!(added);
+        assert_eq!(merged.agent, Some(expected));
+        assert_eq!(merged.agent_error, None);
+        let merged_value: Value =
+            serde_json::from_str(&super::render(&merged)).expect("merged rendered JSON");
+        assert_eq!(
+            merged_value.get("agent"),
+            value.get("agent"),
+            "merge must preserve unknown nested agent fields: {:?}",
+            super::render(&merged)
+        );
+        assert_eq!(merged_value.get("zz"), value.get("zz"));
+        assert!(merged_value["nodeColors"].get("NewType").is_some());
+    }
+
+    #[test]
+    fn additional_malformed_agent_shapes_report_agent_error_and_preserve_raw_through_merge() {
+        let invalid_agents = [
+            serde_json::json!([]),
+            serde_json::json!(true),
+            serde_json::json!("agent"),
+            serde_json::json!({"command": null}),
+            serde_json::json!({"command": {}}),
+            serde_json::json!({"command": [null]}),
+            serde_json::json!({"command": [true]}),
+            serde_json::json!({"command": ["agent", true]}),
+            serde_json::json!({"command": ["agent", ["nested"]]}),
+            serde_json::json!({"command": ["agent", {"x": 1}], "keep": {"a": [1, 2]}}),
+            serde_json::json!({"command": ["agent", "{prompt}", "{prompt}"], "keep": 1}),
+        ];
+        for agent_value in invalid_agents {
+            let document = serde_json::json!({
+                "hideEvaluation": true,
+                "groupByType": false,
+                "nodeColors": {"Text": "#abcdef"},
+                "agent": agent_value.clone(),
+            });
+            let parsed = match super::parse(&document.to_string()) {
+                Ok(parsed) => parsed,
+                Err(error) => panic!(
+                    "malformed agent {agent_value} must not fail visual settings parsing: {error}"
+                ),
+            };
+            let error = parsed
+                .agent_error
+                .clone()
+                .unwrap_or_else(|| panic!("malformed agent {agent_value} must set agent_error"));
+            assert!(
+                error.to_lowercase().contains("agent"),
+                "agent_error must name the agent setting for {agent_value}: {error:?}"
+            );
+            assert_eq!(parsed.agent, None);
+            assert!(parsed.hide_evaluation);
+            assert!(!parsed.group_by_type);
+
+            // Direct parse -> merge -> render must keep the raw invalid value intact.
+            let (merged, added) = super::merge(parsed, ["NewType".into()]);
+            assert!(added);
+            assert_eq!(merged.agent, None);
+            assert_eq!(merged.agent_error.as_deref(), Some(error.as_str()));
+            let rendered = super::render(&merged);
+            let value: Value = serde_json::from_str(&rendered).expect("merged rendered JSON");
+            assert_eq!(
+                value.get("agent"),
+                Some(&agent_value),
+                "merge plus render must preserve invalid agent {agent_value} verbatim: {rendered:?}"
+            );
+            assert_eq!(value["nodeColors"]["Text"], "#abcdef");
+            assert!(value["nodeColors"].get("NewType").is_some());
+            assert_eq!(value["hideEvaluation"], true);
+            assert_eq!(value["groupByType"], false);
+        }
     }
 
     #[test]

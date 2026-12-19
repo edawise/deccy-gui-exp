@@ -1442,6 +1442,7 @@ version = "0.0.0"
 dependencies = [
  "deccy-cli-exp",
  "gpui-kit",
+ "libc",
  "notify",
  "portable-pty",
  "serde_json",
