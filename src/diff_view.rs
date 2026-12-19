@@ -6353,7 +6353,8 @@ mod tests {
         );
 
         let selected_at = card
-            .find("view.selected.as_deref() == Some(card.id.as_str())")
+            .find("view.is_selected(")
+            .or_else(|| card.find("view.selected.as_deref() == Some(card.id.as_str())"))
             .expect("selection branch in the card block");
         let accent_at = selected_at
             + card[selected_at..]
@@ -6424,7 +6425,8 @@ mod tests {
             .find("diff_mark(view, &card.id)")
             .expect("the card block must call diff_mark(view, &card.id)");
         let selected_at = card
-            .find("view.selected.as_deref() == Some(card.id.as_str())")
+            .find("view.is_selected(")
+            .or_else(|| card.find("view.selected.as_deref() == Some(card.id.as_str())"))
             .expect("selection branch in the card block");
         let accent_at = selected_at
             + card[selected_at..]

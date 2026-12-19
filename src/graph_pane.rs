@@ -272,6 +272,7 @@ pub(crate) struct CanvasCacheKey {
     layout_rev: u64,
     viewport: Viewport,
     selected: Option<String>,
+    selection: Vec<String>,
     hide_connectors: bool,
     group_by_type: bool,
     group_layout: GroupLayout,
@@ -337,6 +338,23 @@ fn fy(value: Pixels) -> f32 {
 
 fn at(world: (f32, f32), origin: Point<Pixels>) -> Point<Pixels> {
     origin + point(px(world.0), px(world.1))
+}
+
+/// Union of the visible neighbourhoods of every selected id; `None` when nothing is
+/// selected so callers keep the no-selection dimming path unchanged.
+fn selected_neighbourhood(
+    model: &Model,
+    selected_ids: &[String],
+    hide_connectors: bool,
+) -> Option<BTreeSet<String>> {
+    if selected_ids.is_empty() {
+        return None;
+    }
+    let mut union = BTreeSet::new();
+    for selected in selected_ids {
+        union.extend(visible_neighbours(model, selected, hide_connectors));
+    }
+    Some(union)
 }
 
 fn screen_rect(rect: &Rect, viewport: &Viewport) -> Rect {
@@ -492,7 +510,16 @@ impl AppView {
         {
             return;
         }
-        self.selected = Some(id);
+        // Only real nodes of the displayed visible order are selectable: unknown ids,
+        // ghosts and hidden connectors are no-ops that preserve the current selection.
+        let order = self.visible_order();
+        if !order.iter().any(|item| item == &id) {
+            return;
+        }
+        self.clear_agent_composer_error();
+        self.sync_selection_from_selected();
+        self.selection.select_only(&id, &order);
+        self.selected = self.selection.primary.clone();
         self.refresh_extras(cx);
         cx.notify();
     }
@@ -767,10 +794,12 @@ pub(crate) fn render_pane(
 
     let viewport = view.viewport;
     let zoom = viewport.zoom;
+    let selected_ids = view.selected_ids();
     let cache_key = CanvasCacheKey {
         layout_rev: view.layout_rev,
         viewport,
         selected: view.selected.clone(),
+        selection: selected_ids.clone(),
         hide_connectors: view.hide_connectors,
         group_by_type: view.group_by_type,
         group_layout: view.group_layout,
@@ -793,10 +822,9 @@ pub(crate) fn render_pane(
     let draws: Arc<CanvasDraws> = if let Some(cached) = cached_hit {
         cached
     } else {
-        let highlighted = view
-            .selected
-            .as_ref()
-            .map(|id| visible_neighbours(model, id, view.hide_connectors));
+        let highlighted =
+            selected_neighbourhood(model, &selected_ids, view.hide_connectors);
+        let has_selection = !selected_ids.is_empty();
         let arrow_size = theme::scale(9., zoom);
         let edge_width = theme::scale(1.4, zoom);
         let ghost_width = theme::scale(1., zoom);
@@ -820,7 +848,7 @@ pub(crate) fn render_pane(
                     || edge_alpha == theme::DIFF_EDGE_ONE_MARKED_ALPHA
             );
             let selected_outside_edge = edge_diff_mark.is_none()
-                && view.selected.is_some()
+                && has_selection
                 && (dim_level(view, model, &geometry.from) == DimLevel::DiffDim
                     || dim_level(view, model, &geometry.to) == DimLevel::DiffDim);
             let mut edge_color = if let Some(mark_color) = ring_color(edge_diff_mark) {
@@ -1094,7 +1122,7 @@ pub(crate) fn render_pane(
             badges: Vec::new(),
             diff_summary: String::new(),
         };
-        let selected = view.selected.as_deref() == Some(card.id.as_str());
+        let selected = view.is_selected(&card.id);
         if selected || search_ring(view, model, &card.id) {
             element = element.border_2().border_color(*theme::ACCENT);
         }
@@ -1134,8 +1162,15 @@ pub(crate) fn render_pane(
                 view.search.active = false;
                 view.filters_open = false;
                 view.terminal_focused = false;
-                view.select(id.clone(), cx);
-                if !view.group_by_type {
+                let modifier_click = event.modifiers.platform || event.modifiers.shift;
+                if event.modifiers.platform {
+                    view.select_toggle(id.clone(), cx);
+                } else if event.modifiers.shift {
+                    view.select_extend(id.clone(), cx);
+                } else {
+                    view.select(id.clone(), cx);
+                }
+                if !modifier_click && !view.group_by_type {
                     view.card_drag = Some(CardDrag {
                         id: id.clone(),
                         start_screen,
@@ -1491,8 +1526,7 @@ pub(crate) fn render_pane(
                     let start = (fx(start.x), fy(start.y));
                     let end = (fx(event.position.x), fy(event.position.y));
                     if is_click(start, end) {
-                        view.selected = None;
-                        view.clear_extras();
+                        view.clear_selection(cx);
                         view.search.active = false;
                     }
                 }
@@ -2187,6 +2221,31 @@ mod tests {
     }
 
     #[test]
+    fn stage_b1_selected_neighbourhood_unions_every_selected_nodes_neighbourhood() {
+        let a = id('a');
+        let b = id('b');
+        let c = id('c');
+        let d = id('d');
+        let model = synthetic_model(&[&a, &b, &c, &d], &[(&a, &b), (&c, &d)]);
+
+        assert_eq!(
+            selected_neighbourhood(&model, &[], false),
+            None,
+            "no selection keeps the no-selection highlight path"
+        );
+        assert_eq!(
+            selected_neighbourhood(&model, &[a.clone()], false),
+            Some(set(&[&a, &b])),
+            "single selection is unchanged"
+        );
+        assert_eq!(
+            selected_neighbourhood(&model, &[a.clone(), c.clone()], false),
+            Some(set(&[&a, &b, &c, &d])),
+            "edge highlights must union every selected node's neighbourhood"
+        );
+    }
+
+    #[test]
     fn arrowhead_has_apex_at_end_and_scale() {
         let end = (10., 7.);
         let control = (4., -1.); // direction (6, 8) -> unit (0.6, 0.8)
@@ -2734,13 +2793,14 @@ mod tests {
         let selection_clear = up_handler
             .find("selected = None")
             .or_else(|| up_handler.find("selected.take()"))
+            .or_else(|| up_handler.find("clear_selection("))
             .expect("selection clear in mouse-up");
         assert!(
             click_check < selection_clear,
             "the click decision must gate the selection clear: {up_handler:?}"
         );
         assert!(
-            up_handler.contains("clear_extras("),
+            up_handler.contains("clear_extras(") || up_handler.contains("clear_selection("),
             "a background click must clear rationale/record extras: {up_handler:?}"
         );
         assert!(
@@ -2752,7 +2812,7 @@ mod tests {
             move_handler.contains("viewport.pan"),
             "the move handler must still implement panning: {move_handler:?}"
         );
-        for forbidden in ["selected = None", "selected.take()", "search.active = false"] {
+        for forbidden in ["selected = None", "selected.take()", "clear_selection(", "search.active = false"] {
             assert!(
                 !move_handler.contains(forbidden),
                 "panning must keep selection and search; move handler has {forbidden:?}: \
@@ -3135,7 +3195,8 @@ mod tests {
             .find("card_badges(")
             .expect("card_badges call in the card block");
         let selected = card
-            .find("view.selected.as_deref() == Some(card.id.as_str())")
+            .find("view.is_selected(")
+            .or_else(|| card.find("view.selected.as_deref() == Some(card.id.as_str())"))
             .expect("selection branch in the card block");
         let accent = card[selected..]
             .find("border_color(*theme::ACCENT)")
@@ -7637,5 +7698,248 @@ mod tests {
             "card rings must be pushed only for a marked card (an Option/mark guard in the \
              canvas computation); unmarked cards get no ring: {region:?}"
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Stage B1: multi-node graph selection through real card presses.
+
+    /// Real left-presses on cards: plain replaces the selection and can start a drag;
+    /// platform-modifier toggles an extra without starting a drag even in flow layout;
+    /// shift-click extends from the anchor without starting a drag; a blank-canvas
+    /// click clears primary and extras.
+    #[gpui::test]
+    fn stage_b1_modifier_clicks_toggle_and_extend_without_starting_a_drag(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::Modifiers;
+
+        let (root, view, mut visual) = stage4_two_card_store(cx);
+        let a = "z".repeat(32);
+        let b = "y".repeat(32);
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+            window.draw(app).clear(app);
+        });
+        visual.run_until_parked();
+
+        // Plain click selects only a and still starts a card drag (flow mode).
+        let at_a = stage4_card_centre(&mut visual, &view, &a);
+        visual.simulate_mouse_down(at_a, MouseButton::Left, Default::default());
+        let (selected, ids, drag) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.selected.clone(),
+                    view.selected_ids(),
+                    view.card_drag.as_ref().map(|drag| drag.id.clone()),
+                )
+            })
+        });
+        assert_eq!(selected.as_deref(), Some(a.as_str()));
+        assert_eq!(ids, vec![a.clone()]);
+        assert_eq!(drag.as_deref(), Some(a.as_str()), "plain press still starts a flow drag");
+        visual.simulate_mouse_up(at_a, MouseButton::Left, Default::default());
+
+        // Platform-modifier click on b toggles it in, makes it primary, keeps a as
+        // an extra, and never starts a card drag.
+        let platform = Modifiers { platform: true, ..Default::default() };
+        let at_b = stage4_card_centre(&mut visual, &view, &b);
+        visual.simulate_mouse_down(at_b, MouseButton::Left, platform);
+        let (selected, ids, drag, positions) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.selected.clone(),
+                    view.selected_ids(),
+                    view.card_drag.as_ref().map(|drag| drag.id.clone()),
+                    view.positions.contains_key(&b),
+                )
+            })
+        });
+        assert_eq!(selected.as_deref(), Some(b.as_str()), "added node becomes primary");
+        assert_eq!(ids, vec![b.clone(), a.clone()], "selected ids follow store order");
+        assert_eq!(drag, None, "platform-click must not begin a card drag");
+        assert!(!positions, "platform-click must not move the card");
+        visual.simulate_mouse_up(at_b, MouseButton::Left, platform);
+        assert_eq!(
+            visual.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| view.card_drag.as_ref().map(|d| d.id.clone()))
+            }),
+            None
+        );
+
+        // Platform-click on the extra removes it without changing the primary.
+        visual.simulate_mouse_down(at_a, MouseButton::Left, platform);
+        let (selected, ids, drag) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.selected.clone(),
+                    view.selected_ids(),
+                    view.card_drag.as_ref().map(|drag| drag.id.clone()),
+                )
+            })
+        });
+        assert_eq!(selected.as_deref(), Some(b.as_str()));
+        assert_eq!(ids, vec![b.clone()]);
+        assert_eq!(drag, None);
+        visual.simulate_mouse_up(at_a, MouseButton::Left, platform);
+
+        // Plain click on b resets selection to b and anchors there; shift-click on a
+        // extends through visible store order, makes a primary, and never drags.
+        visual.simulate_mouse_down(at_b, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(at_b, MouseButton::Left, Default::default());
+        let shift = Modifiers { shift: true, ..Default::default() };
+        visual.simulate_mouse_down(at_a, MouseButton::Left, shift);
+        let (selected, ids, drag) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.selected.clone(),
+                    view.selected_ids(),
+                    view.card_drag.as_ref().map(|drag| drag.id.clone()),
+                )
+            })
+        });
+        assert_eq!(selected.as_deref(), Some(a.as_str()), "shift-click click becomes primary");
+        assert_eq!(ids, vec![b.clone(), a.clone()], "range over visible store order");
+        assert_eq!(drag, None, "shift-click must not begin a card drag");
+        visual.simulate_mouse_up(at_a, MouseButton::Left, shift);
+
+        // A blank-canvas click (press+release with no card) clears primary and extras.
+        let pane = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                view.graph_pane_bounds.expect("pane bounds measured")
+            })
+        });
+        // Bottom-left is clear of the cards and of the right rail that opens while
+        // a selection exists (the rail is an overlay on the right side).
+        let blank = point(
+            pane.origin.x + px(20.),
+            pane.origin.y + pane.size.height - px(20.),
+        );
+        visual.simulate_mouse_down(blank, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(blank, MouseButton::Left, Default::default());
+        let (selected, ids) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| (view.selected.clone(), view.selected_ids()))
+        });
+        assert_eq!(selected, None, "blank-canvas click clears primary");
+        assert!(ids.is_empty(), "blank-canvas click clears extras");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Stage B1 visual/caching source contract: every selected card (primary or extra)
+    /// gets the ACCENT ring via `is_selected`, and the highlight/edge neighbourhood and
+    /// CanvasCacheKey both read the full selection, not just `view.selected`.
+    #[test]
+    fn stage_b1_selected_cards_and_canvas_cache_include_extras() {
+        let pane = stage3_pane_source();
+        let real = stage3_real_card_source(&pane);
+        let selected_at = real
+            .find("view.is_selected(")
+            .expect("card selection ring must use view.is_selected(card id) so extras get the ring");
+        let accent_at = selected_at
+            + real[selected_at..]
+                .find("border_color(*theme::ACCENT)")
+                .expect("ACCENT selection border");
+        let badges_at = real.find("card_badges(node)").expect("badges call");
+        assert!(
+            selected_at < accent_at && accent_at < badges_at,
+            "the ACCENT ring must be set before badge tinting: selected {selected_at}, \
+             accent {accent_at}, badges {badges_at}"
+        );
+
+        let highlighted_at = pane
+            .find("let highlighted =")
+            .expect("canvas edge highlight set in render_pane");
+        let highlighted_end = pane[highlighted_at..]
+            .find("let arrow_size")
+            .map(|offset| highlighted_at + offset)
+            .expect("end of highlighted neighbourhood computation");
+        let highlighted = &pane[highlighted_at..highlighted_end];
+        assert!(
+            highlighted.contains("selected_ids(")
+                || highlighted.contains("selection_ids(")
+                || highlighted.contains("selected_neighbourhood(")
+                || highlighted.contains("all_selected"),
+            "canvas edge highlights must union every selected node's neighbourhood, \
+             not only view.selected: {highlighted:?}"
+        );
+
+        let production = stage_b_production();
+        let key = stage4_brace_block(&production, "struct CanvasCacheKey");
+        assert!(
+            key.contains("selected_ids")
+                || key.contains("selected_extras")
+                || key.contains("extras")
+                || key.contains("selection:"),
+            "CanvasCacheKey must include the full selection (extras), not only primary: {key:?}"
+        );
+    }
+
+    /// Stage B1 behavioural cache contract: changing only the extras while the primary
+    /// stays the same must still miss `CanvasCacheKey` and recompute the canvas draws.
+    #[gpui::test]
+    fn stage_b1_canvas_cache_recomputes_when_extras_change_under_same_primary(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, view, mut visual) = stage4_two_card_store(cx);
+        let a = "z".repeat(32);
+        let b = "y".repeat(32);
+        let draw = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, app| {
+                window.draw(app).clear(app);
+            });
+            visual.run_until_parked();
+        };
+        let cached = |visual: &mut gpui::VisualTestContext,
+                      view: &gpui::Entity<AppView>| {
+            visual.update(|_, app| {
+                view.read_with(app, |view: &AppView, _| {
+                    view.canvas_draws_cache
+                        .as_ref()
+                        .map(|(_key, draws)| Arc::as_ptr(draws) as usize)
+                        .expect("render_pane must store canvas draws in the cache")
+                })
+            })
+        };
+
+        // Plain a selects only a.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.select(a.clone(), cx));
+        });
+        draw(&mut visual);
+        let only_a = cached(&mut visual, &view);
+
+        // Platform-style toggle b makes b primary with a as an extra.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.select_toggle(b.clone(), cx));
+        });
+        draw(&mut visual);
+        let with_extra = cached(&mut visual, &view);
+        assert_ne!(with_extra, only_a, "adding an extra must miss the cache");
+
+        // Toggling a off removes the extra while b stays primary: `view.selected` is
+        // unchanged, so only the full selection key can catch this change.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.select_toggle(a.clone(), cx));
+        });
+        visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                assert_eq!(view.selected.as_deref(), Some(b.as_str()));
+                assert_eq!(view.selected_ids(), vec![b.clone()]);
+            });
+        });
+        draw(&mut visual);
+        let without_extra = cached(&mut visual, &view);
+        assert_ne!(
+            without_extra, with_extra,
+            "dropping an extra while the primary is unchanged must miss the cache"
+        );
+
+        // A repeat redraw with the same full selection reuses the cached draws.
+        draw(&mut visual);
+        assert_eq!(
+            cached(&mut visual, &view),
+            without_extra,
+            "an unchanged selection must hit the cache again"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
