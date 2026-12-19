@@ -11,7 +11,7 @@ These shortcuts work from every focus state (graph, search input, built-in edito
 | macOS | Linux / Windows | Action |
 | --- | --- | --- |
 | `⌃`` (`Ctrl+``) | `Ctrl+`` | Open the bottom drawer on the `Terminal` tab and focus the shell; press again when `Terminal` is open to close the drawer. |
-| `⌘q` | `Ctrl+Q` | Quit `deccy-gui`. If the built-in editor has unsaved changes, the first press warns and the second quits. |
+| `⌘q` | `Ctrl+Q` | Quit `deccy-gui`. If the built-in editor has unsaved changes, the first press warns and the second quits. If an agent is running, the first press warns and the confirmed second press cancels the agent and quits. |
 
 ---
 
@@ -98,9 +98,10 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 2. **Centre Text-Diff Viewer Open**: Closes the viewer only, returning the centre to the graph and leaving diff mode, the search query, filters, settings and selection alone; a second `Esc` follows the rest of this list.
 3. **Terminal Focused**: Releases keyboard focus from the terminal back to the editor (if open) or graph view.
 4. **Search Input Active**: Clears the search query and blurs the search field.
-5. **Settings Dialog Open**: Closes the settings modal dialog.
-6. **Filters Popover Open**: Closes the `filters` dropdown menu.
-7. **Node Selected**: Clears the current node selection in the graph.
+5. **Agent Composer Open**: Closes the agent composer dialog and keeps the node selection intact.
+6. **Settings Dialog Open**: Closes the settings modal dialog.
+7. **Filters Popover Open**: Closes the `filters` dropdown menu.
+8. **Node Selected**: Clears the current node selection in the graph.
 
 ---
 
@@ -109,6 +110,8 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 | Target | Gesture | Action |
 | --- | --- | --- |
 | **Graph Card** | Left-click | Select the card (dims non-neighbours; leaves search input focus). |
+| **Graph Card** | Platform-click (`⌘`-click / `Ctrl`-click) | Toggle the card in or out of the multi-node selection (working tree only). |
+| **Graph Card** | `Shift`-click | Extend the multi-node selection over the visible store-order range from the anchor to the clicked card (working tree only). |
 | **Graph Card** | Left-drag | Move the card to a custom position (reveals `reset` in the toolbar). Flow layout only: with `group nodes by type` on (the default) cards cannot be dragged — a press only selects the card. Turn grouping off in the settings dialog (`⌘,`) to drag cards. |
 | **Graph Card** | Hover | Open the card's detail popover (kind/type, full title, plain-text warnings and findings). |
 | **Graph Card** | Right-click | Open context menu (`copy id`, `open claims in editor`, `open rationale in editor`, `validate store`, `centre on card`). |

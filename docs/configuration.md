@@ -39,6 +39,7 @@ Visual settings for a store live in `<store>/.deccy/settings.json`:
 | `groupByType` | `boolean` | `true` | Backing field for the `group nodes by type` switch. When `true` (the default), cards are grouped by type; when `false`, the free flow layout with manual card dragging applies. A missing field defaults to `true`; only an explicit `false` disables grouping. |
 | `groupLayout` | `"lanes"` or `"clusters"` | `"lanes"` | How grouped mode arranges type groups. `lanes` uses aligned full-height columns; `clusters` packs each type into a compact box and tiles the boxes in a balanced 2D grid. A missing field defaults to `lanes`; any other value (or a non-string) is rejected as an error naming `groupLayout`. |
 | `nodeColors` | `object` (`string → string`) | `{}` | Maps each node `type` string (case-sensitive) to a 6-digit hex color (`#rrggbb` or `rrggbb`). |
+| `agent` | `object` (`{ "command": [string, ...] }`) | none | Optional CLI agent command used by the `ask agent` composer. See [CLI Agent (`agent`)](#cli-agent-agent). |
 
 How `deccy-gui` reads and updates `.deccy/settings.json`:
 
@@ -53,6 +54,28 @@ How `deccy-gui` reads and updates `.deccy/settings.json`:
    - `#b7e36b` (lime)
 2. **Existing Keys Preserved**: Existing entries in `nodeColors` are never overwritten, and any extra top-level JSON keys in `.deccy/settings.json` are preserved verbatim when the file is saved. The `groupByType` value is likewise preserved by merges and rewrites (an explicit `false` stays `false`, a missing field keeps its `true` default), and it round-trips as the known `groupByType` field rather than an unknown key. `groupLayout` is preserved the same way and rendered as a known field after `groupByType`. If no new node types were discovered on load, the file is not rewritten.
 3. **Validation**: If `.deccy/settings.json` contains invalid JSON or wrong field types (`hideEvaluation` or `groupByType` not a boolean, `groupLayout` not exactly `"lanes"` or `"clusters"`, or `nodeColors` not an object of strings), `deccy-gui` falls back to default settings and displays an `invalid <path>: <reason>` notice in the bottom feedback bar.
+
+---
+
+## CLI Agent (`agent`)
+
+The optional `agent` setting configures the command launched by the graph's `ask agent (N)…` action. It is a JSON object whose only required key is `command`, a non-empty array of strings:
+
+```json
+{
+  "agent": {
+    "command": ["my-agent", "--flag", "{prompt}"]
+  }
+}
+```
+
+- **No Shell**: `command` is executed directly as argv. Each element is one literal argument; spaces and shell metacharacters are never re-parsed or expanded.
+- **Prompt Delivery**: If one argv element is exactly `{prompt}`, the built prompt replaces that single argument. Otherwise the prompt is written to the process's stdin and stdin is closed. At most one `{prompt}` argument is allowed.
+- **Process Environment**: The agent runs with the store root as its working directory and inherits the app's environment. Its combined stdout/stderr stream is normalized into the drawer's `Agent` tab.
+- **Validation & Error Isolation**: A malformed `agent` value (wrong type, missing/empty/non-string `command`, invalid `{prompt}` usage) never poisons the visual settings; the raw value is preserved on save and its parse error is shown verbatim in the agent composer instead of starting a process. A missing `agent` key leaves the composer blocked with a message pointing at `.deccy/settings.json`.
+- **Single Run**: The composer refuses to start while another agent or a `deccy` CLI action is running. Starting a run disables UI-triggered `deccy` CLI action rows until the agent exits or is cancelled, while `ask agent (N)…` stays clickable so the composer can explain the blocker.
+
+See [Agent Composer & Agent Drawer Tab](agent.md) for the user-facing flow.
 
 ---
 

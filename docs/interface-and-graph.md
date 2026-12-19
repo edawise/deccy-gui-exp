@@ -9,7 +9,7 @@
 | **Toolbar** | `44px` tall | Fixed | Displays the store name (folder only), search input, `filters` dropdown, `actions` dropdown (store actions + `diff`), settings and reload icon buttons, and (when cards have been moved) `reset`. |
 | **Center Pane** | Flexible | Minimum `320px` wide, `120px` tall | Renders the interactive graph canvas, or the built-in code editor when a file is open. |
 | **Right Rail** | `380px` wide | Minimum `240px` wide | Shown only while a node is selected. Holds the full-width `Details` and `Rationale` inspector tabs and the node warning strip. (In diff mode a separate left pane, 300px, carries the revision history and changelist.) |
-| **Bottom Drawer** | `240px` tall (hidden on launch) | `120px` to `60%` of window height | Holds the `Terminal` and `Outputs` tabs. Remembers its height across open/close toggles during a session. |
+| **Bottom Drawer** | `240px` tall (hidden on launch) | `120px` to `60%` of window height | Holds the `Terminal`, `Outputs`, and `Agent` tabs. Remembers its height across open/close toggles during a session. |
 | **Feedback Bar** | `26px` tall | Fixed | Left side has the `▴ open drawer` / `▾ close drawer` toggle; right side shows one line of status feedback. |
 
 ### Resizing Rules
@@ -24,11 +24,12 @@
 
 The right side of the `26px` bottom bar displays a single priority-ordered message:
 
-1. **Toast** (accent blue, 2 seconds when triggered by copy): e.g., `copied <8-char-id>`, `editing <path>`, `saved <path>`, or `wrap on` / `wrap off`.
-2. **Running Action** (amber warning): `running <action label>` while a `deccy` CLI command is executing.
-3. **Diff Compute** (amber warning): `computing diff` while a comparison is running.
-4. **Missing CLI Binary** (red danger): `deccy binary not found; set DECCY_BIN`.
-5. **Notice / Error** (red danger): Unsaved editor warnings, file read/write errors, settings errors, store reload refusals, or diff compute refusals.
+1. **Running Agent** (amber warning, or red danger while a notice is set): `running agent` while an agent runs, unless a notice is present — then that notice takes the line (for example the quit warning `agent running — ⌘q again to quit`).
+2. **Toast** (accent blue, 2 seconds when triggered by copy): e.g., `copied <8-char-id>`, `editing <path>`, `saved <path>`, or `wrap on` / `wrap off`.
+3. **Running Action** (amber warning): `running <action label>` while a `deccy` CLI command is executing.
+4. **Diff Compute** (amber warning): `computing diff` while a comparison is running.
+5. **Missing CLI Binary** (red danger): `deccy binary not found; set DECCY_BIN`.
+6. **Notice / Error** (red danger): Unsaved editor warnings, agent quit warnings, file read/write errors, settings errors, store reload refusals, or diff compute refusals.
 
 ---
 
@@ -127,7 +128,7 @@ Ghost cards do not have hover popovers, and no popover opens while you are dragg
 
 ### Selecting Nodes & Neighbourhood Spotlight
 
-- **Mouse Selection**: Left-click any node card to select it. Clicking a card selects it without copying its ID.
+- **Mouse Selection**: Left-click any node card to select it. Clicking a card selects it without copying its ID. Platform-click (`⌘`-click on macOS, `Ctrl`-click on Linux/Windows) toggles a card in the multi-node selection, and `Shift`-click extends the selection over the visible store-order range from the anchor to the clicked card. Multi-selection is available on the working tree only and feeds the `ask agent (N)…` action. The `ask agent (N)…` row is absent in all diff mode (including a working-tree comparison) and returns when diff mode is left.
 - **Keyboard Selection (`j` / `k` or `↓` / `↑`)**: Steps forward (`j` / `↓`) or backward (`k` / `↑`) through nodes in store order (all decisions sorted by ID, followed by all connectors sorted by ID), wrapping around at the ends. When `hide connectors` is enabled, keyboard navigation skips connectors.
 - **Deselecting**: Click empty space on the graph canvas, or press `Esc` when no modal, menu, or search is active.
 - **Neighbourhood Dimming**: Outside diff mode, while a node is selected, only that node and its directly connected neighbours (plus the edges between them) remain at full opacity; all other cards, ghosts and edges dim at diff-overlay strength (`25%` card opacity, `15%` edge alpha — the same as an unmarked card in the diff overlay). Search/filter misses with no selection dim only to `55%` / `50%`. In diff mode marked cards stay bright (generic causes dim them only to `55%`) and unmarked ones drop to `25%` instead (see [Diff Overlay](#diff-overlay)). When `hide connectors` is enabled, nodes linked through a hidden connector are treated as visible neighbours and remain bright.

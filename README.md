@@ -1,6 +1,6 @@
 # deccy-gui
 
-`deccy-gui` is a native desktop viewer and workspace for a `deccy` store. Point it at any directory containing `.deccy/` to explore the decision graph, inspect claims and rationale prose, edit claimed files or rationale in a built-in code editor, and run maintenance commands through the `deccy` CLI or an embedded terminal shell. In read-only diff mode, either side may be the working tree or a revision; the canvas shows the `to` side's graph plus cards for IDs that exist only on the `from` side, with marks for added, removed and changed nodes; a left pane lists impact and the changed nodes, and line-level prose and claim diffs open in the centre pane.
+`deccy-gui` is a native desktop viewer and workspace for a `deccy` store. Point it at any directory containing `.deccy/` to explore the decision graph, inspect claims and rationale prose, edit claimed files or rationale in a built-in code editor, run maintenance commands through the `deccy` CLI or an embedded terminal shell, and hand a multi-node selection plus a note to an optional CLI agent. In read-only diff mode, either side may be the working tree or a revision; the canvas shows the `to` side's graph plus cards for IDs that exist only on the `from` side, with marks for added, removed and changed nodes; a left pane lists impact and the changed nodes, and line-level prose and claim diffs open in the centre pane.
 
 `deccy-gui` is read-mostly by design: structural changes to the graph (`validate`, `repin`, `refresh claims`) are executed via the `deccy` CLI binary, while the built-in editor writes only the individual file you explicitly save.
 
@@ -25,7 +25,7 @@
 │            │ decisions │   │ everything │              │ Head 2 / Tail 1             │
 │            └───────────┘   └────────────┘              │ connector · non-con         │
 ├────────────────────────────────────────────────────────┴─────────────────────────────┤
-│ [Terminal] [Outputs]                                                   [↓ bottom (n)]│ 240px
+│ [Terminal] [Outputs] [Agent]                                          [↓ bottom (n)]│ 240px
 │ $ deccy status                                                                       │
 ├──────────────────────────────────────────────────────────────────────────────────────┤
 │ ▾ close drawer                                                       copied yrokxxsm │ 26px
@@ -57,6 +57,7 @@ cargo run -- /path/to/store
 - **[Interface & Graph Navigation](docs/interface-and-graph.md)** — Window layout, resizable panes, card and edge styling, panning, zooming, moving cards, search, and spotlight filters.
 - **[Inspector & CLI Actions](docs/inspector-and-actions.md)** — Using the `Details` and `Rationale` tabs, warning badges, context menus, and running `deccy` maintenance actions.
 - **[Diff View](docs/diff-view.md)** — Entering diff mode, choosing sides and revisions in the left pane's history graph, the changelist's impact and node sections, centre-pane text diffs and caps, the graph overlay, and refusals.
-- **[Built-in Editor & Terminal Drawer](docs/editor-and-terminal.md)** — Editing claim, rationale, and settings files in place, and using the bottom drawer's live PTY `Terminal` and `Outputs` log.
-- **[Configuration & Live Reloading](docs/configuration.md)** — Configuring `.deccy/settings.json` (`hideEvaluation` and per-type `nodeColors`), automatic file watching, and reload recovery.
+- **[Built-in Editor & Terminal Drawer](docs/editor-and-terminal.md)** — Editing claim, rationale, and settings files in place, and using the bottom drawer's live PTY `Terminal`, `Outputs` log and `Agent` tab.
+- **[Agent Composer & Agent Drawer Tab](docs/agent.md)** — Multi-node selection, opening the composer, running/cancelling a configured CLI agent, streaming output and quit guarding.
+- **[Configuration & Live Reloading](docs/configuration.md)** — Configuring `.deccy/settings.json` (`hideEvaluation`, per-type `nodeColors`, and the optional `agent` command), automatic file watching, and reload recovery.
 - **[Keyboard & Mouse Reference](docs/shortcuts.md)** — Complete shortcut tables for the graph, search bar, code editor, and terminal across macOS, Linux, and Windows.

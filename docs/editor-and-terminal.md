@@ -1,6 +1,6 @@
 # Built-in Editor & Terminal Drawer
 
-`deccy-gui` includes an embedded code editor for inspecting and modifying claimed files, rationale, and store settings, along with a collapsible bottom drawer housing a live PTY shell (`Terminal`) and the CLI action log (`Outputs`).
+`deccy-gui` includes an embedded code editor for inspecting and modifying claimed files, rationale, and store settings, along with a collapsible bottom drawer housing a live PTY shell (`Terminal`), the CLI action log (`Outputs`) and the agent run log (`Agent`).
 
 ---
 
@@ -55,13 +55,13 @@ Press **`⌘s`** (`Ctrl+S` on Linux/Windows) or click **`save`** to write the bu
   - If the buffer is `saved`, pressing `Esc` or clicking `close` exits the editor immediately.
   - If the buffer is `dirty`, the first `Esc` (or `close` click) keeps the editor open and displays `unsaved — esc again to discard` in both the editor header and the bottom feedback bar. Pressing `Esc` (or clicking `close`) a second time discards the edits and returns to the graph.
 - **Opening Another File**: Attempting to open a different file while the current buffer is `dirty` is refused with `unsaved changes: save or close the editor first`.
-- **Quitting the App (`⌘q` / `Ctrl+Q`)**: Pressing `⌘q` while the editor is `dirty` warns `unsaved — ⌘q again to quit (esc again to discard)` on the first press; pressing `⌘q` a second time quits immediately.
+- **Quitting the App (`⌘q` / `Ctrl+Q`)**: Pressing `⌘q` while the editor is `dirty` warns `unsaved — ⌘q again to quit (esc again to discard)` on the first press; pressing `⌘q` a second time quits immediately when no agent is running. The unwarned dirty-editor warning always comes first, even if an agent quit warning is already armed. If a CLI agent is also running, the next quit warns `agent running — ⌘q again to quit` (shown in the status bar while the agent runs) and a further confirmed quit cancels the agent and exits; starting or finishing an agent resets the agent arming and clears a stale agent quit-warning notice (see [Agent Composer & Agent Drawer Tab](agent.md#quitting-with-a-running-agent)).
 
 ---
 
-## Bottom Drawer (`Terminal` & `Outputs`)
+## Bottom Drawer (`Terminal`, `Outputs` & `Agent`)
 
-The bottom drawer starts closed when `deccy-gui` launches.
+The bottom drawer starts closed when `deccy-gui` launches. Its three tabs are `Terminal` (live PTY shell), `Outputs` (CLI action log) and `Agent` (the latest agent run).
 
 ### Opening, Closing, and Resizing the Drawer
 
@@ -107,3 +107,12 @@ The `Outputs` tab is a scrollable monospace log of every `deccy` CLI action trig
   - The captured `stdout` and `stderr` output below the header.
 - If a background store reload fails (for example, `.deccy/nodes` becomes unreadable), the drawer opens automatically and records the refusal in `Outputs`.
 - A failed diff compute is logged the same way as a `diff` entry with header `diff · signal`, no argv or exit code, and the refusal as its stderr; see [Diff View](diff-view.md#failures).
+
+### `Agent` Tab
+
+The `Agent` tab shows the most recent agent run and opens automatically when an agent spawns:
+
+- Before any run it displays `no agent run yet` in muted text.
+- The header previews the last run's command argv literally (with `{prompt}` intact) — kept until a later run replaces it — while the agent composer preview always follows the current configured `agent` command. It shows the status label (`running`, `exit 0`, `exit <code> (failed)`, `signal`, or `cancelled`), and shows a **`Cancel`** button only while the agent is still running.
+- The scrollable monospace body streams normalized stdout and `[stderr]` output. If the rolling 5,000-line cap drops older lines, a `truncated` notice appears above the log.
+- Cancelling terminates the process tree but keeps partial output and leaves the status running until the exit event arrives. Every exit (including non-zero, signaled or cancelled) flushes the log and triggers one store reload. See [Agent Composer & Agent Drawer Tab](agent.md).
