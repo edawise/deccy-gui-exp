@@ -177,6 +177,36 @@ impl Selection {
         self.extras = selected;
     }
 
+    /// Add every eligible id in `ids` to the current selection without changing
+    /// an existing primary or anchor. When there is no primary, the first added
+    /// eligible id in stable `order` becomes both primary and anchor. Ineligible
+    /// ids (absent from `order`) are ignored.
+    pub(crate) fn add_many(&mut self, ids: &[String], order: &[String]) {
+        let wanted: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+        let eligible: Vec<String> = order
+            .iter()
+            .filter(|id| wanted.contains(id.as_str()))
+            .cloned()
+            .collect();
+        if eligible.is_empty() {
+            return;
+        }
+        if self.primary.is_none() {
+            let first = eligible[0].clone();
+            self.primary = Some(first.clone());
+            self.anchor = Some(first);
+        }
+        let primary = self.primary.clone();
+        for id in eligible {
+            if primary.as_deref() != Some(id.as_str()) {
+                self.extras.insert(id);
+            }
+        }
+        if let Some(primary) = &self.primary {
+            self.extras.remove(primary);
+        }
+    }
+
     pub(crate) fn retain(&mut self, order: &[String]) {
         let allowed: BTreeSet<&String> = order.iter().collect();
         let mut remaining = BTreeSet::new();

@@ -9535,15 +9535,15 @@ mod tests {
                 .count()
         });
         assert_eq!(
-            items, 6,
-            "all six menu items must be painted again: {items}"
+            items, 7,
+            "all seven menu items must be painted again: {items}"
         );
         cx.simulate_keystrokes("escape");
         diff_paint(&mut cx);
 
         let mut command_downs = std::collections::BTreeMap::new();
         let mut reachable = Vec::new();
-        for downs in 1..=6 {
+        for downs in 1..=7 {
             if let Some((Some(label), _)) =
                 card_menu_selection(&view, &mut cx, &fixture.edited, downs)
             {
@@ -9556,6 +9556,7 @@ mod tests {
         assert_eq!(
             reachable,
             vec![
+                "ask agent (1)…",
                 "centre on card",
                 "copy id",
                 "open claims in editor",
@@ -9845,7 +9846,7 @@ mod tests {
         });
         cx.run_until_parked();
         diff_paint(&mut cx);
-        open_card_menu(&view, &mut cx, &fixture.edited, "down down enter");
+        open_card_menu(&view, &mut cx, &fixture.edited, "down down down enter");
         let menu =
             cx.update(|_, app| view.read_with(app, |view: &AppView, _| view.editor.is_some()));
         assert!(menu, "the card menu's open claims item must be back");

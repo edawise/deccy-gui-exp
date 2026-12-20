@@ -468,48 +468,21 @@ fn function_source<'a>(source: &'a str, signature: &str) -> &'a str {
 }
 
 #[test]
-fn stage_c2_actions_menu_offers_ask_agent_even_without_agent_config() {
+fn stage_c2_actions_menu_has_no_ask_agent_row() {
     let panels = production_source("panels.rs");
     let menu = function_source(&panels, "fn render_actions_menu(");
     let content_at = menu.find(".content(").expect("actions popover content");
     let content = &menu[content_at..];
 
+    for forbidden in ["ask agent", "ask-agent", "open_agent_composer("] {
+        assert!(
+            !menu.contains(forbidden),
+            "the actions dropdown must no longer offer ask agent ({forbidden:?}) now that it lives on the card context menu: {menu:?}"
+        );
+    }
     assert!(
-        content.contains("ask agent ("),
-        "the actions menu must render an `ask agent (N)…` row: {content:?}"
-    );
-    assert!(
-        content.contains("selected_ids()") || content.contains(".selection.") || content.contains("selected.len()"),
-        "the ask-agent row must count the selected nodes: {content:?}"
-    );
-    assert!(
-        content.contains("shows_working_tree()"),
-        "the ask-agent row must only be offered on the plain working tree (not a revision): {content:?}"
-    );
-    let ask_at = content.find("ask agent (").expect("ask agent label");
-    assert!(
-        menu.contains("open_agent_composer("),
-        "clicking ask agent must open the composer: {menu:?}"
-    );
-    assert!(
-        content.contains("actions_open = false"),
-        "clicking ask agent must close the actions menu: {content:?}"
-    );
-    let ask_button_start = content[..ask_at]
-        .rfind("Button::new(")
-        .expect("ask-agent row must be a Button");
-    let ask_button_end = content[ask_at..]
-        .find("Button::new(")
-        .map(|offset| ask_at + offset)
-        .unwrap_or(content.len());
-    let ask_button = &content[ask_button_start..ask_button_end];
-    assert!(
-        ask_button.contains("open_agent_composer("),
-        "the ask-agent row click handler must open the composer: {ask_button:?}"
-    );
-    assert!(
-        !ask_button.contains(".disabled("),
-        "the ask-agent row must remain clickable without a valid agent config so the composer can explain it: {ask_button:?}"
+        content.contains("available_actions(model,"),
+        "the actions dropdown must keep its deccy CLI action rows: {content:?}"
     );
 
     let view = production_source("view.rs");
@@ -526,6 +499,40 @@ fn stage_c2_actions_menu_offers_ask_agent_even_without_agent_config() {
             "open_agent_composer must contain {needle:?}: {open:?}"
         );
     }
+}
+
+#[test]
+fn stage_c2_card_context_menu_offers_ask_agent_first() {
+    let graph = production_source("graph_pane.rs");
+    let menu_at = graph
+        .find(".context_menu(")
+        .expect("real cards must attach the context menu");
+    let menu = &graph[menu_at..];
+    let ask_at = menu
+        .find("ask agent")
+        .unwrap_or_else(|| panic!("the card context menu must offer `ask agent`: {menu:?}"));
+    let copy_at = menu
+        .find("copy id")
+        .unwrap_or_else(|| panic!("the card context menu must keep `copy id`: {menu:?}"));
+    assert!(
+        ask_at < copy_at,
+        "ask agent must be the first item in the card context menu (ask@{ask_at}, copy@{copy_at}): {menu:?}"
+    );
+    assert!(
+        menu.contains("open_agent_composer("),
+        "activating ask agent must open the composer: {menu:?}"
+    );
+    assert!(
+        menu.contains("selected_ids(")
+            || menu.contains(".selection")
+            || menu.contains("selection.")
+            || menu.contains("is_selected("),
+        "the card menu's ask-agent label must count the selection / test the clicked card: {menu:?}"
+    );
+    assert!(
+        menu.contains("shows_working_tree(") && menu.contains("diff"),
+        "the card menu must gate ask agent to the plain working tree (absent in diff mode incl. working-tree comparisons, and on revision bases): {menu:?}"
+    );
 }
 
 #[test]
@@ -1536,6 +1543,72 @@ sleep 30
 // ---------------------------------------------------------------------------------------------
 // Judge C2 follow-up tests: observable behaviour gaps.
 
+fn draw_visual(cx: &mut gpui::VisualTestContext) {
+    use gpui::test::TestWindowExt as _;
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+}
+
+/// Centre a card in the pane before interacting with it so no overlay (right rail during
+/// a selection, or the diff left pane) sits over the card under test.
+fn centre_card_in_pane(view: &Entity<AppView>, cx: &mut gpui::VisualTestContext, id: &str) {
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.centre_on(id, window, cx));
+    });
+    draw_visual(cx);
+}
+
+fn rendered_card_centre(
+    cx: &mut gpui::VisualTestContext,
+    view: &Entity<AppView>,
+    id: &str,
+) -> gpui::Point<gpui::Pixels> {
+    view.read_with(cx, |view: &AppView, _| {
+        let pane = view
+            .graph_pane_bounds
+            .expect("the graph pane must have measured its bounds");
+        let card = view
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.cards.iter().find(|card| card.id == id))
+            .unwrap_or_else(|| panic!("card {id:?} not laid out"));
+        let (x, y) = view.viewport.screen((card.rect.x, card.rect.y));
+        let width = card.rect.w * view.viewport.zoom;
+        let height = card.rect.h * view.viewport.zoom;
+        gpui::point(
+            gpui::px(f32::from(pane.origin.x) + x + width * 0.5),
+            gpui::px(f32::from(pane.origin.y) + y + height * 0.5),
+        )
+    })
+}
+
+fn open_card_context_menu(
+    view: &Entity<AppView>,
+    cx: &mut gpui::VisualTestContext,
+    id: &str,
+) -> Vec<String> {
+    centre_card_in_pane(view, cx, id);
+    let at = rendered_card_centre(cx, view, id);
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    let _ = rendered_text_lines(cx);
+    rendered_text_lines(cx)
+}
+
+fn activate_first_card_menu_item(cx: &mut gpui::VisualTestContext) {
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+}
+
+fn dismiss_card_menu(cx: &mut gpui::VisualTestContext) {
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let _ = rendered_text_lines(cx);
+}
+
 fn rendered_text_lines(cx: &mut gpui::VisualTestContext) -> Vec<String> {
     use gpui::test::{TestQueryExt as _, TestWindowExt as _};
     cx.update(|window, cx| {
@@ -1564,44 +1637,197 @@ fn rendered_text_lines(cx: &mut gpui::VisualTestContext) -> Vec<String> {
 }
 
 #[gpui::test]
-fn judge_c2_ask_agent_row_is_absent_in_diff_mode(cx: &mut gpui::TestAppContext) {
+fn stage_c2_card_context_menu_ask_agent_targets_selection_or_clicked_card(
+    cx: &mut gpui::TestAppContext,
+) {
     init(cx);
-    let store = AgentStore::new("diff-row");
+    let store = AgentStore::new("card-ask");
+    let a = "x".repeat(32);
+    let b = "y".repeat(32);
+    let c = "z".repeat(32);
+    store.write_node(&a, "Alpha", None);
+    store.write_node(&b, "Beta", None);
+    store.write_node(&c, "Gamma", None);
+    // Deliberately no agent config: ask agent stays clickable so the composer can explain it.
+    let (view, mut cx) = mount_agent_view!(cx, store.root.clone());
+    draw_visual(&mut cx);
+    view.update(cx, |view, cx| {
+        view.select(a.clone(), cx);
+        view.select_toggle(b.clone(), cx);
+        cx.notify();
+    });
+    draw_visual(&mut cx);
+    // Centre card `a` before snapshotting the viewport: opening the menu right-clicks the
+    // card's rendered centre after centring it, so the baseline must be the state just
+    // before the right-click rather than the pre-centring pan.
+    centre_card_in_pane(&view, &mut cx, &a);
+    let before = view.read_with(cx, |view: &AppView, _| {
+        (
+            view.selected.clone(),
+            view.selected_ids(),
+            view.selection.anchor().map(str::to_string),
+            view.card_drag.is_some(),
+            view.viewport.pan,
+            view.search.active,
+        )
+    });
+    assert_eq!(before.1, vec![a.clone(), b.clone()], "premise: a and b selected");
+
+    // Right-clicking a selected card shows the whole selection count; right-click itself
+    // does not alter selection, drag, pan or search.
+    let lines = open_card_context_menu(&view, &mut cx, &a);
+    assert!(
+        lines.iter().any(|text| text.contains("ask agent (2)")),
+        "right-clicking a card in the selection must label ask agent with the selection count (2): {lines:?}"
+    );
+    view.read_with(cx, |view: &AppView, _| {
+        assert_eq!(view.selected, before.0);
+        assert_eq!(view.selected_ids(), before.1);
+        assert_eq!(view.selection.anchor().map(str::to_string), before.2);
+        assert_eq!(view.card_drag.is_some(), before.3);
+        assert_eq!(view.viewport.pan, before.4);
+        assert_eq!(view.search.active, before.5);
+    });
+    // Activating it (first item) opens the composer without changing the selection; it
+    // works even though no agent command is configured.
+    activate_first_card_menu_item(&mut cx);
+    view.read_with(cx, |view: &AppView, _| {
+        assert!(
+            view.agent_composer.is_some(),
+            "ask agent must open the composer even without a configured agent command"
+        );
+        assert_eq!(view.selected_ids(), vec![a.clone(), b.clone()]);
+        assert_eq!(view.selected.as_deref(), Some(b.as_str()));
+    });
+    close_composer(&view, &mut cx);
+    draw_visual(&mut cx);
+
+    // Right-clicking a card outside the selection labels ask agent (1); activating it
+    // replaces the prior selection with just that card before opening the composer.
+    let lines = open_card_context_menu(&view, &mut cx, &c);
+    assert!(
+        lines.iter().any(|text| text.contains("ask agent (1)")),
+        "right-clicking an unselected card must label ask agent (1): {lines:?}"
+    );
+    view.read_with(cx, |view: &AppView, _| {
+        assert_eq!(
+            view.selected_ids(),
+            vec![a.clone(), b.clone()],
+            "right-clicking an unselected card must not change the selection before activation"
+        );
+    });
+    activate_first_card_menu_item(&mut cx);
+    view.read_with(cx, |view: &AppView, _| {
+        assert!(view.agent_composer.is_some(), "ask agent must open the composer");
+        assert_eq!(
+            view.selected_ids(),
+            vec![c.clone()],
+            "activating ask agent on an unselected card must select just that clicked card"
+        );
+        assert_eq!(view.selected.as_deref(), Some(c.as_str()));
+        assert_eq!(view.selection.anchor(), Some(c.as_str()));
+    });
+    close_composer(&view, &mut cx);
+}
+
+fn inject_diff_state(
+    view: &Entity<AppView>,
+    cx: &mut gpui::VisualTestContext,
+    to: crate::diff_engine::DiffSide,
+    answered: bool,
+) {
+    let request = crate::diff_engine::DiffRequest {
+        from: crate::diff_engine::DiffSide::WorkingTree,
+        to: to.clone(),
+    };
+    let result = answered.then(|| {
+        std::rc::Rc::new(crate::diff_engine::DiffResult {
+            from: crate::diff_engine::DiffSide::WorkingTree,
+            to,
+            graph: deccy::diff::diff(&deccy::diff::Snapshot::new(), &deccy::diff::Snapshot::new()),
+            from_snapshot: deccy::diff::Snapshot::new(),
+            to_snapshot: deccy::diff::Snapshot::new(),
+            marks: std::collections::BTreeMap::new(),
+        })
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.diff = Some(crate::diff_view::DiffState {
+                request,
+                result,
+                error: None,
+                running: !answered,
+                generation: 0,
+                overlay: true,
+                history_target: None,
+                revisions: None,
+                resolve_default: false,
+                text: Default::default(),
+            });
+            cx.notify();
+        });
+    });
+    draw_visual(cx);
+}
+
+#[gpui::test]
+fn judge_c2_card_context_menu_ask_agent_is_absent_in_diff_and_revision_modes(
+    cx: &mut gpui::TestAppContext,
+) {
+    init(cx);
+    let store = AgentStore::new("diff-card-ask");
     let node = "z".repeat(32);
     store.write_node(&node, "Alpha", None);
     store.write_settings_command(vec!["/bin/true".into()]);
     let (view, mut cx) = mount_agent_view!(cx, store.root.clone());
+    draw_visual(&mut cx);
     view.update(cx, |view, cx| {
         view.select(node.clone(), cx);
-        view.actions_open = true;
         cx.notify();
     });
-    let plain = rendered_text_lines(&mut cx);
+    draw_visual(&mut cx);
+
+    let plain = open_card_context_menu(&view, &mut cx, &node);
     assert!(
         plain.iter().any(|text| text.contains("ask agent (1)")),
-        "premise: the working-tree actions menu must offer ask agent for the selection: {plain:?}"
+        "premise: the plain working-tree card menu must offer ask agent for the selection: {plain:?}"
     );
+    dismiss_card_menu(&mut cx);
 
-    view.update(cx, |view, cx| {
-        view.toggle_diff(cx);
-        view.actions_open = true;
-        cx.notify();
-    });
-    let diff = rendered_text_lines(&mut cx);
+    // A working-tree comparison is still diff mode: ask agent must be absent there too.
+    inject_diff_state(
+        &view,
+        &mut cx,
+        crate::diff_engine::DiffSide::WorkingTree,
+        true,
+    );
+    let working_tree_diff = open_card_context_menu(&view, &mut cx, &node);
     assert!(
-        !diff.iter().any(|text| text.contains("ask agent")),
-        "diff mode shows a comparison, not the plain working tree; the actions menu must not offer ask agent while diff is open: {diff:?}"
+        !working_tree_diff.iter().any(|text| text.contains("ask agent")),
+        "diff mode (even a working-tree comparison) must not offer ask agent on the card menu: {working_tree_diff:?}"
     );
+    dismiss_card_menu(&mut cx);
 
-    view.update(cx, |view, cx| {
-        view.close_diff(cx);
-        view.actions_open = true;
-        cx.notify();
-    });
-    let plain_again = rendered_text_lines(&mut cx);
+    view.update(cx, |view, cx| view.close_diff(cx));
+    draw_visual(&mut cx);
+    let plain_again = open_card_context_menu(&view, &mut cx, &node);
     assert!(
         plain_again.iter().any(|text| text.contains("ask agent (1)")),
-        "leaving diff mode must restore the ask-agent row: {plain_again:?}"
+        "leaving diff mode must restore the card menu's ask-agent item: {plain_again:?}"
+    );
+    dismiss_card_menu(&mut cx);
+
+    // A revision basis never offers ask agent either.
+    inject_diff_state(
+        &view,
+        &mut cx,
+        crate::diff_engine::DiffSide::Revision("revision-under-test".to_string()),
+        true,
+    );
+    let revision = open_card_context_menu(&view, &mut cx, &node);
+    assert!(
+        !revision.iter().any(|text| text.contains("ask agent")),
+        "a revision basis must not offer ask agent on the card menu: {revision:?}"
     );
 }
 

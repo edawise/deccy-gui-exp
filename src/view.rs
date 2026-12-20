@@ -95,6 +95,8 @@ pub struct AppView {
     /// Manual card centres, kept across watcher reloads for ids that still exist.
     pub(crate) positions: BTreeMap<String, (f32, f32)>,
     pub(crate) card_drag: Option<graph_pane::CardDrag>,
+    /// In-progress platform-drag marquee selection in graph-pane-local coordinates.
+    pub(crate) marquee: Option<graph_pane::Marquee>,
     pub(crate) fit_pending: bool,
     /// Deferred first-fit re-checks already scheduled for this layout.
     pub(crate) fit_deferrals: usize,
@@ -395,6 +397,7 @@ impl AppView {
             drag: None,
             positions: BTreeMap::new(),
             card_drag: None,
+            marquee: None,
             filters: Filters::default(),
             filters_open: false,
             actions_open: false,
@@ -1134,6 +1137,9 @@ impl AppView {
 
     /// Enter or leave diff mode: a working-tree self comparison opens on the Diff tab.
     pub(crate) fn toggle_diff(&mut self, cx: &mut Context<Self>) {
+        // Entering (or leaving) diff mode cancels any in-progress marquee drag; a stale
+        // release must not finish a selection into the read-only comparison.
+        self.marquee = None;
         if self.diff.is_some() {
             self.close_diff(cx);
             return;
@@ -1925,6 +1931,16 @@ impl AppView {
     /// Whether `id` is the primary or an extra selected node.
     pub(crate) fn is_selected(&self, id: &str) -> bool {
         self.effective_selection().contains(id)
+    }
+
+    /// The count shown on the card context menu's `ask agent (N)…` item: the
+    /// whole selection when the right-clicked card is part of it, otherwise 1.
+    pub(crate) fn agent_ask_count(&self, id: &str) -> usize {
+        if self.is_selected(id) {
+            self.selected_ids().len().max(1)
+        } else {
+            1
+        }
     }
 
     /// Plain selection: replace the whole selection with an eligible node and anchor there.
@@ -2740,6 +2756,7 @@ impl Render for AppView {
                 }
                 // Toolbar/rail/footer presses stop any card drag whose release missed the pane.
                 view.card_drag = None;
+                view.marquee = None;
                 if view.terminal_focused {
                     view.terminal_focused = false;
                     cx.notify();
@@ -2762,6 +2779,15 @@ impl Render for AppView {
                 // A release outside the pressed element still ends the press: drop the
                 // history-row flag so a later press elsewhere can dismiss a pinned tooltip.
                 view.history_row_press = false;
+                view.marquee = None;
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                // The graph surface consumes its own mouse-up and finishes the marquee
+                // first; a release elsewhere that still bubbles to the root (e.g. over the
+                // toolbar) cancels the active marquee instead of leaving it stale.
+                if view.marquee.take().is_some() {
+                    cx.notify();
+                }
             }))
             .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(|view: &mut AppView, _: &Quit, _window, cx| view.request_quit(cx)))

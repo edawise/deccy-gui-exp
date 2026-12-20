@@ -728,7 +728,6 @@ pub(crate) fn render_actions_menu(
             let (
                 model,
                 selected,
-                selected_ids,
                 deccy_bin,
                 action_task,
                 agent_running,
@@ -742,7 +741,6 @@ pub(crate) fn render_actions_menu(
                 (
                     view.model.clone(),
                     view.selected.clone(),
-                    view.selected_ids(),
                     deccy_bin,
                     action_task,
                     agent_running,
@@ -766,24 +764,6 @@ pub(crate) fn render_actions_menu(
                         .child("this diff shows a revision — actions need the working tree"),
                 );
             } else if let Some(model) = &model {
-                if working_tree && diff.is_none() && !selected_ids.is_empty() {
-                    let ask_count = selected_ids.len();
-                    let ask_view = view_entity.clone();
-                    menu = menu.child(
-                        Button::new("ask-agent")
-                            .label(format!("ask agent ({ask_count})…"))
-                            .tooltip("Ask a CLI agent about the selected nodes")
-                            .ghost()
-                            .outline()
-                            .small()
-                            .on_click(move |_, window, cx| {
-                                ask_view.update(cx, |view, cx| {
-                                    view.actions_open = false;
-                                    view.open_agent_composer(window, cx);
-                                });
-                            }),
-                    );
-                }
                 let actions = crate::actions::available_actions(model, selected.as_deref());
                 for (index, action) in actions.iter().enumerate() {
                     let chosen = action.clone();

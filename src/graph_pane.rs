@@ -48,6 +48,33 @@ pub(crate) struct CardDrag {
     pub moved: bool,
 }
 
+/// One in-progress platform-drag marquee, in graph-pane-local coordinates.
+#[derive(Debug, Clone)]
+pub(crate) struct Marquee {
+    pub start: (f32, f32),
+    pub current: (f32, f32),
+    /// Card pressed when the marquee began, toggled on release only if the press
+    /// stayed within the click threshold.
+    pub click_target: Option<String>,
+}
+
+/// Normalise two marquee endpoints (including reverse drags) into a positive rect.
+pub(crate) fn marquee_rect(start: (f32, f32), end: (f32, f32)) -> Rect {
+    let x = start.0.min(end.0);
+    let y = start.1.min(end.1);
+    Rect {
+        x,
+        y,
+        w: (start.0 - end.0).abs(),
+        h: (start.1 - end.1).abs(),
+    }
+}
+
+/// Whether two axis-aligned rectangles overlap with positive area.
+fn rects_intersect(a: &Rect, b: &Rect) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
 /// World centre under the cursor: screen delta divided by zoom, with a bad zoom replaced by
 /// 1.0 so it cannot produce a non-finite position.
 pub(crate) fn drag_centre(
@@ -521,6 +548,75 @@ impl AppView {
         self.selection.select_only(&id, &order);
         self.selected = self.selection.primary.clone();
         self.refresh_extras(cx);
+        cx.notify();
+    }
+
+    /// Convert a window-space event position into graph-pane-local coordinates.
+    fn pane_local_point(&self, position: Point<Pixels>) -> (f32, f32) {
+        match self.graph_pane_bounds {
+            Some(bounds) => (
+                fx(position.x) - fx(bounds.origin.x),
+                fy(position.y) - fy(bounds.origin.y),
+            ),
+            None => (fx(position.x), fy(position.y)),
+        }
+    }
+
+    /// Finish an in-progress marquee at the release position: a click toggles the
+    /// pressed card (or does nothing on empty canvas); a drag unions every visible
+    /// real card intersecting the normalized marquee rect.
+    fn finish_marquee(
+        &mut self,
+        marquee: Marquee,
+        end_window: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        // Diff mode is read-only for selection: a stale or delayed release must never
+        // add a working-tree marquee selection while a comparison is displayed.
+        if self.diff.is_some() {
+            cx.notify();
+            return;
+        }
+        let end = self.pane_local_point(end_window);
+        if is_click(marquee.start, end) {
+            if let Some(id) = marquee.click_target {
+                self.select_toggle(id, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        let area = marquee_rect(marquee.start, end);
+        let hits: Vec<String> = self
+            .layout
+            .as_ref()
+            .map(|layout| {
+                layout
+                    .cards
+                    .iter()
+                    .filter(|card| {
+                        !card.ghost
+                            && rects_intersect(&screen_rect(&card.rect, &self.viewport), &area)
+                    })
+                    .map(|card| card.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.sync_selection_from_selected();
+        let order = self.visible_order();
+        if !hits.iter().any(|id| order.contains(id)) {
+            cx.notify();
+            return;
+        }
+        self.clear_agent_composer_error();
+        let before = self.selected.clone();
+        self.selection.add_many(&hits, &order);
+        self.selected = self.selection.primary.clone();
+        if self.selected.is_none() {
+            self.clear_extras();
+        } else if self.selected != before {
+            self.refresh_extras(cx);
+        }
         cx.notify();
     }
 
@@ -1163,8 +1259,20 @@ pub(crate) fn render_pane(
                 view.filters_open = false;
                 view.terminal_focused = false;
                 let modifier_click = event.modifiers.platform || event.modifiers.shift;
+                view.marquee = None;
                 if event.modifiers.platform {
-                    view.select_toggle(id.clone(), cx);
+                    if view.diff.is_some() {
+                        view.select_toggle(id.clone(), cx);
+                    } else {
+                        let local = view.pane_local_point(event.position);
+                        view.card_drag = None;
+                        view.drag = None;
+                        view.marquee = Some(Marquee {
+                            start: local,
+                            current: local,
+                            click_target: Some(id.clone()),
+                        });
+                    }
                 } else if event.modifiers.shift {
                     view.select_extend(id.clone(), cx);
                 } else {
@@ -1252,8 +1360,33 @@ pub(crate) fn render_pane(
         let no_claims = claims_path.is_none();
         let no_rationale = rationale_path.is_none();
         let card_element = card_element.context_menu(move |menu, _window, _cx| {
-            let working_tree =
-                menu_owner.read_with(_cx, |view: &AppView, _| view.shows_working_tree());
+            let (working_tree, show_ask, ask_count) =
+                menu_owner.read_with(_cx, |view: &AppView, _| {
+                    (
+                        view.shows_working_tree(),
+                        view.shows_working_tree() && view.diff.is_none(),
+                        view.agent_ask_count(&card_id),
+                    )
+                });
+            let menu = if show_ask {
+                let owner = menu_owner.clone();
+                let ask_card = card_id.clone();
+                menu.item(
+                    PopupMenuItem::new(format!("ask agent ({ask_count})…")).on_click(
+                        move |_, window, cx| {
+                            let card_id = ask_card.clone();
+                            owner.update(cx, |view, cx| {
+                                if !view.is_selected(&card_id) {
+                                    view.select(card_id.clone(), cx);
+                                }
+                                view.open_agent_composer(window, cx);
+                            });
+                        },
+                    ),
+                )
+            } else {
+                menu
+            };
             let owner = menu_owner.clone();
             let copy_target = copy_target.clone();
             let menu = menu.item(
@@ -1304,7 +1437,7 @@ pub(crate) fn render_pane(
                 }),
             )
         });
-        if view.drag.is_some() || view.card_drag.is_some() {
+        if view.drag.is_some() || view.card_drag.is_some() || view.marquee.is_some() {
             surface = surface.child(
                 card_element
                     .absolute()
@@ -1449,6 +1582,21 @@ pub(crate) fn render_pane(
         }
     }
 
+    if let Some(marquee) = view.marquee.as_ref() {
+        let rect = marquee_rect(marquee.start, marquee.current);
+        surface = surface.child(
+            div()
+                .absolute()
+                .left(px(rect.x))
+                .top(px(rect.y))
+                .w(px(rect.w))
+                .h(px(rect.h))
+                .border_1()
+                .border_color(*theme::ACCENT)
+                .bg(*theme::SELECTION),
+        );
+    }
+
     let pane_entity = cx.entity();
     surface
         .on_prepaint({
@@ -1465,12 +1613,23 @@ pub(crate) fn render_pane(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|view: &mut AppView, event: &MouseDownEvent, _, cx| {
-                // A fresh primary press starts a pan, never a continuation of a card drag
-                // whose release happened outside the pane.
+                // A fresh primary press starts a pan (or a platform marquee), never a
+                // continuation of a card drag whose release happened outside the pane.
                 view.card_drag = None;
                 view.filters_open = false;
                 view.terminal_focused = false;
-                view.drag = Some((event.position, view.viewport.pan));
+                view.marquee = None;
+                if event.modifiers.platform && view.diff.is_none() {
+                    let local = view.pane_local_point(event.position);
+                    view.drag = None;
+                    view.marquee = Some(Marquee {
+                        start: local,
+                        current: local,
+                        click_target: None,
+                    });
+                } else {
+                    view.drag = Some((event.position, view.viewport.pan));
+                }
                 cx.stop_propagation();
                 cx.notify();
             }),
@@ -1500,6 +1659,19 @@ pub(crate) fn render_pane(
                         cx.notify();
                     }
                 }
+                if view.marquee.is_some() {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        view.marquee = None;
+                        cx.notify();
+                        return;
+                    }
+                    let now = view.pane_local_point(event.position);
+                    if let Some(marquee) = view.marquee.as_mut() {
+                        marquee.current = now;
+                    }
+                    cx.notify();
+                    return;
+                }
                 if view.drag.is_some() && event.pressed_button != Some(MouseButton::Left) {
                     // The left button was released off-pane, so our mouse-up handler never
                     // ran; drop the stale drag instead of panning on a button-less move.
@@ -1519,6 +1691,9 @@ pub(crate) fn render_pane(
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|view: &mut AppView, event: &MouseUpEvent, _, cx| {
+                if let Some(marquee) = view.marquee.take() {
+                    view.finish_marquee(marquee, event.position, cx);
+                }
                 if view.card_drag.is_some() {
                     view.card_drag = None;
                 }
@@ -4466,7 +4641,9 @@ mod tests {
 
     fn stage4_kind(label: &str) -> &'static str {
         let lower = label.trim().to_lowercase();
-        if lower.contains("copy id") {
+        if lower.contains("ask agent") {
+            "ask agent"
+        } else if lower.contains("copy id") {
             "copy id"
         } else if lower.contains("claims") && lower.contains("editor") {
             "open claims in editor"
@@ -4498,9 +4675,9 @@ mod tests {
         let items = stage4_items(menu);
         assert_eq!(
             items.len(),
-            6,
-            "the card menu must have six entries (copy, two opens, separator, validate, centre): \
-             {menu:?}"
+            7,
+            "the card menu must have seven entries (ask agent, copy, two opens, separator, \
+             validate, centre): {menu:?}"
         );
         let kinds: Vec<&'static str> = items
             .iter()
@@ -4517,6 +4694,7 @@ mod tests {
         assert_eq!(
             kinds,
             [
+                "ask agent",
                 "copy id",
                 "open claims in editor",
                 "open rationale in editor",
@@ -4524,12 +4702,12 @@ mod tests {
                 "validate store",
                 "centre on card",
             ],
-            "card menu items are out of order: {menu:?}"
+            "card menu items are out of order (ask agent must be first): {menu:?}"
         );
         assert!(
-            items[3].contains("separator"),
-            "the fourth item must be PopupMenuItem::separator(): {:?}",
-            items[3]
+            items[4].contains("separator"),
+            "the fifth item must be PopupMenuItem::separator(): {:?}",
+            items[4]
         );
     }
 
@@ -4626,7 +4804,7 @@ mod tests {
         let real = stage3_real_card_source(&pane);
         let menu = stage4_card_menu(real);
         let items = stage4_items(menu);
-        assert_eq!(items.len(), 6, "all six card items need handlers: {menu:?}");
+        assert_eq!(items.len(), 7, "all seven card items need handlers: {menu:?}");
         let menu_at = real.find(".context_menu(").expect("card context menu");
         let capture_at = real
             .find("let card_element = element.id(")
@@ -4652,12 +4830,53 @@ mod tests {
             );
         }
         assert!(
-            !compact.contains("view.selected") && !menu.contains("view.selected"),
-            "card menu handlers must read the card's id/node, not the selection: \
-             {prelude:?} / {menu:?}"
+            !compact.contains("view.selected"),
+            "the menu prelude must still capture the hovered card's data, not the selection: \
+             {prelude:?}"
         );
 
-        let copy = stage4_on_click(items[0]);
+        // Ask agent is first: it may read the current selection to choose its count, but it
+        // must remain clickable even without a valid agent config (the composer explains it)
+        // and must open the composer rather than a deccy CLI action.
+        let ask_item = items[0];
+        let ask = stage4_on_click(ask_item);
+        assert!(
+            ask.contains("open_agent_composer("),
+            "ask agent must open the composer from the card context menu: {ask:?}"
+        );
+        assert!(
+            !ask_item.contains(".disabled("),
+            "ask agent must stay clickable without a valid agent config: {ask_item:?}"
+        );
+        assert!(
+            ask.contains("card_id") || ask.contains("copy_target") || ask.contains("card.id"),
+            "ask agent must target the right-clicked card when it is not in the selection: {ask:?}"
+        );
+        assert!(
+            menu.contains("selected_ids(")
+                || menu.contains(".selection")
+                || menu.contains("selection.")
+                || menu.contains("is_selected("),
+            "the ask-agent label/activation must read whether the clicked card is selected and \
+             the selection count: {menu:?}"
+        );
+
+        // The remaining items keep targeting the hovered card, never the selection.
+        for (index, label) in [
+            (1, "copy id"),
+            (2, "open claims in editor"),
+            (3, "open rationale in editor"),
+            (5, "validate store"),
+            (6, "centre on card"),
+        ] {
+            let click = stage4_on_click(items[index]);
+            assert!(
+                !click.contains("view.selected"),
+                "{label} must not read the selection: {click:?}"
+            );
+        }
+
+        let copy = stage4_on_click(items[1]);
         assert!(
             copy.contains("copy_id("),
             "copy id must call AppView::copy_id: {copy:?}"
@@ -4667,37 +4886,37 @@ mod tests {
             "copy id must copy the clicked card's full id, not the short label or selection: {copy:?}"
         );
 
-        let claims = stage4_on_click(items[1]);
+        let claims = stage4_on_click(items[2]);
         assert!(
             claims.contains("open_editor(claim_path") && claims.to_lowercase().contains("claim"),
             "open claims must open this node's first claim path with AppView::open_editor: {claims:?}"
         );
         assert!(
-            items[1].contains(".disabled(") && items[1].contains("no_claims"),
+            items[2].contains(".disabled(") && items[2].contains("no_claims"),
             "open claims must be disabled when the node has no claims or the basis is a revision: {:?}",
-            items[1]
+            items[2]
         );
 
-        let rationale = stage4_on_click(items[2]);
+        let rationale = stage4_on_click(items[3]);
         assert!(
             rationale.contains("open_editor(rationale_path")
                 && rationale.to_lowercase().contains("rationale"),
             "open rationale must open this node's resolved path with AppView::open_editor: {rationale:?}"
         );
         assert!(
-            items[2].contains(".disabled(") && items[2].contains("no_rationale"),
+            items[3].contains(".disabled(") && items[3].contains("no_rationale"),
             "open rationale must be disabled when no rationale resolves or the basis is a revision: {:?}",
-            items[2]
+            items[3]
         );
 
-        let validate = stage4_on_click(items[4]);
+        let validate = stage4_on_click(items[5]);
         assert!(
             (validate.contains("start_actions(") || validate.contains("Intent::Validate"))
                 && validate.contains("Validate"),
             "validate must go through the existing AppView action path: {validate:?}"
         );
 
-        let centre = stage4_on_click(items[5]);
+        let centre = stage4_on_click(items[6]);
         let lower = centre.to_lowercase();
         assert!(
             lower.contains("centred_on")
@@ -4757,8 +4976,16 @@ mod tests {
             "the card must not add an inert middle-button handler to satisfy a source gate: {real:?}"
         );
         assert!(
-            !menu.contains("card_drag") && !menu.contains("select("),
-            "building or clicking the context menu must not start a drag or select: {menu:?}"
+            !menu.contains("card_drag"),
+            "building or clicking the context menu must not start a drag: {menu:?}"
+        );
+        // Right-clicking itself must not mutate the selection; only activating the ask-agent
+        // item may select the clicked card, and that selection lives in its on_click handler.
+        let ask_at = menu.find("ask agent").expect("ask-agent item");
+        let before_ask = &menu[..ask_at];
+        assert!(
+            !before_ask.contains("view.select") && !before_ask.contains("select_toggle("),
+            "building the context menu must not change the selection: {before_ask:?}"
         );
     }
 
@@ -4962,7 +5189,7 @@ mod tests {
         visual.simulate_mouse_move(at, None, Default::default());
         visual.run_until_parked();
         visual.update(|window, app| window.draw(app).clear(app));
-        visual.simulate_keystrokes("down enter");
+        visual.simulate_keystrokes("down down enter");
         visual.run_until_parked();
         let clipboard = visual.update(|_, app| {
             app.read_from_clipboard()
@@ -5003,8 +5230,8 @@ mod tests {
                 view.viewport.centred_on(&rect, (width, height)).pan
             })
         });
-        // Item 6: centre on card.
-        stage4_open_menu_item(visual, at, "down down down down down enter");
+        // Item 7 (focusable 6): centre on card.
+        stage4_open_menu_item(visual, at, "down down down down down down enter");
         let centred = visual.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
                 (view.viewport.pan, view.selected.clone())
@@ -5022,9 +5249,9 @@ mod tests {
             "centring from the menu must not change the selection"
         );
 
-        // Item 2: open claims in editor.
+        // Item 3 (focusable 3): open claims in editor.
         let at = stage4_card_centre(visual, &view, &a);
-        stage4_open_menu_item(visual, at, "down down enter");
+        stage4_open_menu_item(visual, at, "down down down enter");
         let opened = visual.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
                 view.editor.as_ref().map(|session| session.path().to_path_buf())
@@ -5044,9 +5271,9 @@ mod tests {
         });
         visual.update(|window, app| window.draw(app).clear(app));
 
-        // Item 3: open rationale in editor.
+        // Item 4 (focusable 4): open rationale in editor.
         let at = stage4_card_centre(visual, &view, &a);
-        stage4_open_menu_item(visual, at, "down down down enter");
+        stage4_open_menu_item(visual, at, "down down down down enter");
         let opened = visual.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
                 view.editor.as_ref().map(|session| session.path().to_path_buf())
@@ -5069,13 +5296,13 @@ mod tests {
 
         // Card b has no claims or rationale: those two items must be disabled.
         let at = stage4_card_centre(visual, &view, &b);
-        stage4_open_menu_item(visual, at, "down down enter");
+        stage4_open_menu_item(visual, at, "down down down enter");
         let opened = visual.update(|_, app| {
             view.read_with(app, |view: &AppView, _| view.editor.is_some())
         });
         assert!(!opened, "a card without claims must not open an editor");
         let at = stage4_card_centre(visual, &view, &b);
-        stage4_open_menu_item(visual, at, "down down down enter");
+        stage4_open_menu_item(visual, at, "down down down down enter");
         let opened = visual.update(|_, app| {
             view.read_with(app, |view: &AppView, _| view.editor.is_some())
         });
@@ -7740,34 +7967,51 @@ mod tests {
         visual.simulate_mouse_up(at_a, MouseButton::Left, Default::default());
 
         // Platform-modifier click on b toggles it in, makes it primary, keeps a as
-        // an extra, and never starts a card drag.
+        // an extra, and never starts a card drag. A click may be decided on release
+        // now that the same press can start a marquee drag, so assert the result after
+        // the click completes while still checking the press starts no drag/pan.
         let platform = Modifiers { platform: true, ..Default::default() };
         let at_b = stage4_card_centre(&mut visual, &view, &b);
         visual.simulate_mouse_down(at_b, MouseButton::Left, platform);
-        let (selected, ids, drag, positions) = visual.update(|_, app| {
+        let (drag, panning, positions) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.card_drag.as_ref().map(|drag| drag.id.clone()),
+                    view.drag.is_some(),
+                    view.positions.contains_key(&b),
+                )
+            })
+        });
+        assert_eq!(drag, None, "platform-click must not begin a card drag");
+        assert!(!panning, "platform-click on a card must not begin a canvas pan");
+        assert!(!positions, "platform-click must not move the card");
+        visual.simulate_mouse_up(at_b, MouseButton::Left, platform);
+        let (selected, ids, drag) = visual.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
                 (
                     view.selected.clone(),
                     view.selected_ids(),
                     view.card_drag.as_ref().map(|drag| drag.id.clone()),
-                    view.positions.contains_key(&b),
                 )
             })
         });
         assert_eq!(selected.as_deref(), Some(b.as_str()), "added node becomes primary");
         assert_eq!(ids, vec![b.clone(), a.clone()], "selected ids follow store order");
-        assert_eq!(drag, None, "platform-click must not begin a card drag");
-        assert!(!positions, "platform-click must not move the card");
-        visual.simulate_mouse_up(at_b, MouseButton::Left, platform);
-        assert_eq!(
-            visual.update(|_, app| {
-                view.read_with(app, |view: &AppView, _| view.card_drag.as_ref().map(|d| d.id.clone()))
-            }),
-            None
-        );
+        assert_eq!(drag, None, "platform-click must not leave a card drag");
 
         // Platform-click on the extra removes it without changing the primary.
         visual.simulate_mouse_down(at_a, MouseButton::Left, platform);
+        let (drag, panning) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.card_drag.as_ref().map(|drag| drag.id.clone()),
+                    view.drag.is_some(),
+                )
+            })
+        });
+        assert_eq!(drag, None, "platform press on an extra must not begin a drag");
+        assert!(!panning, "platform press on an extra must not begin a pan");
+        visual.simulate_mouse_up(at_a, MouseButton::Left, platform);
         let (selected, ids, drag) = visual.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
                 (
@@ -7780,7 +8024,6 @@ mod tests {
         assert_eq!(selected.as_deref(), Some(b.as_str()));
         assert_eq!(ids, vec![b.clone()]);
         assert_eq!(drag, None);
-        visual.simulate_mouse_up(at_a, MouseButton::Left, platform);
 
         // Plain click on b resets selection to b and anchors there; shift-click on a
         // extends through visible store order, makes a primary, and never drags.
@@ -7942,4 +8185,834 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+    // ---------------------------------------------------------------------------------------
+    // Stage B2: platform-click + drag marquee selection (additive, working tree only).
+
+    const MARQUEE_A: &str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    const MARQUEE_B: &str = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy";
+    const MARQUEE_C: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    const MARQUEE_CONN: &str = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww";
+    const MARQUEE_GHOST: &str = "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+
+    /// Flow-layout store with three decisions (`a`, `b`, `c` in store order), a connector
+    /// between `a`/`b` and a dangling pin producing a ghost card. Decisions `a` and `b`
+    /// carry rationale prose so a marquee primary change can be observed.
+    fn stage_marquee_store<'a>(
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (
+        std::path::PathBuf,
+        gpui::Entity<AppView>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            gpui::component::init(cx);
+            crate::theme::install(cx);
+        });
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "deccy-stage-marquee-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".deccy/nodes")).expect("nodes dir");
+        std::fs::create_dir_all(root.join(".deccy/rationale")).expect("rationale dir");
+        std::fs::write(root.join(".deccy/rationale/a.md"), b"why a\n").expect("rationale a");
+        std::fs::write(root.join(".deccy/rationale/b.md"), b"why b\n").expect("rationale b");
+        let decision = |id: &str, title: &str, rationale: Option<&str>| {
+            let rationale = rationale
+                .map(|pointer| format!("\"rationale/{pointer}\""))
+                .unwrap_or_else(|| "null".to_string());
+            format!(
+                "{{\"claims\":{{}},\"id\":\"{id}\",\"kind\":\"decision\",\"rationale\":{rationale},\"title\":\"{title}\",\"type\":\"text\"}}\n"
+            )
+        };
+        for (id, title, rationale) in [
+            (MARQUEE_A, "marquee a", Some("a.md")),
+            (MARQUEE_B, "marquee b", Some("b.md")),
+            (MARQUEE_C, "marquee c", None),
+        ] {
+            std::fs::write(
+                root.join(".deccy/nodes").join(format!("{id}.json")),
+                decision(id, title, rationale),
+            )
+            .expect("write decision fixture");
+        }
+        let zero = "0".repeat(64);
+        std::fs::write(
+            root.join(".deccy/nodes").join(format!("{MARQUEE_CONN}.json")),
+            format!(
+                "{{\"claims\":{{}},\"id\":\"{MARQUEE_CONN}\",\"kind\":\"connector\",\"rationale\":null,\"title\":\"Check\",\"type\":\"non-contradiction\",\"head\":[{{\"at\":\"{zero}\",\"id\":\"{MARQUEE_A}\"}}],\"tail\":[{{\"at\":\"{zero}\",\"id\":\"{MARQUEE_GHOST}\"}},{{\"at\":\"{zero}\",\"id\":\"{MARQUEE_B}\"}}]}}\n"
+            ),
+        )
+        .expect("write connector fixture");
+        std::fs::write(root.join(".deccy/settings.json"), "{\"groupByType\":false}\n")
+            .expect("settings fixture");
+
+        let captured: Rc<RefCell<Option<gpui::Entity<AppView>>>> = Rc::new(RefCell::new(None));
+        let capture = captured.clone();
+        let store = root.clone();
+        let (_, visual) = cx.add_window_view(|window, app| {
+            let view = app.new(|cx| AppView::new(store, None, window, cx));
+            *capture.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, app)
+        });
+        stage_marquee_paint(visual);
+        let view = captured.borrow().clone().expect("captured AppView");
+        (root, view, visual)
+    }
+
+    fn stage_marquee_paint(visual: &mut gpui::VisualTestContext) {
+        visual.update(|window, app| {
+            window.draw(app).clear(app);
+            window.draw(app).clear(app);
+        });
+        visual.run_until_parked();
+    }
+
+    /// Place every card at deterministic world coordinates and install a controlled
+    /// viewport so hit-testing under zoom/pan is exercised precisely.
+    fn stage_marquee_place(
+        visual: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<AppView>,
+        pan: (f32, f32),
+        zoom: f32,
+    ) {
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.positions.clear();
+                for (id, centre) in [
+                    (MARQUEE_A, (140., 90.)),
+                    (MARQUEE_B, (140., 220.)),
+                    (MARQUEE_C, (140., 350.)),
+                    (MARQUEE_CONN, (420., 220.)),
+                    (MARQUEE_GHOST, (420., 90.)),
+                ] {
+                    view.positions.insert(id.to_string(), centre);
+                }
+                view.fit_pending = false;
+                view.fit_hold = false;
+                view.viewport = Viewport { pan, zoom };
+                view.rebuild_layout();
+                cx.notify();
+            });
+        });
+        stage_marquee_paint(visual);
+    }
+
+    /// Card bounds in window coordinates under the current viewport and pane origin.
+    fn stage_marquee_card_rect(
+        visual: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<AppView>,
+        id: &str,
+    ) -> (f32, f32, f32, f32) {
+        visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let pane = view
+                    .graph_pane_bounds
+                    .expect("pane bounds measured before marquee drag");
+                let card = view
+                    .layout
+                    .as_ref()
+                    .and_then(|layout| layout.cards.iter().find(|card| card.id == id))
+                    .unwrap_or_else(|| panic!("card {id:?} not laid out"));
+                let rect = screen_rect(&card.rect, &view.viewport);
+                (
+                    f32::from(pane.origin.x) + rect.x,
+                    f32::from(pane.origin.y) + rect.y,
+                    rect.w,
+                    rect.h,
+                )
+            })
+        })
+    }
+
+    fn stage_marquee_platform() -> gpui::Modifiers {
+        gpui::Modifiers {
+            platform: true,
+            ..Default::default()
+        }
+    }
+
+    fn stage_marquee_down(visual: &mut gpui::VisualTestContext, at: (f32, f32)) {
+        visual.simulate_mouse_down(
+            point(px(at.0), px(at.1)),
+            MouseButton::Left,
+            stage_marquee_platform(),
+        );
+        visual.run_until_parked();
+    }
+
+    fn stage_marquee_move(visual: &mut gpui::VisualTestContext, at: (f32, f32)) {
+        visual.simulate_mouse_move(
+            point(px(at.0), px(at.1)),
+            Some(MouseButton::Left),
+            stage_marquee_platform(),
+        );
+        visual.run_until_parked();
+    }
+
+    fn stage_marquee_up(visual: &mut gpui::VisualTestContext, at: (f32, f32)) {
+        visual.simulate_mouse_up(
+            point(px(at.0), px(at.1)),
+            MouseButton::Left,
+            stage_marquee_platform(),
+        );
+        visual.run_until_parked();
+    }
+
+    fn stage_marquee_state(
+        visual: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<AppView>,
+    ) -> (Option<String>, Vec<String>, Option<String>, Option<String>, bool, bool) {
+        visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                (
+                    view.selected.clone(),
+                    view.selected_ids(),
+                    view.selection.anchor().map(str::to_string),
+                    view.selection.primary().map(str::to_string),
+                    view.card_drag.is_some(),
+                    view.drag.is_some(),
+                )
+            })
+        })
+    }
+
+    #[gpui::test]
+    fn stage_b2_platform_marquee_unions_in_store_order_preserves_primary_anchor_and_clears_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, view, mut visual) = stage_marquee_store(cx);
+        let (a, b, c) = (
+            MARQUEE_A.to_string(),
+            MARQUEE_B.to_string(),
+            MARQUEE_C.to_string(),
+        );
+        stage_marquee_place(&mut visual, &view, (20., 20.), 1.0);
+        let (ghost_present, order) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let model = view.model.as_ref().expect("fixture model");
+                (model.ghosts.contains_key(MARQUEE_GHOST), model.order.clone())
+            })
+        });
+        assert!(ghost_present, "premise: fixture has a ghost card");
+        let order_pos = |id: &str| order.iter().position(|item| item == id).expect("id in order");
+        assert!(
+            order_pos(&a) < order_pos(&b) && order_pos(&b) < order_pos(&c),
+            "premise: a, b, c are in store order: {order:?}"
+        );
+
+        // A stale composer error is cleared by a marquee selection like any other mutation.
+        visual.update(|window, app| {
+            view.update(app, |view, cx| {
+                let note = cx.new(|cx| {
+                    gpui::component::input::TextareaState::new(window, cx)
+                });
+                view.agent_composer = Some(crate::view::AgentComposer {
+                    note,
+                    error: Some("stale composer error".into()),
+                    _sub: None,
+                });
+                cx.notify();
+            });
+        });
+        view.read_with(&*visual, |view: &AppView, _| {
+            assert!(view.agent_composer_error().is_some());
+        });
+
+        // Case 1: empty selection. Marquee from empty canvas over b and c adds both; the
+        // first added id in stable store order becomes primary and anchor, and prose loads.
+        let pan_before = view.read_with(&*visual, |view: &AppView, _| view.viewport.pan);
+        let rect_b = stage_marquee_card_rect(&mut visual, &view, &b);
+        let rect_c = stage_marquee_card_rect(&mut visual, &view, &c);
+        let start = (rect_b.0.min(rect_c.0) - 5., rect_b.1.min(rect_c.1) - 5.);
+        let end = (
+            rect_b.0.max(rect_c.0) + rect_b.2.max(rect_c.2) + 5.,
+            rect_b.1.max(rect_c.1) + rect_b.3.max(rect_c.3) + 5.,
+        );
+        stage_marquee_down(&mut visual, start);
+        stage_marquee_move(&mut visual, end);
+        let mid = stage_marquee_state(&mut visual, &view);
+        assert!(!mid.4 && !mid.5, "marquee drag must begin no card drag and no pan: {mid:?}");
+        view.read_with(&*visual, |view: &AppView, _| {
+            assert_eq!(view.viewport.pan, pan_before, "marquee drag must not pan the viewport");
+            assert_eq!(
+                view.positions.get(&b).copied(),
+                Some((140., 220.)),
+                "marquee drag from canvas must not move cards"
+            );
+        });
+        stage_marquee_up(&mut visual, end);
+        stage_marquee_paint(&mut visual);
+        let (selected, ids, anchor, primary, card_drag, pan_drag) =
+            stage_marquee_state(&mut visual, &view);
+        assert_eq!(
+            ids,
+            vec![b.clone(), c.clone()],
+            "marquee must add every intersecting node in stable store order"
+        );
+        assert_eq!(primary.as_deref(), Some(b.as_str()), "first added in store order is primary");
+        assert_eq!(anchor.as_deref(), Some(b.as_str()), "empty selection sets the anchor too");
+        assert_eq!(selected.as_deref(), Some(b.as_str()));
+        assert!(!card_drag && !pan_drag, "no drag state may survive the marquee release");
+        view.read_with(&*visual, |view: &AppView, _| {
+            assert_eq!(view.viewport.pan, pan_before, "marquee release must not pan the viewport");
+            assert!(
+                view.prose.as_deref() == Some("why b\n"),
+                "a marquee primary change must refresh prose to the new primary: {:?}",
+                view.prose
+            );
+            assert!(
+                view.agent_composer_error().is_none(),
+                "marquee selection must clear a stale composer error: {:?}",
+                view.agent_composer_error()
+            );
+        });
+
+        // Case 2: existing selection. Select a then toggle b (primary b, extra a, anchor a);
+        // a marquee starting over card c unions c without moving the primary/anchor.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.select(a.clone(), cx);
+                view.select_toggle(b.clone(), cx);
+                cx.notify();
+            });
+        });
+        stage_marquee_paint(&mut visual);
+        let (_, ids_before, anchor_before, primary_before, ..) =
+            stage_marquee_state(&mut visual, &view);
+        assert_eq!(ids_before, vec![a.clone(), b.clone()]);
+        assert_eq!(primary_before.as_deref(), Some(b.as_str()));
+        assert_eq!(anchor_before.as_deref(), Some(a.as_str()));
+
+        let pan_before = view.read_with(&*visual, |view: &AppView, _| view.viewport.pan);
+        let rect_c = stage_marquee_card_rect(&mut visual, &view, &c);
+        let start = (rect_c.0 + 12., rect_c.1 + 12.);
+        let end = (rect_c.0 + rect_c.2 - 12., rect_c.1 + rect_c.3 - 12.);
+        stage_marquee_down(&mut visual, start);
+        stage_marquee_move(&mut visual, end);
+        let mid = stage_marquee_state(&mut visual, &view);
+        assert!(!mid.4 && !mid.5, "marquee starting on a card must not start card drag/pan");
+        stage_marquee_up(&mut visual, end);
+        stage_marquee_paint(&mut visual);
+        let (selected, ids, anchor, primary, card_drag, pan_drag) =
+            stage_marquee_state(&mut visual, &view);
+        assert_eq!(
+            ids,
+            vec![a.clone(), b.clone(), c.clone()],
+            "marquee must union with the existing selection in stable store order"
+        );
+        assert_eq!(primary.as_deref(), Some(b.as_str()), "existing primary must be preserved");
+        assert_eq!(selected.as_deref(), Some(b.as_str()));
+        assert_eq!(anchor.as_deref(), Some(a.as_str()), "existing anchor must be preserved");
+        assert!(!card_drag && !pan_drag, "no drag state may survive the marquee release");
+        view.read_with(&*visual, |view: &AppView, _| {
+            assert_eq!(view.viewport.pan, pan_before, "marquee from a card must not pan");
+            assert_eq!(
+                view.positions.get(&b).copied(),
+                Some((140., 220.)),
+                "marquee starting on a card must not move it"
+            );
+            assert_eq!(
+                view.positions.get(&c).copied(),
+                Some((140., 350.)),
+                "marquee starting on card c must not move card c"
+            );
+        });
+
+        // Case 3: a platform-drag starting on a selected card must not toggle it off while
+        // dragging: the existing selection stays selected during the drag and after release.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.select(b.clone(), cx);
+                cx.notify();
+            });
+        });
+        stage_marquee_paint(&mut visual);
+        let rect_b = stage_marquee_card_rect(&mut visual, &view, &b);
+        let start = (rect_b.0 + rect_b.2 * 0.5, rect_b.1 + rect_b.3 * 0.5);
+        let end = (rect_b.0 + rect_b.2 - 8., rect_b.1 + rect_b.3 - 8.);
+        stage_marquee_down(&mut visual, start);
+        stage_marquee_move(&mut visual, end);
+        view.read_with(&*visual, |view: &AppView, _| {
+            assert!(
+                view.is_selected(&b),
+                "a marquee drag starting on a selected card must not toggle it off mid-drag"
+            );
+        });
+        stage_marquee_up(&mut visual, end);
+        stage_marquee_paint(&mut visual);
+        let (_, ids, anchor, primary, ..) = stage_marquee_state(&mut visual, &view);
+        assert_eq!(ids, vec![b.clone()], "marquee starting on a selected card preserves it");
+        assert_eq!(primary.as_deref(), Some(b.as_str()));
+        assert_eq!(anchor.as_deref(), Some(b.as_str()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn stage_b2_marquee_excludes_ghosts_and_hidden_connectors_under_zoom_and_pan(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, view, mut visual) = stage_marquee_store(cx);
+        let (a, b, c) = (
+            MARQUEE_A.to_string(),
+            MARQUEE_B.to_string(),
+            MARQUEE_C.to_string(),
+        );
+        // Hide the connector first, then place cards under a zoomed, panned viewport.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.hide_connectors = true;
+                view.settings.hide_evaluation = true;
+                view.rebuild_layout();
+                cx.notify();
+            });
+        });
+        stage_marquee_place(&mut visual, &view, (30., 25.), 1.25);
+        let (hidden, ghost_card) = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let cards = view.layout.as_ref().expect("layout").cards.clone();
+                (
+                    view.hide_connectors,
+                    cards.iter().any(|card| card.id == MARQUEE_GHOST && card.ghost),
+                )
+            })
+        });
+        assert!(hidden, "premise: connectors hidden");
+        assert!(ghost_card, "premise: ghost card still laid out");
+        let order = view.read_with(&*visual, |view: &AppView, _| view.visible_order());
+        assert!(
+            !order.iter().any(|id| id == MARQUEE_CONN),
+            "premise: hidden connector is not in the visible order: {order:?}"
+        );
+
+        // A box covering a real card plus the ghost selects only the real card.
+        let rect_a = stage_marquee_card_rect(&mut visual, &view, &a);
+        let rect_ghost = stage_marquee_card_rect(&mut visual, &view, MARQUEE_GHOST);
+        let pan_before = view.read_with(&*visual, |view: &AppView, _| view.viewport.pan);
+        let start = (
+            rect_a.0.min(rect_ghost.0) - 5.,
+            rect_a.1.min(rect_ghost.1) - 5.,
+        );
+        let end = (
+            rect_a.0.max(rect_ghost.0) + rect_a.2.max(rect_ghost.2) + 5.,
+            rect_a.1.max(rect_ghost.1) + rect_a.3.max(rect_ghost.3) + 5.,
+        );
+        stage_marquee_down(&mut visual, start);
+        stage_marquee_move(&mut visual, end);
+        stage_marquee_up(&mut visual, end);
+        stage_marquee_paint(&mut visual);
+        let (selected, ids, anchor, primary, card_drag, pan_drag) =
+            stage_marquee_state(&mut visual, &view);
+        assert_eq!(ids, vec![a.clone()], "ghost card must never be selected: {ids:?}");
+        assert_eq!(selected.as_deref(), Some(a.as_str()));
+        assert_eq!(primary.as_deref(), Some(a.as_str()));
+        assert_eq!(anchor.as_deref(), Some(a.as_str()));
+        assert!(!card_drag && !pan_drag, "marquee under zoom/pan starts no drag or pan");
+        view.read_with(&*visual, |view: &AppView, _| {
+            assert_eq!(view.viewport.pan, pan_before, "marquee must not pan under zoom/pan");
+            assert!(!view.is_selected(MARQUEE_GHOST));
+            assert!(!view.is_selected(MARQUEE_CONN));
+        });
+
+        // A box over only the ghost adds nothing at all.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.clear_selection(cx);
+                cx.notify();
+            });
+        });
+        stage_marquee_paint(&mut visual);
+        let rect_ghost = stage_marquee_card_rect(&mut visual, &view, MARQUEE_GHOST);
+        let start = (rect_ghost.0 + 8., rect_ghost.1 + 8.);
+        let end = (
+            rect_ghost.0 + rect_ghost.2 - 8.,
+            rect_ghost.1 + rect_ghost.3 - 8.,
+        );
+        stage_marquee_down(&mut visual, start);
+        stage_marquee_move(&mut visual, end);
+        stage_marquee_up(&mut visual, end);
+        stage_marquee_paint(&mut visual);
+        let (_, ids, ..) = stage_marquee_state(&mut visual, &view);
+        assert!(ids.is_empty(), "marquee over only a ghost must select nothing: {ids:?}");
+
+        // Under the same zoom/pan, a box around a real card selects exactly that card
+        // (proving endpoint/window conversion accounts for viewport scale and offset).
+        let rect_b = stage_marquee_card_rect(&mut visual, &view, &b);
+        let start = (rect_b.0 + 10., rect_b.1 + 10.);
+        let end = (rect_b.0 + rect_b.2 - 10., rect_b.1 + rect_b.3 - 10.);
+        stage_marquee_down(&mut visual, start);
+        stage_marquee_move(&mut visual, end);
+        stage_marquee_up(&mut visual, end);
+        stage_marquee_paint(&mut visual);
+        let (selected, ids, anchor, primary, ..) = stage_marquee_state(&mut visual, &view);
+        assert_eq!(ids, vec![b.clone()], "zoomed/panned hit testing must pick only b");
+        assert_eq!(selected.as_deref(), Some(b.as_str()));
+        assert_eq!(primary.as_deref(), Some(b.as_str()));
+        assert_eq!(anchor.as_deref(), Some(b.as_str()));
+
+        // Starting on card c and dragging across blank space out of it still selects c.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.clear_selection(cx);
+                cx.notify();
+            });
+        });
+        stage_marquee_paint(&mut visual);
+        let rect_c = stage_marquee_card_rect(&mut visual, &view, &c);
+        let start = (rect_c.0 + rect_c.2 * 0.5, rect_c.1 + rect_c.3 * 0.5);
+        let end = (rect_c.0 + rect_c.2 + 4., rect_c.1 + rect_c.3 + 4.);
+        stage_marquee_down(&mut visual, start);
+        stage_marquee_move(&mut visual, end);
+        stage_marquee_up(&mut visual, end);
+        stage_marquee_paint(&mut visual);
+        let (_, ids, ..) = stage_marquee_state(&mut visual, &view);
+        assert_eq!(ids, vec![c.clone()], "marquee starting on c must add c");
+
+        // A reversed marquee (bottom-right to top-left endpoints) normalizes its rectangle.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.clear_selection(cx);
+                cx.notify();
+            });
+        });
+        stage_marquee_paint(&mut visual);
+        let rect_b = stage_marquee_card_rect(&mut visual, &view, &b);
+        let start = (rect_b.0 + rect_b.2 + 5., rect_b.1 + rect_b.3 + 5.);
+        let end = (rect_b.0 - 5., rect_b.1 - 5.);
+        stage_marquee_down(&mut visual, start);
+        stage_marquee_move(&mut visual, end);
+        stage_marquee_up(&mut visual, end);
+        stage_marquee_paint(&mut visual);
+        let (_, ids, ..) = stage_marquee_state(&mut visual, &view);
+        assert_eq!(ids, vec![b.clone()], "reverse-direction marquee must normalize its rect");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn stage_b2_platform_click_empty_canvas_is_noop_and_click_threshold_is_consistent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, view, mut visual) = stage_marquee_store(cx);
+        let (b, c) = (MARQUEE_B.to_string(), MARQUEE_C.to_string());
+        stage_marquee_place(&mut visual, &view, (20., 20.), 1.0);
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.select(b.clone(), cx);
+                cx.notify();
+            });
+        });
+        stage_marquee_paint(&mut visual);
+        let pan_before = view.read_with(&*visual, |view: &AppView, _| view.viewport.pan);
+
+        // Platform-click on empty canvas is a no-op: it must not clear the selection
+        // (panel clicks still clear selection through their own path) and must not pan.
+        let blank = visual.update(|_, app| {
+            view.read_with(app, |view: &AppView, _| {
+                let pane = view.graph_pane_bounds.expect("pane bounds measured");
+                (
+                    f32::from(pane.origin.x) + 8.,
+                    f32::from(pane.origin.y) + f32::from(pane.size.height) - 8.,
+                )
+            })
+        });
+        stage_marquee_down(&mut visual, blank);
+        stage_marquee_up(&mut visual, blank);
+        stage_marquee_paint(&mut visual);
+        let (selected, ids, ..) = stage_marquee_state(&mut visual, &view);
+        assert_eq!(selected.as_deref(), Some(b.as_str()), "platform empty-click keeps selection");
+        assert_eq!(ids, vec![b.clone()]);
+        view.read_with(&*visual, |view: &AppView, _| {
+            assert_eq!(view.viewport.pan, pan_before, "platform empty-click must not pan");
+        });
+
+        // A platform click with <=4px movement on an unselected card still toggles it in.
+        let rect_c = stage_marquee_card_rect(&mut visual, &view, &c);
+        let down_at = (rect_c.0 + rect_c.2 * 0.5, rect_c.1 + rect_c.3 * 0.5);
+        let move_at = (down_at.0 + 3., down_at.1);
+        stage_marquee_down(&mut visual, down_at);
+        stage_marquee_move(&mut visual, move_at);
+        stage_marquee_up(&mut visual, move_at);
+        stage_marquee_paint(&mut visual);
+        let (selected, ids, ..) = stage_marquee_state(&mut visual, &view);
+        assert_eq!(ids, vec![b.clone(), c.clone()], "<=4px platform click still toggles");
+        assert_eq!(selected.as_deref(), Some(c.as_str()));
+
+        // A 5px platform drag on a selected card is a marquee drag, not a toggle-off.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.select(c.clone(), cx);
+                cx.notify();
+            });
+        });
+        stage_marquee_paint(&mut visual);
+        let rect_c = stage_marquee_card_rect(&mut visual, &view, &c);
+        let down_at = (rect_c.0 + rect_c.2 * 0.5, rect_c.1 + rect_c.3 * 0.5);
+        let move_at = (down_at.0 + 4., down_at.1 + 4.);
+        stage_marquee_down(&mut visual, down_at);
+        stage_marquee_move(&mut visual, move_at);
+        stage_marquee_up(&mut visual, move_at);
+        stage_marquee_paint(&mut visual);
+        let (_, ids, anchor, primary, ..) = stage_marquee_state(&mut visual, &view);
+        assert_eq!(ids, vec![c.clone()], ">4px platform drag preserves the selected card");
+        assert_eq!(primary.as_deref(), Some(c.as_str()));
+        assert_eq!(anchor.as_deref(), Some(c.as_str()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn judge_b2_marquee_is_cleared_when_released_outside_the_pane(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, view, mut visual) = stage_marquee_store(cx);
+        stage_marquee_place(&mut visual, &view, (20., 20.), 1.0);
+        let pane = view.read_with(&*visual, |view: &AppView, _| {
+            view.graph_pane_bounds.expect("pane bounds measured")
+        });
+        // Start a platform marquee on empty canvas and drag it, then release over the
+        // toolbar above the pane (inside the window/root, outside the graph pane).
+        let start = (f32::from(pane.origin.x) + 12., f32::from(pane.origin.y) + 12.);
+        let end = (start.0 + 60., start.1 + 60.);
+        stage_marquee_down(&mut visual, start);
+        stage_marquee_move(&mut visual, end);
+        view.read_with(&*visual, |view: &AppView, _| {
+            assert!(view.marquee.is_some(), "premise: marquee is active while dragging");
+        });
+        let toolbar_release = (start.0, 5.0);
+        stage_marquee_up(&mut visual, toolbar_release);
+        stage_marquee_paint(&mut visual);
+        view.read_with(&*visual, |view: &AppView, _| {
+            assert!(
+                view.marquee.is_none(),
+                "releasing the marquee outside the graph pane must clear the in-progress marquee"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn judge_b2_entering_diff_mode_cancels_an_in_progress_marquee(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, view, mut visual) = stage_marquee_store(cx);
+        stage_marquee_place(&mut visual, &view, (20., 20.), 1.0);
+        let rect_b = stage_marquee_card_rect(&mut visual, &view, MARQUEE_B);
+        let rect_c = stage_marquee_card_rect(&mut visual, &view, MARQUEE_C);
+        let start = (rect_b.0.min(rect_c.0) - 5., rect_b.1.min(rect_c.1) - 5.);
+        let end = (
+            rect_b.0.max(rect_c.0) + rect_b.2.max(rect_c.2) + 5.,
+            rect_b.1.max(rect_c.1) + rect_b.3.max(rect_c.3) + 5.,
+        );
+        stage_marquee_down(&mut visual, start);
+        stage_marquee_move(&mut visual, end);
+        view.read_with(&*visual, |view: &AppView, _| {
+            assert!(view.marquee.is_some(), "premise: marquee active before diff mode");
+        });
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.toggle_diff(cx));
+        });
+        let active_after_diff = view.read_with(&*visual, |view: &AppView, _| {
+            assert!(view.diff.is_some(), "premise: diff mode is active");
+            view.marquee.is_some()
+        });
+        // Releasing after entering diff mode must not run a marquee selection.
+        stage_marquee_up(&mut visual, end);
+        stage_marquee_paint(&mut visual);
+        view.read_with(&*visual, |view: &AppView, _| {
+            let selected = view.selected_ids();
+            assert!(
+                selected.is_empty(),
+                "a cancelled marquee must not select nodes after diff mode begins: {selected:?}"
+            );
+            assert!(
+                !active_after_diff,
+                "entering diff mode must cancel an in-progress marquee"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn stage_b2_marquee_is_disabled_in_diff_mode(cx: &mut gpui::TestAppContext) {
+        let (root, view, mut visual) = stage_marquee_store(cx);
+        stage_marquee_place(&mut visual, &view, (320., 20.), 1.0);
+        visual.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.toggle_diff(cx);
+                view.fit_pending = false;
+                view.fit_hold = false;
+                cx.notify();
+            });
+        });
+        stage_marquee_paint(&mut visual);
+        let is_diff = view.read_with(&*visual, |view: &AppView, _| view.diff.is_some());
+        assert!(is_diff, "premise: diff mode is active");
+        let before = stage_marquee_state(&mut visual, &view);
+        assert!(before.1.is_empty(), "premise: no selection before diff marquee attempt");
+
+        let rect_b = stage_marquee_card_rect(&mut visual, &view, MARQUEE_B);
+        let rect_c = stage_marquee_card_rect(&mut visual, &view, MARQUEE_C);
+        let start = (
+            rect_b.0.min(rect_c.0) - 5.,
+            rect_b.1.min(rect_c.1) - 5.,
+        );
+        let end = (
+            rect_b.0.max(rect_c.0) + rect_b.2.max(rect_c.2) + 5.,
+            rect_b.1.max(rect_c.1) + rect_b.3.max(rect_c.3) + 5.,
+        );
+        stage_marquee_down(&mut visual, start);
+        stage_marquee_move(&mut visual, end);
+        stage_marquee_up(&mut visual, end);
+        stage_marquee_paint(&mut visual);
+        let (_, ids, ..) = stage_marquee_state(&mut visual, &view);
+        assert!(
+            ids.is_empty(),
+            "marquee multi-selection must be disabled in diff mode (got {ids:?})"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The marquee state, overlay rendering, clear paths and pure helpers are wired.
+    #[test]
+    fn stage_b2_marquee_state_overlay_and_clear_paths_are_wired() {
+        let view_src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/view.rs"
+        ))
+        .expect("read view source");
+        let view_production = view_src
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("view production");
+        let app_view = stage4_brace_block(view_production, "pub struct AppView {");
+        assert!(
+            app_view.to_lowercase().contains("marquee"),
+            "AppView must own an in-progress marquee state (e.g. `pub(crate) marquee: Option<Marquee>`): {app_view:?}"
+        );
+        let compact = stage_b_compact(view_production);
+        assert!(
+            compact.contains("marquee:None"),
+            "AppView::new must initialise the marquee state to None: {compact:?}"
+        );
+        // Root-level press/out-release clears the marquee like card_drag so a release
+        // outside the graph pane cannot leave a stale marquee.
+        let anchor = view_production
+            .find(".track_focus(&self.focus)")
+            .expect("root focus anchor");
+        let end = anchor
+            + view_production[anchor..]
+                .find(".child(panels::render_toolbar")
+                .expect("toolbar child ends root handler chain");
+        let root = &view_production[anchor..end];
+        assert!(
+            root.to_lowercase().contains("marquee"),
+            "the root mouse handlers must clear a stale marquee on press/out-of-pane release: {root:?}"
+        );
+        assert!(
+            root.contains("marquee = None")
+                || root.contains("marquee.take()")
+                || root.to_lowercase().contains("clear_marquee"),
+            "the root mouse handlers must reset the marquee state: {root:?}"
+        );
+        let up_out_at = view_production
+            .find(".on_mouse_up_out(")
+            .expect("root on_mouse_up_out handler");
+        let up_out = stage4_call_source(&view_production[up_out_at..], ".on_mouse_up_out(");
+        assert!(
+            up_out.to_lowercase().contains("marquee")
+                && (up_out.contains("marquee = None")
+                    || up_out.contains("marquee.take()")
+                    || up_out.to_lowercase().contains("clear_marquee")),
+            "an out-of-pane release must clear the marquee state: {up_out:?}"
+        );
+
+        let graph = stage_b_production();
+        assert!(
+            graph.contains("struct Marquee")
+                || graph.contains("pub(crate) struct Marquee"),
+            "graph_pane must define the marquee drag state struct (`Marquee`)"
+        );
+        assert!(
+            graph.contains("marquee_rect("),
+            "graph_pane must provide a pure marquee rectangle helper (`marquee_rect`)"
+        );
+        let selection_src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/selection.rs"
+        ))
+        .expect("read selection source");
+        let selection_production = selection_src
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("selection production");
+        assert!(
+            selection_production.contains("fn add_many("),
+            "selection.rs must provide a pure additive-union helper (`Selection::add_many`)"
+        );
+        assert!(
+            view_production.contains("add_many(") || graph.contains("add_many("),
+            "the marquee finish path must union ids through Selection::add_many"
+        );
+
+        let pane = stage3_pane_source();
+        let render_body = &pane[..pane.find("let pane_entity = cx.entity();").unwrap_or(pane.len())];
+        let mut overlay_region = None;
+        let mut cursor = render_body;
+        while let Some(at) = cursor.find("marquee") {
+            let lo = at.saturating_sub(350);
+            let hi = (at + 700).min(cursor.len());
+            let region = &cursor[lo..hi];
+            if region.contains(".absolute()")
+                && (region.contains(".border_") || region.contains(".bg("))
+                && (region.contains(".left(") || region.contains(".top("))
+                && (region.contains(".w(") || region.contains(".h("))
+            {
+                overlay_region = Some(region.to_string());
+                break;
+            }
+            cursor = &cursor[at + 1..];
+        }
+        let region = overlay_region.unwrap_or_else(|| {
+            panic!("render_pane must render the in-progress marquee overlay as an absolute visible rectangle while dragging: {render_body:?}")
+        });
+        assert!(!region.is_empty());
+        let move_at = pane
+            .find(".on_mouse_move(")
+            .expect("surface on_mouse_move handler");
+        let move_handler = stage4_call_source(&pane[move_at..], ".on_mouse_move(");
+        assert!(
+            move_handler.to_lowercase().contains("marquee")
+                && (move_handler.contains("marquee = None")
+                    || move_handler.contains("marquee.take()")
+                    || move_handler.to_lowercase().contains("clear_marquee")
+                    || move_handler.contains("pressed_button")),
+            "the surface mouse move handler must update and cancel a stale marquee: {move_handler:?}"
+        );
+        let up_at = pane
+            .find(".on_mouse_up(")
+            .expect("surface on_mouse_up handler");
+        let up_handler = stage4_call_source(&pane[up_at..], ".on_mouse_up(");
+        assert!(
+            up_handler.to_lowercase().contains("marquee")
+                && (up_handler.contains("marquee = None")
+                    || up_handler.contains("marquee.take()")
+                    || up_handler.to_lowercase().contains("finish_marquee")),
+            "the surface mouse up handler must finish/clear the marquee: {up_handler:?}"
+        );
+        let down_at = pane
+            .rfind(".on_mouse_down(")
+            .expect("surface on_mouse_down handler");
+        let surface_down = stage4_call_source(&pane[down_at..], ".on_mouse_down(");
+        assert!(
+            surface_down.contains("modifiers.platform") || surface_down.contains("platform"),
+            "the graph surface must start a marquee on platform-drag instead of panning: {surface_down:?}"
+        );
+    }
+
 }
