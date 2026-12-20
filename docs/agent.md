@@ -9,12 +9,13 @@ The agent operates on the current selection. Use multi-selection in the graph:
 - **Plain click**: replace the selection with one node.
 - **Platform-click** (`⌘`-click on macOS, `Ctrl`-click on Linux/Windows): toggle a node in or out of the selection while keeping the primary/anchor semantics.
 - **Shift-click**: extend the selection over the visible store-order range from the anchor to the clicked node.
+- **Platform-drag**: drag a marquee from empty canvas or over a card to union every visible real node whose card intersects the box into the selection. A small platform-click on a card toggles it; a platform-click on empty canvas is a no-op.
 
 Multi-selection is a working-tree-only affordance: entering diff mode keeps the primary node. Ghosts, unknown IDs and hidden connectors are not selectable.
 
 ## Opening the Composer
 
-With at least one node selected on the plain working tree and diff mode off, open the top bar's **`actions`** dropdown and click **`ask agent (N)…`**. The row stays clickable even when no valid agent is configured so the composer can explain what is missing. It is absent in all diff mode (including a working-tree comparison) and returns when diff mode is left; it is never offered on a revision basis.
+On the plain working tree with diff mode off, right-click a graph card and click the card context menu's first item, **`ask agent (N)…`**. `N` is the whole selection count when the right-clicked card is already selected, otherwise `1`. Activating it on an unselected card selects just that card before opening the composer; right-clicking itself never changes the selection. The item stays clickable even when no valid agent is configured so the composer can explain what is missing. It is absent in all diff mode (including a working-tree comparison) and returns when diff mode is left; it is never offered on a revision basis.
 
 The **ask agent** dialog shows:
 
@@ -33,7 +34,7 @@ On **`run agent`**:
 1. The prompt is built from the working-tree model, the selected node IDs in store order, and the note. Claimed file contents are never embedded in the prompt; only paths and recorded state are included.
 2. The configured `agent.command` is validated and invoked: a whole `{prompt}` argv element is replaced by the prompt, otherwise the prompt is delivered on stdin. The process runs in the store root with inherited environment and without a shell.
 3. On spawn success the composer closes, the drawer opens on the `Agent` tab, the status bar shows `running agent`, and the run is marked running.
-4. While running, a second agent start and UI-triggered `deccy` CLI actions are refused (only the CLI action rows are disabled; `ask agent (N)…` stays clickable and the composer explains the running-agent blocker). The `Agent` tab shows the last run's command template, status label, a **`Cancel`** button and the streaming normalized stdout/stderr log (stderr lines prefixed with `[stderr]`, with a truncation notice if the rolling line cap is exceeded).
+4. While running, a second agent start and UI-triggered `deccy` CLI actions are refused (only the CLI action rows are disabled; the card context menu's `ask agent (N)…` item stays clickable and the composer explains the running-agent blocker). The `Agent` tab shows the last run's command template, status label, a **`Cancel`** button and the streaming normalized stdout/stderr log (stderr lines prefixed with `[stderr]`, with a truncation notice if the rolling line cap is exceeded).
 5. **`Cancel`** terminates the agent process tree. The status remains running until the exit event arrives; output already produced is preserved.
 6. On exit (including non-zero exit, signal or cancellation) the log flushes any partial line, the final status is recorded (`exit 0`, `exit <code> (failed)`, `signal`, or `cancelled`), and the store reloads once so claimed-file drift and other changes become visible. A spawn failure reports the OS error inline and leaves the composer draft and drawer untouched.
 

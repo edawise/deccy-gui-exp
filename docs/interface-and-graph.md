@@ -112,7 +112,7 @@ Hovering the cursor over any real node card opens a `320px` popover anchored to 
 - Warnings as plain coloured text lines (no digest, no node id), each shown once
 - Finding count and up to 3 human-readable finding lines (plus `<n> more findings` if more exist)
 
-Ghost cards do not have hover popovers, and no popover opens while you are dragging a card or panning the graph.
+Ghost cards do not have hover popovers, and no popover opens while you are dragging a card, drawing a marquee or panning the graph.
 
 ---
 
@@ -120,7 +120,7 @@ Ghost cards do not have hover popovers, and no popover opens while you are dragg
 
 ### Panning and Zooming
 
-- **Pan with Mouse**: Click and drag empty space on the graph canvas.
+- **Pan with Mouse**: Click and drag empty space on the graph canvas (without the platform modifier; platform-drag draws a marquee on the working tree).
 - **Pan with Wheel / Trackpad**: Hold `Shift` while scrolling, or perform a purely horizontal scroll gesture.
 - **Zoom**: Scroll the mouse wheel or trackpad vertically over the graph. Scrolling up (away from you) zooms in; scrolling down zooms out. Zooming is anchored at the cursor when the cursor is inside the graph pane, or at the pane centre otherwise. Zoom-in is unbounded. Zoom-out stops at a looser floor slightly beyond fit-to-pane (about 0.8× the fit-to-pane ratio), so the view can shrink a little past the whole graph but never disappears; manual zoom never snaps or re-centres the viewport, and repeated zoom-out at the floor does nothing. Press `f` to fit the graph exactly and centred.
 - **Fit to Pane (`f`)**: Press `f` at any time to zoom and pan so the entire graph fits centered inside the current graph pane. Fit always uses the raw pane-to-graph ratio, so the whole graph fits for any pane size, however large or small.
@@ -128,7 +128,7 @@ Ghost cards do not have hover popovers, and no popover opens while you are dragg
 
 ### Selecting Nodes & Neighbourhood Spotlight
 
-- **Mouse Selection**: Left-click any node card to select it. Clicking a card selects it without copying its ID. Platform-click (`⌘`-click on macOS, `Ctrl`-click on Linux/Windows) toggles a card in the multi-node selection, and `Shift`-click extends the selection over the visible store-order range from the anchor to the clicked card. Multi-selection is available on the working tree only and feeds the `ask agent (N)…` action. The `ask agent (N)…` row is absent in all diff mode (including a working-tree comparison) and returns when diff mode is left.
+- **Mouse Selection**: Left-click any node card to select it. Clicking a card selects it without copying its ID. Platform-click (`⌘`-click on macOS, `Ctrl`-click on Linux/Windows) toggles a card in the multi-node selection, platform-drag draws a marquee from empty canvas or over a card to add every intersecting visible real card to the selection, and `Shift`-click extends the selection over the visible store-order range from the anchor to the clicked card. A platform-click on empty canvas is a no-op. Multi-selection is available on the working tree only and feeds the `ask agent (N)…` item in the graph card right-click context menu. That item is absent in all diff mode (including a working-tree comparison), returns when diff mode is left, and is never offered on a revision basis.
 - **Keyboard Selection (`j` / `k` or `↓` / `↑`)**: Steps forward (`j` / `↓`) or backward (`k` / `↑`) through nodes in store order (all decisions sorted by ID, followed by all connectors sorted by ID), wrapping around at the ends. When `hide connectors` is enabled, keyboard navigation skips connectors.
 - **Deselecting**: Click empty space on the graph canvas, or press `Esc` when no modal, menu, or search is active.
 - **Neighbourhood Dimming**: Outside diff mode, while a node is selected, only that node and its directly connected neighbours (plus the edges between them) remain at full opacity; all other cards, ghosts and edges dim at diff-overlay strength (`25%` card opacity, `15%` edge alpha — the same as an unmarked card in the diff overlay). Search/filter misses with no selection dim only to `55%` / `50%`. In diff mode marked cards stay bright (generic causes dim them only to `55%`) and unmarked ones drop to `25%` instead (see [Diff Overlay](#diff-overlay)). When `hide connectors` is enabled, nodes linked through a hidden connector are treated as visible neighbours and remain bright.

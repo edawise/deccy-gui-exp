@@ -57,8 +57,8 @@ action rows, just the muted note `this diff shows a revision — actions need th
 The node's ID, title, claims, pins and kind/type still appear in `Details`. Claim rows stay
 live on a revision basis: a left click (or the context menu's `open in editor`) opens the
 working-tree file the path resolves to — or shows a `could not read …` notice if the revision
-renamed it away. Leaving diff mode restores the working-tree model and its actions. The
-`ask agent (N)…` row is absent in all diff mode, including a working-tree comparison.
+renamed it away. Leaving diff mode restores the working-tree model and its actions. The card
+context menu's `ask agent (N)…` item is absent in all diff mode, including a working-tree comparison.
 
 ---
 
@@ -91,6 +91,7 @@ Right-clicking elements in the graph or inspector opens quick-action context men
 
 | Menu Item | Action |
 | --- | --- |
+| `ask agent (N)…` | Open the agent composer for the right-clicked card. `N` is the selection count when the clicked card is selected, otherwise `1`; an unselected card is selected first. Shown only on the plain working tree (absent in all diff mode and on revision bases), and stays clickable without a configured agent. |
 | `copy id` | Copy the card's full 32-character node ID to the clipboard. |
 | `open claims in editor` | Open the node's first claimed file in the built-in code editor (disabled only if the node has no claims). |
 | `open rationale in editor` | Open the node's rationale file in the built-in code editor (disabled only if the node has no rationale pointer). |
@@ -110,7 +111,7 @@ Right-clicking elements in the graph or inspector opens quick-action context men
 
 All structural maintenance commands are executed by spawning the discovered `deccy` CLI binary as a subprocess with the store root as its working directory. Actions live in the top bar's `actions` dropdown (the last row, `diff`, toggles diff mode). They require a working-tree basis; a revision basis replaces the action rows with the note described under [With a Revision Basis](#with-a-revision-basis).
 
-With nodes selected on the plain working tree and diff mode off, the dropdown also offers **`ask agent (N)…`**, which opens the agent composer (see [Agent Composer & Agent Drawer Tab](agent.md)). The row is absent in all diff mode (including a working-tree comparison) and is clickable even without a configured agent so the composer can show the configuration error. While an agent is running, only the `deccy` CLI action rows are disabled (and UI-triggered `deccy` actions refused); `ask agent (N)…` stays clickable, and the composer explains the running-agent blocker.
+The `actions` dropdown does not offer `ask agent`; the agent composer opens from the first item of the graph card right-click context menu (see [Agent Composer & Agent Drawer Tab](agent.md)). That item is absent in all diff mode (including a working-tree comparison) and on revision bases, and stays clickable even without a configured agent so the composer can show the configuration error. While an agent is running, only the `deccy` CLI action rows are disabled (and UI-triggered `deccy` actions refused); the card menu's `ask agent (N)…` item stays clickable, and the composer explains the running-agent blocker.
 
 | Button Label | When Shown in the `actions` dropdown | Keyboard Shortcut | Exact `deccy` CLI Arguments |
 | --- | --- | --- | --- |
@@ -122,6 +123,6 @@ With nodes selected on the plain working tree and diff mode off, the dropdown al
 
 ### Execution Model & Output Logging
 
-- **Single Action Slot**: Only one CLI action (or `repin all` batch) can run at a time, preventing concurrent writes to `.deccy/`. Starting an agent run also blocks UI-triggered CLI actions until the agent exits; only the CLI action rows are disabled while an agent runs, while `ask agent (N)…` stays clickable and explains the blocker in the composer. While an action is running, the action rows are disabled and the bottom feedback bar displays `running <label>`.
+- **Single Action Slot**: Only one CLI action (or `repin all` batch) can run at a time, preventing concurrent writes to `.deccy/`. Starting an agent run also blocks UI-triggered CLI actions until the agent exits; only the CLI action rows are disabled while an agent runs, while the card context menu's `ask agent (N)…` item stays clickable and explains the blocker in the composer. While an action is running, the action rows are disabled and the bottom feedback bar displays `running <label>`.
 - **Automatic Reload**: As soon as the CLI command (or the final command in `repin all`) finishes, `deccy-gui` reloads the store in the background and updates all cards, edges, and badges.
 - **Inspecting Command Output**: Every command run is recorded in the drawer's **`Outputs`** tab with its exact `$ <argv>`, exit code (`exit 0` in green or non-zero in red), and captured `stdout` / `stderr`. See [Built-in Editor & Terminal Drawer](editor-and-terminal.md#outputs-tab) for details.

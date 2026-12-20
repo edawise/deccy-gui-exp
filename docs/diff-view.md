@@ -217,8 +217,9 @@ Working-tree-only affordances are disabled while the revision is shown:
   Saving writes the working-tree file and reloads/recomputes the diff; it never alters the
   revision. Displayed rationale still comes from the comparison's snapshot — the `to` side, or
   the `from` side for a removed card — rather than from disk.
-- A card's context menu disables only `validate store` under a revision basis; `copy id`,
-  `centre on card` and the two editor items still work.
+- A card's context menu omits `ask agent` in diff mode (including a working-tree comparison)
+  and on revision bases; under a revision basis it also disables only `validate store`.
+  `copy id`, `centre on card` and the two editor items still work.
 
 The toolbar's reload and settings icons and the `actions` dropdown's `diff` row stay usable.
 Leaving diff mode with `d`, the `actions` dropdown's `diff` row or the pane's `✕` restores the

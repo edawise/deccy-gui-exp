@@ -111,10 +111,11 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 | --- | --- | --- |
 | **Graph Card** | Left-click | Select the card (dims non-neighbours; leaves search input focus). |
 | **Graph Card** | Platform-click (`⌘`-click / `Ctrl`-click) | Toggle the card in or out of the multi-node selection (working tree only). |
+| **Graph Card / Canvas** | Platform-drag (`⌘`-drag / `Ctrl`-drag) | Draw a marquee and add every visible real card it intersects to the selection (working tree only). On a card, a drag past the click threshold does not toggle that card off; a small platform-click on empty canvas is a no-op. |
 | **Graph Card** | `Shift`-click | Extend the multi-node selection over the visible store-order range from the anchor to the clicked card (working tree only). |
 | **Graph Card** | Left-drag | Move the card to a custom position (reveals `reset` in the toolbar). Flow layout only: with `group nodes by type` on (the default) cards cannot be dragged — a press only selects the card. Turn grouping off in the settings dialog (`⌘,`) to drag cards. |
 | **Graph Card** | Hover | Open the card's detail popover (kind/type, full title, plain-text warnings and findings). |
-| **Graph Card** | Right-click | Open context menu (`copy id`, `open claims in editor`, `open rationale in editor`, `validate store`, `centre on card`). |
+| **Graph Card** | Right-click | Open context menu (`ask agent (N)…` on the plain working tree, `copy id`, `open claims in editor`, `open rationale in editor`, `validate store`, `centre on card`). |
 | **Empty Graph Canvas** | Left-click | Deselect the current node and leave search input focus. |
 | **Empty Graph Canvas** | Left-drag | Pan the graph viewport. |
 | **Graph Pane** | Scroll wheel / two-finger vertical scroll | Zoom in (scroll up) or zoom out (scroll down) anchored at the cursor. |
