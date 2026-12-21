@@ -112,6 +112,12 @@ pub struct AppView {
     pub(crate) group_layout: GroupLayout,
     pub(crate) settings: crate::settings::Settings,
     pub(crate) settings_open: bool,
+    /// Single-line input backing the settings dialog's agent command field.
+    pub(crate) settings_command_input: Option<Entity<InputState>>,
+    /// Inline parse/validation error shown beneath the settings agent command field.
+    pub(crate) settings_command_error: Option<String>,
+    /// Kept alive so `InputEvent`s from the settings command input keep driving saves.
+    settings_command_sub: Option<Subscription>,
     pub(crate) search: SearchState,
     /// Single-line component input backing the toolbar's search query.
     pub(crate) search_input: Entity<InputState>,
@@ -406,6 +412,9 @@ impl AppView {
             group_layout: GroupLayout::Lanes,
             settings: crate::settings::Settings::default(),
             settings_open: false,
+            settings_command_input: None,
+            settings_command_error: None,
+            settings_command_sub: None,
             search: SearchState::default(),
             search_input,
             search_sub: None,
@@ -738,6 +747,9 @@ impl AppView {
     pub(crate) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open {
             self.settings_open = false;
+            self.settings_command_input = None;
+            self.settings_command_error = None;
+            self.settings_command_sub = None;
             self.terminal_focused = false;
             if window.has_active_dialog(cx) {
                 window.close_dialog(cx);
@@ -750,11 +762,103 @@ impl AppView {
         self.actions_open = false;
         self.search.active = false;
         self.terminal_focused = false;
+        let command_line = self
+            .settings
+            .agent
+            .as_ref()
+            .map(|config| settings::format_agent_command(&config.command))
+            .unwrap_or_default();
+        let command_error = self.settings.agent_error.clone();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("agent command…")
+                .default_value(command_line)
+        });
+        self.settings_command_input = Some(input.clone());
+        self.settings_command_error = command_error;
+        self.settings_command_sub = Some(cx.subscribe(&input, Self::on_settings_command_input));
         let view = cx.entity();
         window.open_dialog(cx, move |_, _, cx| {
             panels::render_settings(view.clone(), cx)
         });
         cx.notify();
+    }
+
+    /// Clear the transient settings command field state on any modal close path.
+    pub(crate) fn clear_settings_command_state(&mut self) {
+        self.settings_command_input = None;
+        self.settings_command_error = None;
+        self.settings_command_sub = None;
+    }
+
+    /// Focus the settings dialog's agent command input if it is open.
+    pub(crate) fn focus_settings_command(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.settings_command_input.clone() else {
+            return;
+        };
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Handle edits and Enter from the settings dialog's agent command input.
+    fn on_settings_command_input(
+        &mut self,
+        _input: Entity<InputState>,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                self.settings_command_error = None;
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => {
+                let _ = self.save_settings_command(cx);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Parse the settings command field, validate and persist it, or show the error inline.
+    pub(crate) fn save_settings_command(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(input) = self.settings_command_input.clone() else {
+            let error = "agent command input is not open".to_string();
+            self.settings_command_error = Some(error.clone());
+            cx.notify();
+            return Err(error);
+        };
+        let line = input.read(cx).value().to_string();
+        let command = match settings::parse_agent_command(&line) {
+            Ok(command) => command,
+            Err(error) => {
+                self.settings_command_error = Some(error.clone());
+                cx.notify();
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.settings.set_agent_command(command) {
+            self.settings_command_error = Some(error.clone());
+            cx.notify();
+            return Err(error);
+        }
+        self.settings_command_error = None;
+        self.persist_settings();
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn settings_command_input(&self) -> Option<Entity<InputState>> {
+        self.settings_command_input.clone()
+    }
+
+    pub(crate) fn settings_command_error(&self) -> Option<String> {
+        self.settings_command_error.clone()
     }
 
     /// Open the agent composer dialog, closing competing overlays/modes first.
@@ -786,6 +890,7 @@ impl AppView {
         self.filters_open = false;
         self.search.active = false;
         self.settings_open = false;
+        self.clear_settings_command_state();
         self.terminal_focused = false;
         let view = cx.entity();
         window.open_dialog(cx, move |_, _, cx| {
@@ -1716,6 +1821,7 @@ impl AppView {
         self.search.active = false;
         self.filters_open = false;
         self.settings_open = false;
+        self.clear_settings_command_state();
         self.terminal_focused = false;
         self.toast = Some(format!("editing {}", path.display()));
         cx.notify();
@@ -2281,6 +2387,7 @@ impl AppView {
                     self.close_text_diff(cx);
                 } else if self.settings_open {
                     self.settings_open = false;
+                    self.clear_settings_command_state();
                     if window.has_active_dialog(cx) {
                         window.close_dialog(cx);
                     }
@@ -5452,6 +5559,154 @@ mod tests {
             !tail.contains(".unwrap(") && !tail.contains(".expect("),
             "settings file I/O must be best effort: {tail:?}"
         );
+    }
+
+    /// The settings dialog's agent command field is owned by AppView: opening
+    /// `toggle_settings` creates and prefills a fresh single-line InputState from
+    /// `settings.agent` (or surfaces `settings.agent_error`), subscribes to its
+    /// InputEvents, and closing drops the state. Enter saves; editing clears the
+    /// displayed error.
+    ///
+    /// Expected AppView API:
+    ///   pub(crate) settings_command_input: Option<Entity<InputState>>
+    ///   pub(crate) settings_command_error: Option<String>
+    ///   pub(crate) fn settings_command_input(&self) -> Option<Entity<InputState>>
+    ///   pub(crate) fn settings_command_error(&self) -> Option<String>
+    ///   pub(crate) fn save_settings_command(&mut self, cx: &mut Context<Self>) -> Result<(), String>
+    ///   fn on_settings_command_input(&mut self, _input: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>)
+    #[test]
+    fn settings_command_input_wiring_saves_on_enter_and_clears_error_on_edit() {
+        let view = production_source("view.rs");
+        let struct_src = view
+            .split("pub struct AppView {")
+            .nth(1)
+            .expect("AppView struct")
+            .split("\n}")
+            .next()
+            .expect("end of AppView struct");
+        for field in [
+            "settings_command_input: Option<Entity<InputState>>",
+            "settings_command_error: Option<String>",
+        ] {
+            assert!(
+                struct_src.contains(field),
+                "AppView must own {field:?}: {struct_src:?}"
+            );
+        }
+        let new = function_source(&view, "pub fn new(");
+        for needle in [
+            "settings_command_input: None",
+            "settings_command_error: None",
+        ] {
+            assert!(
+                new.contains(needle),
+                "AppView::new must initialize {needle:?}: {new:?}"
+            );
+        }
+
+        let toggle = function_source(&view, "fn toggle_settings(");
+        for needle in [
+            "settings_command_input = None",
+            "settings_command_error = None",
+        ] {
+            assert!(
+                toggle.contains(needle),
+                "closing settings must clear {needle:?}: {toggle:?}"
+            );
+        }
+        let at = view
+            .find("settings_command_input = Some(")
+            .expect("opening settings must create settings_command_input");
+        let fn_start = [
+            view[..at].rfind("\n    fn "),
+            view[..at].rfind("\n    pub(crate) fn "),
+            view[..at].rfind("\n    pub fn "),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .map(|index| index + 1)
+        .expect("a method owning the settings command input creation");
+        let rest = &view[fn_start..];
+        let fn_end = [
+            "\n    fn ",
+            "\n    pub(crate) fn ",
+            "\n    pub fn ",
+            "\nfn ",
+            "\npub(crate) fn ",
+        ]
+        .iter()
+        .filter_map(|marker| rest[1..].find(marker).map(|offset| offset + 1))
+        .min()
+        .unwrap_or(rest.len());
+        let creator = &rest[..fn_end];
+        assert!(
+            creator.contains("InputState::new("),
+            "creating the settings command input must build an InputState: {creator:?}"
+        );
+        for needle in [
+            "format_agent_command(",
+            "settings.agent",
+            "settings.agent_error",
+        ] {
+            assert!(
+                creator.contains(needle) || toggle.contains(needle),
+                "settings command prefill/show must contain {needle:?}: creator={creator:?} toggle={toggle:?}"
+            );
+        }
+        assert!(
+            creator.contains("cx.subscribe(") || toggle.contains("cx.subscribe("),
+            "opening settings must subscribe to the command input's InputEvents: creator={creator:?} toggle={toggle:?}"
+        );
+
+        let handler = function_source(&view, "fn on_settings_command_input(");
+        for needle in [
+            "InputEvent::Change",
+            "settings_command_error = None",
+            "cx.notify()",
+            "InputEvent::PressEnter",
+            "save_settings_command(",
+        ] {
+            assert!(
+                handler.contains(needle),
+                "on_settings_command_input must handle {needle:?}: {handler:?}"
+            );
+        }
+
+        let input_accessor = function_source(&view, "fn settings_command_input(");
+        for needle in ["Option<Entity<InputState>>", "self.settings_command_input"] {
+            assert!(
+                input_accessor.contains(needle),
+                "settings_command_input accessor must return the field: {input_accessor:?}"
+            );
+        }
+        let error_accessor = function_source(&view, "fn settings_command_error(");
+        for needle in ["Option<String>", "self.settings_command_error"] {
+            assert!(
+                error_accessor.contains(needle),
+                "settings_command_error accessor must return the field: {error_accessor:?}"
+            );
+        }
+
+        let save = function_source(&view, "fn save_settings_command(");
+        for needle in [
+            "Result<(), String>",
+            "parse_agent_command(",
+            "set_agent_command(",
+            "persist_settings(",
+            "settings_command_error",
+        ] {
+            assert!(
+                save.contains(needle),
+                "save_settings_command must contain {needle:?}: {save:?}"
+            );
+        }
+        for forbidden in [".unwrap(", ".expect("] {
+            assert!(
+                !save.contains(forbidden),
+                "save_settings_command must surface errors via Result/inline error, not {forbidden:?}: {save:?}"
+            );
+        }
     }
 
     /// The toolbar query is a component input: its edits drive the model through an

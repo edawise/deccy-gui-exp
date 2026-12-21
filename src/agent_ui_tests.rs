@@ -1963,3 +1963,717 @@ fn judge_c2_composer_error_clears_when_config_becomes_valid_mid_composer(
     );
     close_composer(&view, &mut cx);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Settings dialog: agent command field (RED tests).
+//
+// Expected AppView API (GREEN):
+//   pub(crate) settings_command_input: Option<Entity<InputState>>
+//   pub(crate) settings_command_error: Option<String>
+//   pub(crate) fn settings_command_input(&self) -> Option<Entity<InputState>>
+//   pub(crate) fn settings_command_error(&self) -> Option<String>
+//   pub(crate) fn save_settings_command(&mut self, cx: &mut Context<Self>) -> Result<(), String>
+//
+// Expected pure settings API (pinned in src/settings.rs tests):
+//   pub fn parse_agent_command(line: &str) -> Result<Vec<String>, String>
+//   pub fn format_agent_command(command: &[String]) -> String
+//   Settings::set_agent_command(&mut self, command: Vec<String>) -> Result<(), String>
+
+fn settings_toggle(view: &Entity<AppView>, cx: &mut gpui::VisualTestContext) {
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.toggle_settings(window, cx));
+    });
+}
+
+fn open_settings(view: &Entity<AppView>, cx: &mut gpui::VisualTestContext) {
+    if !view.read_with(cx, |view: &AppView, _| view.settings_open) {
+        settings_toggle(view, cx);
+    }
+}
+
+fn close_settings(view: &Entity<AppView>, cx: &mut gpui::VisualTestContext) {
+    if view.read_with(cx, |view: &AppView, _| view.settings_open) {
+        settings_toggle(view, cx);
+    }
+}
+
+fn settings_command_input_entity(
+    view: &Entity<AppView>,
+    cx: &mut gpui::VisualTestContext,
+) -> Option<Entity<gpui::component::input::InputState>> {
+    view.read_with(cx, |view: &AppView, _| view.settings_command_input())
+}
+
+fn settings_command_text(
+    view: &Entity<AppView>,
+    cx: &mut gpui::VisualTestContext,
+) -> Option<String> {
+    view.read_with(cx, |view: &AppView, app| {
+        view.settings_command_input()
+            .map(|input| input.read(app).value().to_string())
+    })
+}
+
+fn settings_command_error(
+    view: &Entity<AppView>,
+    cx: &mut gpui::VisualTestContext,
+) -> Option<String> {
+    view.read_with(cx, |view: &AppView, _| view.settings_command_error())
+}
+
+fn set_settings_command_text(
+    view: &Entity<AppView>,
+    cx: &mut gpui::VisualTestContext,
+    text: &str,
+) {
+    let input = settings_command_input_entity(view, cx)
+        .expect("open settings must expose settings_command_input");
+    cx.update(|window, cx| {
+        input.update(cx, |state, cx| state.set_value(text, window, cx));
+    });
+}
+
+fn save_settings_command(
+    view: &Entity<AppView>,
+    cx: &mut gpui::VisualTestContext,
+) -> Result<(), String> {
+    view.update(cx, |view, cx| view.save_settings_command(cx))
+}
+
+fn read_settings_json(store: &AgentStore) -> serde_json::Value {
+    let text = read_settings_text(store);
+    serde_json::from_str(&text).expect("parse .deccy/settings.json")
+}
+
+fn read_settings_text(store: &AgentStore) -> String {
+    fs::read_to_string(store.root.join(".deccy/settings.json"))
+        .expect("read .deccy/settings.json")
+}
+
+#[gpui::test]
+fn settings_command_field_prefills_current_command_and_shows_malformed_error(
+    cx: &mut gpui::TestAppContext,
+) {
+    init(cx);
+    let store = AgentStore::new("settings-command-prefill");
+    let node = "z".repeat(32);
+    store.write_node(&node, "Alpha", None);
+    let (view, mut cx) = mount_agent_view!(cx, store.root.clone());
+
+    // No configured agent: the field exists, starts empty and shows no error.
+    open_settings(&view, &mut cx);
+    assert_eq!(
+        settings_command_text(&view, &mut cx),
+        Some(String::new()),
+        "a store with no agent config must prefill an empty command field"
+    );
+    assert_eq!(
+        settings_command_error(&view, &mut cx),
+        None,
+        "a store with no malformed agent config must show no inline error"
+    );
+    close_settings(&view, &mut cx);
+
+    let command = vec![
+        "/path/with spaces/agent".to_string(),
+        "--flag".to_string(),
+        "two words".to_string(),
+        "{prompt}".to_string(),
+    ];
+    store.write_settings_command(command.clone());
+    view.update(cx, |view, cx| view.reload(cx));
+    wait_until(&view, &mut cx, "reload valid agent config", |view| {
+        view.settings
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.command == command)
+    });
+
+    open_settings(&view, &mut cx);
+    let formatted = settings_command_text(&view, &mut cx)
+        .expect("open settings must expose the command input");
+    assert_eq!(
+        formatted,
+        crate::settings::format_agent_command(&command),
+        "opening settings must prefill the formatted current command"
+    );
+    assert_eq!(
+        crate::settings::parse_agent_command(&formatted).expect("prefilled line must parse"),
+        command,
+        "the prefilled line must round-trip back to the configured argv"
+    );
+    assert!(
+        formatted.contains("{prompt}"),
+        "the prefilled command must show the literal {{prompt}} placeholder: {formatted:?}"
+    );
+    assert_eq!(settings_command_error(&view, &mut cx), None);
+    close_settings(&view, &mut cx);
+
+    // Malformed agent settings: opening shows the existing parse error inline.
+    let malformed = r#"{"hideEvaluation": true, "agent": {"command": ["agent", 7]}}"#;
+    fs::write(store.root.join(".deccy/settings.json"), malformed)
+        .expect("write malformed settings");
+    view.update(cx, |view, cx| view.reload(cx));
+    wait_until(&view, &mut cx, "reload malformed agent config", |view| {
+        view.settings.agent.is_none() && view.settings.agent_error.is_some()
+    });
+    let stored_error = view.read_with(cx, |view: &AppView, _| {
+        view.settings
+            .agent_error
+            .clone()
+            .expect("malformed agent config must set settings.agent_error")
+    });
+    open_settings(&view, &mut cx);
+    assert_eq!(
+        settings_command_text(&view, &mut cx),
+        Some(String::new()),
+        "malformed agent settings have no valid command to prefill"
+    );
+    let inline = settings_command_error(&view, &mut cx)
+        .expect("malformed agent settings must show an inline error when settings opens");
+    assert!(
+        inline.contains(stored_error.as_str()) || stored_error.contains(inline.as_str()),
+        "the inline error must surface settings.agent_error: inline={inline:?} stored={stored_error:?}"
+    );
+    assert!(
+        inline.to_lowercase().contains("agent") || inline.to_lowercase().contains("command"),
+        "the inline error must name the agent command setting: {inline:?}"
+    );
+    close_settings(&view, &mut cx);
+}
+
+#[gpui::test]
+fn settings_command_save_persists_exact_argv_and_reopen_shows_normalized_line(
+    cx: &mut gpui::TestAppContext,
+) {
+    init(cx);
+    let store = AgentStore::new("settings-command-save");
+    let node = "z".repeat(32);
+    store.write_node(&node, "Alpha", None);
+    store.write_settings_command(vec!["/bin/old-agent".into()]);
+    let (view, mut cx) = mount_agent_view!(cx, store.root.clone());
+    open_settings(&view, &mut cx);
+    assert_eq!(
+        settings_command_text(&view, &mut cx),
+        Some("/bin/old-agent".to_string()),
+        "opening prefills the currently configured command"
+    );
+
+    set_settings_command_text(
+        &view,
+        &mut cx,
+        r#""/path/with spaces/agent" --flag "two words" {prompt}"#,
+    );
+    assert_eq!(
+        save_settings_command(&view, &mut cx),
+        Ok(()),
+        "a valid command line must save"
+    );
+    let expected_command = vec![
+        "/path/with spaces/agent".to_string(),
+        "--flag".to_string(),
+        "two words".to_string(),
+        "{prompt}".to_string(),
+    ];
+    view.read_with(cx, |view: &AppView, _| {
+        assert_eq!(
+            view.settings.agent,
+            Some(AgentConfig {
+                command: expected_command.clone()
+            }),
+            "saving must update view.settings.agent"
+        );
+        assert_eq!(
+            view.settings.agent_error, None,
+            "a valid save clears any stored agent_error"
+        );
+        assert!(
+            view.settings_open,
+            "the settings modal stays open on save so inline errors remain visible"
+        );
+        assert_eq!(
+            view.settings_command_error(),
+            None,
+            "a successful save clears the inline command error"
+        );
+    });
+    let disk = read_settings_json(&store);
+    assert_eq!(
+        disk.get("agent"),
+        Some(&serde_json::json!({ "command": expected_command })),
+        "the persisted settings.json must contain the exact argv array: {disk}"
+    );
+    assert_eq!(
+        disk.get("hideEvaluation"),
+        Some(&serde_json::Value::Bool(false)),
+        "the save must persist through the normal render path with other fields intact: {disk}"
+    );
+
+    // Reopen: closing clears the field state; opening recreates it with the normalized line.
+    close_settings(&view, &mut cx);
+    view.read_with(cx, |view: &AppView, _| {
+        assert!(!view.settings_open);
+        assert!(
+            view.settings_command_input().is_none(),
+            "closing settings must drop the command input state"
+        );
+        assert!(
+            view.settings_command_error().is_none(),
+            "closing settings must clear the inline error state"
+        );
+    });
+    open_settings(&view, &mut cx);
+    let reopened = settings_command_text(&view, &mut cx).expect("reopened input");
+    assert_eq!(
+        reopened,
+        crate::settings::format_agent_command(&expected_command),
+        "reopening must show the normalized saved command"
+    );
+    assert_eq!(
+        crate::settings::parse_agent_command(&reopened).expect("reopened line must parse"),
+        expected_command
+    );
+    close_settings(&view, &mut cx);
+}
+
+#[gpui::test]
+fn settings_command_invalid_saves_keep_previous_config_and_disk_unchanged(
+    cx: &mut gpui::TestAppContext,
+) {
+    init(cx);
+    let store = AgentStore::new("settings-command-invalid");
+    let node = "z".repeat(32);
+    store.write_node(&node, "Alpha", None);
+    let initial = vec!["/bin/good-agent".to_string(), "--quiet".to_string()];
+    store.write_settings_command(initial.clone());
+    let (view, mut cx) = mount_agent_view!(cx, store.root.clone());
+    open_settings(&view, &mut cx);
+    let initial_disk = read_settings_text(&store);
+
+    for (line, expected_word) in [
+        ("agent \"unterminated", "quote"),
+        ("agent {prompt} {prompt}", "prompt"),
+        ("\"\"", "empty"),
+        ("agent trailing\\", "backslash"),
+    ] {
+        set_settings_command_text(&view, &mut cx, line);
+        let error = save_settings_command(&view, &mut cx)
+            .expect_err("invalid agent command must not save");
+        assert!(!error.is_empty(), "invalid {line:?} must report a clear error");
+        assert!(
+            error.to_lowercase().contains(expected_word),
+            "invalid {line:?} error must mention {expected_word:?}: {error:?}"
+        );
+        view.read_with(cx, |view: &AppView, _| {
+            assert_eq!(
+                view.settings.agent,
+                Some(AgentConfig {
+                    command: initial.clone()
+                }),
+                "invalid {line:?} must leave the previous valid command unchanged"
+            );
+            assert_eq!(
+                view.settings.agent_error, None,
+                "an invalid save must not inject a store agent_error"
+            );
+            assert!(
+                view.settings_open,
+                "an invalid save must keep the settings dialog open"
+            );
+            let inline = view
+                .settings_command_error()
+                .unwrap_or_else(|| panic!("invalid {line:?} must set the inline error state"));
+            assert!(
+                inline == error
+                    || inline.contains(error.as_str())
+                    || error.contains(inline.as_str()),
+                "the inline error must surface the save error: inline={inline:?} error={error:?}"
+            );
+        });
+        assert_eq!(
+            read_settings_text(&store),
+            initial_disk,
+            "invalid {line:?} must leave .deccy/settings.json byte-for-byte unchanged"
+        );
+    }
+
+    // A later valid save updates the config and clears the prior inline error.
+    let expected_fixed = vec![
+        "/bin/fixed-agent".to_string(),
+        "--model".to_string(),
+        "fast mode".to_string(),
+        "{prompt}".to_string(),
+    ];
+    set_settings_command_text(
+        &view,
+        &mut cx,
+        "/bin/fixed-agent --model \"fast mode\" {prompt}",
+    );
+    assert_eq!(
+        save_settings_command(&view, &mut cx),
+        Ok(()),
+        "a valid command line after errors must save"
+    );
+    view.read_with(cx, |view: &AppView, _| {
+        assert_eq!(
+            view.settings.agent,
+            Some(AgentConfig {
+                command: expected_fixed.clone()
+            })
+        );
+        assert_eq!(
+            view.settings_command_error(),
+            None,
+            "a successful save must clear the prior inline error"
+        );
+        assert!(view.settings_open);
+    });
+    assert_eq!(
+        read_settings_json(&store).get("agent"),
+        Some(&serde_json::json!({ "command": expected_fixed })),
+        "the valid save updates the disk file after prior invalid attempts"
+    );
+    close_settings(&view, &mut cx);
+}
+
+#[gpui::test]
+fn settings_command_empty_input_clears_agent_and_blocks_composer(
+    cx: &mut gpui::TestAppContext,
+) {
+    init(cx);
+    let store = AgentStore::new("settings-command-clear");
+    let node = "z".repeat(32);
+    store.write_node(&node, "Alpha", None);
+    store.write_settings_command(vec!["/bin/agent".into(), "{prompt}".into()]);
+    let (view, mut cx) = mount_agent_view!(cx, store.root.clone());
+    open_settings(&view, &mut cx);
+    set_settings_command_text(&view, &mut cx, "   \t  ");
+    assert_eq!(
+        save_settings_command(&view, &mut cx),
+        Ok(()),
+        "whitespace-only command input must clear the agent config"
+    );
+    view.read_with(cx, |view: &AppView, _| {
+        assert_eq!(
+            view.settings.agent, None,
+            "an empty command must clear settings.agent"
+        );
+        assert_eq!(
+            view.settings.agent_error, None,
+            "clearing must leave no agent_error"
+        );
+        assert_eq!(
+            view.settings_command_error(),
+            None,
+            "clearing is a successful save and shows no inline error"
+        );
+        assert!(view.settings_open, "clearing keeps the settings dialog open");
+        let blocker = crate::agent_ui::run_blocker(
+            1,
+            "do the work",
+            view.settings.agent.as_ref(),
+            view.settings.agent_error.as_deref(),
+            false,
+            false,
+        )
+        .expect("clearing the agent command must block the composer");
+        assert!(
+            blocker.contains(".deccy/settings.json"),
+            "the composer blocker must point at .deccy/settings.json: {blocker:?}"
+        );
+    });
+    let disk = read_settings_json(&store);
+    assert!(
+        disk.get("agent").is_none(),
+        "clearing must omit the agent key from .deccy/settings.json: {disk}"
+    );
+    assert_eq!(
+        crate::settings::parse(&read_settings_text(&store))
+            .expect("cleared settings must parse")
+            .agent_error,
+        None
+    );
+    // Reopening shows an empty field.
+    close_settings(&view, &mut cx);
+    open_settings(&view, &mut cx);
+    assert_eq!(settings_command_text(&view, &mut cx), Some(String::new()));
+    close_settings(&view, &mut cx);
+}
+
+#[gpui::test]
+fn settings_command_empty_input_clears_malformed_raw_agent(
+    cx: &mut gpui::TestAppContext,
+) {
+    init(cx);
+    let store = AgentStore::new("settings-command-clear-raw");
+    let node = "z".repeat(32);
+    store.write_node(&node, "Alpha", None);
+    fs::write(
+        store.root.join(".deccy/settings.json"),
+        r#"{"hideEvaluation": true, "agent": {"command": ["agent", 7], "keep": {"a": 1}}}"#,
+    )
+    .expect("write malformed settings");
+    let (view, mut cx) = mount_agent_view!(cx, store.root.clone());
+    view.read_with(cx, |view: &AppView, _| {
+        assert!(
+            view.settings.agent_error.is_some(),
+            "premise: malformed raw agent sets settings.agent_error"
+        );
+    });
+    open_settings(&view, &mut cx);
+    set_settings_command_text(&view, &mut cx, "");
+    assert_eq!(save_settings_command(&view, &mut cx), Ok(()));
+    view.read_with(cx, |view: &AppView, _| {
+        assert_eq!(view.settings.agent, None);
+        assert_eq!(
+            view.settings.agent_error, None,
+            "clearing removes the malformed raw agent error"
+        );
+        assert_eq!(view.settings_command_error(), None);
+        let blocker = crate::agent_ui::run_blocker(
+            1,
+            "go",
+            view.settings.agent.as_ref(),
+            view.settings.agent_error.as_deref(),
+            false,
+            false,
+        )
+        .expect("missing-config blocker");
+        assert!(
+            blocker.contains(".deccy/settings.json"),
+            "clearing malformed raw agent must block the composer as missing config: {blocker:?}"
+        );
+    });
+    let disk_text = read_settings_text(&store);
+    let disk: serde_json::Value = serde_json::from_str(&disk_text).expect("disk JSON");
+    assert!(
+        disk.get("agent").is_none(),
+        "clearing malformed agent must omit the raw key: {disk_text:?}"
+    );
+    assert_eq!(
+        disk.get("hideEvaluation"),
+        Some(&serde_json::Value::Bool(true)),
+        "unrelated settings survive clearing"
+    );
+    assert_eq!(
+        crate::settings::parse(&disk_text)
+            .expect("parse cleared settings")
+            .agent_error,
+        None
+    );
+    close_settings(&view, &mut cx);
+}
+
+#[gpui::test]
+fn settings_command_valid_save_fixes_malformed_agent_settings(
+    cx: &mut gpui::TestAppContext,
+) {
+    init(cx);
+    let store = AgentStore::new("settings-command-fix-raw");
+    let node = "z".repeat(32);
+    store.write_node(&node, "Alpha", None);
+    fs::write(
+        store.root.join(".deccy/settings.json"),
+        r#"{"hideEvaluation": true, "agent": {"command": ["agent", 7]}}"#,
+    )
+    .expect("write malformed settings");
+    let (view, mut cx) = mount_agent_view!(cx, store.root.clone());
+    let stored_error = view.read_with(cx, |view: &AppView, _| {
+        view.settings
+            .agent_error
+            .clone()
+            .expect("malformed raw agent must report an error")
+    });
+    open_settings(&view, &mut cx);
+    let inline = settings_command_error(&view, &mut cx)
+        .expect("malformed agent must show an inline error on open");
+    assert!(
+        inline.contains(stored_error.as_str()) || stored_error.contains(inline.as_str()),
+        "inline error must surface the stored parse error: inline={inline:?} stored={stored_error:?}"
+    );
+    assert_eq!(
+        settings_command_text(&view, &mut cx),
+        Some(String::new()),
+        "malformed agent has no command to prefill"
+    );
+
+    set_settings_command_text(
+        &view,
+        &mut cx,
+        "fixed-agent --flag \"two words\" {prompt}",
+    );
+    assert_eq!(save_settings_command(&view, &mut cx), Ok(()));
+    let expected = vec![
+        "fixed-agent".to_string(),
+        "--flag".to_string(),
+        "two words".to_string(),
+        "{prompt}".to_string(),
+    ];
+    view.read_with(cx, |view: &AppView, _| {
+        assert_eq!(
+            view.settings.agent,
+            Some(AgentConfig {
+                command: expected.clone()
+            })
+        );
+        assert_eq!(
+            view.settings.agent_error, None,
+            "a valid save clears the malformed agent error"
+        );
+        assert_eq!(
+            view.settings_command_error(),
+            None,
+            "a valid save clears the inline error"
+        );
+        assert!(view.settings_open);
+        assert_eq!(
+            crate::agent_ui::run_blocker(
+                1,
+                "go",
+                view.settings.agent.as_ref(),
+                view.settings.agent_error.as_deref(),
+                false,
+                false,
+            ),
+            None,
+            "a fixed valid agent config no longer blocks the composer"
+        );
+    });
+    let disk = read_settings_json(&store);
+    assert_eq!(
+        disk.get("agent"),
+        Some(&serde_json::json!({ "command": expected })),
+        "disk must be fixed to the canonical valid agent config: {disk}"
+    );
+    assert_eq!(
+        disk.get("hideEvaluation"),
+        Some(&serde_json::Value::Bool(true))
+    );
+    close_settings(&view, &mut cx);
+    open_settings(&view, &mut cx);
+    assert_eq!(
+        settings_command_text(&view, &mut cx),
+        Some(crate::settings::format_agent_command(&expected)),
+        "reopening shows the normalized fixed command"
+    );
+    close_settings(&view, &mut cx);
+}
+
+#[gpui::test]
+fn settings_command_prefill_round_trips_tab_and_newline_arguments(
+    cx: &mut gpui::TestAppContext,
+) {
+    init(cx);
+    let store = AgentStore::new("settings-command-control-whitespace");
+    let node = "z".repeat(32);
+    store.write_node(&node, "Alpha", None);
+    let command = vec![
+        "/bin/agent".to_string(),
+        "tab\there".to_string(),
+        "line\nbreak".to_string(),
+        "{prompt}".to_string(),
+    ];
+    store.write_settings_command(command.clone());
+    let (view, mut cx) = mount_agent_view!(cx, store.root.clone());
+
+    let formatted = crate::settings::format_agent_command(&command);
+    assert_eq!(
+        crate::settings::parse_agent_command(&formatted).expect("formatter output must parse"),
+        command,
+        "premise: the pure formatter round-trips tab/newline arguments"
+    );
+
+    open_settings(&view, &mut cx);
+    let prefilled = settings_command_text(&view, &mut cx)
+        .expect("open settings must expose the agent command input");
+    assert_eq!(
+        prefilled, formatted,
+        "the single-line field must prefill the formatted command without dropping tab/newline argument characters"
+    );
+    assert_eq!(
+        crate::settings::parse_agent_command(&prefilled).expect("prefilled line must parse"),
+        command,
+        "the prefilled command line must round-trip back to the configured argv"
+    );
+
+    let disk_before = read_settings_json(&store).get("agent").cloned();
+    assert_eq!(
+        save_settings_command(&view, &mut cx),
+        Ok(()),
+        "saving an untouched prefilled command must succeed"
+    );
+    assert_eq!(
+        read_settings_json(&store).get("agent").cloned(),
+        disk_before,
+        "saving an untouched prefilled field must preserve the exact configured argv on disk"
+    );
+    close_settings(&view, &mut cx);
+}
+
+#[gpui::test]
+fn settings_command_enter_saves_in_place_and_keeps_modal_open_for_errors(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::test::TestWindowExt;
+    use gpui::AppContext as _;
+    init(cx);
+    let store = AgentStore::new("settings-command-enter");
+    let node = "z".repeat(32);
+    store.write_node(&node, "Alpha", None);
+    store.write_settings_command(vec!["/bin/old-agent".into()]);
+    let (view, mut cx) = mount_agent_view!(cx, store.root.clone());
+    open_settings(&view, &mut cx);
+
+    let press_enter_in_command_input = |view: &Entity<AppView>,
+                                        cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.focus_settings_command(window, cx));
+            window.press("enter", cx);
+        });
+    };
+
+    set_settings_command_text(&view, &mut cx, "/bin/new-agent --flag");
+    press_enter_in_command_input(&view, &mut cx);
+    assert_eq!(
+        read_settings_json(&store).get("agent"),
+        Some(&serde_json::json!({
+            "command": ["/bin/new-agent", "--flag"]
+        })),
+        "Enter in the command field must save the parsed argv"
+    );
+    view.read_with(cx, |view: &AppView, _| {
+        assert!(
+            view.settings_open,
+            "Enter must save in place: the settings dialog must stay open (Dialog's default Enter/Confirm dismissal must not close it)"
+        );
+        assert_eq!(
+            view.settings_command_error(),
+            None,
+            "a successful Enter save must leave no inline error"
+        );
+    });
+
+    set_settings_command_text(&view, &mut cx, "agent \"unterminated");
+    press_enter_in_command_input(&view, &mut cx);
+    view.read_with(cx, |view: &AppView, _| {
+        assert!(
+            view.settings_open,
+            "an invalid Enter save must keep the settings dialog open so the inline error remains visible"
+        );
+        let error = view
+            .settings_command_error()
+            .unwrap_or_else(|| panic!("invalid Enter save must surface an inline error"));
+        assert!(
+            error.to_lowercase().contains("quote"),
+            "the inline error must explain the unterminated quote: {error:?}"
+        );
+    });
+    assert_eq!(
+        read_settings_json(&store).get("agent"),
+        Some(&serde_json::json!({
+            "command": ["/bin/new-agent", "--flag"]
+        })),
+        "an invalid Enter save must leave the persisted command unchanged"
+    );
+    close_settings(&view, &mut cx);
+}

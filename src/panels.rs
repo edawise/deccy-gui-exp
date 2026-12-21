@@ -967,6 +967,8 @@ pub(crate) fn render_settings(view: Entity<AppView>, cx: &mut App) -> Dialog {
     let hide_connectors = view.read(cx).hide_connectors;
     let group_by_type = view.read(cx).group_by_type;
     let group_layout = view.read(cx).group_layout;
+    let settings_command_input = view.read(cx).settings_command_input();
+    let settings_command_error = view.read(cx).settings_command_error();
     let close_view = view.clone();
     let switch_view = view.clone();
     let group_switch_view = view.clone();
@@ -974,20 +976,92 @@ pub(crate) fn render_settings(view: Entity<AppView>, cx: &mut App) -> Dialog {
     let clusters_view = view.clone();
     let file_view = view.clone();
     let footer_view = view.clone();
+    let command_save_view = view.clone();
+    let command_focus_view = view.clone();
+    let mut command_field = div()
+        .id("setting-agent-command")
+        .w_full()
+        .h(px(28.))
+        .flex()
+        .items_center()
+        .px_2()
+        .rounded(px(4.))
+        .bg(*theme::BACKGROUND)
+        .border_1()
+        .border_color(*theme::BORDER)
+        .on_click(move |_, window, cx| {
+            let view = command_focus_view.clone();
+            cx.stop_propagation();
+            view.update(cx, |view, cx| view.focus_settings_command(window, cx));
+        });
+    if let Some(input) = settings_command_input.as_ref() {
+        command_field = command_field.child(
+            TextInput::new(input)
+                .appearance(false)
+                .with_size(px(28.))
+                .w_full()
+                .text_size(px(theme::TEXT_SMALL)),
+        );
+    }
+    let mut command_section = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::TEXT)
+                .child("agent command"),
+        )
+        .child(command_field)
+        .child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::MUTED)
+                .child("Shell-like quoting only; leave empty to disable the agent, or use {prompt} for the prompt argument."),
+        );
+    if let Some(error) = settings_command_error {
+        command_section = command_section.child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(*theme::DANGER)
+                .child(error),
+        );
+    }
+    command_section = command_section.child(
+        div().flex().justify_end().child(
+            Button::new("setting-agent-command-save")
+                .label("save command")
+                .tooltip("Save the agent command to .deccy/settings.json")
+                .ghost()
+                .small()
+                .on_click(move |_, _, cx| {
+                    let view = command_save_view.clone();
+                    cx.stop_propagation();
+                    view.update(cx, |view, cx| {
+                        let _ = view.save_settings_command(cx);
+                    });
+                }),
+        ),
+    );
     Dialog::new(cx)
         .title("settings")
-        .w(px(320.))
+        .w(px(480.))
         .centered()
         .overlay(true)
         .overlay_closable(true)
         .keyboard(true)
         .close_button(true)
+        // Settings saves explicitly; Enter in the command field must not confirm-close
+        // the dialog (and hide inline errors) through the dialog's default Confirm.
+        .on_ok(|_, _, _| false)
         .on_close(move |_, _, cx| {
             let view = close_view.clone();
             // Defer so closing the dialog never re-enters its own render/update.
             cx.defer(move |cx| {
                 view.update(cx, |view, cx| {
                     view.settings_open = false;
+                    view.clear_settings_command_state();
                     view.terminal_focused = false;
                     cx.notify();
                 });
@@ -1059,6 +1133,7 @@ pub(crate) fn render_settings(view: Entity<AppView>, cx: &mut App) -> Dialog {
                         }),
                 ),
         )
+        .child(command_section)
         .child(
             div()
                 .flex()
@@ -1090,6 +1165,7 @@ pub(crate) fn render_settings(view: Entity<AppView>, cx: &mut App) -> Dialog {
                                     }
                                 }
                                 view.settings_open = false;
+                                view.clear_settings_command_state();
                                 view.terminal_focused = false;
                                 view.open_editor(path, window, cx);
                                 cx.notify();
@@ -1108,6 +1184,7 @@ pub(crate) fn render_settings(view: Entity<AppView>, cx: &mut App) -> Dialog {
                             window.close_dialog(cx);
                             view.update(cx, |view, cx| {
                                 view.settings_open = false;
+                                view.clear_settings_command_state();
                                 view.terminal_focused = false;
                                 cx.notify();
                             });
@@ -3695,7 +3772,7 @@ mod tests {
         assert!(modal.contains(".title(\"settings\")"), "the dialog needs a settings title: {modal:?}");
         for needle in [
             "Dialog::new(cx)",
-            ".w(px(320.))",
+            ".w(px(480.))",
             ".centered()",
             ".overlay(true)",
             ".overlay_closable(true)",
@@ -3757,6 +3834,86 @@ mod tests {
             !file_src.contains(".unwrap(") && !file_src.contains(".expect("),
             "settings file I/O must stay best effort: {file_src:?}"
         );
+    }
+
+    /// The settings dialog gains a single-line agent command field with a visible
+    /// label/hint, a save button and an inline danger-coloured error, while keeping
+    /// every existing control and close path.
+    #[test]
+    fn settings_dialog_has_agent_command_input_save_button_and_inline_error() {
+        let panels = stage_c_production("panels.rs");
+        let modal = stage_c_fn(&panels, "fn render_settings(");
+        assert!(
+            modal.contains("TextInput::new(") || modal.contains("Input::new("),
+            "render_settings must render the single-line component input for the agent command: {modal:?}"
+        );
+        assert!(
+            !modal.contains("Textarea::new(") && !modal.contains("Textarea"),
+            "the agent command field must be a single-line input, not a Textarea: {modal:?}"
+        );
+        assert!(
+            modal.contains("setting-agent-command"),
+            "the agent command field wrapper must carry the stable id setting-agent-command: {modal:?}"
+        );
+        assert!(
+            modal.contains("settings_command_input"),
+            "render_settings must bind the input to AppView.settings_command_input: {modal:?}"
+        );
+        let save_at = modal
+            .find("Button::new(\"setting-agent-command-save\")")
+            .unwrap_or_else(|| {
+                panic!("missing setting-agent-command-save button in render_settings: {modal:?}")
+            });
+        let save_rest = &modal[save_at..];
+        let save_end = save_rest[1..]
+            .find("Button::new(")
+            .map(|offset| offset + 1)
+            .unwrap_or(save_rest.len());
+        let save = &save_rest[..save_end];
+        for needle in [
+            ".label(\"save command\")",
+            ".tooltip(",
+            "save_settings_command(",
+        ] {
+            assert!(
+                save.contains(needle),
+                "the save command button must contain {needle:?}: {save:?}"
+            );
+        }
+        for needle in ["agent command", "empty", "{prompt}"] {
+            assert!(
+                modal.contains(needle),
+                "the agent command field needs a visible label/hint mentioning {needle:?}: {modal:?}"
+            );
+        }
+        assert!(
+            modal.contains("settings_command_error"),
+            "render_settings must read the inline command error state: {modal:?}"
+        );
+        let error_at = modal
+            .find("settings_command_error")
+            .expect("inline error read in render_settings");
+        let error_scope = &modal[error_at..];
+        assert!(
+            error_scope.contains("DANGER"),
+            "the inline command error must be coloured danger/red: {error_scope:?}"
+        );
+        for needle in [
+            "Switch::new(\"setting-hide-connectors\")",
+            "Switch::new(\"setting-group-by-type\")",
+            "Button::new(\"group-layout-lanes\")",
+            "Button::new(\"group-layout-clusters\")",
+            "Button::new(\"open-settings-file\")",
+            "Button::new(\"settings-close\")",
+            "Dialog::new(cx)",
+            ".overlay_closable(true)",
+            ".on_close(",
+        ] {
+            assert!(
+                modal.contains(needle),
+                "render_settings must preserve {needle:?}: {modal:?}"
+            );
+        }
     }
 
     /// The settings Button hands off to the view helper, which closes competing state

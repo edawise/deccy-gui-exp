@@ -45,6 +45,157 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// Replace the configured agent command, leaving `settings.json` untouched on invalid input.
+    ///
+    /// An empty command clears the `agent` setting (and any malformed raw value) entirely.
+    /// A valid command clears any stored parse error while preserving unknown fields that were
+    /// nested inside a previously valid `agent` object.
+    pub fn set_agent_command(&mut self, command: Vec<String>) -> Result<(), String> {
+        if command.is_empty() {
+            self.agent = None;
+            self.agent_error = None;
+            self.agent_raw = None;
+            self.agent_extra.clear();
+            return Ok(());
+        }
+        let config = crate::agent::AgentConfig { command };
+        config
+            .validate()
+            .map_err(|error| format!("agent command is invalid: {error}"))?;
+        self.agent = Some(config);
+        self.agent_error = None;
+        self.agent_raw = None;
+        Ok(())
+    }
+}
+
+/// Split a single-line agent command into argv without executing or expanding anything.
+///
+/// Whitespace separates arguments outside quotes. Single quotes are literal (including
+/// backslashes); double quotes accept backslash escapes for any next character, with
+/// `\n`, `\r`, and `\t` decoding to newline, carriage return, and tab so single-line
+/// editing can round-trip control whitespace; outside quotes a backslash escapes the next
+/// character. Adjacent quoted and unquoted fragments concatenate, and empty quoted
+/// arguments are preserved as empty strings.
+pub fn parse_agent_command(line: &str) -> Result<Vec<String>, String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Plain,
+        Single,
+        Double,
+    }
+
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut mode = Mode::Plain;
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        match mode {
+            Mode::Plain => match ch {
+                c if c.is_whitespace() => {
+                    if has_token {
+                        args.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                }
+                '\'' => {
+                    mode = Mode::Single;
+                    has_token = true;
+                }
+                '"' => {
+                    mode = Mode::Double;
+                    has_token = true;
+                }
+                '\\' => {
+                    let Some(escaped) = chars.next() else {
+                        return Err(
+                            "trailing backslash in agent command (no character to escape)"
+                                .into(),
+                        );
+                    };
+                    current.push(escaped);
+                    has_token = true;
+                }
+                other => {
+                    current.push(other);
+                    has_token = true;
+                }
+            },
+            Mode::Single => {
+                if ch == '\'' {
+                    mode = Mode::Plain;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Mode::Double => match ch {
+                '"' => mode = Mode::Plain,
+                '\\' => {
+                    let Some(escaped) = chars.next() else {
+                        return Err(
+                            "unterminated double quote in agent command (trailing backslash)"
+                                .into(),
+                        );
+                    };
+                    match escaped {
+                        'n' => current.push('\n'),
+                        'r' => current.push('\r'),
+                        't' => current.push('\t'),
+                        other => current.push(other),
+                    }
+                }
+                other => current.push(other),
+            },
+        }
+    }
+    match mode {
+        Mode::Plain => {}
+        Mode::Single => {
+            return Err("unterminated single quote in agent command".into());
+        }
+        Mode::Double => {
+            return Err("unterminated double quote in agent command".into());
+        }
+    }
+    if has_token {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+/// Format an argv back into a single-line command that `parse_agent_command` round-trips.
+pub fn format_agent_command(command: &[String]) -> String {
+    let mut out = String::new();
+    for (index, token) in command.iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        let needs_quotes = token.is_empty()
+            || token
+                .chars()
+                .any(|ch| ch.is_whitespace() || matches!(ch, '\'' | '"' | '\\'));
+        if !needs_quotes {
+            out.push_str(token);
+            continue;
+        }
+        out.push('"');
+        for ch in token.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                other => out.push(other),
+            }
+        }
+        out.push('"');
+    }
+    out
+}
+
 /// The store's settings file lives beside its `.deccy/nodes` directory.
 pub fn path(root: &Path) -> PathBuf {
     root.join(".deccy").join("settings.json")
@@ -1051,6 +1202,308 @@ mod tests {
             assert_eq!(value["hideEvaluation"], true);
             assert_eq!(value["groupByType"], false);
         }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Settings dialog agent command: pure tokenization, formatting and mutation.
+    // Required production API in `src/settings.rs`:
+    //   pub fn parse_agent_command(line: &str) -> Result<Vec<String>, String>
+    //   pub fn format_agent_command(command: &[String]) -> String
+    //   impl Settings { pub fn set_agent_command(&mut self, command: Vec<String>) -> Result<(), String> }
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_agent_command_tokenizes_like_a_shell_without_executing_one() {
+        assert_eq!(super::parse_agent_command("").expect("empty line"), Vec::<String>::new());
+        assert_eq!(super::parse_agent_command(" \t\n ").expect("blank line"), Vec::<String>::new());
+        assert_eq!(
+            super::parse_agent_command("claude -p").expect("plain split"),
+            argv(&["claude", "-p"])
+        );
+        assert_eq!(
+            super::parse_agent_command("  agent   --flag\tvalue  ").expect("collapse whitespace"),
+            argv(&["agent", "--flag", "value"])
+        );
+        // Single quotes are literal: backslashes and double quotes stay as typed.
+        assert_eq!(
+            super::parse_agent_command(r#"agent 'two words' '"quoted"' 'back\slash' {prompt}"#)
+                .expect("single quotes"),
+            argv(&["agent", "two words", "\"quoted\"", "back\\slash", "{prompt}"])
+        );
+        // Double quotes escape `"`, `\` and any other escaped character.
+        assert_eq!(
+            super::parse_agent_command(r#"agent "a\"b" "c\\d" "e\qf""#).expect("double quotes"),
+            argv(&["agent", "a\"b", "c\\d", "eqf"])
+        );
+        // Backslash escapes outside quotes, including whitespace and quotes.
+        assert_eq!(
+            super::parse_agent_command(r#"agent\ with\ spaces foo\ bar say \"hi\""#)
+                .expect("outside escapes"),
+            argv(&["agent with spaces", "foo bar", "say", "\"hi\""])
+        );
+        // Adjacent quoted and unquoted fragments concatenate into one token.
+        assert_eq!(
+            super::parse_agent_command(r#"pre"mid"'post' --flag="value with spaces""#)
+                .expect("adjacent fragments"),
+            argv(&["premidpost", "--flag=value with spaces"])
+        );
+        // Empty quoted arguments are real empty argv elements.
+        assert_eq!(
+            super::parse_agent_command(r#"agent "" '' end"#).expect("empty quoted args"),
+            argv(&["agent", "", "", "end"])
+        );
+        // Braces are ordinary characters and no shell expansion/globbing/substitution/comments happen.
+        assert_eq!(
+            super::parse_agent_command("echo $HOME * $(cmd) `cmd` # comment {prompt}")
+                .expect("literal metacharacters"),
+            argv(&["echo", "$HOME", "*", "$(cmd)", "`cmd`", "#", "comment", "{prompt}"])
+        );
+    }
+
+    #[test]
+    fn parse_agent_command_rejects_unterminated_quotes_and_trailing_backslash() {
+        for (line, expected_word) in [
+            ("agent 'unterminated", "quote"),
+            ("agent \"unterminated", "quote"),
+            ("agent trailing\\", "backslash"),
+        ] {
+            let error = match super::parse_agent_command(line) {
+                Ok(argv) => panic!("{line:?} must be rejected, got {argv:?}"),
+                Err(error) => error,
+            };
+            assert!(
+                !error.is_empty(),
+                "{line:?} must produce a descriptive error, got an empty string"
+            );
+            assert!(
+                error.to_lowercase().contains(expected_word),
+                "{line:?} error must mention {expected_word:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_agent_command_quotes_unsafe_tokens_and_round_trips() {
+        assert_eq!(super::format_agent_command(&[]), "");
+        assert_eq!(
+            super::format_agent_command(&argv(&["claude", "-p"])),
+            "claude -p",
+            "plain safe tokens stay unquoted"
+        );
+        assert_eq!(
+            super::format_agent_command(&argv(&["agent", "{prompt}"])),
+            "agent {prompt}",
+            "the prompt placeholder stays readable and literal"
+        );
+
+        let commands = [
+            argv(&["claude", "-p"]),
+            argv(&["/path/with spaces/agent", "--flag", "two words", "{prompt}"]),
+            argv(&[
+                "agent",
+                "say \"hi\"",
+                "back\\slash",
+                "",
+                "single'quote",
+                "tab\there",
+                "{prompt}",
+            ]),
+            argv(&["only"]),
+            argv(&[""]),
+        ];
+        for command in commands {
+            let line = super::format_agent_command(&command);
+            let reparsed = match super::parse_agent_command(&line) {
+                Ok(reparsed) => reparsed,
+                Err(error) => panic!("formatted {command:?} as {line:?} must parse: {error}"),
+            };
+            assert_eq!(
+                reparsed, command,
+                "format/parse must round-trip: line={line:?}"
+            );
+        }
+
+        let spaced = super::format_agent_command(&argv(&["two words"]));
+        assert_ne!(
+            spaced, "two words",
+            "a token containing whitespace must not be emitted bare"
+        );
+        assert_eq!(
+            super::parse_agent_command(&spaced).expect("parse spaced token"),
+            argv(&["two words"])
+        );
+    }
+
+    #[test]
+    fn set_agent_command_validates_persists_and_clears_in_render() {
+        let command = argv(&["agent", "--flag", "value with spaces", "{prompt}"]);
+        let mut doc = settings(
+            r##"{"zz":{"nested":true},"hideEvaluation":true,"nodeColors":{"Keep":"#112233"}}"##,
+        );
+        doc.set_agent_command(command.clone())
+            .expect("a valid command must be set");
+        assert_eq!(
+            doc.agent,
+            Some(crate::agent::AgentConfig {
+                command: command.clone()
+            })
+        );
+        assert_eq!(doc.agent_error, None, "setting a valid command clears any agent error");
+        let rendered = super::render(&doc);
+        let value: Value = serde_json::from_str(&rendered).expect("rendered settings JSON");
+        assert_eq!(
+            value.get("agent"),
+            Some(&serde_json::json!({ "command": command })),
+            "render must emit the exact command argv: {rendered:?}"
+        );
+        assert_eq!(value["nodeColors"]["Keep"], "#112233");
+        assert_eq!(value["hideEvaluation"], true);
+        assert_eq!(value.get("zz"), Some(&serde_json::json!({"nested": true})));
+        let reparsed = settings(&rendered);
+        assert_eq!(reparsed.agent, doc.agent);
+        assert_eq!(reparsed.agent_error, None);
+        assert_eq!(super::render(&reparsed), rendered, "valid agent must round-trip stably");
+
+        // Empty vector clears the agent key entirely.
+        doc.set_agent_command(Vec::new()).expect("empty command clears the agent");
+        assert_eq!(doc.agent, None, "empty vector must clear settings.agent");
+        assert_eq!(doc.agent_error, None);
+        let cleared = super::render(&doc);
+        let cleared_value: Value = serde_json::from_str(&cleared).expect("cleared settings JSON");
+        assert!(
+            cleared_value.get("agent").is_none(),
+            "clearing must omit the agent key from render: {cleared:?}"
+        );
+        assert!(!cleared.contains("\"agent\""), "cleared JSON must not mention agent: {cleared:?}");
+        assert_eq!(cleared_value.get("zz"), Some(&serde_json::json!({"nested": true})));
+        assert_eq!(settings(&cleared).agent, None);
+    }
+
+    #[test]
+    fn set_agent_command_rejects_invalid_commands_without_mutating_settings() {
+        let invalid_commands = [
+            argv(&["agent", "{prompt}", "{prompt}"]),
+            argv(&[""]),
+            argv(&["   "]),
+        ];
+        let mut empty = super::Settings::default();
+        for command in &invalid_commands {
+            let error = empty
+                .set_agent_command(command.clone())
+                .expect_err("invalid command must be rejected");
+            assert!(!error.is_empty(), "invalid {command:?} must explain the error");
+            let lower = error.to_lowercase();
+            assert!(
+                lower.contains("agent") || lower.contains("command"),
+                "error for {command:?} must name the agent/command setting: {error:?}"
+            );
+            assert_eq!(empty.agent, None, "invalid {command:?} must not set an agent");
+            assert_eq!(empty.agent_error, None);
+        }
+
+        let valid = argv(&["/bin/agent", "{prompt}"]);
+        let mut doc = super::Settings::default();
+        doc.set_agent_command(valid.clone()).expect("valid command");
+        let before_render = super::render(&doc);
+        let before_agent = doc.agent.clone();
+        for command in &invalid_commands {
+            let error = doc
+                .set_agent_command(command.clone())
+                .expect_err("invalid command after a valid one must be rejected");
+            assert!(!error.is_empty());
+            assert_eq!(
+                doc.agent, before_agent,
+                "invalid {command:?} must leave the previous valid command unchanged"
+            );
+            assert_eq!(doc.agent_error, None);
+            assert_eq!(
+                super::render(&doc),
+                before_render,
+                "invalid {command:?} must leave rendering unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn set_agent_command_fixes_malformed_raw_and_preserves_valid_extras_until_cleared() {
+        // Malformed raw agent: fixing with a valid command removes the error and raw value.
+        let mut broken = settings(
+            r##"{"hideEvaluation":true,"agent":{"command":["agent",7],"keep":{"a":1}}}"##,
+        );
+        assert_eq!(broken.agent, None);
+        let broken_error = broken
+            .agent_error
+            .clone()
+            .expect("malformed agent must set agent_error");
+        assert!(!broken_error.is_empty());
+        broken
+            .set_agent_command(argv(&["fixed", "{prompt}"]))
+            .expect("a valid command must fix a malformed raw agent");
+        assert_eq!(
+            broken.agent,
+            Some(crate::agent::AgentConfig {
+                command: argv(&["fixed", "{prompt}"])
+            })
+        );
+        assert_eq!(
+            broken.agent_error, None,
+            "valid save must clear the malformed agent error: {broken_error:?}"
+        );
+        let rendered = super::render(&broken);
+        let value: Value = serde_json::from_str(&rendered).expect("rendered JSON");
+        assert_eq!(
+            value.get("agent"),
+            Some(&serde_json::json!({ "command": ["fixed", "{prompt}"] })),
+            "raw invalid agent must be replaced by the canonical rendered object: {rendered:?}"
+        );
+        assert_eq!(value["hideEvaluation"], true, "unrelated settings survive");
+        assert_eq!(settings(&rendered).agent_error, None);
+
+        // Malformed raw agent: clearing removes it completely.
+        let mut broken = settings(
+            r##"{"agent":{"command":["agent",7],"keep":1},"groupByType":false}"##,
+        );
+        assert!(broken.agent_error.is_some());
+        broken.set_agent_command(Vec::new()).expect("clear malformed agent");
+        assert_eq!(broken.agent, None);
+        assert_eq!(broken.agent_error, None, "clearing must drop the malformed agent error");
+        let cleared = super::render(&broken);
+        let cleared_value: Value = serde_json::from_str(&cleared).expect("cleared JSON");
+        assert!(
+            cleared_value.get("agent").is_none(),
+            "clearing malformed raw agent must omit the key: {cleared:?}"
+        );
+        assert_eq!(cleared_value.get("groupByType"), Some(&Value::Bool(false)));
+        assert_eq!(settings(&cleared).agent_error, None);
+
+        // Valid agent with unknown nested fields: a new command preserves extras, clearing drops them.
+        let mut with_extras = settings(
+            r##"{"agent":{"command":["old"],"mode":"fast","env":{"A":"B"}}}"##,
+        );
+        with_extras
+            .set_agent_command(argv(&["new", "--x"]))
+            .expect("update command while keeping extras");
+        let updated = super::render(&with_extras);
+        let updated_value: Value = serde_json::from_str(&updated).expect("updated JSON");
+        assert_eq!(
+            updated_value.get("agent"),
+            Some(&serde_json::json!({
+                "command": ["new", "--x"],
+                "mode": "fast",
+                "env": {"A": "B"}
+            })),
+            "valid agent extras must be preserved when the command changes: {updated:?}"
+        );
+        with_extras.set_agent_command(Vec::new()).expect("clear valid agent");
+        let cleared = super::render(&with_extras);
+        let cleared_value: Value = serde_json::from_str(&cleared).expect("cleared JSON");
+        assert!(
+            cleared_value.get("agent").is_none(),
+            "clearing must drop preserved agent extras too: {cleared:?}"
+        );
     }
 
     #[test]
