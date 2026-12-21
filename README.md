@@ -59,5 +59,5 @@ cargo run -- /path/to/store
 - **[Diff View](docs/diff-view.md)** — Entering diff mode, choosing sides and revisions in the left pane's history graph, the changelist's impact and node sections, centre-pane text diffs and caps, the graph overlay, and refusals.
 - **[Built-in Editor & Terminal Drawer](docs/editor-and-terminal.md)** — Editing claim, rationale, and settings files in place, and using the bottom drawer's live PTY `Terminal`, `Outputs` log and `Agent` tab.
 - **[Agent Composer & Agent Drawer Tab](docs/agent.md)** — Multi-node selection, opening the composer, running/cancelling a configured CLI agent, streaming output and quit guarding.
-- **[Configuration & Live Reloading](docs/configuration.md)** — Configuring `.deccy/settings.json` (`hideEvaluation`, per-type `nodeColors`, and the optional `agent` command), automatic file watching, and reload recovery.
+- **[Configuration & Live Reloading](docs/configuration.md)** — Configuring `.deccy/settings.json` in the Settings modal or JSON (`hideEvaluation`, grouping, per-type `nodeColors`, and the optional `agent` command), automatic file watching, and reload recovery.
 - **[Keyboard & Mouse Reference](docs/shortcuts.md)** — Complete shortcut tables for the graph, search bar, code editor, and terminal across macOS, Linux, and Windows.

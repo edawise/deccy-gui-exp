@@ -1,6 +1,6 @@
 # Agent Composer & Agent Drawer Tab
 
-`deccy-gui` can hand a selection of nodes and a free-form note to an optional CLI agent configured in `.deccy/settings.json`. The agent is spawned directly (no shell), its output streams into the drawer's `Agent` tab, and the store reloads when it exits.
+`deccy-gui` can hand a selection of nodes and a free-form note to an optional CLI agent configured in `.deccy/settings.json`. You can edit the `agent` object as JSON or configure its `command` from the Settings modal's `agent command` field (shell-like quoting, saved with `save command` or `Enter`, empty clears the setting; inside double quotes `\n`, `\r`, and `\t` escape newline, carriage return, and tab so control whitespace round-trips through the single-line field, with no shell interpretation). The agent is spawned directly (no shell), its output streams into the drawer's `Agent` tab, and the store reloads when it exits.
 
 ## Selecting Nodes for an Agent
 
