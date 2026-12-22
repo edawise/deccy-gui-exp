@@ -751,6 +751,59 @@ pub fn layout_visible(
     build_with_visible(model, positions, hide, &all_visible_ids(model, hide))
 }
 
+/// Project a full arrangement onto `visible` without moving anything that
+/// stays: cards keep their `rect`/`rank`/`ghost`, lanes keep their
+/// `rect`/`header`/`label` (members filtered, empty lanes dropped), and
+/// edges survive only when both endpoints are visible cards. `bounds` and
+/// `zoom_to_fit.centre` are recomputed from the visible cards.
+pub fn filter_layout(full: &Layout, visible: &BTreeSet<String>) -> Layout {
+    let cards: Vec<Card> = full
+        .cards
+        .iter()
+        .filter(|card| visible.contains(&card.id))
+        .cloned()
+        .collect();
+    let kept: BTreeSet<&str> = cards.iter().map(|card| card.id.as_str()).collect();
+    let edges: Vec<EdgeGeom> = full
+        .edges
+        .iter()
+        .filter(|edge| kept.contains(edge.from.as_str()) && kept.contains(edge.to.as_str()))
+        .cloned()
+        .collect();
+    let lanes: Vec<Lane> = full
+        .lanes
+        .iter()
+        .filter_map(|lane| {
+            let members: Vec<String> = lane
+                .members
+                .iter()
+                .filter(|id| kept.contains(id.as_str()))
+                .cloned()
+                .collect();
+            if members.is_empty() {
+                None
+            } else {
+                Some(Lane {
+                    kind_type: lane.kind_type.clone(),
+                    label: lane.label.clone(),
+                    rect: lane.rect,
+                    header: lane.header,
+                    members,
+                })
+            }
+        })
+        .collect();
+    let bounds = bounds_of(&cards);
+    let centre = bounds.centre();
+    Layout {
+        cards,
+        edges,
+        bounds,
+        zoom_to_fit: ZoomToFit { centre },
+        lanes,
+    }
+}
+
 /// Flow layout drawing exactly `visible` (manual centres preserved by id).
 pub fn layout_visible_with(
     model: &Model,
@@ -4230,5 +4283,107 @@ mod tests {
         assert!(result.edges.is_empty(), "empty model has no edges: {:#?}", result.edges);
         assert!(result.lanes.is_empty(), "empty model has no clusters: {:#?}", result.lanes);
         assert_eq!(result.zoom_to_fit.centre, result.bounds.centre());
+    }
+
+    // ---- filter_layout: visibility projection of a fixed arrangement ----
+
+    fn filter_fixture() -> Layout {
+        let card = |id: &str, x: f32, y: f32, w: f32, h: f32, rank: usize, ghost: bool| Card {
+            id: id.to_string(),
+            rect: Rect { x, y, w, h },
+            rank,
+            ghost,
+        };
+        let geom = |from: &str, to: &str| EdgeGeom {
+            from: from.to_string(),
+            to: to.to_string(),
+            start: (0., 0.),
+            c1: (1., 1.),
+            c2: (2., 2.),
+            end: (3., 3.),
+            path: vec![(0., 0.), (3., 3.)],
+            back: false,
+            flags: EdgeFlags::default(),
+        };
+        Layout {
+            cards: vec![
+                card("a", 0., 0., 216., 64., 0, false),
+                card("b", 300., 0., 216., 64., 1, false),
+                card("c", 600., 200., 160., 40., 2, true),
+            ],
+            edges: vec![geom("a", "b"), geom("b", "c"), geom("a", "c")],
+            bounds: Rect { x: -1000., y: -1000., w: 4000., h: 4000. },
+            zoom_to_fit: ZoomToFit { centre: (1000., 1000.) },
+            lanes: vec![
+                Lane {
+                    kind_type: Some("alpha".to_string()),
+                    label: "alpha".to_string(),
+                    rect: Rect { x: -20., y: -10., w: 560., h: 400. },
+                    header: Rect { x: -12., y: 2., w: 544., h: 28. },
+                    members: vec!["a".to_string(), "b".to_string()],
+                },
+                Lane {
+                    kind_type: Some("gamma".to_string()),
+                    label: "gamma".to_string(),
+                    rect: Rect { x: 580., y: 180., w: 200., h: 100. },
+                    header: Rect { x: 588., y: 192., w: 184., h: 28. },
+                    members: vec!["c".to_string()],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn filter_layout_preserves_visible_geometry_and_drops_empty_lanes_and_dangling_edges() {
+        let full = filter_fixture();
+        let visible: BTreeSet<String> = ["a".to_string(), "c".to_string()].into_iter().collect();
+        let filtered = filter_layout(&full, &visible);
+        // Visible cards keep their exact rect/rank/ghost; hidden ones vanish.
+        let expected_cards: Vec<Card> = full
+            .cards
+            .iter()
+            .filter(|card| visible.contains(&card.id))
+            .cloned()
+            .collect();
+        assert_eq!(filtered.cards, expected_cards);
+        // Only edges with both endpoints visible survive, geometry untouched.
+        assert_eq!(filtered.edges.len(), 1);
+        assert_eq!(filtered.edges[0], full.edges[2]);
+        // Non-empty lane keeps rect/header/label with members filtered;
+        // the lane whose only member is hidden in this projection drops.
+        // (gamma's member c is visible, so it stays; alpha gates on b.)
+        assert_eq!(filtered.lanes.len(), 2);
+        assert_eq!(filtered.lanes[0].rect, full.lanes[0].rect);
+        assert_eq!(filtered.lanes[0].header, full.lanes[0].header);
+        assert_eq!(filtered.lanes[0].label, full.lanes[0].label);
+        assert_eq!(filtered.lanes[0].members, vec!["a".to_string()]);
+        assert_eq!(filtered.lanes[1].members, vec!["c".to_string()]);
+        // Bounds/zoom refit the visible cards only, not the full arrangement.
+        assert_eq!(filtered.bounds, bounds_of(&filtered.cards));
+        assert_eq!(filtered.bounds.x, -MARGIN);
+        assert_eq!(filtered.bounds.y, -MARGIN);
+        assert_eq!(filtered.zoom_to_fit.centre, filtered.bounds.centre());
+        assert_ne!(filtered.zoom_to_fit.centre, full.zoom_to_fit.centre);
+    }
+
+    #[test]
+    fn filter_layout_drops_a_lane_left_empty_by_the_filter() {
+        let full = filter_fixture();
+        let visible: BTreeSet<String> = ["a".to_string()].into_iter().collect();
+        let filtered = filter_layout(&full, &visible);
+        assert_eq!(filtered.cards.len(), 1);
+        assert!(filtered.edges.is_empty(), "no edge has both endpoints visible: {:#?}", filtered.edges);
+        assert_eq!(filtered.lanes.len(), 1, "gamma lane must drop when c is hidden: {:#?}", filtered.lanes);
+        assert_eq!(filtered.lanes[0].kind_type.as_deref(), Some("alpha"));
+        assert_eq!(filtered.lanes[0].rect, full.lanes[0].rect);
+    }
+
+    #[test]
+    fn filter_layout_with_nothing_visible_is_the_empty_layout() {
+        let full = filter_fixture();
+        let filtered = filter_layout(&full, &BTreeSet::new());
+        assert!(filtered.cards.is_empty() && filtered.edges.is_empty() && filtered.lanes.is_empty());
+        assert_eq!(filtered.bounds, Rect { x: 0., y: 0., w: 1., h: 1. });
+        assert_eq!(filtered.zoom_to_fit.centre, (0.5, 0.5));
     }
 }
