@@ -13,8 +13,198 @@ use gpui::component::Sizable as _;
 use gpui::prelude::*;
 use gpui::*;
 
-use crate::conflicts::{ConflictContentKind, ConflictRole, ConflictState, SideState};
+use crate::conflicts::{
+    ConflictContentKind, ConflictDocument, ConflictRole, ConflictRow, ConflictSide,
+    ConflictState, SideState,
+};
+use crate::history_view::{VersionStackEntry, VersionStackModel};
 use crate::theme;
+
+/// Where one conflict version comes from: the shared base or one VCS side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConflictVersionRole {
+    Base,
+    Side(usize),
+}
+
+/// One version in a conflict stack: the VCS' own label, its role, its state and
+/// a stable identity (the VCS blob id when known, else the content identity).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConflictVersion {
+    pub label: String,
+    pub role: ConflictVersionRole,
+    pub state: SideState,
+    pub identity: String,
+}
+
+impl ConflictVersion {
+    /// Whether the VCS reports this version as deleted/absent.
+    pub fn is_absent(&self) -> bool {
+        matches!(self.state, SideState::Absent)
+    }
+}
+
+/// A conflict's versions as one stack: base first (when present), then every
+/// side in document order, absent sides included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConflictStack {
+    pub path: String,
+    /// Some(id) only when the conflict row is a record conflict; rationale and
+    /// claim conflicts stay file/path scoped.
+    pub node: Option<String>,
+    pub versions: Vec<ConflictVersion>,
+    pub current: usize,
+}
+
+impl ConflictStack {
+    /// The stack of a loaded document, path scoped and fronted by the version
+    /// matching the raw working text (a side wins over the base).
+    pub fn from_document(document: &ConflictDocument) -> Self {
+        let mut versions = Vec::new();
+        if let Some(base) = &document.base {
+            versions.push(conflict_version(base, ConflictVersionRole::Base));
+        }
+        for (index, side) in document.sides.iter().enumerate() {
+            versions.push(conflict_version(side, ConflictVersionRole::Side(index)));
+        }
+        let base_offset = usize::from(document.base.is_some());
+        let current = match document.raw.as_deref() {
+            Some(raw) => {
+                let bytes = raw.as_bytes();
+                if let Some(index) = document
+                    .sides
+                    .iter()
+                    .position(|side| side_matches(side, bytes))
+                {
+                    base_offset + index
+                } else if document
+                    .base
+                    .as_ref()
+                    .is_some_and(|base| side_matches(base, bytes))
+                {
+                    0
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        ConflictStack {
+            path: document.path.clone(),
+            node: None,
+            versions,
+            current,
+        }
+    }
+
+    /// The stack of one listed conflict row. Only a record conflict names a
+    /// deccy node; every other role remains path scoped.
+    pub fn for_row(row: &ConflictRow, document: &ConflictDocument) -> Self {
+        let mut stack = ConflictStack::from_document(document);
+        stack.path = row.path.clone();
+        stack.node = match &row.role {
+            ConflictRole::Record { id } => Some(id.clone()),
+            _ => None,
+        };
+        stack
+    }
+
+    /// The version on the front card.
+    pub fn front(&self) -> Option<&ConflictVersion> {
+        self.versions.get(self.current)
+    }
+
+    /// Every version label, base first.
+    pub fn labels(&self) -> Vec<&str> {
+        self.versions
+            .iter()
+            .map(|version| version.label.as_str())
+            .collect()
+    }
+
+    /// The version indices a user may take. The base is never a resolution; an
+    /// absent side is (taking it deletes the file).
+    pub fn takeable(&self) -> Vec<usize> {
+        self.versions
+            .iter()
+            .enumerate()
+            .filter(|(_, version)| matches!(version.role, ConflictVersionRole::Side(_)))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The document side index behind one stack version, if it is a side.
+    pub fn side_index(&self, version: usize) -> Option<usize> {
+        match self.versions.get(version)?.role {
+            ConflictVersionRole::Base => None,
+            ConflictVersionRole::Side(index) => Some(index),
+        }
+    }
+
+    /// The shared model both the history cards and this stack render.
+    pub fn model(&self) -> VersionStackModel {
+        VersionStackModel {
+            subject: self.path.clone(),
+            entries: self
+                .versions
+                .iter()
+                .map(|version| {
+                    let role = match version.role {
+                        ConflictVersionRole::Base => "base".to_string(),
+                        ConflictVersionRole::Side(index) => format!("side {}", index + 1),
+                    };
+                    VersionStackEntry {
+                        label: version.label.clone(),
+                        detail: format!(
+                            "{role} · {}",
+                            if version.is_absent() { "absent" } else { "present" }
+                        ),
+                        digest: version.identity.clone(),
+                        absent: version.is_absent(),
+                    }
+                })
+                .collect(),
+            current: self.current,
+        }
+    }
+}
+
+fn conflict_version(side: &ConflictSide, role: ConflictVersionRole) -> ConflictVersion {
+    ConflictVersion {
+        label: side.label.clone(),
+        role,
+        state: side.state.clone(),
+        identity: version_identity(side),
+    }
+}
+
+fn side_matches(side: &ConflictSide, bytes: &[u8]) -> bool {
+    matches!(&side.state, SideState::Present(content) if content == bytes)
+}
+
+/// A stable identity: the VCS blob id when known, otherwise a content identity
+/// that distinguishes absent from an empty file.
+fn version_identity(side: &ConflictSide) -> String {
+    if let Some(id) = &side.id {
+        return format!("vcs:{id}");
+    }
+    match &side.state {
+        SideState::Absent => "absent".to_string(),
+        SideState::Present(bytes) => {
+            format!("content:{}:{:016x}", bytes.len(), content_hash(bytes))
+        }
+    }
+}
+
+/// Deterministic FNV-1a over the content bytes.
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 pub struct ConflictView {
     pub open: bool,
@@ -368,6 +558,41 @@ pub(crate) fn render_conflict_workspace(
                 .text_size(px(theme::TEXT_BASE))
                 .text_color(*theme::TEXT),
             );
+            if let Some(stack) = view.conflict_stack() {
+                body = body.child(
+                    Label::new("versions")
+                        .id("conflict-stack-title")
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::MUTED),
+                );
+                for (index, version) in stack.versions.iter().enumerate() {
+                    body = body.child(
+                        Label::new(format!(
+                            "{} · {}",
+                            version.label,
+                            if version.is_absent() { "absent" } else { "present" }
+                        ))
+                        .id(("conflict-version", index))
+                        .font_family("Menlo")
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(*theme::MUTED),
+                    );
+                    if view.can_take_conflict_version(index) {
+                        body = body.child(
+                            Button::new(("conflict-take-version", index))
+                                .label("take this version")
+                                .tooltip("Resolve by taking this version")
+                                .ghost()
+                                .outline()
+                                .small()
+                                .disabled(busy)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.take_conflict_version(index, cx);
+                                })),
+                        );
+                    }
+                }
+            }
             if let Some(base) = &doc.base {
                 body = body.child(
                     Label::new(side_text(base))

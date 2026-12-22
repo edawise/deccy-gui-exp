@@ -233,6 +233,14 @@ impl AppView {
         if self.action_task.is_some() || self.agent_is_running() {
             return;
         }
+        if !self.can_mutate() {
+            self.notice = Some(
+                "the history lens is showing a revision — return to the working tree first"
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         let Some(bin) = self.deccy_bin.clone() else {
             return;
         };
