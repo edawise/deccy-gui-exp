@@ -6256,17 +6256,20 @@ mod tests {
         let changed = id('n');
         let gone = id('w');
         let zero = "0".repeat(64);
+        // `stays` pins the connector as its tail, so the missing head `gone`
+        // is a ghost leaf behind a visible decision (revealed by expansion).
         store.write(&connector(
             &check,
             "Check",
             vec![deccy::record::Pin::new(gone.clone(), zero.clone())],
-            Vec::new(),
+            vec![deccy::record::Pin::new(stays.clone(), zero.clone())],
         ));
         store.write(&decision(&stays, "Stays"));
         store.write(&decision(&added, "Brand new"));
         store.write(&decision(&changed, "After"));
 
         let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
+        view.update(cx, |view, cx| view.expand_all(cx));
         diff_paint(&mut cx);
         assert!(
             diff_element(&mut cx, &format!("ghost-missing-{gone}")).is_some(),
@@ -6280,7 +6283,7 @@ mod tests {
             &check,
             "Check",
             vec![deccy::record::Pin::new(gone.clone(), zero.clone())],
-            Vec::new(),
+            vec![deccy::record::Pin::new(stays.clone(), zero.clone())],
         ))
         .expect("insert the connector");
         from.insert(decision(&stays, "Stays"))
@@ -9535,8 +9538,8 @@ mod tests {
                 .count()
         });
         assert_eq!(
-            items, 7,
-            "all seven menu items must be painted again: {items}"
+            items, 9,
+            "all nine menu items (incl. expand/collapse) must be painted again: {items}"
         );
         cx.simulate_keystrokes("escape");
         diff_paint(&mut cx);

@@ -808,7 +808,37 @@ pub(crate) fn render_actions_menu(
                         cx.notify();
                     });
                 });
-            menu.child(diff_button)
+            let menu = menu.child(diff_button);
+            let expand_view = view_entity.clone();
+            let menu = menu.child(
+                Button::new("expand-all")
+                    .label("expand all")
+                    .tooltip("Expand all decisions")
+                    .ghost().outline().small()
+                    .disabled(diff.is_some() || model.is_none())
+                    .on_click(move |_, _, cx| {
+                        expand_view.update(cx, |view, cx| {
+                            view.expand_all(cx);
+                            view.actions_open = false;
+                            cx.notify();
+                        });
+                    }),
+            );
+            let collapse_view = view_entity.clone();
+            menu.child(
+                Button::new("collapse-all")
+                    .label("collapse all")
+                    .tooltip("Collapse all decisions")
+                    .ghost().outline().small()
+                    .disabled(diff.is_some() || model.is_none())
+                    .on_click(move |_, _, cx| {
+                        collapse_view.update(cx, |view, cx| {
+                            view.collapse_all(cx);
+                            view.actions_open = false;
+                            cx.notify();
+                        });
+                    }),
+            )
         })
         .into_any_element()
 }
@@ -9028,6 +9058,8 @@ fn later() {}
         let store = TempStore::new("stage-b1-selected-dim-union");
         let (a, b, c, d, e) = overlay_fixture(&store);
         let (view, mut cx) = stage5_mount!(cx, store.root.clone());
+        // Collapsed by default b (a's conclusion) is hidden; dimming needs the full graph.
+        view.update(cx, |view, cx| view.expand_all(cx));
         let model = cx.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
                 view.model.clone().expect("fixture loads")

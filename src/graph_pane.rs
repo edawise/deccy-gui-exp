@@ -1290,7 +1290,7 @@ pub(crate) fn render_pane(
                 cx.notify();
             }),
         );
-        let top = div()
+        let mut top = div()
             .flex()
             .items_center()
             .gap(gap)
@@ -1301,6 +1301,26 @@ pub(crate) fn render_pane(
                     .text_color(if custom_color.is_some() { contrast } else { *theme::MUTED })
                     .child(node.short.clone()),
             );
+        if crate::expansion::is_expandable(model, &card.id) && view.diff.is_none() {
+            let toggle_id = card.id.clone();
+            let sign = if view.expansion.is_expanded(&card.id) { "-" } else { "+" };
+            top = top.child(
+                div()
+                    .id(format!("expand-toggle:{}", card.id))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |view, _event: &MouseDownEvent, _window, cx| {
+                        view.toggle_expansion(&toggle_id, cx);
+                        cx.stop_propagation();
+                    }))
+                    .w(px(theme::scale(16., zoom)))
+                    .h(px(theme::scale(16., zoom)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(small)
+                    .text_color(*theme::MUTED)
+                    .child(sign.to_string()),
+            );
+        }
         element = element.child(top);
         // The card's full title and warnings are clipped on the graph; carry them here.
         let mut hover_node = hover_node;
@@ -1360,12 +1380,17 @@ pub(crate) fn render_pane(
         let no_claims = claims_path.is_none();
         let no_rationale = rationale_path.is_none();
         let card_element = card_element.context_menu(move |menu, _window, _cx| {
-            let (working_tree, show_ask, ask_count) =
+            let (working_tree, show_ask, ask_count, can_expand, is_expanded) =
                 menu_owner.read_with(_cx, |view: &AppView, _| {
                     (
                         view.shows_working_tree(),
                         view.shows_working_tree() && view.diff.is_none(),
                         view.agent_ask_count(&card_id),
+                        view.diff.is_none()
+                            && view.model.as_ref().is_some_and(|model| {
+                                crate::expansion::is_expandable(model, &card_id)
+                            }),
+                        view.expansion.is_expanded(&card_id),
                     )
                 });
             let menu = if show_ask {
@@ -1431,10 +1456,28 @@ pub(crate) fn render_pane(
             );
             let owner = menu_owner.clone();
             let card_id = card_id.clone();
-            menu.item(
+            let expand_id = card_id.clone();
+            let collapse_id = card_id.clone();
+            let menu = menu.item(
                 PopupMenuItem::new("centre on card").on_click(move |_, window, cx| {
                     owner.update(cx, |view, cx| view.centre_on(&card_id, window, cx));
                 }),
+            );
+            let owner = menu_owner.clone();
+            let menu = menu.item(
+                PopupMenuItem::new("expand")
+                    .disabled(!can_expand || is_expanded)
+                    .on_click(move |_, _, cx| {
+                        owner.update(cx, |view, cx| view.toggle_expansion(&expand_id, cx));
+                    }),
+            );
+            let owner = menu_owner.clone();
+            menu.item(
+                PopupMenuItem::new("collapse")
+                    .disabled(!can_expand || !is_expanded)
+                    .on_click(move |_, _, cx| {
+                        owner.update(cx, |view, cx| view.toggle_expansion(&collapse_id, cx));
+                    }),
             )
         });
         if view.drag.is_some() || view.card_drag.is_some() || view.marquee.is_some() {
@@ -4653,6 +4696,10 @@ mod tests {
             "validate store"
         } else if lower.contains("centre") || lower.contains("center") {
             "centre on card"
+        } else if lower == "expand" {
+            "expand"
+        } else if lower == "collapse" {
+            "collapse"
         } else {
             panic!("unexpected card menu label {label:?}");
         }
@@ -4675,9 +4722,9 @@ mod tests {
         let items = stage4_items(menu);
         assert_eq!(
             items.len(),
-            7,
-            "the card menu must have seven entries (ask agent, copy, two opens, separator, \
-             validate, centre): {menu:?}"
+            9,
+            "the card menu must have nine entries (ask agent, copy, two opens, separator, \
+             validate, centre, expand, collapse): {menu:?}"
         );
         let kinds: Vec<&'static str> = items
             .iter()
@@ -4701,6 +4748,8 @@ mod tests {
                 "<separator>",
                 "validate store",
                 "centre on card",
+                "expand",
+                "collapse",
             ],
             "card menu items are out of order (ask agent must be first): {menu:?}"
         );
@@ -4804,7 +4853,7 @@ mod tests {
         let real = stage3_real_card_source(&pane);
         let menu = stage4_card_menu(real);
         let items = stage4_items(menu);
-        assert_eq!(items.len(), 7, "all seven card items need handlers: {menu:?}");
+        assert_eq!(items.len(), 9, "all nine card items need handlers: {menu:?}");
         let menu_at = real.find(".context_menu(").expect("card context menu");
         let capture_at = real
             .find("let card_element = element.id(")
@@ -4868,6 +4917,8 @@ mod tests {
             (3, "open rationale in editor"),
             (5, "validate store"),
             (6, "centre on card"),
+            (7, "expand"),
+            (8, "collapse"),
         ] {
             let click = stage4_on_click(items[index]);
             assert!(
@@ -4927,6 +4978,19 @@ mod tests {
         assert!(
             centre.contains("centre_on(&card_id"),
             "centre on card must call AppView::centre_on with this card's id: {centre:?}"
+        );
+
+        // Expand/collapse act on the hovered card through toggle_expansion (which
+        // itself guards diff mode and non-expandable ids), never the selection.
+        let expand_click = stage4_on_click(items[7]);
+        assert!(
+            expand_click.contains("toggle_expansion(&expand_id"),
+            "expand must call AppView::toggle_expansion for the hovered card: {expand_click:?}"
+        );
+        let collapse_click = stage4_on_click(items[8]);
+        assert!(
+            collapse_click.contains("toggle_expansion(&collapse_id"),
+            "collapse must call AppView::toggle_expansion for the hovered card: {collapse_click:?}"
         );
 
         let lower_menu = menu.to_lowercase();
@@ -7347,6 +7411,15 @@ mod tests {
         visual.run_until_parked();
         visual.update(|window, app| window.draw(app).clear(app));
         visual.run_until_parked();
+        // Collapsed by default only the premise lane shows; expand to the full
+        // premise -> connector -> conclusion graph this premise-check describes.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.expand_all(cx));
+        });
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.run_until_parked();
+        visual.update(|window, app| window.draw(app).clear(app));
+        visual.run_until_parked();
         visual.update(|_, app| {
             view.read_with(app, |view: &AppView, _| {
                 let layout = view.layout.as_ref().expect("grouped layout");
@@ -7498,6 +7571,11 @@ mod tests {
             window.draw(app).clear(app);
         });
         let view = captured.borrow().clone().expect("captured AppView");
+        // Collapsed by default only the premise (a) shows; these edge tests draw
+        // the full a -> c -> b graph outside diff mode as their control.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.expand_all(cx));
+        });
         (root, view, visual, a, b, c)
     }
 
@@ -7551,6 +7629,9 @@ mod tests {
                     resolve_default: false,
                     text: Default::default(),
                 });
+                // Assigning `diff` directly bypasses toggle_diff's rebuild; the
+                // layout must be rebuilt so the diff full-graph effective set draws.
+                view.rebuild_layout();
                 cx.notify();
             });
         });
@@ -7753,12 +7834,10 @@ mod tests {
         red_draw(&mut visual);
         red_draw(&mut visual);
 
-        // Control outside diff: a stale+cycle edge is DANGER (cycle beats stale).
-        let (color, ..) = red_drawn_edge(&mut visual, &view, &p, &q);
-        assert!(
-            red_rgb_matches(color, *theme::DANGER),
-            "outside diff a stale+cycle edge renders DANGER: {color:?}"
-        );
+        // No outside-diff control: p -> q is a connector-only cycle with no
+        // decision endpoint, so under the collapsed-by-default contract it is
+        // not laid out outside diff mode at all (diff ignores expansion and
+        // shows the full graph). The premise that matters is the overlay one.
         // Under an answered overlay with no diff mark, only the amber stale tint
         // is suppressed; the cycle fallback colour must remain (plan clause 6).
         red_set_diff(&mut visual, &view, Some(red_result(&[], vec![])));
@@ -8389,6 +8468,10 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let (root, view, mut visual) = stage_marquee_store(cx);
+        // Collapsed by default the conclusion a (b -> conn -> a) is hidden.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.expand_all(cx));
+        });
         let (a, b, c) = (
             MARQUEE_A.to_string(),
             MARQUEE_B.to_string(),
@@ -8560,6 +8643,11 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let (root, view, mut visual) = stage_marquee_store(cx);
+        // Expand so the ghost leaf (via a) is laid out under a visible expanded
+        // decision, as this test's ghost premise requires.
+        visual.update(|_, app| {
+            view.update(app, |view, cx| view.expand_all(cx));
+        });
         let (a, b, c) = (
             MARQUEE_A.to_string(),
             MARQUEE_B.to_string(),
