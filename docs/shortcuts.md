@@ -46,7 +46,7 @@ Active while the toolbar `search…` field is focused:
 | Printable keys, `⌫`, arrows | Printable keys, `Backspace`, arrows | Edit the search query (supports selection, clipboard paste, word deletion, and IME). |
 | `Enter` | `Enter` | Select the next matching node in store order (wraps). |
 | `Shift-Enter` | `Shift-Enter` | Select the previous matching node in store order (wraps). |
-| `Esc` | `Esc` | Clear the search query, exit search mode, and return focus to the graph. |
+| `Esc` | `Esc` | Clear the search query, exit search mode, restore the pre-search expansion (the selected node stays selected/visible/open — see [Expanding & Collapsing Decisions](interface-and-graph.md#expanding--collapsing-decisions)), and return focus to the graph. |
 
 ---
 
@@ -99,7 +99,7 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 1. **Built-in Editor Open**: Closes the editor if clean, or arms/confirms the unsaved-changes discard warning if dirty.
 2. **Centre Text-Diff Viewer Open**: Closes the viewer only, returning the centre to the graph and leaving diff mode, the search query, filters, settings and selection alone; a second `Esc` follows the rest of this list.
 3. **Terminal Focused**: Releases keyboard focus from the terminal back to the editor (if open) or graph view.
-4. **Search Input Active**: Clears the search query and blurs the search field.
+4. **Search Input Active**: Clears the search query, restores the pre-search expansion (keeping the selected node visible/open), and blurs the search field.
 5. **Agent Composer Open**: Closes the agent composer dialog and keeps the node selection intact.
 6. **Settings Dialog Open**: Closes the settings modal dialog.
 7. **Filters Popover Open**: Closes the `filters` dropdown menu.
@@ -112,7 +112,7 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 | Target | Gesture | Action |
 | --- | --- | --- |
 | **Graph Card** | Left-click | Select the card (dims non-neighbours; leaves search input focus). |
-| **Graph Card `+` / `-`** | Left-click on the `+` / `-` sign | Expand (`+`) or collapse (`-`) the card's directly connected decisions. Does not select the card, start a drag, or open a menu. Hidden in diff mode. |
+| **Graph Card `+` / `-`** | Left-click on the `+` / `-` sign | Expand (`+`) or collapse (`-`) the card's directly connected decisions. The sign is a larger high-contrast chip at the right side of the card's top row (still just `+` / `-`, no count). Does not select the card, start a drag, or open a menu. Hidden in diff mode. Manual expand/collapse during an active search is preserved across search-query refreshes. |
 | **Graph Card** | Platform-click (`⌘`-click / `Ctrl`-click) | Toggle the card in or out of the multi-node selection (working tree only). |
 | **Graph Card / Canvas** | Platform-drag (`⌘`-drag / `Ctrl`-drag) | Draw a marquee and add every visible real card it intersects to the selection (working tree only). On a card, a drag past the click threshold does not toggle that card off; a small platform-click on empty canvas is a no-op. |
 | **Graph Card** | `Shift`-click | Extend the multi-node selection over the visible store-order range from the anchor to the clicked card (working tree only). |

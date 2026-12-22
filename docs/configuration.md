@@ -84,7 +84,7 @@ See [Agent Composer & Agent Drawer Tab](agent.md) for the user-facing flow.
 
 Toggling **`hide connectors`** in the `settings` dialog (or setting `"hideEvaluation": true` in `.deccy/settings.json`) switches the graph to a condensed view:
 
-- **Condensed Arrows**: Every connector card is removed from the canvas, and each `premise → connector → conclusion` chain is replaced by a direct `premise → conclusion` arrow (one arrow per distinct premise/conclusion pair).
+- **Condensed Arrows**: Every connector card is removed from the canvas, and each `premise → connector → conclusion` chain is replaced by a direct `premise → conclusion` arrow (one arrow per distinct premise/conclusion pair). In the flow layout, a condensed arrow spanning multiple ranks is rerouted around any intermediate visible card it would otherwise pass through.
 - **Preserved Warning & Problem Flags**: Each condensed arrow carries the logical OR of the `stale`, `unpinned`, `dangling`, and `cycle` flags from every hop in the chain. If either hop through a hidden connector is stale, unpinned, dangling, or part of a cycle, the resulting direct arrow still renders with the corresponding color and dashed style.
 - **Selection & Refit**: When you turn `hide connectors` on, if a connector was currently selected it is deselected, and the viewport automatically refits to the condensed graph.
 - **Navigation, Search & Neighbourhoods**:

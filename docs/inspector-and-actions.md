@@ -97,6 +97,7 @@ Right-clicking elements in the graph or inspector opens quick-action context men
 | `open rationale in editor` | Open the node's rationale file in the built-in code editor (disabled only if the node has no rationale pointer). |
 | `validate store` | Run `deccy validate` on the store (disabled when the canvas shows a revision). |
 | `centre on card` | Pan the graph viewport so this card is centered in the pane. |
+| `expand` / `collapse` | Expand or collapse the right-clicked card's directly connected decisions (the same toggle as the larger `+` / `-` chip at the right side of the card's top row). Act on the right-clicked card, never the selection; each is disabled when not applicable, and both are disabled in diff mode. |
 
 ### Claim Row Context Menu (Right-Click a Claim Path in `Details`)
 

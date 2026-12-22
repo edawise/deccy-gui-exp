@@ -1,8 +1,10 @@
 # Diff View
 
 Diff mode is a read-only view of what `deccy diff` found between two sides of a store. Either side
-can be the working tree or a revision; the canvas draws the `to` side's graph with cards for nodes
-that exist only on the `from` side. A left pane — visible only in diff mode — picks the two sides
+can be the working tree or a revision; the canvas draws the same visible graph as the working
+graph under the current expansion state, plus diff marks/overlay on the visible nodes (cards
+for nodes that exist only on the `from` side appear only when reachable under that expansion).
+A left pane — visible only in diff mode — picks the two sides
 from a graph of the repository's recent revisions (top half) and lists impact and
 added/removed/changed nodes (bottom half); a node's rationale or claim text diff opens in the centre
 pane, replacing the graph until it is closed. No record is written and no structural action is added: the `deccy` CLI
@@ -113,9 +115,10 @@ title is red; the selected node's row fills with the selection colour:
   title, rationale), then rationale, claims and pins, with terms such as `claims +1 ~1` and `pins −1`
   omitted when that part did not change.
 - A row whose node is in the displayed graph selects that node on click. A row for an ID that is
-  absent from the working tree also carries the muted note `not in the working tree`; removed
-  overlay cards are still in the displayed graph, so they remain clickable. Rows for nodes absent
-  from the displayed graph — for example a connector hidden by `hide connectors` — are inert.
+  absent from the working tree also carries the muted note `not in the working tree`.
+  Rows for nodes absent from the displayed graph — for example a connector hidden by
+  `hide connectors`, or a node (including a removed card) not reachable under the current
+  expansion — are inert. Expand the roots before entering diff mode to inspect hidden parts.
 - Selecting a marked node pins a **`Changes · <id8>`** section in its own scroll sub-block at the
   bottom of the changelist half. For a changed node it lists one line
   per changed fact: the abbreviated `digest <from> → <to>`, then field changes such as
@@ -172,8 +175,13 @@ ceiling is applied then. A failed text load paints its refusal in red in the vie
 ## Graph Overlay
 
 While an answered comparison is displayed, the canvas shows the `to` side's graph — the working
-tree when `to` is `working tree`, or the revision snapshot when `to` is a revision — plus one card
-for every node that exists only on the `from` side, with the edges its record pins. Marks come from
+tree when `to` is `working tree`, or the revision snapshot when `to` is a revision — under the
+current expansion state: the same visible graph as the working graph, plus diff marks/overlay
+on the visible nodes. A card for a node that exists only on the `from` side is shown, with the
+edges its record pins, only when it is reachable under that expansion; removed cards not
+reachable under the current expansion are not shown. Expansion controls remain disabled in
+diff mode (the card `+` / `-` signs are hidden and the `expand` / `collapse` and
+`expand all` / `collapse all` controls are disabled). Marks come from
 deccy's graph diff: marked real cards carry a solid outer ring on the canvas and marked edges are
 solid and thick, both in the mark's colour. Card faces carry no chips and no kind glyphs (short id
 + title only, in and out of diff mode); the rail's status strip still carries the diff chip for a
@@ -191,9 +199,10 @@ and the stale/drift card border are suppressed under an answered overlay.
 | Unmarked node | No difference in the comparison | Dimmed to 25% opacity under the overlay, unless it is in the selected node's neighbourhood. Edges scale too: 15% alpha when neither endpoint is marked, 45% when exactly one is, full when both are or either endpoint is removed. A marked node hit by a generic cause (search/filter/neighbourhood) dims only to 55%. |
 | Ghost | A dangling pin target, never a markable ID | Dimmed like an unmarked node under the overlay (25%, including its dashed stroke), 55% for generic causes. |
 
-A selection or search ring wins over the diff ring/tint. Removed cards can be selected from the canvas
-or their changelist row and inspected in `Details`; their claim and rationale paths can be missing on the
-displayed side. Their claim and rationale paths resolve against the store root, so opening one
+A selection or search ring wins over the diff ring/tint. Visible removed cards can be selected
+from the canvas or their changelist row and inspected in `Details`; their claim and rationale
+paths can be missing on the displayed side. Their claim and rationale paths resolve against
+the store root, so opening one
 opens the working-tree file when it exists and shows a `could not read …` notice when it does not.
 On a revision basis only the store actions are withheld (see below); the editor still opens.
 
