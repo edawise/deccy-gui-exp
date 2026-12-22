@@ -1311,13 +1311,18 @@ pub(crate) fn render_pane(
                         view.toggle_expansion(&toggle_id, cx);
                         cx.stop_propagation();
                     }))
-                    .w(px(theme::scale(16., zoom)))
-                    .h(px(theme::scale(16., zoom)))
+                    .ml_auto()
+                    .w(px(theme::scale(24., zoom)))
+                    .h(px(theme::scale(24., zoom)))
+                    .rounded(px(theme::scale(12., zoom)))
+                    .bg(custom_color.unwrap_or(*theme::BACKGROUND))
+                    .border_1()
+                    .border_color(if custom_color.is_some() { contrast } else { *theme::BORDER })
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(small)
-                    .text_color(*theme::MUTED)
+                    .text_size(px(theme::scale(theme::TEXT_LARGE, zoom)))
+                    .text_color(if custom_color.is_some() { contrast } else { *theme::TEXT })
                     .child(sign.to_string()),
             );
         }
@@ -7814,15 +7819,21 @@ mod tests {
 
     #[gpui::test]
     fn judge_diff_stale_cycle_edge_keeps_danger_under_overlay(cx: &mut gpui::TestAppContext) {
-        let (root, view, mut visual, _a, _b, _c) = red_diff_store(cx, "judge-stale-cycle");
+        let (root, view, mut visual, a, b, _c) = red_diff_store(cx, "judge-stale-cycle");
         // Two connectors pinning each other with zero digests: the single drawn
         // edge p -> q is both cyclic (deccy cycle steps p->q and q->p) and stale.
+        // The extra decision pins (premise `a` in p's tail, conclusion `b` in
+        // q's head) put p -> q on the drawn decision link a -> p -> q -> b:
+        // diff mode respects expansion now, and the store expands every root,
+        // so a connector-only cycle with no decision endpoint would not be
+        // laid out at all. The p <-> q pins keep the cycle itself intact.
         let p = "w".repeat(32);
         let q = "v".repeat(32);
         let zero = "0".repeat(64);
+        let pin = |target: &str| format!("{{\"at\":\"{zero}\",\"id\":\"{target}\"}}");
         for (id, title, head, tail) in [
-            (p.as_str(), "P", format!("{{\"at\":\"{zero}\",\"id\":\"{q}\"}}"), String::new()),
-            (q.as_str(), "Q", String::new(), format!("{{\"at\":\"{zero}\",\"id\":\"{p}\"}}")),
+            (p.as_str(), "P", pin(&q), format!("{},{}", pin(&q), pin(&a))),
+            (q.as_str(), "Q", pin(&b), pin(&p)),
         ] {
             let body = format!("{{\"claims\":{{}},\"id\":\"{id}\",\"kind\":\"connector\",\"rationale\":null,\"title\":\"{title}\",\"type\":\"review-criteria\",\"head\":[{head}],\"tail\":[{tail}]}}\n");
             std::fs::write(root.join(".deccy/nodes").join(format!("{id}.json")), body)
@@ -7834,11 +7845,8 @@ mod tests {
         red_draw(&mut visual);
         red_draw(&mut visual);
 
-        // No outside-diff control: p -> q is a connector-only cycle with no
-        // decision endpoint, so under the collapsed-by-default contract it is
-        // not laid out outside diff mode at all (diff ignores expansion and
-        // shows the full graph). The premise that matters is the overlay one.
-        // Under an answered overlay with no diff mark, only the amber stale tint
+        // No outside-diff control needed: the premise is that under an answered
+        // overlay with no diff mark, only the amber stale tint
         // is suppressed; the cycle fallback colour must remain (plan clause 6).
         red_set_diff(&mut visual, &view, Some(red_result(&[], vec![])));
         let (color, ..) = red_drawn_edge(&mut visual, &view, &p, &q);
