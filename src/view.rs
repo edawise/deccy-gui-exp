@@ -45,6 +45,25 @@ pub(crate) struct AgentComposer {
     pub(crate) _sub: Option<Subscription>,
 }
 
+/// Everything that can change the graph arrangement, and nothing that
+/// merely changes visibility (expansion / search / diff never enter it).
+/// When the key is unchanged the cached full arrangement is reused and
+/// visibility changes only filter it; when any part changes the full
+/// arrangement is recomputed once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArrangementKey {
+    group_by_type: bool,
+    group_layout: GroupLayout,
+    hide_connectors: bool,
+    /// Flow-mode manual centres (bit patterns, in id order); empty when grouped.
+    positions: Vec<(String, u32, u32)>,
+    /// `(id, kind, kind_type)` per node, in id order.
+    nodes: Vec<(String, String, String)>,
+    ghosts: Vec<String>,
+    /// `(from, to, stale, unpinned, dangling, cycle)` per edge, in model order.
+    edges: Vec<(String, String, bool, bool, bool, bool)>,
+}
+
 pub struct AppView {
     pub(crate) root: PathBuf,
     pub(crate) deccy_bin: Option<PathBuf>,
@@ -75,6 +94,9 @@ pub struct AppView {
     pub(crate) reload_state: watch::ReloadState,
     pub(crate) load_task: Option<Task<()>>,
     pub(crate) layout: Option<Layout>,
+    /// The full (all-nodes) arrangement for `ArrangementKey`, computed once
+    /// per arrangement change; `layout` is it filtered to the visible set.
+    pub(crate) full_layout: Option<(ArrangementKey, Layout)>,
     /// Bumped by every `rebuild_layout`, so the canvas-draws cache can tell a stale
     /// layout from a live one without comparing the whole layout.
     pub(crate) layout_rev: u64,
@@ -395,6 +417,7 @@ impl AppView {
             fit_deferrals: 0,
             fit_hold: false,
             layout: None,
+            full_layout: None,
             layout_rev: 0,
             canvas_draws_cache: None,
             render_count: 0,
@@ -517,39 +540,108 @@ impl AppView {
     /// Project the current model through the active layout contract. Grouped mode
     /// uses the by-type lanes (manual positions are preserved but ignored);
     /// flow mode uses layout_visible with those manual centres restored.
+    /// The arrangement signature for `model` under the current mode: every
+    /// input that can move a card (mode toggles, hide-connectors, flow
+    /// manual positions, and the layout-relevant model facts), excluding
+    /// visibility (expansion / search / diff).
+    fn arrangement_key(&self, model: &Model) -> ArrangementKey {
+        ArrangementKey {
+            group_by_type: self.group_by_type,
+            group_layout: self.group_layout,
+            hide_connectors: self.hide_connectors,
+            positions: if self.group_by_type {
+                Vec::new()
+            } else {
+                self.positions
+                    .iter()
+                    .map(|(id, (x, y))| (id.clone(), x.to_bits(), y.to_bits()))
+                    .collect()
+            },
+            nodes: model
+                .nodes
+                .values()
+                .map(|node| {
+                    (
+                        node.id.clone(),
+                        format!("{:?}", node.kind),
+                        node.kind_type.clone(),
+                    )
+                })
+                .collect(),
+            ghosts: model.ghosts.keys().cloned().collect(),
+            edges: model
+                .edges
+                .iter()
+                .map(|edge| {
+                    (
+                        edge.from.clone(),
+                        edge.to.clone(),
+                        edge.stale,
+                        edge.unpinned,
+                        edge.dangling,
+                        edge.cycle,
+                    )
+                })
+                .collect(),
+        }
+    }
+
     pub(crate) fn rebuild_layout(&mut self) {
         self.layout_rev += 1;
-        self.layout = self.model.as_ref().map(|model| {
-            let visible = crate::expansion::effective_visible_nodes(
-                model,
-                &self.expansion,
-                self.hide_connectors,
-                self.diff.is_some(),
-            );
-            let layout_by_type = |model: &Model, hide: bool, visible: &BTreeSet<String>| {
-                crate::layout::layout_by_type_with_visible(model, hide, visible)
-            };
-            let layout_by_type_clusters =
-                |model: &Model, hide: bool, visible: &BTreeSet<String>| {
-                    crate::layout::layout_by_type_clusters_with_visible(model, hide, visible)
-                };
-            let layout_visible = |model: &Model,
-                                  positions: &BTreeMap<String, (f32, f32)>,
-                                  hide: bool,
-                                  visible: &BTreeSet<String>| {
-                layout::layout_visible_with(model, positions, hide, visible)
-            };
-            if self.group_by_type {
-                match self.group_layout {
-                    GroupLayout::Lanes => layout_by_type(model, self.hide_connectors, &visible),
-                    GroupLayout::Clusters => {
-                        layout_by_type_clusters(model, self.hide_connectors, &visible)
-                    }
-                }
-            } else {
-                layout_visible(model, &self.positions, self.hide_connectors, &visible)
+        let Some(model) = self.model.as_ref() else {
+            self.full_layout = None;
+            self.layout = None;
+            return;
+        };
+        let visible = crate::expansion::effective_visible_nodes(
+            model,
+            &self.expansion,
+            self.hide_connectors,
+            self.diff.is_some(),
+        );
+        let key = self.arrangement_key(model);
+        // Visibility-only change: reuse the cached full arrangement and
+        // filter it, so already-visible cards/lanes keep their exact rects.
+        if matches!(&self.full_layout, Some((cached, _)) if *cached == key) {
+            if let Some((_, full)) = self.full_layout.as_ref() {
+                self.layout = Some(layout::filter_layout(full, &visible));
             }
-        });
+            return;
+        }
+        // Arrangement change: compute the full arrangement over all
+        // nodes/ghosts once, cache it, then filter to the visible set.
+        let all_ids: BTreeSet<String> = model
+            .nodes
+            .keys()
+            .chain(model.ghosts.keys())
+            .cloned()
+            .collect();
+        let layout_by_type = |model: &Model, hide: bool, visible: &BTreeSet<String>| {
+            crate::layout::layout_by_type_with_visible(model, hide, visible)
+        };
+        let layout_by_type_clusters =
+            |model: &Model, hide: bool, visible: &BTreeSet<String>| {
+                crate::layout::layout_by_type_clusters_with_visible(model, hide, visible)
+            };
+        let layout_visible = |model: &Model,
+                              positions: &BTreeMap<String, (f32, f32)>,
+                              hide: bool,
+                              visible: &BTreeSet<String>| {
+            layout::layout_visible_with(model, positions, hide, visible)
+        };
+        let full = if self.group_by_type {
+            match self.group_layout {
+                GroupLayout::Lanes => layout_by_type(model, self.hide_connectors, &all_ids),
+                GroupLayout::Clusters => {
+                    layout_by_type_clusters(model, self.hide_connectors, &all_ids)
+                }
+            }
+        } else {
+            layout_visible(model, &self.positions, self.hide_connectors, &all_ids)
+        };
+        let filtered = layout::filter_layout(&full, &visible);
+        self.full_layout = Some((key, full));
+        self.layout = Some(filtered);
     }
 
     /// Which side the canvas is showing: the working tree, or a revision (its label).
