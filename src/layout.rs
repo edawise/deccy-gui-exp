@@ -467,13 +467,8 @@ fn bounds_of(cards: &[Card]) -> Rect {
     }
 }
 
-/// Plain projection without overrides; kept as part of the pure layout contract.
-#[allow(dead_code)]
-pub fn layout(model: &Model) -> Layout {
-    build(model, &BTreeMap::new(), false)
-}
-
-fn build(model: &Model, positions: &BTreeMap<String, (f32, f32)>, hide: bool) -> Layout {
+/// Every id `hide` permits: all real nodes (minus connectors when hidden) plus ghosts.
+fn all_visible_ids(model: &Model, hide: bool) -> BTreeSet<String> {
     let mut ids: BTreeSet<String> = model
         .nodes
         .iter()
@@ -481,6 +476,64 @@ fn build(model: &Model, positions: &BTreeMap<String, (f32, f32)>, hide: bool) ->
         .map(|(id, _)| id.clone())
         .collect();
     ids.extend(model.ghosts.keys().cloned());
+    ids
+}
+
+/// The drawable subset of `visible`: known nodes (connectors only when not
+/// hidden) and known ghosts. Unknown ids are ignored.
+fn visible_ids(
+    model: &Model,
+    hide: bool,
+    visible: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    visible
+        .iter()
+        .filter(|id| {
+            model.ghosts.contains_key(*id)
+                || model.nodes.get(*id).is_some_and(|node| {
+                    !hide || node.kind != deccy::record::Kind::Connector
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// A clone of `model` carrying only the drawable `visible` nodes/ghosts and
+/// the edges between kept endpoints. When connectors are hidden every
+/// connector node is kept (edges to hidden decisions/ghosts still drop) so
+/// condensation through them still generates the visible condensed arrows.
+fn filtered_visible_model(
+    model: &Model,
+    hide: bool,
+    visible: &BTreeSet<String>,
+) -> Model {
+    let ids = visible_ids(model, hide, visible);
+    let mut filtered = model.clone();
+    filtered.nodes.retain(|id, node| {
+        ids.contains(id) || (hide && node.kind == deccy::record::Kind::Connector)
+    });
+    filtered.ghosts.retain(|id, _| ids.contains(id));
+    filtered.edges.retain(|edge| {
+        (filtered.nodes.contains_key(&edge.from) || filtered.ghosts.contains_key(&edge.from))
+            && (filtered.nodes.contains_key(&edge.to) || filtered.ghosts.contains_key(&edge.to))
+    });
+    filtered.order.retain(|id| filtered.nodes.contains_key(id));
+    filtered
+}
+
+/// Plain projection without overrides; kept as part of the pure layout contract.
+#[allow(dead_code)]
+pub fn layout(model: &Model) -> Layout {
+    build_with_visible(model, &BTreeMap::new(), false, &all_visible_ids(model, false))
+}
+
+fn build_with_visible(
+    model: &Model,
+    positions: &BTreeMap<String, (f32, f32)>,
+    hide: bool,
+    visible: &BTreeSet<String>,
+) -> Layout {
+    let ids = visible_ids(model, hide, visible);
     let plans = if hide {
         condensed_plans(model)
     } else {
@@ -628,7 +681,7 @@ fn build(model: &Model, positions: &BTreeMap<String, (f32, f32)>, hide: bool) ->
 /// map returns the automatic layout unchanged.
 #[allow(dead_code)] // part of the pure layout contract, exercised by tests
 pub fn layout_with(model: &Model, positions: &BTreeMap<String, (f32, f32)>) -> Layout {
-    build(model, positions, false)
+    build_with_visible(model, positions, false, &all_visible_ids(model, false))
 }
 
 /// Like `layout_with`, but optionally condenses connector chains away.
@@ -637,7 +690,27 @@ pub fn layout_visible(
     positions: &BTreeMap<String, (f32, f32)>,
     hide: bool,
 ) -> Layout {
-    build(model, positions, hide)
+    build_with_visible(model, positions, hide, &all_visible_ids(model, hide))
+}
+
+/// Flow layout drawing exactly `visible` (manual centres preserved by id).
+pub fn layout_visible_with(
+    model: &Model,
+    positions: &BTreeMap<String, (f32, f32)>,
+    hide: bool,
+    visible: &BTreeSet<String>,
+) -> Layout {
+    build_with_visible(model, positions, hide, visible)
+}
+
+/// Grouped lanes drawing exactly `visible` (see `layout_by_type`).
+pub fn layout_by_type_with_visible(
+    model: &Model,
+    hide: bool,
+    visible: &BTreeSet<String>,
+) -> Layout {
+    let filtered = filtered_visible_model(model, hide, visible);
+    layout_by_type(&filtered, hide)
 }
 
 /// Grouped layout: cards sit in disjoint lanes by exact `kind_type` (named types
@@ -648,13 +721,7 @@ pub fn layout_visible(
 pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
     // Visible ids and edge plans exactly as in the flow layout (hide_connectors
     // condensation happens before grouping, so hidden types leave no lane).
-    let mut ids: BTreeSet<String> = model
-        .nodes
-        .iter()
-        .filter(|(_, node)| !hide || node.kind != deccy::record::Kind::Connector)
-        .map(|(id, _)| id.clone())
-        .collect();
-    ids.extend(model.ghosts.keys().cloned());
+    let ids = all_visible_ids(model, hide);
     let plans = if hide {
         condensed_plans(model)
     } else {
@@ -1106,15 +1173,19 @@ fn route_on_grid(
 /// values are exactly the lane projection's; only the geometry differs. Every
 /// `Lane` is a bounded box with a reserved header and its members packed in rows by
 /// ascending rank then id, and every `EdgeGeom` carries a full orthogonal path.
+/// Grouped clusters drawing exactly `visible` (see `layout_by_type_clusters`).
+pub fn layout_by_type_clusters_with_visible(
+    model: &Model,
+    hide: bool,
+    visible: &BTreeSet<String>,
+) -> Layout {
+    let filtered = filtered_visible_model(model, hide, visible);
+    layout_by_type_clusters(&filtered, hide)
+}
+
 pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
     // Visible ids and edge plans exactly as in the flow/lane layouts.
-    let mut ids: BTreeSet<String> = model
-        .nodes
-        .iter()
-        .filter(|(_, node)| !hide || node.kind != deccy::record::Kind::Connector)
-        .map(|(id, _)| id.clone())
-        .collect();
-    ids.extend(model.ghosts.keys().cloned());
+    let ids = all_visible_ids(model, hide);
     let plans = if hide {
         condensed_plans(model)
     } else {

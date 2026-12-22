@@ -5,6 +5,7 @@ mod agent_ui;
 mod diff_engine;
 mod diff_view;
 mod editor;
+mod expansion;
 mod graph_pane;
 mod layout;
 mod model;
@@ -20,6 +21,8 @@ mod watch;
 
 #[cfg(test)]
 mod agent_ui_tests;
+#[cfg(test)]
+mod expansion_tests;
 
 use std::env;
 use std::fs;
