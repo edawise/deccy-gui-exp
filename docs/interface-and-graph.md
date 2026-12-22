@@ -6,7 +6,7 @@
 
 | Region | Default Size | Resize Bounds | Notes |
 | --- | --- | --- | --- |
-| **Toolbar** | `44px` tall | Fixed | Displays the store name (folder only), search input, `filters` dropdown, `actions` dropdown (store actions + `diff`), settings and reload icon buttons, and (when cards have been moved) `reset`. |
+| **Toolbar** | `44px` tall | Fixed | Displays the store name (folder only), search input, `filters` dropdown, `actions` dropdown (store actions + `diff`, `expand all`, `collapse all`), settings and reload icon buttons, and (when cards have been moved) `reset`. |
 | **Center Pane** | Flexible | Minimum `320px` wide, `120px` tall | Renders the interactive graph canvas, or the built-in code editor when a file is open. |
 | **Right Rail** | `380px` wide | Minimum `240px` wide | Shown only while a node is selected. Holds the full-width `Details` and `Rationale` inspector tabs and the node warning strip. (In diff mode a separate left pane, 300px, carries the revision history and changelist.) |
 | **Bottom Drawer** | `240px` tall (hidden on launch) | `120px` to `60%` of window height | Holds the `Terminal`, `Outputs`, and `Agent` tabs. Remembers its height across open/close toggles during a session. |
@@ -16,7 +16,7 @@
 
 - Drag the vertical divider between the center pane and the right rail to adjust the inspector width. With no node selected the rail is hidden and the graph takes the full width.
 - When the drawer is open, drag its top border to adjust its height.
-- **Viewport Stability**: Dragging a pane divider or toggling the drawer never alters your graph zoom or pan. The graph viewport changes only when you explicitly fit (`f`), centre (`Enter`), reset moved cards (`reset`), toggle `hide connectors`, toggle `group nodes by type`, switch between `lanes` and `clusters`, load the store for the first time, or enter/leave diff mode or change either diff side (see [Diff Overlay](#diff-overlay)).
+- **Viewport Stability**: Dragging a pane divider or toggling the drawer never alters your graph zoom or pan. The graph viewport changes only when you explicitly fit (`f`), centre (`Enter`), reset moved cards (`reset`), toggle `hide connectors`, toggle `group nodes by type`, switch between `lanes` and `clusters`, load the store for the first time, or enter/leave diff mode or change either diff side (see [Diff Overlay](#diff-overlay)). Expanding or collapsing cards (single or all) is not in this list: it never refits — a single-card toggle pans so the card stays anchored on screen (see [Expanding & Collapsing Decisions](#expanding--collapsing-decisions)).
 - Both `f` (fit) and `Enter` (centre on selection) account for the current positions of the right rail and bottom drawer splitters.
 - Pane sizes are session-only and reset to their defaults on restart.
 
@@ -62,7 +62,7 @@ Cards are drawn in front of edges and come in three shapes:
 
 | Card Kind | Glyph | World Size | Description |
 | --- | --- | --- | --- |
-| **Decision** | — | `216 × 64` | Standard decision node. Top row shows the shortest unique ID prefix; second row shows the title. No kind glyph and no chips are painted on the card face. |
+| **Decision** | — | `216 × 64` | Standard decision node. Top row shows the shortest unique ID prefix and, when the decision is expandable, a `+` / `-` toggle (no neighbour count); second row shows the title. No kind glyph and no chips are painted on the card face. |
 | **Connector** | — | `176 × 48` | Connector node linking tail premises to head conclusions. Can be hidden via Settings (`hide connectors`). |
 | **Missing Target (Ghost)** | — | `160 × 40` | Dashed red outline rendered when a connector pins a node ID that does not exist on disk. Displays the abbreviated ID in red and the label `missing`. |
 
@@ -90,7 +90,7 @@ When multiple conditions apply to the same edge, color priority from highest to 
 
 ### Diff Overlay
 
-In diff mode the canvas paints the `to` side's graph — the working tree when `to` is `working tree`, or the answered revision's snapshot when `to` is a revision — plus a card for every node that exists only on the `from` side. Marked real cards get a solid outer ring on the canvas and marked edges are solid and thick, both in the mark's colour; card faces carry no chips or kind glyphs. Selection and search rings win over the diff ring/tint. A slim top-left legend counts `+N added` / `~N changed` / `−N removed` while the overlay is answered, and the stale edge tint and stale/drift card border are suppressed there (amber means exclusively "changed").
+In diff mode the canvas paints the `to` side's graph — the working tree when `to` is `working tree`, or the answered revision's snapshot when `to` is a revision — plus a card for every node that exists only on the `from` side. Marked real cards get a solid outer ring on the canvas and marked edges are solid and thick, both in the mark's colour; card faces carry no chips or kind glyphs. Expansion is suspended in diff mode: the full diff graph is shown, the card `+` / `-` toggles are hidden, and the context-menu `expand` / `collapse` items and the `actions` popover's `expand all` / `collapse all` buttons are disabled; your previous expansion state returns when you leave diff mode (see [Expanding & Collapsing Decisions](#expanding--collapsing-decisions)). Selection and search rings win over the diff ring/tint. A slim top-left legend counts `+N added` / `~N changed` / `−N removed` while the overlay is answered, and the stale edge tint and stale/drift card border are suppressed there (amber means exclusively "changed").
 
 | Card / edge mark | Ring / edge colour | Border, title and edges |
 | --- | --- | --- |
@@ -122,16 +122,29 @@ Ghost cards do not have hover popovers, and no popover opens while you are dragg
 
 - **Pan with Mouse**: Click and drag empty space on the graph canvas (without the platform modifier; platform-drag draws a marquee on the working tree).
 - **Pan with Wheel / Trackpad**: Hold `Shift` while scrolling, or perform a purely horizontal scroll gesture.
-- **Zoom**: Scroll the mouse wheel or trackpad vertically over the graph. Scrolling up (away from you) zooms in; scrolling down zooms out. Zooming is anchored at the cursor when the cursor is inside the graph pane, or at the pane centre otherwise. Zoom-in is unbounded. Zoom-out stops at a looser floor slightly beyond fit-to-pane (about 0.8× the fit-to-pane ratio), so the view can shrink a little past the whole graph but never disappears; manual zoom never snaps or re-centres the viewport, and repeated zoom-out at the floor does nothing. Press `f` to fit the graph exactly and centred.
-- **Fit to Pane (`f`)**: Press `f` at any time to zoom and pan so the entire graph fits centered inside the current graph pane. Fit always uses the raw pane-to-graph ratio, so the whole graph fits for any pane size, however large or small.
+- **Zoom**: Scroll the mouse wheel or trackpad vertically over the graph. Scrolling up (away from you) zooms in; scrolling down zooms out. Zooming is anchored at the cursor when the cursor is inside the graph pane, or at the pane centre otherwise. Zoom-in is unbounded. Zoom-out stops at a looser floor slightly beyond fit-to-pane (about 0.8× the fit-to-pane ratio), so the view can shrink a little past the whole graph but never disappears; manual zoom never snaps or re-centres the viewport, and repeated zoom-out at the floor does nothing. Press `f` to fit the visible graph exactly and centred.
+- **Fit to Pane (`f`)**: Press `f` at any time to zoom and pan so the entire **visible** graph fits centered inside the current graph pane. Fit always uses the raw pane-to-graph ratio, so the whole visible graph fits for any pane size, however large or small.
 - **Centre on Node (`Enter`)**: With a node selected (and search inactive), press `Enter` — or right-click any card and choose `centre on card` — to pan the selected card to the center of the pane without changing your current zoom level.
 
 ### Selecting Nodes & Neighbourhood Spotlight
 
 - **Mouse Selection**: Left-click any node card to select it. Clicking a card selects it without copying its ID. Platform-click (`⌘`-click on macOS, `Ctrl`-click on Linux/Windows) toggles a card in the multi-node selection, platform-drag draws a marquee from empty canvas or over a card to add every intersecting visible real card to the selection, and `Shift`-click extends the selection over the visible store-order range from the anchor to the clicked card. A platform-click on empty canvas is a no-op. Multi-selection is available on the working tree only and feeds the `ask agent (N)…` item in the graph card right-click context menu. That item is absent in all diff mode (including a working-tree comparison), returns when diff mode is left, and is never offered on a revision basis.
-- **Keyboard Selection (`j` / `k` or `↓` / `↑`)**: Steps forward (`j` / `↓`) or backward (`k` / `↑`) through nodes in store order (all decisions sorted by ID, followed by all connectors sorted by ID), wrapping around at the ends. When `hide connectors` is enabled, keyboard navigation skips connectors.
+- **Keyboard Selection (`j` / `k` or `↓` / `↑`)**: Steps forward (`j` / `↓`) or backward (`k` / `↑`) through the **visible** real nodes in store order (visible decisions sorted by ID, followed by visible connectors sorted by ID), wrapping around at the ends. Collapsed-away nodes are skipped, as are connectors when `hide connectors` is enabled.
 - **Deselecting**: Click empty space on the graph canvas, or press `Esc` when no modal, menu, or search is active.
 - **Neighbourhood Dimming**: Outside diff mode, while a node is selected, only that node and its directly connected neighbours (plus the edges between them) remain at full opacity; all other cards, ghosts and edges dim at diff-overlay strength (`25%` card opacity, `15%` edge alpha — the same as an unmarked card in the diff overlay). Search/filter misses with no selection dim only to `55%` / `50%`. In diff mode marked cards stay bright (generic causes dim them only to `55%`) and unmarked ones drop to `25%` instead (see [Diff Overlay](#diff-overlay)). When `hide connectors` is enabled, nodes linked through a hidden connector are treated as visible neighbours and remain bright.
+
+### Expanding & Collapsing Decisions
+
+The graph is **view-only expandable**: expanding and collapsing changes only what is shown, never the store. It is session-only state — preserved across reloads for decision IDs that still exist, pruned when an ID disappears, never written to settings or the store, and reset to the collapsed default on restart. There are no keyboard shortcuts for it.
+
+- **Default (collapsed) view**: Only top-level decisions are visible — decisions with no incoming premise→conclusion decision link. A component or cycle with no top-level member (for example a pure cycle) seeds its lowest-ID decision instead, so every part of the graph has a starting card.
+- **`+` / `-` on the card**: An expandable decision card shows `+` (collapsed) or `-` (expanded) in its top row, with no neighbour count. A decision is expandable only when it has a directly connected decision or ghost leaf. Clicking the sign toggles that card; it does not select the card, start a drag, or open a menu. The card's right-click context menu offers the same toggle as separate `expand` and `collapse` items (each disabled when not applicable), and the `actions ▾` popover (top toolbar) has `expand all` and `collapse all` buttons below `diff`; `collapse all` returns to the default top-level view. In diff mode the `+` / `-` signs are hidden and all of these controls are disabled (see [Diff Overlay](#diff-overlay)).
+- **What expanding reveals**: The card's **direct neighbours in both directions** — its premises and its conclusions — reached through connector chains (a premise→conclusion link may pass through zero or more connectors). **Co-premises** of one connector are not direct neighbours and are not revealed. Connectors are not independently expandable: a visible connector appears only on a link between two visible decisions (or between an expanded decision and a revealed ghost), and `hide connectors` condenses those links exactly as before. Ghosts (missing targets) are **leaves**: they appear only when an adjacent decision is expanded, and never expand further.
+- **What collapsing hides**: Only that decision's own reveal contribution. A shared neighbour stays visible if another visible, expanded decision also reaches it, and the collapsed card itself always stays visible. Hidden descendants remember their own expanded/collapsed state, so re-expanding restores them as they were. Cycles terminate rather than looping forever.
+- **Viewport**: Toggling a card anchors it — the view pans so the card stays at the same screen position, with no refit. Press `f` to fit the currently visible graph.
+- **Search reveal**: While a search query is active, hidden matches are temporarily revealed (see the Search section below). Clearing the search restores exactly the expansion state you had before searching.
+- **Diff mode**: Shows the full diff graph with expansion controls disabled; leaving diff mode restores your previous expansion state (see [Diff Overlay](#diff-overlay)).
+- **Visible-only consequences**: Every layout — flow, grouped `lanes`, and grouped `clusters` — draws only the visible cards, groups/lanes, and edges (manual flow positions are preserved by ID for when a card reappears). Selection, `j`/`k` navigation, marquee and `Shift`-click ranges, the `ask agent` selection, and context menus likewise only see visible real nodes; collapsing a card drops any selection that is no longer visible.
 
 ### Moving Cards & Resetting Layout
 
@@ -145,7 +158,7 @@ Free card dragging is a **flow-layout-only** feature: in grouped-by-type mode (t
 
 ## Search & Spotlight Filters
 
-Both search and filters use **spotlight semantics**: they highlight matching cards and dim non-matching cards to `55%` opacity without shifting the graph layout or hiding nodes.
+Search and filters both use **spotlight semantics**: they highlight matching cards and dim non-matching cards to `55%` opacity. Filters only dim the currently visible cards. Search additionally **temporarily reveals hidden matches** (see below) and restores your previous expansion state when cleared.
 
 ### Searching (`/`)
 
@@ -156,11 +169,11 @@ Both search and filters use **spotlight semantics**: they highlight matching car
    - `type` (`kind_type`)
    - Claimed file paths
    *(Note: Rationale is not searched, and ghost cards never match a non-empty search query.)*
-3. Every matching card receives a `2px` accent-blue border, while non-matching cards dim.
-4. Press `Enter` to select the next matching node, or `Shift-Enter` to select the previous matching node (wrapping around in store order).
+3. Every matching card receives a `2px` accent-blue border, while non-matching cards dim. A match hidden by collapsing is **temporarily revealed** for the duration of the query, without changing your saved expansion state.
+4. Press `Enter` to select the next matching node, or `Shift-Enter` to select the previous matching node (wrapping around in store order over the revealed matches).
 5. **Leaving Search vs. Clearing Search**:
-   - Clicking a card, the graph canvas, or another panel blurs the search input so single-key graph shortcuts (`f`, `j`, `k`, `r`, `v`) work again, while **keeping your search query and its spotlight active**.
-   - Pressing `Esc` clears the search query and exits search mode completely.
+   - Clicking a card, the graph canvas, or another panel blurs the search input so single-key graph shortcuts (`f`, `j`, `k`, `r`, `v`) work again, while **keeping your search query, its spotlight, and any temporary reveal active**.
+   - Pressing `Esc` clears the search query, exits search mode completely, and **restores the expansion state from before the search**.
 
 ### Spotlight Filters (`filters ▾`)
 
@@ -171,6 +184,7 @@ Click the `filters` button in the toolbar to open the filters popover:
 - **`problems`**: Matches nodes that own one or more structural validation problems (`validate` errors such as broken records, cycles, dangling pins, unpinned connectors, or missing claims/rationales).
 
 Filter behavior:
+- Filters spotlight only the currently visible cards; they do not reveal collapsed-away decisions (use search, or expand, to reveal those).
 - Checking a box toggles that filter immediately without closing the popover, so you can toggle multiple filters at once.
 - When multiple filters are active, they combine as a **union (OR)**: any node matching at least one checked filter stays bright, and all other nodes (plus ghosts) dim.
 - While any filter is active, the toolbar button turns accent blue and displays the active count (`filters 1`, `filters 2`, or `filters 3`).

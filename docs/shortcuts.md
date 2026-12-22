@@ -22,16 +22,18 @@ Active whenever the graph view owns focus (i.e., the search input is not focused
 | macOS | Linux / Windows | Action |
 | --- | --- | --- |
 | `/` | `/` | Focus the toolbar search input. |
-| `j` or `↓` | `j` or `↓` | Select the next node in store order (wraps; skips connectors when `hide connectors` is on). |
-| `k` or `↑` | `k` or `↑` | Select the previous node in store order (wraps; skips connectors when `hide connectors` is on). |
+| `j` or `↓` | `j` or `↓` | Select the next visible node in store order (wraps; skips collapsed-away nodes, and connectors when `hide connectors` is on). |
+| `k` or `↑` | `k` or `↑` | Select the previous visible node in store order (wraps; skips collapsed-away nodes, and connectors when `hide connectors` is on). |
 | `Enter` | `Enter` | Pan the viewport to center the selected card at the current zoom level. |
-| `f` | `f` | Zoom and pan to fit the entire graph inside the center pane. |
+| `f` | `f` | Zoom and pan to fit the entire visible graph inside the center pane. |
 | `r` | `r` | Reload the store from disk (keeping the current viewport and moved card positions). |
 | `v` | `v` | Run `deccy validate`. |
 | `d` | `d` | Toggle [diff mode](diff-view.md#entering-and-leaving-diff-mode) (a toolbar `diff` button and the left pane's `✕` button do the same). |
 | `⌘c` | `Ctrl+C` | Copy the selected node's full 32-character ID to the clipboard and show a 2-second toast. |
 | `⌘,` | `Ctrl+,` | Open or close the `settings` dialog. |
 | `Esc` | `Esc` | Dismiss the topmost active layer in priority order (see [Escape Key Priority](#escape-key-priority) below). |
+
+Expanding and collapsing decisions has **no keyboard shortcut** — use the card `+` / `-` sign, the card context menu's `expand` / `collapse` items, or `expand all` / `collapse all` in the toolbar `actions ▾` popover (see [Mouse & Trackpad Reference](#mouse--trackpad-reference) below and [Expanding & Collapsing Decisions](interface-and-graph.md#expanding--collapsing-decisions)).
 
 ---
 
@@ -110,12 +112,13 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 | Target | Gesture | Action |
 | --- | --- | --- |
 | **Graph Card** | Left-click | Select the card (dims non-neighbours; leaves search input focus). |
+| **Graph Card `+` / `-`** | Left-click on the `+` / `-` sign | Expand (`+`) or collapse (`-`) the card's directly connected decisions. Does not select the card, start a drag, or open a menu. Hidden in diff mode. |
 | **Graph Card** | Platform-click (`⌘`-click / `Ctrl`-click) | Toggle the card in or out of the multi-node selection (working tree only). |
 | **Graph Card / Canvas** | Platform-drag (`⌘`-drag / `Ctrl`-drag) | Draw a marquee and add every visible real card it intersects to the selection (working tree only). On a card, a drag past the click threshold does not toggle that card off; a small platform-click on empty canvas is a no-op. |
 | **Graph Card** | `Shift`-click | Extend the multi-node selection over the visible store-order range from the anchor to the clicked card (working tree only). |
 | **Graph Card** | Left-drag | Move the card to a custom position (reveals `reset` in the toolbar). Flow layout only: with `group nodes by type` on (the default) cards cannot be dragged — a press only selects the card. Turn grouping off in the settings dialog (`⌘,`) to drag cards. |
 | **Graph Card** | Hover | Open the card's detail popover (kind/type, full title, plain-text warnings and findings). |
-| **Graph Card** | Right-click | Open context menu (`ask agent (N)…` on the plain working tree, `copy id`, `open claims in editor`, `open rationale in editor`, `validate store`, `centre on card`). |
+| **Graph Card** | Right-click | Open context menu (`ask agent (N)…` on the plain working tree, `copy id`, `open claims in editor`, `open rationale in editor`, `validate store`, `centre on card`, `expand`, `collapse`). The `expand` / `collapse` items act on the right-clicked card (never the selection), are disabled when not applicable, and are disabled in diff mode. |
 | **Empty Graph Canvas** | Left-click | Deselect the current node and leave search input focus. |
 | **Empty Graph Canvas** | Left-drag | Pan the graph viewport. |
 | **Graph Pane** | Scroll wheel / two-finger vertical scroll | Zoom in (scroll up) or zoom out (scroll down) anchored at the cursor. |
