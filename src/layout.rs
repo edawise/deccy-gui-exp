@@ -405,6 +405,7 @@ fn route_edges(
     plans: &[Plan],
     rects: &BTreeMap<String, Rect>,
     ranks: &BTreeMap<String, usize>,
+    condensed: bool,
 ) -> Vec<EdgeGeom> {
     let mut sibling: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     let mut edges = Vec::new();
@@ -429,6 +430,63 @@ fn route_edges(
             let offset = sign * (BACK_BASE + BACK_STEP * k as f32);
             c1.0 += offset;
             c2.0 += offset;
+        } else if condensed && to_rank > from_rank + 1 {
+            // A multi-rank (e.g. condensed) forward edge used to run straight
+            // through any visible card in an intermediate rank. If the
+            // midpoint Bezier actually crosses such a card, reroute it
+            // sideways (like a back edge) far enough to clear every
+            // intermediate card; unobstructed edges keep their routing.
+            let obstacles: Vec<Rect> = rects
+                .iter()
+                .filter(|(id, rect)| {
+                    id.as_str() != plan.from.as_str()
+                        && id.as_str() != plan.to.as_str()
+                        && rect.bottom() > start.1
+                        && rect.y < end.1
+                })
+                .map(|(_, rect)| *rect)
+                .collect();
+            let bezier_hits = |c1: (f32, f32), c2: (f32, f32), obstacles: &[Rect]| -> bool {
+                obstacles.iter().any(|rect| {
+                    (c1.0 > rect.x && c1.0 < rect.right() && c1.1 > rect.y && c1.1 < rect.bottom())
+                        || (c2.0 > rect.x && c2.0 < rect.right() && c2.1 > rect.y && c2.1 < rect.bottom())
+                }) || (1..100).any(|step| {
+                    let t = step as f32 / 100.;
+                    let u = 1. - t;
+                    let point = (
+                        u * u * u * start.0 + 3. * u * u * t * c1.0 + 3. * u * t * t * c2.0 + t * t * t * end.0,
+                        u * u * u * start.1 + 3. * u * u * t * c1.1 + 3. * u * t * t * c2.1 + t * t * t * end.1,
+                    );
+                    obstacles.iter().any(|rect| {
+                        point.0 > rect.x
+                            && point.0 < rect.right()
+                            && point.1 > rect.y
+                            && point.1 < rect.bottom()
+                    })
+                })
+            };
+            if !obstacles.is_empty() && bezier_hits(c1, c2, &obstacles) {
+                let max_right = obstacles.iter().map(|rect| rect.right()).fold(f32::MIN, f32::max);
+                let min_left = obstacles.iter().map(|rect| rect.x).fold(f32::MAX, f32::min);
+                let mut chosen: Option<(f32, f32)> = None;
+                for step in 0..24 {
+                    let clearance = 24. + BACK_STEP * (k as f32) + 32. * step as f32;
+                    for channel_x in [max_right + clearance, min_left - clearance] {
+                        let candidate = (channel_x, middle);
+                        if !bezier_hits(candidate, candidate, &obstacles) {
+                            chosen = Some(candidate);
+                            break;
+                        }
+                    }
+                    if chosen.is_some() {
+                        break;
+                    }
+                }
+                if let Some(channel) = chosen {
+                    c1 = channel;
+                    c2 = channel;
+                }
+            }
         }
         edges.push(EdgeGeom {
             from: plan.from.clone(),
@@ -641,7 +699,7 @@ fn build_with_visible(
         layer_y += height + LAYER_DX;
     }
 
-    let edges = route_edges(&plans, &rects, &ranks);
+    let edges = route_edges(&plans, &rects, &ranks, hide);
     let bounds = bounds_of(&cards);
     let (cx, cy) = bounds.centre();
     let mut result = Layout {
@@ -670,7 +728,7 @@ fn build_with_visible(
             .iter()
             .map(|card| (card.id.clone(), card.rank))
             .collect();
-        result.edges = route_edges(&plans, &rects, &ranks);
+        result.edges = route_edges(&plans, &rects, &ranks, hide);
         result.bounds = bounds_of(&result.cards);
         result.zoom_to_fit.centre = result.bounds.centre();
     }
