@@ -303,6 +303,7 @@ mod tests {
             ghosts: BTreeMap::new(),
             findings,
             counts: Counts::default(),
+            conflicts: crate::conflicts::ConflictState::NoVcs,
         }
     }
 

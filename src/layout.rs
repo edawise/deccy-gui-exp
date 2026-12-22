@@ -1538,6 +1538,7 @@ mod tests {
             ghosts: ghosts.into_iter().map(|ghost| (ghost.id.clone(), ghost)).collect(),
             findings: Vec::new(),
             counts: Counts::default(),
+            conflicts: crate::conflicts::ConflictState::NoVcs,
         }
     }
 

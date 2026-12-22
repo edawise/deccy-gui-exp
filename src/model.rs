@@ -22,6 +22,7 @@ pub struct Model {
     pub ghosts: BTreeMap<String, Ghost>,
     pub findings: Vec<Finding>,
     pub counts: Counts,
+    pub conflicts: crate::conflicts::ConflictState,
 }
 
 /// One loaded node, with its pins and the indices of its findings pre-joined.
@@ -585,6 +586,14 @@ impl Model {
             ghosts,
             findings,
             counts,
+            // `project` alone has no VCS listing to classify: with no backend
+            // there can be no conflicts, and with one the default is Clean.
+            // `load` overwrites this with the classified state (Ready/Refused)
+            // when its listing says more.
+            conflicts: match vcs {
+                deccy::vcs::Backend::None => crate::conflicts::ConflictState::NoVcs,
+                _ => crate::conflicts::ConflictState::Clean,
+            },
         }
     }
 
@@ -652,10 +661,37 @@ impl Model {
 
     pub fn load(root: impl AsRef<Path>) -> Result<Model, LoadError> {
         let root = root.as_ref().to_path_buf();
-        let graph = deccy::graph::Graph::load(&root).map_err(LoadError::Refusal)?;
         let path = std::env::var_os("PATH").unwrap_or_else(OsString::new);
         let vcs = deccy::vcs::detect(&root, path.as_os_str());
-        Ok(Self::project(root, graph, vcs))
+        match vcs {
+            deccy::vcs::Backend::None => {
+                let graph = deccy::graph::Graph::load(&root).map_err(LoadError::Refusal)?;
+                Ok(Self::project(root, graph, vcs))
+            }
+            _ => match crate::conflicts::list(&root, vcs, path.as_os_str()) {
+                Ok(paths) => {
+                    let conflict_paths: Vec<String> =
+                        paths.iter().map(|conflict| conflict.path.clone()).collect();
+                    let graph = deccy::graph::Graph::load_with_conflicts(&root, &conflict_paths)
+                        .map_err(LoadError::Refusal)?;
+                    let rows = crate::conflicts::classify(&paths, &graph);
+                    let conflict_state = if rows.is_empty() {
+                        crate::conflicts::ConflictState::Clean
+                    } else {
+                        crate::conflicts::ConflictState::Ready(rows)
+                    };
+                    let mut model = Self::project(root, graph, vcs);
+                    model.conflicts = conflict_state;
+                    Ok(model)
+                }
+                Err(refusal) => {
+                    let graph = deccy::graph::Graph::load(&root).map_err(LoadError::Refusal)?;
+                    let mut model = Self::project(root, graph, vcs);
+                    model.conflicts = crate::conflicts::ConflictState::Refused(refusal);
+                    Ok(model)
+                }
+            },
+        }
     }
 }
 
