@@ -1,6 +1,6 @@
 # Inspector & CLI Actions
 
-The right-hand inspector rail (`380px` wide by default) is shown **only while a node is selected** — with nothing selected the graph takes the full width. It lets you examine the selected node's metadata, claims, pins, warnings, and rationale. Store maintenance actions and the diff toggle live in the top bar's **`actions`** dropdown instead of the rail.
+The right-hand inspector rail (`380px` wide by default) is shown **only while a node is selected** — with nothing selected the graph takes the full width. It lets you examine the selected node's metadata, claims, pins, warnings, and rationale. Store maintenance actions and the diff and conflict toggles live in the top bar's **`actions`** dropdown instead of the rail.
 
 ## Tab Bar & Warning Status Strip
 
@@ -81,6 +81,10 @@ With a working-tree basis, the `Rationale` tab displays the rationale file refer
 
 Diff mode is read-only: it never writes a record and adds no action buttons. The left pane's history graph picks either side (working tree or a revision); its changelist impact rows and node sections, and the centre-pane text diffs, are described in [Diff View](diff-view.md).
 
+## Conflict Mode
+
+Conflict mode reuses the same left pane (mutually exclusive with diff mode) for the conflict list, with the selected conflict in the centre workspace; see [Conflicts](conflicts.md). It is the one exception to the read-only model: its explicit `take side`, per-region apply and `mark resolved` buttons write the chosen working file and stage it with git or snapshot it with jj — but never author a record and never repin or refresh claims, which stay in this dropdown.
+
 ---
 
 ## Context Menus
@@ -110,7 +114,7 @@ Right-clicking elements in the graph or inspector opens quick-action context men
 
 ## Running CLI Actions
 
-All structural maintenance commands are executed by spawning the discovered `deccy` CLI binary as a subprocess with the store root as its working directory. Actions live in the top bar's `actions` dropdown (the last row, `diff`, toggles diff mode). They require a working-tree basis; a revision basis replaces the action rows with the note described under [With a Revision Basis](#with-a-revision-basis).
+All structural maintenance commands are executed by spawning the discovered `deccy` CLI binary as a subprocess with the store root as its working directory. Actions live in the top bar's `actions` dropdown (its last rows, `conflicts (N)` and `diff`, toggle conflict mode and diff mode; `conflicts (N)` is always present, even at 0, while the toolbar's `conflicts N` button appears only when `N > 0` or conflict mode is open). They require a working-tree basis; a revision basis replaces the action rows with the note described under [With a Revision Basis](#with-a-revision-basis) (the two toggle rows remain). The `conflicts (N)` row is not a CLI action: it opens [conflict mode](conflicts.md), whose `take side` / `apply regions` / `mark resolved` buttons are the read-only exception described under [Conflict Mode](#conflict-mode) — they write the chosen working file and stage or snapshot it through the VCS, with no repin and no claim refresh.
 
 The `actions` dropdown does not offer `ask agent`; the agent composer opens from the first item of the graph card right-click context menu (see [Agent Composer & Agent Drawer Tab](agent.md)). That item is absent in all diff mode (including a working-tree comparison) and on revision bases, and stays clickable even without a configured agent so the composer can show the configuration error. While an agent is running, only the `deccy` CLI action rows are disabled (and UI-triggered `deccy` actions refused); the card menu's `ask agent (N)…` item stays clickable, and the composer explains the running-agent blocker.
 

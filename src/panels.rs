@@ -544,6 +544,29 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
         });
     let reload_view = view_entity.clone();
     let reset_view = view_entity.clone();
+    let conflicts_view = view_entity.clone();
+    let conflict_count = view
+        .model
+        .as_ref()
+        .map(crate::conflict_view::count)
+        .unwrap_or(0);
+    let conflicts_open = view.conflict_view.open;
+    let conflicts_button = Button::new("conflicts-toggle")
+        .label(format!("conflicts {conflict_count}"))
+        .tooltip("Toggle conflicts (c)")
+        .ghost()
+        .outline()
+        .small()
+        .selected(conflicts_open)
+        .toggled(conflicts_open)
+        .text_color(if conflict_count > 0 {
+            *theme::DANGER
+        } else {
+            *theme::MUTED
+        })
+        .on_click(move |_, _, cx| {
+            conflicts_view.update(cx, |view, cx| view.toggle_conflicts(cx));
+        });
 
     let mut actions = div()
         .flex()
@@ -564,6 +587,9 @@ pub(crate) fn render_toolbar(view: &mut AppView, cx: &mut Context<AppView>) -> A
                     reload_view.update(cx, |view, cx| view.reload(cx));
                 }),
         );
+    if conflict_count > 0 || conflicts_open {
+        actions = actions.child(conflicts_button);
+    }
     if !view.positions.is_empty() {
         actions = actions.child(
             Button::new("reset-layout")
@@ -733,11 +759,18 @@ pub(crate) fn render_actions_menu(
                 agent_running,
                 diff,
                 working_tree,
+                conflict_count,
+                conflicts_open,
             ) = view_entity.read_with(cx, |view, _| {
                 let deccy_bin = view.deccy_bin.clone();
                 let action_task = view.action_task.as_ref().map(|_| ());
                 let agent_running = view.agent_is_running();
                 let diff = view.diff.as_ref().map(|_| ());
+                let conflict_count = view
+                    .model
+                    .as_ref()
+                    .map(crate::conflict_view::count)
+                    .unwrap_or(0);
                 (
                     view.model.clone(),
                     view.selected.clone(),
@@ -746,6 +779,8 @@ pub(crate) fn render_actions_menu(
                     agent_running,
                     diff,
                     view.shows_working_tree(),
+                    conflict_count,
+                    view.conflict_view.open,
                 )
             });
             let mut menu = div().w(px(200.)).flex().flex_col().gap(px(4.));
@@ -808,7 +843,22 @@ pub(crate) fn render_actions_menu(
                         cx.notify();
                     });
                 });
-            let menu = menu.child(diff_button);
+            let conflicts_view = view_entity.clone();
+            let conflicts_button = Button::new("conflicts-menu-toggle")
+                .label(format!("conflicts ({conflict_count})"))
+                .tooltip("Toggle conflicts (c)")
+                .ghost()
+                .outline()
+                .small()
+                .selected(conflicts_open)
+                .on_click(move |_, _, cx| {
+                    conflicts_view.update(cx, |view, cx| {
+                        view.toggle_conflicts(cx);
+                        view.actions_open = false;
+                        cx.notify();
+                    });
+                });
+            let menu = menu.child(conflicts_button).child(diff_button);
             let expand_view = view_entity.clone();
             let menu = menu.child(
                 Button::new("expand-all")
@@ -2527,6 +2577,7 @@ mod tests {
                 .collect(),
             findings,
             counts: Counts::default(),
+            conflicts: crate::conflicts::ConflictState::NoVcs,
         }
     }
 

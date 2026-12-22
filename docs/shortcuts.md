@@ -28,7 +28,8 @@ Active whenever the graph view owns focus (i.e., the search input is not focused
 | `f` | `f` | Zoom and pan to fit the entire visible graph inside the center pane. |
 | `r` | `r` | Reload the store from disk (keeping the current viewport and moved card positions). |
 | `v` | `v` | Run `deccy validate`. |
-| `d` | `d` | Toggle [diff mode](diff-view.md#entering-and-leaving-diff-mode) (a toolbar `diff` button and the left pane's `✕` button do the same). |
+| `d` | `d` | Toggle [diff mode](diff-view.md#entering-and-leaving-diff-mode) (a toolbar `diff` button and the left pane's `✕` button do the same). Entering diff mode closes conflict mode, and vice versa. |
+| `c` | `c` | Toggle [conflict mode](conflicts.md#entering-and-leaving-conflict-mode) (the toolbar `conflicts N` button and the `actions` menu's `conflicts (N)` row do the same). Keeps its typing meaning in the search field, editor and terminal. |
 | `⌘c` | `Ctrl+C` | Copy the selected node's full 32-character ID to the clipboard and show a 2-second toast. |
 | `⌘,` | `Ctrl+,` | Open or close the `settings` dialog. |
 | `Esc` | `Esc` | Dismiss the topmost active layer in priority order (see [Escape Key Priority](#escape-key-priority) below). |
@@ -75,6 +76,20 @@ Active while a centre-pane text diff is open (and no editor is open):
 
 ---
 
+## Conflict Mode Shortcuts
+
+Active in graph view while conflict mode is open (the conflict list owns the left pane and the workspace the centre pane):
+
+| macOS | Linux / Windows | Action |
+| --- | --- | --- |
+| `c` | `c` | Toggle conflict mode off (the list pane's `✕` button does the same). |
+| `r` | `r` | Reload the store: re-list conflicts and reconcile the open workspace (the list header's `↻` button does the same). Needed after resolving a conflict outside `.deccy/` in the terminal — the watcher covers `.deccy/` only. |
+| `Esc` | `Esc` | Close the conflict workspace when a conflict is selected, leaving conflict mode (the list pane) open; see [Escape Key Priority](#escape-key-priority). |
+
+Resolution itself is button-driven in the workspace (`take side`, `mark resolved`, per-region choices and `apply regions`); see [Conflicts](conflicts.md#resolving-conflicts). Opening the conflicted file in the editor (`open in editor`) puts the editor above the workspace: `⌘s` saves the file but does not complete the VCS resolution — use `mark resolved` afterwards.
+
+---
+
 ## Terminal Drawer Shortcuts
 
 Active while the drawer's `Terminal` tab is focused (click inside the terminal pane or press `⌃``):
@@ -98,12 +113,13 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 
 1. **Built-in Editor Open**: Closes the editor if clean, or arms/confirms the unsaved-changes discard warning if dirty.
 2. **Centre Text-Diff Viewer Open**: Closes the viewer only, returning the centre to the graph and leaving diff mode, the search query, filters, settings and selection alone; a second `Esc` follows the rest of this list.
-3. **Terminal Focused**: Releases keyboard focus from the terminal back to the editor (if open) or graph view.
-4. **Search Input Active**: Clears the search query, restores the pre-search expansion (keeping the selected node visible/open), and blurs the search field.
-5. **Agent Composer Open**: Closes the agent composer dialog and keeps the node selection intact.
-6. **Settings Dialog Open**: Closes the settings modal dialog.
-7. **Filters Popover Open**: Closes the `filters` dropdown menu.
-8. **Node Selected**: Clears the current node selection in the graph.
+3. **Conflict Workspace Open (a conflict selected)**: Closes the workspace only, leaving conflict mode (the list pane) open and the node selection alone. With no conflict selected, `Esc` falls through to the rest of this list and does not leave conflict mode.
+4. **Terminal Focused**: Releases keyboard focus from the terminal back to the editor (if open) or graph view.
+5. **Search Input Active**: Clears the search query, restores the pre-search expansion (keeping the selected node visible/open), and blurs the search field.
+6. **Agent Composer Open**: Closes the agent composer dialog and keeps the node selection intact.
+7. **Settings Dialog Open**: Closes the settings modal dialog.
+8. **Filters Popover Open**: Closes the `filters` dropdown menu.
+9. **Node Selected**: Clears the current node selection in the graph.
 
 ---
 
@@ -130,3 +146,9 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 | **Terminal Pane** | Left-click | Capture keyboard focus for the PTY shell. |
 | **Terminal Pane** | Drag | Select text (highlighted while dragging); copy with `⌘c` / `Ctrl+C`. |
 | **Terminal Pane** | Scroll wheel / trackpad scroll | Scroll through the 1,000-line terminal scrollback buffer (wheel down goes back in history). |
+| **Conflict Row (conflict mode)** | Left-click | Select the conflict and load it into the centre workspace. |
+| **`conflicts N` Toolbar Button / `conflicts (N)` Actions Row** | Left-click | Toggle conflict mode. The toolbar button is shown only while `N > 0` or conflict mode is open; the actions row is always present. |
+| **Conflict List `↻` Button** | Left-click | Reload the store and re-list conflicts (same as `r` in graph view). |
+| **Conflict List `✕` Button** | Left-click | Leave conflict mode entirely. |
+| **Conflict Workspace `✕` Button** | Left-click | Close the workspace only; conflict mode (the list pane) stays open. |
+| **`take side` / `mark resolved` / `apply regions` Buttons** | Left-click | Resolve the selected conflict whole-side, after a manual edit, or by the chosen regions. Disabled while a `deccy` action or agent is running; `apply regions` also stays disabled until every region is chosen. See [Conflicts](conflicts.md#resolving-conflicts). |

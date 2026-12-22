@@ -361,6 +361,7 @@ mod tests {
             ghosts: std::collections::BTreeMap::new(),
             findings: Vec::new(),
             counts: Counts::default(),
+            conflicts: crate::conflicts::ConflictState::NoVcs,
         }
     }
 

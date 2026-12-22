@@ -16,6 +16,7 @@ remains the only writer, and the top bar's `actions` dropdown remains the place 
 ## Entering and Leaving Diff Mode
 
 - Press **`d`** in graph view, or click **`diff`** in the toolbar (tooltip `Toggle diff mode (d — graph view)`). `d` keeps its typing meaning in the search field, built-in editor and terminal.
+- Diff mode and [conflict mode](conflicts.md#entering-and-leaving-conflict-mode) are **mutually exclusive** and reuse the same left pane (with the conflict workspace in the centre pane): entering conflict mode (`c`, the toolbar `conflicts N` button, or the `actions` menu's `conflicts (N)` row) closes diff mode and its text-diff viewer first, and entering diff mode closes conflict mode and its workspace first.
 - Entering opens the **left pane** (300px, resizable) beside the graph and starts a comparison, and lists the repository's recent revisions for the history half. The first request compares the default `from` side described below against the working tree. While it runs, the changelist says `computing diff…` and the bottom feedback bar says `computing diff…`. The right rail keeps only its `Details` and `Rationale` tabs; entering diff mode does not change the rail tab.
 - Leave diff mode with `d` again, the toolbar `diff` button, or the **`✕`** button beside the history `From`/`To` toggle (tooltip `Leave diff mode`). Closing restores the working-tree model, drops a selection that named a card only the overlay had, cancels any compute or text-diff load still in flight, and clears the centre text-diff viewer.
 - **`Esc`** with the centre text-diff viewer open closes the viewer first (after any open editor); it does not leave diff mode or clear the selection. A second `Esc` follows the normal [Escape priority](shortcuts.md#escape-key-priority).
@@ -264,7 +265,8 @@ Navigation](interface-and-graph.md#diff-overlay) and
 ## Limits
 
 - Diff mode itself only reads: it writes no record and runs no structural action (the editor,
-  when opened from a claim or rationale path, edits the working-tree file on disk as usual).
+  when opened from a claim or rationale path, edits the working-tree file on disk as usual;
+  conflict resolution is a separate mode with its own explicit writes — see [Conflicts](conflicts.md)).
   There is no merge UI, no general VCS log browsing beyond the history half's full revision
   graph, and no side-by-side text diff view.
 - Without a repository neither side can read a revision: `from` falls back to the working tree, so

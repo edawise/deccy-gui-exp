@@ -130,6 +130,7 @@ fn model(nodes: Vec<VisNode>, edges: Vec<VisEdge>, ghosts: Vec<Ghost>) -> crate:
         ghosts: ghosts.into_iter().map(|g| (g.id.clone(), g)).collect(),
         findings: Vec::new(),
         counts: Counts::default(),
+        conflicts: crate::conflicts::ConflictState::NoVcs,
     }
 }
 

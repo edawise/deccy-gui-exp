@@ -1,5 +1,7 @@
 mod actions;
 mod agent;
+mod conflicts;
+mod conflict_view;
 mod agent_run;
 mod agent_ui;
 mod diff_engine;
@@ -21,6 +23,16 @@ mod watch;
 
 #[cfg(test)]
 mod agent_ui_tests;
+#[cfg(test)]
+mod conflict_core_tests;
+#[cfg(test)]
+mod conflict_ui_tests;
+#[cfg(test)]
+mod conflict_resolve_tests;
+#[cfg(test)]
+mod conflict_management_tests;
+#[cfg(test)]
+mod conflict_regions_tests;
 #[cfg(test)]
 mod expansion_regression_tests;
 #[cfg(test)]

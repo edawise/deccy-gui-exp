@@ -227,6 +227,8 @@ pub struct AppView {
     pub(crate) base_model: Option<Model>,
     /// A user-initiated compute should refit when it lands.
     pub(crate) diff_refit: bool,
+    /// Conflict mode state (Stage 3): the left list and centre workspace.
+    pub(crate) conflict_view: crate::conflict_view::ConflictView,
 }
 
 /// A parsed rationale, rebuilt only when its path or source text changes.
@@ -490,6 +492,7 @@ impl AppView {
             diff_refusal: None,
             base_model: None,
             diff_refit: false,
+            conflict_view: crate::conflict_view::ConflictView::default(),
         };
         let settings_path = settings::path(&view.root);
         view.apply_settings_to(&settings_path);
@@ -1441,6 +1444,7 @@ impl AppView {
                 // The freshly loaded store is the working tree; a live overlay is re-projected
                 // from it below, so nothing is stashed yet.
                 self.base_model = None;
+                self.reconcile_conflicts_after_load(&model);
                 self.model = Some(model);
                 self.error = None;
                 self.notice = None;
@@ -1538,6 +1542,11 @@ impl AppView {
             self.close_diff(cx);
             return;
         }
+        // Diff and conflict modes are mutually exclusive: entering diff
+        // closes conflict mode (and its workspace) first.
+        if self.conflict_view.open {
+            self.conflict_view = crate::conflict_view::ConflictView::default();
+        }
         self.diff = Some(DiffState::new(diff_engine::DiffRequest {
             from: diff_engine::DiffSide::WorkingTree,
             to: diff_engine::DiffSide::WorkingTree,
@@ -1581,6 +1590,401 @@ impl AppView {
         self.rebuild_layout();
         self.fit_pending = true;
         self.fit_hold = true;
+        cx.notify();
+    }
+
+    /// Enter or leave conflict mode. Entering closes diff mode first (the
+    /// two modes are mutually exclusive); leaving clears the whole
+    /// conflict view. The node selection is untouched either way.
+    pub(crate) fn toggle_conflicts(&mut self, cx: &mut Context<Self>) {
+        if self.conflict_view.open {
+            self.conflict_view = crate::conflict_view::ConflictView::default();
+            self.fit_pending = true;
+            self.fit_hold = true;
+            cx.notify();
+            return;
+        }
+        if self.diff.is_some() {
+            self.close_diff(cx);
+        }
+        self.marquee = None;
+        self.conflict_view.open = true;
+        self.fit_pending = true;
+        self.fit_hold = true;
+        cx.notify();
+    }
+
+    /// Load the conflict document for `path` into the workspace.
+    pub(crate) fn select_conflict(&mut self, path: &str, cx: &mut Context<Self>) {
+        // Conflict and diff modes are mutually exclusive: entering conflict
+        // mode from diff mode must leave diff mode first (which also drops
+        // the text-diff viewer), exactly as `toggle_conflicts` does.
+        if self.diff.is_some() {
+            self.close_diff(cx);
+        }
+        self.conflict_view.open = true;
+        self.conflict_view.selected = Some(path.to_string());
+        self.conflict_view.document = None;
+        self.conflict_view.error = None;
+        self.conflict_view.notice = None;
+        let backend = self
+            .model
+            .as_ref()
+            .map(|model| model.vcs)
+            .unwrap_or(deccy::vcs::Backend::None);
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        match crate::conflicts::load(&self.root, backend, &path_var, path) {
+            Ok(document) => {
+                self.conflict_view.region_choices =
+                    vec![None; document.regions.len()];
+                self.conflict_view.document = Some(document);
+            }
+            Err(refusal) => {
+                self.conflict_view.region_choices = Vec::new();
+                self.conflict_view.error = Some(refusal.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Close only the centre conflict workspace; conflict mode stays open.
+    pub(crate) fn close_conflict_workspace(&mut self, cx: &mut Context<Self>) {
+        self.conflict_view.selected = None;
+        self.conflict_view.document = None;
+        self.conflict_view.error = None;
+        self.conflict_view.notice = None;
+        self.conflict_view.region_choices = Vec::new();
+        cx.notify();
+    }
+
+    /// Open the selected conflict's working file in the editor, when it exists.
+    ///
+    /// The path is validated with the same rules as `conflicts::load`
+    /// (`validate_path`): absolute paths, `..` escapes, symlinked
+    /// components, and anything resolving outside the root are refused and
+    /// no editor is opened for them.
+    pub(crate) fn open_conflict_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.conflict_view.selected.clone() else {
+            self.conflict_view.notice = Some("select a conflict first".to_string());
+            cx.notify();
+            return;
+        };
+        let safe = match crate::conflicts::validate_path(&self.root, &path) {
+            Ok(safe) => safe,
+            Err(refusal) => {
+                let message = format!("cannot open {path} in editor: {}", refusal.reason);
+                self.conflict_view.notice = Some(message.clone());
+                self.notice = Some(message);
+                cx.notify();
+                return;
+            }
+        };
+        let full = self.root.join(&safe.relative);
+        if full.is_file() {
+            self.open_editor(full, window, cx);
+        } else {
+            self.conflict_view.notice =
+                Some(format!("cannot open {path} in editor: file not found"));
+            cx.notify();
+        }
+    }
+
+    /// After a reload, reload a still-listed selected conflict from disk, or
+    /// close its workspace with a `resolved <path>` notice when it is gone.
+    pub(crate) fn reconcile_conflicts_after_load(&mut self, model: &Model) {
+        if !self.conflict_view.open {
+            return;
+        }
+        let Some(path) = self.conflict_view.selected.clone() else {
+            return;
+        };
+        if crate::conflict_view::rows(model)
+            .iter()
+            .any(|row| row.path == path)
+        {
+            let path_var = std::env::var_os("PATH").unwrap_or_default();
+            match crate::conflicts::load(&self.root, model.vcs, &path_var, &path) {
+                Ok(document) => {
+                    self.conflict_view.region_choices =
+                        vec![None; document.regions.len()];
+                    self.conflict_view.document = Some(document);
+                    // A written-but-not-resolved failure must survive the
+                    // reload it triggers; other stale errors clear on a
+                    // successful reload, and the notice is left untouched.
+                    if !self
+                        .conflict_view
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("written but not resolved"))
+                    {
+                        self.conflict_view.error = None;
+                    }
+                }
+                Err(refusal) => {
+                    self.conflict_view.document = None;
+                    self.conflict_view.region_choices = Vec::new();
+                    self.conflict_view.error = Some(refusal.to_string());
+                }
+            }
+        } else {
+            self.conflict_view.selected = None;
+            self.conflict_view.document = None;
+            self.conflict_view.region_choices = Vec::new();
+            self.conflict_view.error = None;
+            self.conflict_view.notice = Some(format!("resolved {path}"));
+        }
+    }
+
+    pub(crate) fn take_conflict_side(&mut self, side_index: usize, cx: &mut Context<Self>) {
+        if self.action_task.is_some() || self.agent_is_running() {
+            self.conflict_view.notice = None;
+            self.conflict_view.error = Some(
+                "busy: an action or agent is running; conflict resolution refused".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(path) = self.conflict_view.selected.clone() else {
+            self.conflict_view.notice = None;
+            self.conflict_view.error = Some("select a conflict first".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(backend) = self.model.as_ref().map(|model| model.vcs) else {
+            self.conflict_view.notice = None;
+            self.conflict_view.error =
+                Some("no store loaded; cannot resolve conflicts".to_string());
+            cx.notify();
+            return;
+        };
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let result =
+            crate::conflicts::take_side(&self.root, backend, &path_var, &path, side_index);
+        self.apply_conflict_resolution(result, path, cx);
+    }
+
+    pub(crate) fn mark_conflict_resolved(&mut self, cx: &mut Context<Self>) {
+        if self.action_task.is_some() || self.agent_is_running() {
+            self.conflict_view.notice = None;
+            self.conflict_view.error = Some(
+                "busy: an action or agent is running; conflict resolution refused".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(path) = self.conflict_view.selected.clone() else {
+            self.conflict_view.notice = None;
+            self.conflict_view.error = Some("select a conflict first".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(backend) = self.model.as_ref().map(|model| model.vcs) else {
+            self.conflict_view.notice = None;
+            self.conflict_view.error =
+                Some("no store loaded; cannot resolve conflicts".to_string());
+            cx.notify();
+            return;
+        };
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let result = crate::conflicts::mark_resolved(&self.root, backend, &path_var, &path);
+        self.apply_conflict_resolution(result, path, cx);
+    }
+
+    pub(crate) fn resolve_conflict_with_bytes(
+        &mut self,
+        bytes: Option<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.action_task.is_some() || self.agent_is_running() {
+            self.conflict_view.notice = None;
+            self.conflict_view.error = Some(
+                "busy: an action or agent is running; conflict resolution refused".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(path) = self.conflict_view.selected.clone() else {
+            self.conflict_view.notice = None;
+            self.conflict_view.error = Some("select a conflict first".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(backend) = self.model.as_ref().map(|model| model.vcs) else {
+            self.conflict_view.notice = None;
+            self.conflict_view.error =
+                Some("no store loaded; cannot resolve conflicts".to_string());
+            cx.notify();
+            return;
+        };
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let result = crate::conflicts::resolve_with_bytes(
+            &self.root,
+            backend,
+            &path_var,
+            &path,
+            bytes.as_deref(),
+        );
+        self.apply_conflict_resolution(result, path, cx);
+    }
+
+    pub(crate) fn set_conflict_region_choice(
+        &mut self,
+        region_index: usize,
+        choice: Option<crate::conflicts::RegionChoice>,
+        cx: &mut Context<Self>,
+    ) {
+        if region_index < self.conflict_view.region_choices.len() {
+            self.conflict_view.region_choices[region_index] = choice;
+            self.conflict_view.error = None;
+            self.conflict_view.notice = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn apply_conflict_regions(&mut self, cx: &mut Context<Self>) {
+        if self.action_task.is_some() || self.agent_is_running() {
+            self.conflict_view.notice = None;
+            self.conflict_view.error = Some(
+                "busy: an action or agent is running; conflict resolution refused".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(path) = self.conflict_view.selected.clone() else {
+            self.conflict_view.notice = None;
+            self.conflict_view.error = Some("select a conflict first".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(backend) = self.model.as_ref().map(|model| model.vcs) else {
+            self.conflict_view.notice = None;
+            self.conflict_view.error =
+                Some("no store loaded; cannot resolve conflicts".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(document) = self.conflict_view.document.clone() else {
+            self.conflict_view.notice = None;
+            self.conflict_view.error = Some(format!(
+                "incomplete per-region choices: no conflict document loaded for {path}"
+            ));
+            cx.notify();
+            return;
+        };
+        let merged = match crate::conflicts::resolve_regions(
+            &document,
+            &self.conflict_view.region_choices,
+        ) {
+            Ok(bytes) => bytes,
+            Err(refusal) => {
+                self.conflict_view.notice = None;
+                self.conflict_view.error = Some(refusal.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        // Changed-on-disk guard: reload the file fresh and refuse to
+        // overwrite it if it changed (or became unreadable) since load.
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        match crate::conflicts::load(&self.root, backend, &path_var, &path) {
+            Ok(fresh) => {
+                let unchanged = fresh.kind == crate::conflicts::ConflictContentKind::Text
+                    && fresh.raw == document.raw
+                    && fresh.regions.len() == document.regions.len();
+                if !unchanged {
+                    self.conflict_view.notice = None;
+                    self.conflict_view.error = Some(format!(
+                        "conflict file {path} changed on disk since it was loaded; reloaded the changed file, choose regions again before applying"
+                    ));
+                    self.conflict_view.region_choices =
+                        vec![None; fresh.regions.len()];
+                    self.conflict_view.document = Some(fresh);
+                    cx.notify();
+                    return;
+                }
+            }
+            Err(refusal) => {
+                self.conflict_view.notice = None;
+                self.conflict_view.error = Some(format!(
+                    "conflict file {path} changed on disk and could not be reloaded ({refusal}); reload it and choose regions again before applying"
+                ));
+                self.conflict_view.region_choices =
+                    vec![None; document.regions.len()];
+                cx.notify();
+                return;
+            }
+        }
+        let result = crate::conflicts::resolve_with_bytes(
+            &self.root,
+            backend,
+            &path_var,
+            &path,
+            Some(&merged),
+        );
+        self.apply_conflict_resolution(result, path, cx);
+    }
+
+    /// Reload the selected conflict's document from disk without touching
+    /// the notice/error the caller just recorded for the outcome.
+    fn reload_conflict_document(
+        &mut self,
+        path: &str,
+    ) -> Result<(), deccy::refusal::Refusal> {
+        let backend = self
+            .model
+            .as_ref()
+            .map(|model| model.vcs)
+            .unwrap_or(deccy::vcs::Backend::None);
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let document = crate::conflicts::load(&self.root, backend, &path_var, path)?;
+        self.conflict_view.region_choices = vec![None; document.regions.len()];
+        self.conflict_view.document = Some(document);
+        Ok(())
+    }
+
+    /// Fold a native resolution outcome into the conflict notice/error,
+    /// reload the document when bytes reached disk, and trigger a model
+    /// reload whose reconcile finishes the lifecycle (selection clears
+    /// with a `resolved <path>` notice once the path leaves the list).
+    fn apply_conflict_resolution(
+        &mut self,
+        result: Result<crate::conflicts::ResolveOutcome, crate::conflicts::ResolveFailure>,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(crate::conflicts::ResolveOutcome::Resolved) => {
+                self.conflict_view.error = None;
+                self.conflict_view.notice = Some(format!("resolved {path}"));
+                self.conflict_view.region_choices = Vec::new();
+                self.reload(cx);
+            }
+            Ok(crate::conflicts::ResolveOutcome::Partial { message }) => {
+                self.conflict_view.error = None;
+                self.conflict_view.notice = Some(message);
+                if let Err(refusal) = self.reload_conflict_document(&path) {
+                    self.conflict_view.error =
+                        Some(format!("could not reload {path}: {refusal}"));
+                }
+                self.reload(cx);
+            }
+            Err(failure) => {
+                self.conflict_view.notice = None;
+                if failure.wrote {
+                    let message =
+                        format!("{path} written but not resolved: {}", failure.refusal);
+                    self.conflict_view.error = Some(message.clone());
+                    if let Err(refusal) = self.reload_conflict_document(&path) {
+                        self.conflict_view.error = Some(format!(
+                            "{message} (could not reload document: {refusal})"
+                        ));
+                    }
+                    self.reload(cx);
+                } else {
+                    self.conflict_view.error = Some(failure.refusal.to_string());
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -2560,6 +2964,21 @@ impl AppView {
             return;
         }
 
+        // The conflict workspace takes the next Escape (after the editor and
+        // the text-diff viewer above), before the terminal/search handling:
+        // closing it leaves conflict mode open and the node selection alone.
+        if key == "escape"
+            && !modifiers.platform
+            && !modifiers.alt
+            && !modifiers.control
+            && self.conflict_view.open
+            && self.conflict_view.selected.is_some()
+        {
+            self.close_conflict_workspace(cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // A pinned history tooltip takes the first Escape, without leaving diff mode.
         if key == "escape"
             && !modifiers.platform
@@ -2677,6 +3096,8 @@ impl AppView {
                     self.close_agent_composer(window, cx);
                 } else if self.diff_text_viewer.is_some() {
                     self.close_text_diff(cx);
+                } else if self.conflict_view.open && self.conflict_view.selected.is_some() {
+                    self.close_conflict_workspace(cx);
                 } else if self.settings_open {
                     self.settings_open = false;
                     self.clear_settings_command_state();
@@ -2731,6 +3152,7 @@ impl AppView {
             }
             Intent::Quit => cx.quit(),
             Intent::ToggleDiff => self.toggle_diff(cx),
+            Intent::ToggleConflicts => self.toggle_conflicts(cx),
         }
         cx.stop_propagation();
     }
@@ -2801,7 +3223,9 @@ impl Render for AppView {
             let this = cx.entity();
             window.defer(cx, move |window, cx| {
                 let _ = this.update(cx, |view, cx| {
-                    if view.selected.is_none() || view.diff.is_none() {
+                    if view.selected.is_none()
+                        || (view.diff.is_none() && !view.conflict_view.open)
+                    {
                         return;
                     }
                     view.panes.update(cx, |state, cx| {
@@ -2819,9 +3243,13 @@ impl Render for AppView {
                 if self.fit_pending {
                     self.fit_hold = true;
                 }
-                let rail_panel_ix = if self.diff.is_some() { 2 } else { 1 };
+                let rail_panel_ix = if self.diff.is_some() || self.conflict_view.open {
+                    2
+                } else {
+                    1
+                };
                 let target = self.rail_restore_size.max(120.);
-                let diff_on = self.diff.is_some();
+                let diff_on = self.diff.is_some() || self.conflict_view.open;
                 let left_target = self.left_restore_size.max(120.);
                 if diff_on {
                     // gpui-base 1.0's reveal sync no longer restores the rail
@@ -2841,7 +3269,7 @@ impl Render for AppView {
                         if view.selected.is_none() {
                             return;
                         }
-                        if diff_on && view.diff.is_none() {
+                        if diff_on && view.diff.is_none() && !view.conflict_view.open {
                             return;
                         }
                         view.panes.update(cx, |state, cx| {
@@ -2906,6 +3334,13 @@ impl Render for AppView {
                 .occlude()
                 .child(panels::render_text_diff_pane(self, cx))
                 .into_any_element()
+        } else if self.conflict_view.open {
+            div()
+                .flex()
+                .w_full()
+                .h_full()
+                .child(crate::conflict_view::render_conflict_workspace(self, cx))
+                .into_any_element()
         } else {
             div().size_full().into_any_element()
         };
@@ -2964,7 +3399,7 @@ impl Render for AppView {
         // deferred (the same path a drag uses), once the newly mounted panel has measured.
         // A held fit is re-armed there so it lands on a settled frame, not a cascade frame
         // from the resize itself.
-        let diff_on = self.diff.is_some();
+        let diff_on = self.diff.is_some() || self.conflict_view.open;
         if diff_on != self.panes_left_shown {
             self.panes_left_shown = diff_on;
             let sizes_now: Vec<f32> = self
@@ -2987,7 +3422,7 @@ impl Render for AppView {
                 let this = cx.entity();
                 window.defer(cx, move |window, cx| {
                     let _ = this.update(cx, |view, cx| {
-                        if view.diff.is_none() {
+                        if view.diff.is_none() && !view.conflict_view.open {
                             return;
                         }
                         if view.fit_pending {
@@ -3019,7 +3454,7 @@ impl Render for AppView {
                 let this = cx.entity();
                 window.defer(cx, move |window, cx| {
                     let _ = this.update(cx, |view, cx| {
-                        if view.diff.is_some() {
+                        if view.diff.is_some() || view.conflict_view.open {
                             return;
                         }
                         if view.fit_pending {
@@ -3067,7 +3502,11 @@ impl Render for AppView {
         }
 
         let viewport = window.viewport_size();
-        let rail_ix = if self.diff.is_some() { 2 } else { 1 };
+        let rail_ix = if self.diff.is_some() || self.conflict_view.open {
+            2
+        } else {
+            1
+        };
         let rail_w = self
             .panes
             .read(cx)
@@ -3084,7 +3523,7 @@ impl Render for AppView {
         // so the group can never overflow its container or declare min > max.
         let width = f32::from(viewport.width);
         let shell_h = (f32::from(viewport.height) - theme::TOOLBAR_H - theme::STATUS_H).max(0.);
-        let left_min = if self.diff.is_some() {
+        let left_min = if self.diff.is_some() || self.conflict_view.open {
             available_min(180., width)
         } else {
             0.
@@ -3111,7 +3550,14 @@ impl Render for AppView {
             window.focus(&self.focus, cx);
             self.editor_focus = false;
         }
-        let left_pane = if self.diff.is_some() {
+        let left_pane = if self.conflict_view.open {
+            div()
+                .flex()
+                .w_full()
+                .h_full()
+                .child(crate::conflict_view::render_conflict_list(self, cx))
+                .into_any_element()
+        } else if self.diff.is_some() {
             div()
                 .flex()
                 .w_full()
@@ -3241,13 +3687,16 @@ impl Render for AppView {
                                         .child(
                                             h_resizable("panes")
                                                 .with_state(&self.panes)
-                                                .when(self.diff.is_some(), |panes| {
+                                                .when(self.diff.is_some() || self.conflict_view.open, |panes| {
                                                     panes.child(
                                                         resizable_panel()
                                                             .size(px(theme::LEFT_W))
                                                             .size_range(px(left_min)..px(max_left))
                                                             .flex_grow_0()
-                                                            .visible(self.diff.is_some())
+                                                            .visible(
+                                                                self.diff.is_some()
+                                                                    || self.conflict_view.open,
+                                                            )
                                                             .child(left_pane),
                                                     )
                                                 })
@@ -3377,6 +3826,7 @@ pub enum Intent {
     Quit,
     Enter,
     ToggleDiff,
+    ToggleConflicts,
 }
 
 /// The step-6 keymap (PLAN §1 + §9). `platform` is ⌘ on macOS.
@@ -3408,6 +3858,7 @@ pub fn intent(modifiers: &gpui::Modifiers, key: &str, search_active: bool) -> Op
         "r" => Some(Intent::Reload),
         "v" => Some(Intent::Validate),
         "d" => Some(Intent::ToggleDiff),
+        "c" => Some(Intent::ToggleConflicts),
         _ => None,
     }
 }
@@ -8623,7 +9074,7 @@ mod keymap_tests {
             ("r", Some(Intent::Reload)),
             ("v", Some(Intent::Validate)),
             ("enter", Some(Intent::Enter)),
-            ("c", None),
+            ("c", Some(Intent::ToggleConflicts)),
             ("x", None),
         ];
         for (key, expected) in cases {
@@ -8650,6 +9101,7 @@ mod keymap_tests {
             ("r", None),
             ("v", None),
             ("backspace", None),
+            ("c", None),
             ("a", None),
             ("beta", None),
             ("space", None),
