@@ -332,19 +332,11 @@ pub fn effective_visible_nodes(
     model: &Model,
     state: &ExpansionState,
     hide_connectors: bool,
-    diff_active: bool,
+    _diff_active: bool,
 ) -> BTreeSet<String> {
-    if !diff_active {
-        return visible_nodes(model, state, hide_connectors);
-    }
-    let mut result: BTreeSet<String> = model
-        .nodes
-        .iter()
-        .filter(|(_, node)| !hide_connectors || node.kind != Kind::Connector)
-        .map(|(id, _)| id.clone())
-        .collect();
-    result.extend(model.ghosts.keys().cloned());
-    result
+    // Diff mode is an overlay on the same graph, not a full expansion:
+    // it respects the current expansion state exactly like the normal view.
+    visible_nodes(model, state, hide_connectors)
 }
 
 /// Sorted-BFS path from any root to `target` in the undirected decision
