@@ -730,6 +730,16 @@ impl AppView {
         if !self.expansion.toggle(model, id) {
             return;
         }
+        // While a search is active the current expansion is recomputed from
+        // the pre-search state on every query change, so mirror the manual
+        // toggle there too or it would be discarded by the next refresh.
+        if let Some(previous) = self.pre_search_expansion.as_mut() {
+            if self.expansion.is_expanded(id) {
+                previous.expand(model, id);
+            } else {
+                previous.collapse(id);
+            }
+        }
         self.rebuild_layout();
         self.sync_selection_from_selected();
         let before = self.selected.clone();
@@ -767,6 +777,9 @@ impl AppView {
             return;
         };
         self.expansion.expand_all(&model);
+        if let Some(previous) = self.pre_search_expansion.as_mut() {
+            previous.expand_all(&model);
+        }
         self.rebuild_layout();
         self.reconcile_selection_to_visible(cx);
         cx.notify();
@@ -778,16 +791,54 @@ impl AppView {
             return;
         }
         self.expansion.collapse_all();
+        if let Some(previous) = self.pre_search_expansion.as_mut() {
+            previous.collapse_all();
+        }
         self.rebuild_layout();
         self.reconcile_selection_to_visible(cx);
         cx.notify();
+    }
+
+    /// The expansion to restore when search ends: the pre-search state,
+    /// except that whatever is selected must stay visible. Expanding along
+    /// the reveal path to each selected node (and keeping a selected node's
+    /// own expansion flag when it was hidden before the search) preserves
+    /// the selection without keeping unrelated search-only reveals; a
+    /// selection that was already visible before the search is untouched.
+    fn restored_expansion_after_search(
+        &self,
+        previous: crate::expansion::ExpansionState,
+    ) -> crate::expansion::ExpansionState {
+        let Some(model) = self.model.clone() else {
+            return previous;
+        };
+        let mut targets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if let Some(selected) = &self.selected {
+            targets.insert(selected.clone());
+        }
+        targets.extend(self.selected_ids());
+        if targets.is_empty() {
+            return previous;
+        }
+        let pre_visible = crate::expansion::visible_nodes(
+            &model,
+            &previous,
+            self.hide_connectors,
+        );
+        let mut restored = previous;
+        for target in &targets {
+            if !pre_visible.contains(target) && self.expansion.is_expanded(target) {
+                restored.expand(&model, target);
+            }
+        }
+        crate::expansion::reveal_for_search(&model, &restored, &targets)
     }
 
     /// Temporarily reveal search matches by expanding from the pre-search state.
     pub(crate) fn refresh_search_expansion(&mut self, cx: &mut Context<Self>) {
         if self.search.query.is_empty() {
             if let Some(previous) = self.pre_search_expansion.take() {
-                self.expansion = previous;
+                self.expansion = self.restored_expansion_after_search(previous);
                 self.rebuild_layout();
                 self.reconcile_selection_to_visible(cx);
             }
@@ -828,7 +879,7 @@ impl AppView {
     pub(crate) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.clear();
         if let Some(previous) = self.pre_search_expansion.take() {
-            self.expansion = previous;
+            self.expansion = self.restored_expansion_after_search(previous);
         }
         let handle = self.search_input.read(cx).focus_handle(cx);
         if handle.is_focused(window) {
