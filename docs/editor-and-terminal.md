@@ -14,6 +14,7 @@ When you open a file for editing, the built-in code editor replaces the center g
 2. **From `Rationale`**: Click the right-aligned `edit` button at the top of the `Rationale` tab.
 3. **From a Graph Card**: Right-click a card and choose `open claims in editor` (opens the first claimed file) or `open rationale in editor`.
 4. **From Settings (`⌘,`)**: Click `open settings.json` in the settings dialog (creates `.deccy/settings.json` first if it does not exist).
+5. **From the Conflict Workspace**: Click `open in editor` to edit the selected conflicted working file (only when the file exists on disk).
 
 Opening a file sets a `editing <path>` toast in the feedback bar and focuses the editor buffer.
 
@@ -46,6 +47,7 @@ Press **`⌘s`** (`Ctrl+S` on Linux/Windows) or click **`save`** to write the bu
 > **Important:** The editor writes only the raw file you opened — it never rewrites node records on its own.
 > - If you edit and save a **claimed file**, its on-disk digest will change and the node will show `drift` after reload. Click **`refresh claims`** in the `Details` tab (or run `deccy claim <id> --refresh`) to update the node's claim snapshot, and **`repin`** any downstream connectors that become stale.
 > - If you edit and save a **rationale file** under `.deccy/rationale/`, the node's own digest changes, which may mark connectors pinning that node as `stale` until you click **`repin`**.
+> - If you edit and save a **conflicted file**, saving does not complete the VCS resolution: the path stays conflicted until you mark it resolved. Return to the conflict workspace and click **`mark resolved`** (git stages the file; jj snapshots it), resolve it in the built-in terminal, or use `take side` there instead — see [Conflicts](conflicts.md#mark-resolved-after-a-manual-edit).
 
 ### Unsaved Changes Protection
 
