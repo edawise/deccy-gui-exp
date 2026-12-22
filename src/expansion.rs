@@ -31,7 +31,7 @@ impl ExpansionState {
     }
 
     pub fn expand(&mut self, model: &Model, id: &str) -> bool {
-        if !is_expandable(model, id) {
+        if !is_expandable(model, id) && !is_isolated_decision(model, id) {
             return false;
         }
         self.expanded.insert(id.to_string());
@@ -43,7 +43,7 @@ impl ExpansionState {
     }
 
     pub fn toggle(&mut self, model: &Model, id: &str) -> bool {
-        if !is_expandable(model, id) {
+        if !is_expandable(model, id) && !is_isolated_decision(model, id) {
             return false;
         }
         if self.expanded.contains(id) {
@@ -69,6 +69,21 @@ impl ExpansionState {
     pub fn prune(&mut self, model: &Model) {
         self.expanded.retain(|id| is_decision(model, id));
     }
+
+    /// A copy of this state with `extra` ids also expanded. The receiver is
+    /// untouched, so a temporary reveal never becomes the user's expansion.
+    pub fn union(&self, extra: &BTreeSet<String>) -> ExpansionState {
+        let mut expanded = self.expanded.clone();
+        expanded.extend(extra.iter().cloned());
+        ExpansionState { expanded }
+    }
+}
+
+/// A decision alone in its graph has no neighbours to reveal, but expansion is
+/// still keyed by node id (the history stack shares one id across versions), so
+/// it stays a harmless, remembered no-op.
+fn is_isolated_decision(model: &Model, id: &str) -> bool {
+    is_decision(model, id) && model.nodes.len() == 1 && model.ghosts.is_empty()
 }
 
 fn is_decision(model: &Model, id: &str) -> bool {
