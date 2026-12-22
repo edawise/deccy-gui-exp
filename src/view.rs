@@ -1,7 +1,7 @@
 //! The window skeleton: chrome, rails, the graph pane and a refusal empty state.
 //! Detail panels and actions arrive in later steps.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -108,6 +108,8 @@ pub struct AppView {
     pub(crate) filters_open: bool,
     pub(crate) actions_open: bool,
     pub(crate) hide_connectors: bool,
+    pub(crate) expansion: crate::expansion::ExpansionState,
+    pub(crate) pre_search_expansion: Option<crate::expansion::ExpansionState>,
     pub(crate) group_by_type: bool,
     pub(crate) group_layout: GroupLayout,
     pub(crate) settings: crate::settings::Settings,
@@ -408,6 +410,8 @@ impl AppView {
             filters_open: false,
             actions_open: false,
             hide_connectors: false,
+            expansion: crate::expansion::ExpansionState::new(),
+            pre_search_expansion: None,
             group_by_type: true,
             group_layout: GroupLayout::Lanes,
             settings: crate::settings::Settings::default(),
@@ -516,17 +520,34 @@ impl AppView {
     pub(crate) fn rebuild_layout(&mut self) {
         self.layout_rev += 1;
         self.layout = self.model.as_ref().map(|model| {
+            let visible = crate::expansion::effective_visible_nodes(
+                model,
+                &self.expansion,
+                self.hide_connectors,
+                self.diff.is_some(),
+            );
+            let layout_by_type = |model: &Model, hide: bool, visible: &BTreeSet<String>| {
+                crate::layout::layout_by_type_with_visible(model, hide, visible)
+            };
+            let layout_by_type_clusters =
+                |model: &Model, hide: bool, visible: &BTreeSet<String>| {
+                    crate::layout::layout_by_type_clusters_with_visible(model, hide, visible)
+                };
+            let layout_visible = |model: &Model,
+                                  positions: &BTreeMap<String, (f32, f32)>,
+                                  hide: bool,
+                                  visible: &BTreeSet<String>| {
+                layout::layout_visible_with(model, positions, hide, visible)
+            };
             if self.group_by_type {
                 match self.group_layout {
-                    GroupLayout::Lanes => {
-                        crate::layout::layout_by_type(model, self.hide_connectors)
-                    }
+                    GroupLayout::Lanes => layout_by_type(model, self.hide_connectors, &visible),
                     GroupLayout::Clusters => {
-                        crate::layout::layout_by_type_clusters(model, self.hide_connectors)
+                        layout_by_type_clusters(model, self.hide_connectors, &visible)
                     }
                 }
             } else {
-                layout::layout_visible(model, &self.positions, self.hide_connectors)
+                layout_visible(model, &self.positions, self.hide_connectors, &visible)
             }
         });
     }
@@ -675,6 +696,119 @@ impl AppView {
         cx.notify();
     }
 
+    /// Reconcile the selection against the currently visible order.
+    pub(crate) fn reconcile_selection_to_visible(&mut self, cx: &mut Context<Self>) {
+        self.sync_selection_from_selected();
+        let before = self.selected.clone();
+        let order = self.visible_order();
+        self.selection.retain(&order);
+        self.selected = self.selection.primary.clone();
+        if self.selected.is_none() {
+            if before.is_some() {
+                self.clear_extras();
+            }
+        } else if self.selected != before {
+            self.refresh_extras(cx);
+        }
+    }
+
+    /// Toggle one decision's expansion, keeping its card anchored on screen.
+    pub(crate) fn toggle_expansion(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.diff.is_some() {
+            return;
+        }
+        let old_screen = self.layout.as_ref().and_then(|layout| {
+            layout
+                .cards
+                .iter()
+                .find(|card| card.id == id)
+                .map(|card| self.viewport.screen(card.rect.centre()))
+        });
+        let Some(model) = self.model.as_ref() else {
+            return;
+        };
+        if !self.expansion.toggle(model, id) {
+            return;
+        }
+        self.rebuild_layout();
+        self.sync_selection_from_selected();
+        let before = self.selected.clone();
+        let order = self.visible_order();
+        self.selection.retain(&order);
+        self.selected = self.selection.primary.clone();
+        if self.selected.is_none() {
+            if before.is_some() {
+                self.clear_extras();
+            }
+        } else if self.selected != before {
+            self.refresh_extras(cx);
+        }
+        if let Some(old) = old_screen {
+            if let Some(new_centre) = self.layout.as_ref().and_then(|layout| {
+                layout
+                    .cards
+                    .iter()
+                    .find(|card| card.id == id)
+                    .map(|card| card.rect.centre())
+            }) {
+                let new_screen = self.viewport.screen(new_centre);
+                self.viewport.pan_by(old.0 - new_screen.0, old.1 - new_screen.1);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Expand every expandable decision (disabled while diff mode is on).
+    pub(crate) fn expand_all(&mut self, cx: &mut Context<Self>) {
+        if self.diff.is_some() {
+            return;
+        }
+        let Some(model) = self.model.clone() else {
+            return;
+        };
+        self.expansion.expand_all(&model);
+        self.rebuild_layout();
+        self.reconcile_selection_to_visible(cx);
+        cx.notify();
+    }
+
+    /// Collapse back to the root decisions (disabled while diff mode is on).
+    pub(crate) fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        if self.diff.is_some() {
+            return;
+        }
+        self.expansion.collapse_all();
+        self.rebuild_layout();
+        self.reconcile_selection_to_visible(cx);
+        cx.notify();
+    }
+
+    /// Temporarily reveal search matches by expanding from the pre-search state.
+    pub(crate) fn refresh_search_expansion(&mut self, cx: &mut Context<Self>) {
+        if self.search.query.is_empty() {
+            if let Some(previous) = self.pre_search_expansion.take() {
+                self.expansion = previous;
+                self.rebuild_layout();
+                self.reconcile_selection_to_visible(cx);
+            }
+            return;
+        }
+        let Some(model) = self.model.clone() else {
+            return;
+        };
+        if self.pre_search_expansion.is_none() {
+            self.pre_search_expansion = Some(self.expansion.clone());
+        }
+        let base = self
+            .pre_search_expansion
+            .clone()
+            .unwrap_or_default();
+        let targets = panels::search_matches(&model, &self.search.query);
+        self.expansion = crate::expansion::reveal_for_search(&model, &base, &targets);
+        self.rebuild_layout();
+        self.reconcile_selection_to_visible(cx);
+    }
+
     /// Show the store's own name (the root's file-name basename only).
     pub(crate) fn store_label(&self) -> String {
         self.root
@@ -693,6 +827,9 @@ impl AppView {
     /// Leave search mode: drop focus from the component input and clear its query.
     pub(crate) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.clear();
+        if let Some(previous) = self.pre_search_expansion.take() {
+            self.expansion = previous;
+        }
         let handle = self.search_input.read(cx).focus_handle(cx);
         if handle.is_focused(window) {
             window.blur(cx);
@@ -700,6 +837,8 @@ impl AppView {
         // `set_value` is silent, so the Change subscriber cannot reactivate the field.
         self.search_input
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.rebuild_layout();
+        self.reconcile_selection_to_visible(cx);
         cx.notify();
     }
 
@@ -725,6 +864,7 @@ impl AppView {
                 let query = self.search_input.read(cx).value().to_string();
                 self.search.query = query;
                 self.search.active = true;
+                self.refresh_search_expansion(cx);
                 cx.notify();
             }
             InputEvent::PressEnter { secondary, shift } => {
@@ -1177,6 +1317,12 @@ impl AppView {
                     self.basis(),
                     "reloading the working tree must not change the displayed basis"
                 );
+                if let Some(model) = self.model.as_ref() {
+                    self.expansion.prune(model);
+                    if let Some(previous) = self.pre_search_expansion.as_mut() {
+                        previous.prune(model);
+                    }
+                }
                 // Manual centres survive for ids the working tree still knows, its ghosts, the
                 // ids the displayed model carries, and the ids the live comparison reports as
                 // removed — those cards are on screen again through the overlay projection.
@@ -1263,6 +1409,7 @@ impl AppView {
         self.diff_refit = true;
         self.fit_pending = true;
         self.fit_hold = true;
+        self.rebuild_layout();
         self.refresh_diff(cx);
         self.start_revisions_listing(cx);
         cx.notify();
@@ -1987,15 +2134,16 @@ impl AppView {
         let Some(model) = self.model.as_ref() else {
             return Vec::new();
         };
+        let visible = crate::expansion::effective_visible_nodes(
+            model,
+            &self.expansion,
+            self.hide_connectors,
+            self.diff.is_some(),
+        );
         model
             .order
             .iter()
-            .filter(|id| {
-                let Some(node) = model.nodes.get(*id) else {
-                    return false;
-                };
-                !self.hide_connectors || node.kind != deccy::record::Kind::Connector
-            })
+            .filter(|id| visible.contains(*id) && model.nodes.contains_key(*id))
             .cloned()
             .collect()
     }
@@ -2171,6 +2319,7 @@ impl AppView {
     }
 
     fn cycle_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.refresh_search_expansion(cx);
         let matches: Vec<String> = self.model.as_ref().map_or_else(Vec::new, |model| {
             panels::search_matches(model, &self.search.query)
                 .into_iter()
@@ -2404,20 +2553,8 @@ impl AppView {
             }
             Intent::Next | Intent::Prev => {
                 let forward = action == Intent::Next;
-                let next = self.model.as_ref().and_then(|model| {
-                    let order: Vec<String> = model
-                        .order
-                        .iter()
-                        .filter(|id| {
-                            !self.hide_connectors
-                                || !model.nodes.get(*id).is_some_and(|node| {
-                                    node.kind == deccy::record::Kind::Connector
-                                })
-                        })
-                        .cloned()
-                        .collect();
-                    next_in_order(&order, self.selected.as_deref(), forward)
-                });
+                let order = self.visible_order();
+                let next = next_in_order(&order, self.selected.as_deref(), forward);
                 if let Some(id) = next {
                     self.select(id, cx);
                 }
@@ -7591,6 +7728,8 @@ mod tests {
         let store = Store::new();
         let fixture = selection_fixture(&store);
         let (view, mut cx) = stage2_window!(cx, store);
+        // Collapsed by default only roots a/c show; these semantics need the full graph.
+        view.update(cx, |view, cx| view.expand_all(cx));
         let order = view.read_with(cx, |view: &super::AppView, _| {
             let model = view.model.as_ref().expect("fixture must load");
             (model.order.clone(), model.ghosts.contains_key(&fixture.ghost))
@@ -7688,6 +7827,7 @@ mod tests {
         let store = Store::new();
         let fixture = selection_fixture(&store);
         let (view, mut cx) = stage2_window!(cx, store);
+        view.update(cx, |view, cx| view.expand_all(cx));
         let (a, b, c) = (fixture.a, fixture.b, fixture.c);
 
         view.update(cx, |view, cx| view.select(a.clone(), cx));
@@ -7722,6 +7862,7 @@ mod tests {
         let store = Store::new();
         let fixture = selection_fixture(&store);
         let (view, mut cx) = stage2_window!(cx, store);
+        view.update(cx, |view, cx| view.expand_all(cx));
         let (a, conn) = (fixture.a, fixture.conn);
 
         // Select decision a plus connector; connector becomes primary.
@@ -7772,6 +7913,7 @@ mod tests {
         let store = Store::new();
         let fixture = selection_fixture(&store);
         let (view, mut cx) = stage2_window!(cx, store);
+        view.update(cx, |view, cx| view.expand_all(cx));
         let (a, b) = (fixture.a, fixture.b);
         view.update(cx, |view, cx| {
             view.select(a.clone(), cx);
@@ -7809,6 +7951,7 @@ mod tests {
         let store = Store::new();
         let fixture = selection_fixture(&store);
         let (view, mut cx) = stage2_window!(cx, store);
+        view.update(cx, |view, cx| view.expand_all(cx));
         let (a, b, c) = (fixture.a, fixture.b, fixture.c);
         view.update(cx, |view, cx| {
             view.select(a.clone(), cx);
@@ -7851,6 +7994,7 @@ mod tests {
         let store = Store::new();
         let fixture = selection_fixture(&store);
         let (view, mut cx) = stage2_window!(cx, store);
+        view.update(cx, |view, cx| view.expand_all(cx));
         let (a, b, c) = (fixture.a, fixture.b, fixture.c);
         view.update(cx, |view, cx| {
             view.select(a.clone(), cx);
@@ -7903,6 +8047,7 @@ mod tests {
         let store = Store::new();
         let fixture = selection_fixture(&store);
         let (view, mut cx) = stage2_window!(cx, store);
+        view.update(cx, |view, cx| view.expand_all(cx));
         let (a, b, c) = (fixture.a.clone(), fixture.b.clone(), fixture.c.clone());
         let conn = fixture.conn.clone();
 
@@ -7944,6 +8089,102 @@ mod tests {
         });
     }
 
+    /// JUDGE (expansion): j/k must navigate the *visible* set only. In the
+    /// collapsed-by-default fixture the visible decisions are the roots b and
+    /// c (a is b's conclusion via the connector, so a is hidden), so k/j at
+    /// the visible-set boundaries must wrap within {b, c}, not stall on the
+    /// hidden a / connector that follow in the full store order.
+    #[gpui::test]
+    fn judge_jk_navigation_only_sees_visible_nodes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt;
+        init_stage2(cx);
+        let store = Store::new();
+        let fixture = selection_fixture(&store);
+        let (view, mut cx) = stage2_window!(cx, store);
+        let (a, b, c) = (fixture.a.clone(), fixture.b.clone(), fixture.c.clone());
+        let visible = view.read_with(cx, |view: &super::AppView, _| view.visible_order());
+        assert_eq!(
+            visible,
+            vec![b.clone(), c.clone()],
+            "premise: collapsed default shows only roots b and c: {visible:?}"
+        );
+        view.update(cx, |view, cx| view.select(b.clone(), cx));
+        draw_stage2(&mut cx, 2);
+        // k from the first visible node wraps to the last visible node (c).
+        // Walking the full store order instead would land on hidden a and stall.
+        cx.update(|window, cx| window.press("k", cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(
+                view.selected.as_deref(),
+                Some(c.as_str()),
+                "k must wrap within the visible set to c, skipping hidden a rather than stalling"
+            );
+            assert!(!view.is_selected(&a), "hidden a must never be selected by k");
+        });
+        // j from the last visible node wraps back to the first visible node (b),
+        // not to the hidden connector that follows c in the full store order.
+        cx.update(|window, cx| window.press("j", cx));
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(
+                view.selected.as_deref(),
+                Some(b.as_str()),
+                "j must wrap within the visible set back to b"
+            );
+            assert!(!view.is_selected(&a), "hidden a must never be selected by j");
+        });
+    }
+
+    /// JUDGE (expansion): search temporarily reveals hidden matches, but when
+    /// the query narrows so a selected match is hidden again, the selection
+    /// must reconcile to the visible set (as collapsing/hiding connectors do)
+    /// instead of pointing at a card that is no longer laid out.
+    #[gpui::test]
+    fn judge_search_narrowing_reconciles_selection_hidden_again(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_stage2(cx);
+        let store = Store::new();
+        let fixture = selection_fixture(&store);
+        let (view, mut cx) = stage2_window!(cx, store);
+        let a = fixture.a.clone();
+        // a is hidden by default (b's conclusion). Searching its full id
+        // (unique to a) reveals it and cycling selects it.
+        view.update(cx, |view, cx| {
+            view.search.query = a.clone();
+            view.refresh_search_expansion(cx);
+            view.cycle_search(true, cx);
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert_eq!(
+                view.selected.as_deref(),
+                Some(a.as_str()),
+                "premise: search revealed and selected hidden a"
+            );
+        });
+        // Narrowing to a non-matching query (still active) re-hides a.
+        view.update(cx, |view, cx| {
+            view.search.query = "no-match-zzz".to_string();
+            view.refresh_search_expansion(cx);
+        });
+        view.read_with(cx, |view: &super::AppView, _| {
+            assert!(
+                !view.visible_order().contains(&a),
+                "premise: a is hidden again after narrowing: {:?}",
+                view.visible_order()
+            );
+            assert_eq!(
+                view.selected, None,
+                "a selection hidden by search narrowing must be reconciled away"
+            );
+            assert!(
+                view.selected_ids().is_empty(),
+                "no hidden node may remain in the effective selection"
+            );
+        });
+    }
+
     #[gpui::test]
     fn stage_b1_direct_assignment_and_ghost_rejection_keep_selection_invariants(
         cx: &mut gpui::TestAppContext,
@@ -7952,6 +8193,7 @@ mod tests {
         let store = Store::new();
         let fixture = selection_fixture(&store);
         let (view, mut cx) = stage2_window!(cx, store);
+        view.update(cx, |view, cx| view.expand_all(cx));
         let (a, b, c) = (fixture.a, fixture.b, fixture.c);
         let ghost = fixture.ghost;
         let unknown = "p".repeat(32);
@@ -8059,6 +8301,7 @@ mod tests {
         )
         .expect("rewrite c with rationale");
         let (view, mut cx) = stage2_window!(cx, store);
+        view.update(cx, |view, cx| view.expand_all(cx));
 
         view.update(cx, |view, cx| {
             view.select(a.clone(), cx);
@@ -8115,6 +8358,7 @@ mod tests {
         let store = Store::new();
         let fixture = selection_fixture(&store);
         let (view, mut cx) = stage2_window!(cx, store);
+        view.update(cx, |view, cx| view.expand_all(cx));
         let (a, b, conn) = (fixture.a, fixture.b, fixture.conn);
 
         // Decision primary with a connector extra: hiding drops the extra and keeps a,
