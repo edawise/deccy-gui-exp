@@ -22,7 +22,11 @@ mod watch;
 #[cfg(test)]
 mod agent_ui_tests;
 #[cfg(test)]
+mod expansion_regression_tests;
+#[cfg(test)]
 mod expansion_tests;
+#[cfg(test)]
+mod layout_stability_tests;
 
 use std::env;
 use std::fs;

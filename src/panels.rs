@@ -6748,9 +6748,18 @@ fn later() {}
         let (a, b, c, _d, _e) = overlay_fixture(&store);
         let (view, mut cx) = stage5_mount!(cx, store.root.clone());
 
-        // `c` joins `a` and `b`; the overlay marks it removed.
+        // `c` joins `a` and `b`; the overlay marks it removed. Diff mode now
+        // respects expansion, so premise `a` must be expanded for `c`/`b` to
+        // be drawn at all (an unreachable removed card no longer appears).
         let result = overlay_result(&[(&c, crate::diff_engine::Mark::Removed)]);
+        let premise = a.clone();
         view.update(cx, |view, cx| {
+            if let Some(model) = view.model.clone() {
+                assert!(
+                    view.expansion.expand(&model, &premise),
+                    "premise {premise} must be expandable so the removed connector is drawn"
+                );
+            }
             view.hide_connectors = false;
             view.diff = Some(overlay_state(Some(result.clone()), true));
             view.rebuild_layout();
@@ -8679,7 +8688,16 @@ fn later() {}
             .map(|(id, mark)| (id.as_str(), *mark))
             .collect();
         let result = overlay_result(&refs);
+        // Diff mode respects expansion: expand premise `a` so conclusion `b`
+        // is drawn and the connector can condense instead of vanishing.
+        let premise = a.to_string();
         view.update(cx, |view, cx| {
+            if let Some(model) = view.model.clone() {
+                assert!(
+                    view.expansion.expand(&model, &premise),
+                    "premise {premise} must be expandable so the condensed arrow is drawn"
+                );
+            }
             view.hide_connectors = true;
             view.diff = Some(overlay_state(Some(result), true));
             view.rebuild_layout();
@@ -8818,7 +8836,18 @@ fn later() {}
             (&c1, crate::diff_engine::Mark::Added),
             (&c2, crate::diff_engine::Mark::Removed),
         ]);
+        // Diff mode respects expansion: expand both premises so every
+        // conclusion is drawn and the chain condenses by fan-in x fan-out.
+        let premises = (a.clone(), d.clone());
         view.update(cx, |view, cx| {
+            if let Some(model) = view.model.clone() {
+                for premise in [&premises.0, &premises.1] {
+                    assert!(
+                        view.expansion.expand(&model, premise),
+                        "premise {premise} must be expandable so its conclusions are drawn"
+                    );
+                }
+            }
             view.hide_connectors = true;
             view.diff = Some(overlay_state(Some(result), true));
             view.rebuild_layout();

@@ -4321,13 +4321,18 @@ mod tests {
         diff_init(cx);
         let connector_id = id('l');
         let pinned = id('m');
+        let premise = id('n');
         let store = Store::new("impact-model");
         store.write(&decision(&pinned, "Pinned decision"));
+        store.write(&decision(&premise, "Premise decision"));
+        // The connector needs a premise tail as well as its pinned head: diff
+        // mode now respects expansion, so the connector is only selectable
+        // when its premise is expanded and the link is actually drawn.
         store.write(&connector(
             &connector_id,
             "Check",
             vec![deccy::record::Pin::new(pinned.clone(), "a".repeat(64))],
-            Vec::new(),
+            vec![deccy::record::Pin::new(premise.clone(), "a".repeat(64))],
         ));
         let (view, mut cx) = diff_mount!(cx, store.path().to_path_buf());
         assert!(
@@ -4376,7 +4381,14 @@ mod tests {
             to_snapshot: deccy::diff::Snapshot::new(),
             marks: BTreeMap::new(),
         };
+        let premise_id = premise.clone();
         view.update(cx, |view, cx| {
+            if let Some(model) = view.model.clone() {
+                assert!(
+                    view.expansion.expand(&model, &premise_id),
+                    "the premise must be expandable so the connector is drawn in diff mode"
+                );
+            }
             view.diff = Some(answered_state(result));
             view.selected = None;
             cx.notify();
