@@ -86,7 +86,7 @@ Toggling **`hide connectors`** in the `settings` dialog (or setting `"hideEvalua
 
 - **Condensed Arrows**: Every connector card is removed from the canvas, and each `premise → connector → conclusion` chain is replaced by a direct `premise → conclusion` arrow (one arrow per distinct premise/conclusion pair). In the flow layout, a condensed arrow spanning multiple ranks is rerouted around any intermediate visible card it would otherwise pass through.
 - **Preserved Warning & Problem Flags**: Each condensed arrow carries the logical OR of the `stale`, `unpinned`, `dangling`, and `cycle` flags from every hop in the chain. If either hop through a hidden connector is stale, unpinned, dangling, or part of a cycle, the resulting direct arrow still renders with the corresponding color and dashed style.
-- **Selection & Refit**: When you turn `hide connectors` on, if a connector was currently selected it is deselected, and the viewport automatically refits to the condensed graph.
+- **Selection & Refit**: When you turn `hide connectors` on, if a connector was currently selected it is deselected, and the viewport automatically refits to the condensed graph. This toggle is an arrangement change, so the arrangement is recalculated once; visibility changes such as expanding/collapsing afterwards only filter the cached arrangement (see [Stable Arrangement](interface-and-graph.md#stable-arrangement-computed-once)).
 - **Navigation, Search & Neighbourhoods**:
   - `j` / `k` (`↓` / `↑`) keyboard navigation and search match cycling (`Enter` / `Shift-Enter`) skip hidden connectors.
   - Selecting a decision keeps all decisions connected to it through a hidden connector at full brightness (two-hop visible neighbours).
@@ -102,7 +102,7 @@ Toggling **`group nodes by type`** in the `settings` dialog (or setting `"groupB
   - **`clusters`**: Each type becomes a compact bounded box whose members are packed in rows by ascending rank then id. The boxes are tiled in a balanced 2D grid (about `ceil(sqrt(n))` columns, row-major in type order) with reserved headers. Edges are still orthogonal full polylines from source bottom-centre to target top-centre; forward edges run from lower to higher rank, and back/cycle edges loop outside every cluster.
   - Both grouped modes follow the same interaction rules. Free card dragging is disabled — pressing a card selects it, but automatic grouped placement wins.
 - **Flow (`false`)**: The automatic top-to-bottom layered layout is used, edges are cubic Bézier curves, and cards can be freely dragged to manual positions that persist across reloads. Toggling back to grouped keeps those manual positions in memory (ignored while grouped) and restores them in flow mode.
-- **Refit & Composition**: Toggling grouping rebuilds the layout and refits the viewport, and composes with `hide connectors` (concealed connector types leave no lane).
+- **Refit & Composition**: Toggling grouping (`groupByType` or `groupLayout`) rebuilds the layout and refits the viewport, and composes with `hide connectors` (concealed connector types leave no lane). These toggles are arrangement changes and recalculate the arrangement once. Expanding/collapsing, `expand all` / `collapse all`, and search reveal/clear are visibility-only: they show or hide cards, lanes/clusters, and edges from the cached fixed arrangement without moving the rest — existing lanes/clusters keep their rects, empty ones are hidden, and new ones appear when their types become visible. Bounds and fit (`f`) still use the currently visible cards. See [Stable Arrangement](interface-and-graph.md#stable-arrangement-computed-once).
 
 ---
 
@@ -133,6 +133,7 @@ During a background reload, the current graph remains on screen until the new mo
 - **Viewport (Zoom & Pan)**: Preserved across both automatic watcher reloads and manual reloads (`r` / `reload`). Zoom-out stops at a looser floor slightly beyond fit-to-current-pane (about 0.8× the fit ratio) without snapping or re-centring the viewport; zoom-in is unbounded.
 - **Selection**: Preserved if the selected node ID still exists in the reloaded store (and its rationale/details refresh automatically); cleared if the node was removed.
 - **Manual Card Positions**: In the flow layout (`groupByType: false`), any card you dragged to a custom position keeps its position as long as its ID remains in the store. Positions for deleted IDs are dropped. While grouped mode is on, manual positions are kept in memory but ignored, and toggling back to flow restores them.
+- **Arrangement**: A reload that changes the graph structure recalculates the arrangement once. Visibility alone (expansion state, search reveal/clear) never does — it only filters the cached arrangement, so cards that stay visible keep their exact positions. See [Stable Arrangement](interface-and-graph.md#stable-arrangement-computed-once).
 
 ### Error Recovery on Reload Refusal
 

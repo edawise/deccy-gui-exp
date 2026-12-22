@@ -56,6 +56,15 @@ In grouped mode:
 
 Toggling `group nodes by type`, switching between `lanes` and `clusters`, or toggling `hide connectors` in the settings dialog rebuilds the layout and refits the graph to the pane; the toggles compose, so hidden connector types leave no group behind. Grouped rendering works the same under `hide connectors`, the diff overlay, and search/filter dimming.
 
+### Stable Arrangement (Computed Once)
+
+The arrangement of the whole graph — every card, lane/cluster, and edge — is computed once and cached. Visibility changes only show or hide cards, lanes, and edges from that fixed arrangement; they do not recalculate it:
+
+- **Visibility only**: Expanding/collapsing a card, `expand all` / `collapse all`, search reveal/clear, and diff enter/leave when the visible set changes. Previously visible cards keep their exact positions, newly revealed cards appear at their precomputed positions, and collapsing hides cards without moving the rest.
+- **Grouped layouts**: Existing lanes/clusters keep their rects when members are added; empty lanes/clusters are hidden; new lanes/clusters appear at their precomputed rects when their types become visible. Manual flow positions are still preserved but ignored in grouped mode, as before.
+- **Recalculated only on arrangement changes**: A model reload/structure change, the `hide connectors` toggle, the `group nodes by type` / `lanes` ↔ `clusters` toggles, a manual card drag (flow mode), or `reset` layout.
+- **Bounds still follow visibility**: Bounds, fit (`f`), and the fit centre are recomputed from the currently visible cards, even though those cards keep their fixed arrangement positions.
+
 ### Node Cards
 
 Cards are drawn in front of edges and come in three shapes:
@@ -147,15 +156,16 @@ The graph is **view-only expandable**: expanding and collapsing changes only wha
 - **Viewport**: Toggling a card anchors it — the view pans so the card stays at the same screen position, with no refit. Press `f` to fit the currently visible graph.
 - **Search reveal**: While a search query is active, hidden matches are temporarily revealed (see the Search section below). Clearing the search restores the pre-search expansion for unrelated search-only reveals. The selected node is the exception: it remains selected, visible and open — its reveal path stays expanded, and its own expansion flag made during search is kept (a root or already-visible selection is untouched).
 - **Diff mode**: Respects the current expansion state — the same visible graph as the working graph, plus diff marks/overlay on the visible nodes — with expansion controls disabled; removed cards not reachable under the current expansion are not shown, so expand the roots before entering diff mode to inspect hidden parts. Leaving diff mode leaves your expansion state as it was (see [Diff Overlay](#diff-overlay)).
-- **Visible-only consequences**: Every layout — flow, grouped `lanes`, and grouped `clusters` — draws only the visible cards, groups/lanes, and edges (manual flow positions are preserved by ID for when a card reappears). Selection, `j`/`k` navigation, marquee and `Shift`-click ranges, the `ask agent` selection, and context menus likewise only see visible real nodes; collapsing a card drops any selection that is no longer visible (clearing a search instead keeps the selected node visible/open, as above).
+- **Stable positions**: Expanding and collapsing only show or hide cards, lanes/clusters, and edges from the cached fixed arrangement (see [Stable Arrangement](#stable-arrangement-computed-once)) — revealed cards take their precomputed positions and the rest do not move.
+- **Visible-only consequences**: Every layout — flow, grouped `lanes`, and grouped `clusters` — draws only the visible cards, groups/lanes, and edges, filtered from the full arrangement (manual flow positions are preserved by ID for when a card reappears). Selection, `j`/`k` navigation, marquee and `Shift`-click ranges, the `ask agent` selection, and context menus likewise only see visible real nodes; collapsing a card drops any selection that is no longer visible (clearing a search instead keeps the selected node visible/open, as above).
 
 ### Moving Cards & Resetting Layout
 
 Free card dragging is a **flow-layout-only** feature: in grouped-by-type mode (the default) a card press selects the card but never starts a drag, and the lane placement always wins.
 
-- **Drag a Card (flow layout only)**: With `group nodes by type` turned off, click and drag any node card to reposition it. The dragged card renders on top of all other cards while moving, and all attached edges re-route smoothly in real time.
+- **Drag a Card (flow layout only)**: With `group nodes by type` turned off, click and drag any node card to reposition it. The dragged card renders on top of all other cards while moving, and all attached edges re-route smoothly in real time. A drag is an arrangement change, so the arrangement is recalculated with the new manual position; by contrast, expanding/collapsing does not recalculate it (see [Stable Arrangement](#stable-arrangement-computed-once)).
 - **Persistence Across Reloads**: Manual card positions are kept in memory across automatic file-watcher reloads and manual reloads (`r`) for as long as the node ID remains in the store. While grouped mode is on they are preserved but ignored, and toggling back to flow restores them.
-- **Reset Layout**: Moving any card reveals a `reset` button on the right side of the top toolbar. Clicking `reset` discards all manual card positions, restores the automatic layout for the active mode, and refits the graph to the pane.
+- **Reset Layout**: Moving any card reveals a `reset` button on the right side of the top toolbar. Clicking `reset` discards all manual card positions, recalculates the automatic arrangement for the active mode, and refits the graph to the pane.
 
 ---
 

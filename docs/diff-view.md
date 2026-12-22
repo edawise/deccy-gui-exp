@@ -19,7 +19,7 @@ remains the only writer, and the top bar's `actions` dropdown remains the place 
 - Entering opens the **left pane** (300px, resizable) beside the graph and starts a comparison, and lists the repository's recent revisions for the history half. The first request compares the default `from` side described below against the working tree. While it runs, the changelist says `computing diff…` and the bottom feedback bar says `computing diff…`. The right rail keeps only its `Details` and `Rationale` tabs; entering diff mode does not change the rail tab.
 - Leave diff mode with `d` again, the toolbar `diff` button, or the **`✕`** button beside the history `From`/`To` toggle (tooltip `Leave diff mode`). Closing restores the working-tree model, drops a selection that named a card only the overlay had, cancels any compute or text-diff load still in flight, and clears the centre text-diff viewer.
 - **`Esc`** with the centre text-diff viewer open closes the viewer first (after any open editor); it does not leave diff mode or clear the selection. A second `Esc` follows the normal [Escape priority](shortcuts.md#escape-key-priority).
-- Entering, leaving, choosing a side and clicking `↻` all refit the graph viewport. A store reload recomputes a live comparison but never refits; see [Graph Overlay](#graph-overlay).
+- Entering, leaving, choosing a side and clicking `↻` all refit the graph viewport. That refit is viewport-only over the currently visible cards; diff enter/leave by itself does not recalculate the arrangement — when the visible set changes it only shows/hides cards, lanes/clusters, and edges from the fixed arrangement, so cards that stay visible keep their exact positions (see [Stable Arrangement](interface-and-graph.md#stable-arrangement-computed-once)). A store reload recomputes a live comparison but never refits; see [Graph Overlay](#graph-overlay).
 
 ## Sides, History and the Left Pane
 
@@ -235,10 +235,18 @@ Leaving diff mode with `d`, the `actions` dropdown's `diff` row or the pane's `�
 working-tree model and every affordance.
 
 Entering or leaving diff mode, choosing a side, clicking `↻` and clicking `✕`
-all refit the viewport to the displayed graph. A store reload recomputes the live comparison
+all refit the viewport to the displayed graph. This does not by itself recalculate the
+arrangement: when entering/leaving diff changes the visible set, cards, lanes/clusters, and
+edges are only shown or hidden from the fixed arrangement — previously visible cards keep
+their exact (and grouped lanes/clusters keep their) positions, newly revealed cards appear at
+their precomputed positions, and empty lanes/clusters are hidden. Bounds and fit still use
+the currently visible cards. A different displayed model (for example a revision snapshot or
+`from`-only removed cards) is a structure change and recalculates the arrangement once, as a
+model reload does. A store reload recomputes the live comparison
 while keeping the displayed basis, zoom and pan. Search, spotlight filters and neighbourhood dimming
 keep working over the overlaid graph; see [Interface & Graph
-Navigation](interface-and-graph.md#diff-overlay).
+Navigation](interface-and-graph.md#diff-overlay) and
+[Stable Arrangement](interface-and-graph.md#stable-arrangement-computed-once).
 
 ## Failures
 
