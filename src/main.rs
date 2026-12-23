@@ -145,6 +145,31 @@ fn main() {
             s.panels.drawer_open = true;
             s.panels.drawer_tab = app_state::DrawerTab::Outputs;
         }),
+        // Stage 2/4 will mount the history overlay slot here. Until then the
+        // persistent history panel is the closest real state: ensure it is
+        // expanded so the scene renders the full history surface.
+        ("history", |s: &mut AppState| {
+            if s.history().is_collapsed() {
+                s.toggle_history_panel();
+            }
+        }),
+        ("compare", |s: &mut AppState| {
+            s.open_compare();
+        }),
+        // Stage 4A/4B will turn on the accumulated multi-branch view here
+        // (primary branch working-tree focus, base at its fork/root, plus
+        // marks from every selected branch). Today set the closest existing
+        // real state: the expanded history panel with an anchored range
+        // (head -> working tree) so the range/provisional path renders.
+        ("accumulated-diff", |s: &mut AppState| {
+            if s.history().is_collapsed() {
+                s.toggle_history_panel();
+            }
+            s.toggle_history_anchor();
+        }),
+        ("conflict", |s: &mut AppState| {
+            s.open_conflict_mode();
+        }),
         ("settings", |s: &mut AppState| s.panels.settings_open = true),
         ("actions", |s: &mut AppState| s.panels.actions_open = true),
         ("filters", |s: &mut AppState| s.panels.filters_open = true),
