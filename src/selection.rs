@@ -1,8 +1,8 @@
 //! Pure multi-node selection state machine for the graph pane (Stage B1).
 //!
-//! This module is deliberately GPUI-free. The graph's primary/focused node stays in
-//! `AppView.selected`; the extra selected nodes and the shift-range anchor live
-//! alongside it. `AppView` adapts its visible store order into the `order` slice
+//! This module is deliberately UI-free. The graph's primary/focused node stays in
+//! `AppState`; the extra selected nodes and the shift-range anchor live
+//! alongside it. `AppState` adapts its visible store order into the `order` slice
 //! each operation takes: `model.order` filtered to ids that are real nodes in
 //! `model.nodes` (never ghosts or unknown ids) and, while `hide_connectors` is on,
 //! omitting connector nodes. Any id not present in `order` is ineligible and must
@@ -306,7 +306,11 @@ mod tests {
 
         // A ghost/unknown/hidden id is not in the visible order: never selected.
         selection.select_only("ghost", &order);
-        assert_eq!(selection.primary(), Some("b"), "ineligible plain click is a no-op");
+        assert_eq!(
+            selection.primary(),
+            Some("b"),
+            "ineligible plain click is a no-op"
+        );
         assert!(selection.extras().is_empty());
         assert!(!selection.contains("ghost"));
     }
@@ -320,7 +324,14 @@ mod tests {
         // Adding makes the new node primary and keeps the old primary selected.
         selection.toggle("d", &order);
         assert_eq!(selection.primary(), Some("d"));
-        assert_eq!(selection.extras().iter().map(String::as_str).collect::<Vec<_>>(), vec!["b"]);
+        assert_eq!(
+            selection
+                .extras()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["b"]
+        );
         assert_eq!(ids(&selection, &order), vec!["b", "d"]);
 
         selection.toggle("a", &order);
@@ -381,7 +392,11 @@ mod tests {
         assert_eq!(selection.primary(), Some("d"));
         assert!(selection.contains("a") == false);
         assert_eq!(ids(&selection, &order), vec!["b", "c", "d"]);
-        assert_eq!(selection.anchor(), Some("b"), "shift-click keeps the plain-click anchor");
+        assert_eq!(
+            selection.anchor(),
+            Some("b"),
+            "shift-click keeps the plain-click anchor"
+        );
 
         // Reversed range b..a unions with the current selection: nothing is lost.
         selection.extend("a", &order);
@@ -413,7 +428,10 @@ mod tests {
         assert_eq!(ids(&selection, &visible), vec!["a", "b", "d"]);
         assert!(!selection.contains("c"));
         selection.toggle("c", &visible);
-        assert!(!selection.contains("c"), "an id outside the visible order is ignored");
+        assert!(
+            !selection.contains("c"),
+            "an id outside the visible order is ignored"
+        );
     }
 
     #[test]

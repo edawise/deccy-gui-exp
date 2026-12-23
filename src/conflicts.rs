@@ -489,10 +489,7 @@ fn path_refusal(path: &str, why: &str) -> deccy::refusal::Refusal {
 /// normalized repo-relative spelling. Rejects absolute paths, `..`
 /// components, symlinks in any existing component, and anything escaping
 /// the canonical root. Spaces and non-ASCII names pass through verbatim.
-pub(crate) fn validate_path(
-    root: &Path,
-    path: &str,
-) -> Result<SafePath, deccy::refusal::Refusal> {
+pub(crate) fn validate_path(root: &Path, path: &str) -> Result<SafePath, deccy::refusal::Refusal> {
     if path.is_empty() || path.contains('\0') {
         return Err(path_refusal(path, "empty or contains NUL"));
     }
@@ -1416,9 +1413,7 @@ fn load_jj(
             }
         }
         if unresolved {
-            if let Some((parent_sides, parent_base)) =
-                jj_sides_from_parents(root, path_var, safe)
-            {
+            if let Some((parent_sides, parent_base)) = jj_sides_from_parents(root, path_var, safe) {
                 if parent_sides.len() == sides.len() {
                     sides = parent_sides;
                     if base.is_none() {
@@ -1428,9 +1423,7 @@ fn load_jj(
             }
         }
     }
-    if sides.is_empty()
-        && jj_still_listed(root, path_var, &safe.relative).unwrap_or(false)
-    {
+    if sides.is_empty() && jj_still_listed(root, path_var, &safe.relative).unwrap_or(false) {
         // Last resort: the conflicted commit's parents (or nearest merge
         // ancestor's parents) via read-only `jj file show`.
         if let Some((parent_sides, parent_base)) = jj_sides_from_parents(root, path_var, safe) {
@@ -1566,11 +1559,7 @@ fn resolve_jj_base(
 /// Used when the working file is missing (or otherwise unusable) but `@`
 /// still lists the path conflicted. Returns the parse and whether it was
 /// exact UTF-8 (`true`) or a lossy label-only parse (`false`).
-fn jj_stored_parsed(
-    root: &Path,
-    path_var: &OsStr,
-    safe: &SafePath,
-) -> Option<(JjParsed, bool)> {
+fn jj_stored_parsed(root: &Path, path_var: &OsStr, safe: &SafePath) -> Option<(JjParsed, bool)> {
     let output = jj_file_show_raw(root, path_var, "@", &safe.relative).ok()?;
     if !output.status.success() || output.stdout.len() > 16 * 1024 * 1024 {
         return None;
@@ -1668,12 +1657,7 @@ fn jj_parent_infos(root: &Path, path_var: &OsStr, revision: &str) -> Vec<JjParen
 }
 
 /// Whether `jj resolve --list -r <revision>` lists `relative`, read-only.
-fn jj_listed_at_revision(
-    root: &Path,
-    path_var: &OsStr,
-    revision: &str,
-    relative: &str,
-) -> bool {
+fn jj_listed_at_revision(root: &Path, path_var: &OsStr, revision: &str, relative: &str) -> bool {
     let args = vec![
         "resolve".to_string(),
         "--list".to_string(),
@@ -1890,12 +1874,10 @@ pub fn take_side(
     // still be listed by `resolve --list` at `@` (read-only). Legitimate
     // modify/delete conflicts have stages/listing, so they still pass.
     let is_conflicted = match backend {
-        deccy::vcs::Backend::Git => {
-            match git_unmerged(root, path_var, &safe.relative) {
-                Ok(stages) => !stages.is_empty(),
-                Err(refusal) => return Err(fail(false, refusal)),
-            }
-        }
+        deccy::vcs::Backend::Git => match git_unmerged(root, path_var, &safe.relative) {
+            Ok(stages) => !stages.is_empty(),
+            Err(refusal) => return Err(fail(false, refusal)),
+        },
         deccy::vcs::Backend::Jj => match jj_still_listed(root, path_var, &safe.relative) {
             Ok(listed) => listed,
             Err(refusal) => return Err(fail(false, refusal)),
@@ -2058,18 +2040,20 @@ pub fn resolve_regions(
             .with_evidence(format!("region: {}", index + 1)));
         };
         let text = match choice {
-            RegionChoice::Side(side_index) => region.sides.get(*side_index).cloned().ok_or_else(|| {
-                deccy::refusal::Refusal::new(format!(
-                    "invalid side {side_index} for region {} of {}: the region has {} side(s)",
-                    index + 1,
-                    doc.path,
-                    region.sides.len()
-                ))
-                .with_evidence(format!("path: {}", doc.path))
-                .with_evidence(format!("region: {}", index + 1))
-                .with_evidence(format!("side index: {side_index}"))
-                .with_evidence(format!("side count: {}", region.sides.len()))
-            })?,
+            RegionChoice::Side(side_index) => {
+                region.sides.get(*side_index).cloned().ok_or_else(|| {
+                    deccy::refusal::Refusal::new(format!(
+                        "invalid side {side_index} for region {} of {}: the region has {} side(s)",
+                        index + 1,
+                        doc.path,
+                        region.sides.len()
+                    ))
+                    .with_evidence(format!("path: {}", doc.path))
+                    .with_evidence(format!("region: {}", index + 1))
+                    .with_evidence(format!("side index: {side_index}"))
+                    .with_evidence(format!("side count: {}", region.sides.len()))
+                })?
+            }
             RegionChoice::Both => {
                 if region.sides.len() < 2 {
                     return Err(deccy::refusal::Refusal::new(format!(
@@ -2187,7 +2171,8 @@ fn parse_git_region_spans(raw: &str) -> Option<Vec<(usize, usize, ConflictRegion
                     }
                 }
                 State::Base => {
-                    if is_marker(content, '<') || is_marker(content, '|') || is_marker(content, '>') {
+                    if is_marker(content, '<') || is_marker(content, '|') || is_marker(content, '>')
+                    {
                         return None;
                     } else if is_separator(content) {
                         state = State::Theirs;
@@ -2266,8 +2251,10 @@ fn parse_jj_region_spans(raw: &str) -> Option<Vec<(usize, usize)>> {
 /// way the parsed regions must equal the document's regions exactly.
 fn find_region_spans(raw: &str, doc_regions: &[ConflictRegion]) -> Option<Vec<(usize, usize)>> {
     if let Some(git_spans) = parse_git_region_spans(raw) {
-        let parsed: Vec<ConflictRegion> =
-            git_spans.iter().map(|(_, _, region)| region.clone()).collect();
+        let parsed: Vec<ConflictRegion> = git_spans
+            .iter()
+            .map(|(_, _, region)| region.clone())
+            .collect();
         if parsed == doc_regions {
             return Some(
                 git_spans

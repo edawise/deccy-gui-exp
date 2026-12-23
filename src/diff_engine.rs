@@ -1,5 +1,5 @@
 //! The diff engine: one pure question — what changed between two sides of a store — answered
-//! from `deccy`'s own graph diff, with no gpui type, no rendering and no state of its own.
+//! from `deccy`'s own graph diff, with no UI type, no rendering and no state of its own.
 //!
 //! Three layers, each smaller than the one above it:
 //!
@@ -1392,7 +1392,13 @@ mod tests {
     fn text_diff_full_keeps_every_line_with_no_hunk_headers() {
         let from: String = (1..=20).map(|line| format!("l{line}\n")).collect();
         let to: String = (1..=20)
-            .map(|line| if line == 2 { "l2-new\n".to_string() } else { format!("l{line}\n") })
+            .map(|line| {
+                if line == 2 {
+                    "l2-new\n".to_string()
+                } else {
+                    format!("l{line}\n")
+                }
+            })
             .collect();
         let result = text_diff_full(from.as_bytes(), to.as_bytes());
         let lines = all_lines(&result);
@@ -1405,9 +1411,18 @@ mod tests {
             21,
             "20 context-or-change lines plus one replacement line: {lines:?}"
         );
-        assert_eq!(lines[0], (LineKind::Context, Some(1), Some(1), "l1".to_string()));
-        assert_eq!(lines[1], (LineKind::Removed, Some(2), None, "l2".to_string()));
-        assert_eq!(lines[2], (LineKind::Added, None, Some(2), "l2-new".to_string()));
+        assert_eq!(
+            lines[0],
+            (LineKind::Context, Some(1), Some(1), "l1".to_string())
+        );
+        assert_eq!(
+            lines[1],
+            (LineKind::Removed, Some(2), None, "l2".to_string())
+        );
+        assert_eq!(
+            lines[2],
+            (LineKind::Added, None, Some(2), "l2-new".to_string())
+        );
         assert_eq!(
             lines.last().unwrap(),
             &(LineKind::Context, Some(20), Some(20), "l20".to_string()),
@@ -1481,10 +1496,7 @@ mod tests {
     fn text_diff_full_classifies_binary_and_oversized_like_text_diff() {
         let binary = [0xff, 0xfe, 0x00];
         assert_eq!(text_diff_full(&binary, b"x\n"), text_diff(&binary, b"x\n"));
-        assert_eq!(
-            text_diff_full(b"x\n", &binary),
-            text_diff(b"x\n", &binary)
-        );
+        assert_eq!(text_diff_full(b"x\n", &binary), text_diff(b"x\n", &binary));
         let oversized = "x".repeat(MAX_TEXT_BYTES + 1);
         assert_eq!(
             text_diff_full(oversized.as_bytes(), b"x\n"),

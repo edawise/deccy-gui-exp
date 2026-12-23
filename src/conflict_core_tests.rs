@@ -161,8 +161,13 @@ fn jj(root: &Path, args: &[&str]) -> String {
 fn list_none_backend_is_ok_empty() {
     let temp = TempDir::new("none-backend");
     let listed = conflicts::list(temp.path(), Backend::None, path_var().as_os_str())
-        .unwrap_or_else(|refusal| panic!("Backend::None must list nothing, got refusal: {refusal}"));
-    assert!(listed.is_empty(), "Backend::None lists no conflicts: {listed:?}");
+        .unwrap_or_else(|refusal| {
+            panic!("Backend::None must list nothing, got refusal: {refusal}")
+        });
+    assert!(
+        listed.is_empty(),
+        "Backend::None lists no conflicts: {listed:?}"
+    );
 }
 
 #[test]
@@ -179,7 +184,10 @@ fn git_list_clean_repo_is_ok_empty() {
 
     let listed = conflicts::list(temp.path(), Backend::Git, path_var().as_os_str())
         .unwrap_or_else(|refusal| panic!("a clean git repo must list clean: {refusal}"));
-    assert!(listed.is_empty(), "a clean repo has no conflicts: {listed:?}");
+    assert!(
+        listed.is_empty(),
+        "a clean repo has no conflicts: {listed:?}"
+    );
 }
 
 /// Build a real git merge conflict over `f.txt`, `other.txt` and `space file.txt`.
@@ -218,8 +226,9 @@ fn git_list_reports_deduped_sorted_conflicts_with_none_side_count() {
     let temp = TempDir::new("git-conflicts");
     make_git_conflict_repo(&temp);
 
-    let listed = conflicts::list(temp.path(), Backend::Git, path_var().as_os_str())
-        .unwrap_or_else(|refusal| panic!("git ls-files -u must succeed in the fixture repo: {refusal}"));
+    let listed = conflicts::list(temp.path(), Backend::Git, path_var().as_os_str()).unwrap_or_else(
+        |refusal| panic!("git ls-files -u must succeed in the fixture repo: {refusal}"),
+    );
     assert_eq!(
         listed,
         vec![
@@ -279,7 +288,13 @@ fn make_jj_conflict_repo(temp: &TempDir, sides: usize) {
         temp.write("space file.txt", &format!("{label} space\n"));
         jj(
             temp.path(),
-            &["bookmark", "create", &format!("side-{}", label.to_lowercase()), "-r", "@"],
+            &[
+                "bookmark",
+                "create",
+                &format!("side-{}", label.to_lowercase()),
+                "-r",
+                "@",
+            ],
         );
     }
     let bookmarks: Vec<String> = labels
@@ -327,7 +342,10 @@ fn jj_list_clean_repo_is_ok_empty() {
 
     let listed = conflicts::list(temp.path(), Backend::Jj, path_var().as_os_str())
         .unwrap_or_else(|refusal| panic!("a clean jj repo must list clean: {refusal}"));
-    assert!(listed.is_empty(), "a clean repo has no conflicts: {listed:?}");
+    assert!(
+        listed.is_empty(),
+        "a clean repo has no conflicts: {listed:?}"
+    );
 }
 
 #[test]
@@ -339,8 +357,9 @@ fn jj_list_reports_two_sided_conflicts_including_space_path() {
     let temp = TempDir::new("jj-two-sided");
     make_jj_conflict_repo(&temp, 2);
 
-    let listed = conflicts::list(temp.path(), Backend::Jj, path_var().as_os_str())
-        .unwrap_or_else(|refusal| panic!("jj resolve --list must succeed on the conflicted fixture: {refusal}"));
+    let listed = conflicts::list(temp.path(), Backend::Jj, path_var().as_os_str()).unwrap_or_else(
+        |refusal| panic!("jj resolve --list must succeed on the conflicted fixture: {refusal}"),
+    );
     assert_eq!(
         listed,
         expected_jj_paths(2),
@@ -358,8 +377,9 @@ fn jj_list_reports_three_sided_conflict() {
     let temp = TempDir::new("jj-three-sided");
     make_jj_conflict_repo(&temp, 3);
 
-    let listed = conflicts::list(temp.path(), Backend::Jj, path_var().as_os_str())
-        .unwrap_or_else(|refusal| panic!("jj resolve --list must succeed on the 3-sided fixture: {refusal}"));
+    let listed = conflicts::list(temp.path(), Backend::Jj, path_var().as_os_str()).unwrap_or_else(
+        |refusal| panic!("jj resolve --list must succeed on the 3-sided fixture: {refusal}"),
+    );
     assert_eq!(
         listed,
         expected_jj_paths(3),
@@ -382,7 +402,16 @@ fn jj_list_does_not_snapshot_a_dirty_working_copy() {
     temp.write("dirty.txt", "dirty\n");
     let op_before = jj(
         temp.path(),
-        &["op", "log", "--no-graph", "-n", "1", "-T", "id", "--ignore-working-copy"],
+        &[
+            "op",
+            "log",
+            "--no-graph",
+            "-n",
+            "1",
+            "-T",
+            "id",
+            "--ignore-working-copy",
+        ],
     );
     let at_before = jj(
         temp.path(),
@@ -397,13 +426,27 @@ fn jj_list_does_not_snapshot_a_dirty_working_copy() {
         ],
     );
 
-    let listed = conflicts::list(temp.path(), Backend::Jj, path_var().as_os_str())
-        .unwrap_or_else(|refusal| panic!("listing conflicts must succeed under --ignore-working-copy: {refusal}"));
-    assert_eq!(listed, expected_jj_paths(2), "conflicts under @ are still reported");
+    let listed = conflicts::list(temp.path(), Backend::Jj, path_var().as_os_str()).unwrap_or_else(
+        |refusal| panic!("listing conflicts must succeed under --ignore-working-copy: {refusal}"),
+    );
+    assert_eq!(
+        listed,
+        expected_jj_paths(2),
+        "conflicts under @ are still reported"
+    );
 
     let op_after = jj(
         temp.path(),
-        &["op", "log", "--no-graph", "-n", "1", "-T", "id", "--ignore-working-copy"],
+        &[
+            "op",
+            "log",
+            "--no-graph",
+            "-n",
+            "1",
+            "-T",
+            "id",
+            "--ignore-working-copy",
+        ],
     );
     let at_after = jj(
         temp.path(),
@@ -470,10 +513,7 @@ fn write_store_variant(temp: &TempDir, variant: &str) {
         &format!(".deccy/nodes/{}.json", claim_id()),
         &decision_json(&claim_id(), "Claim node", &claim_json, None),
     );
-    temp.write(
-        ".deccy/rationale/b.md",
-        &format!("rationale {variant}\n"),
-    );
+    temp.write(".deccy/rationale/b.md", &format!("rationale {variant}\n"));
     if variant == "base" {
         temp.write("alpha.md", "alpha\n");
     } else {
@@ -522,9 +562,7 @@ fn expected_rows(side_count: Option<usize>) -> Vec<ConflictRow> {
     vec![
         ConflictRow {
             path: format!(".deccy/nodes/{}.json", record_id()),
-            role: ConflictRole::Record {
-                id: record_id(),
-            },
+            role: ConflictRole::Record { id: record_id() },
             side_count,
         },
         ConflictRow {
@@ -582,9 +620,10 @@ fn assert_conflicted_store_model(model: &Model, side_count: Option<usize>) {
     );
     let record_path = format!(".deccy/nodes/{}.json", record_id());
     assert!(
-        model.findings.iter().any(|finding| {
-            finding.code == "conflicted" && finding.line.contains(&record_path)
-        }),
+        model
+            .findings
+            .iter()
+            .any(|finding| { finding.code == "conflicted" && finding.line.contains(&record_path) }),
         "expected a `conflicted` finding naming {record_path}, findings: {:#?}",
         model
             .findings
@@ -618,8 +657,8 @@ fn load_without_vcs_is_no_vcs() {
         "the fixture has no repository"
     );
 
-    let model = Model::load(temp.path())
-        .unwrap_or_else(|error| panic!("a plain store must load: {error}"));
+    let model =
+        Model::load(temp.path()).unwrap_or_else(|error| panic!("a plain store must load: {error}"));
     assert_eq!(model.vcs, Backend::None);
     assert_eq!(
         model.conflicts,
@@ -627,7 +666,11 @@ fn load_without_vcs_is_no_vcs() {
         "with no backend the conflict state is NoVcs"
     );
     assert_eq!(model.counts.conflicted, 0, "counts: {:?}", model.counts);
-    assert_eq!(model.counts.nodes, 3, "all three nodes load: {:?}", model.counts);
+    assert_eq!(
+        model.counts.nodes, 3,
+        "all three nodes load: {:?}",
+        model.counts
+    );
 }
 
 #[test]
@@ -664,9 +707,11 @@ fn load_git_conflicted_store_classifies_roles_and_refuses_record() {
     make_git_conflicted_store(&temp);
 
     // Sanity: the working tree really is mid-merge-conflict on the record file.
-    let record_text =
-        fs::read_to_string(temp.path().join(format!(".deccy/nodes/{}.json", record_id())))
-            .expect("conflicted record file exists");
+    let record_text = fs::read_to_string(
+        temp.path()
+            .join(format!(".deccy/nodes/{}.json", record_id())),
+    )
+    .expect("conflicted record file exists");
     assert!(
         record_text.contains("<<<<<<<"),
         "the fixture record must carry conflict markers: {record_text:?}"
@@ -712,7 +757,11 @@ fn graph_load_with_conflicts_refuses_path_listed_by_conflicts_list() {
 
     let graph = deccy::graph::Graph::load_with_conflicts(temp.path(), &paths)
         .unwrap_or_else(|refusal| panic!("load_with_conflicts must succeed: {refusal}"));
-    assert_eq!(graph.conflicted.len(), 1, "exactly the record node is conflicted");
+    assert_eq!(
+        graph.conflicted.len(),
+        1,
+        "exactly the record node is conflicted"
+    );
     assert_eq!(graph.conflicted[0].id, record_id());
     assert_eq!(
         graph.conflicted[0].path,
@@ -756,11 +805,13 @@ fn load_with_refused_listing_still_loads_and_marks_refused() {
                 "the refusal must carry its cause"
             );
         }
-        other => panic!(
-            "a refused listing must surface as ConflictState::Refused, got {other:?}"
-        ),
+        other => panic!("a refused listing must surface as ConflictState::Refused, got {other:?}"),
     }
-    assert_eq!(model.counts.nodes, 0, "the graph still loaded: {:?}", model.counts);
+    assert_eq!(
+        model.counts.nodes, 0,
+        "the graph still loaded: {:?}",
+        model.counts
+    );
     assert_eq!(model.counts.conflicted, 0, "counts: {:?}", model.counts);
 }
 
@@ -790,7 +841,10 @@ fn from_snapshot_has_no_working_tree_conflicts() {
         git_side.conflicts
     );
     assert!(
-        !matches!(git_side.conflicts, ConflictState::Ready(_) | ConflictState::Refused(_)),
+        !matches!(
+            git_side.conflicts,
+            ConflictState::Ready(_) | ConflictState::Refused(_)
+        ),
         "a revision side is never Ready/Refused: {:?}",
         git_side.conflicts
     );

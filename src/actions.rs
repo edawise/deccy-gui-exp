@@ -1,6 +1,6 @@
 //! Pure helpers for step 5 (actions): argv construction, binary discovery and run rendering.
 //!
-//! This module deliberately contains no gpui types and spawns no processes. The view owns the
+//! This module deliberately contains no UI types and spawns no processes. The view owns the
 //! `Task`, the drawer, the clipboard and the toast; everything here can be tested headlessly.
 
 use std::fs;
@@ -34,25 +34,13 @@ impl Action {
         match self {
             Action::Validate => vec!["validate".to_string()],
             Action::ValidateMerge => vec!["validate".to_string(), "--merge".to_string()],
-            Action::Repin { id } => vec![
-                "link".to_string(),
-                id.clone(),
-                "--repin".to_string(),
-            ],
-            Action::RefreshClaims { id } => vec![
-                "claim".to_string(),
-                id.clone(),
-                "--refresh".to_string(),
-            ],
+            Action::Repin { id } => vec!["link".to_string(), id.clone(), "--repin".to_string()],
+            Action::RefreshClaims { id } => {
+                vec!["claim".to_string(), id.clone(), "--refresh".to_string()]
+            }
             Action::RepinAll { ids } => ids
                 .first()
-                .map(|id| {
-                    vec![
-                        "link".to_string(),
-                        id.clone(),
-                        "--repin".to_string(),
-                    ]
-                })
+                .map(|id| vec!["link".to_string(), id.clone(), "--repin".to_string()])
                 .unwrap_or_default(),
         }
     }
@@ -74,9 +62,7 @@ pub fn stale_connectors(model: &Model) -> Vec<String> {
     let mut ids: Vec<String> = model
         .nodes
         .values()
-        .filter(|node| {
-            node.kind == deccy::record::Kind::Connector && node.bad.stale > 0
-        })
+        .filter(|node| node.kind == deccy::record::Kind::Connector && node.bad.stale > 0)
         .map(|node| node.id.clone())
         .collect();
     ids.sort();
@@ -103,10 +89,14 @@ pub fn available_actions(model: &Model, selected: Option<&str>) -> Vec<Action> {
     let drift = drift_nodes(model);
     if let Some(node) = selected.and_then(|id| model.nodes.get(id)) {
         if node.kind == deccy::record::Kind::Connector && stale.contains(&node.id) {
-            actions.push(Action::Repin { id: node.id.clone() });
+            actions.push(Action::Repin {
+                id: node.id.clone(),
+            });
         }
         if drift.contains(&node.id) {
-            actions.push(Action::RefreshClaims { id: node.id.clone() });
+            actions.push(Action::RefreshClaims {
+                id: node.id.clone(),
+            });
         }
     } else if selected.is_none() && !stale.is_empty() {
         actions.push(Action::RepinAll { ids: stale });
@@ -197,114 +187,6 @@ pub fn copy_toast(model: &Model, id: &str) -> String {
     format!("copied {short}")
 }
 
-// ---------------------------------------------------------------------------------------------
-// Runner and view wiring. Everything above this line is pure; everything below may use gpui.
-
-use std::process::{Command, Output};
-use std::time::Duration;
-
-use gpui::Context;
-
-use crate::view::AppView;
-
-/// One CLI result, including spawn failures, as a drawer entry.
-fn run_from_output(label: &str, argv: Vec<String>, result: std::io::Result<Output>) -> Run {
-    match result {
-        Ok(output) => Run {
-            label: label.to_string(),
-            argv,
-            exit: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        },
-        Err(error) => Run {
-            label: label.to_string(),
-            argv,
-            exit: None,
-            stdout: String::new(),
-            stderr: error.to_string(),
-        },
-    }
-}
-
-impl AppView {
-    /// Start one action slot. A second click while a task is in flight is a no-op.
-    pub(crate) fn start_actions(&mut self, actions: Vec<Action>, cx: &mut Context<Self>) {
-        if self.action_task.is_some() || self.agent_is_running() {
-            return;
-        }
-        let Some(bin) = self.deccy_bin.clone() else {
-            return;
-        };
-        let argvs: Vec<Vec<String>> = actions.iter().flat_map(Action::argvs).collect();
-        if argvs.is_empty() {
-            return;
-        }
-        let label = actions
-            .iter()
-            .map(Action::label)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let root = self.root.clone();
-        self.running = Some(label.clone());
-        cx.notify();
-
-        self.action_task = Some(cx.spawn(async move |this, cx| {
-            let mut new_runs = Vec::with_capacity(argvs.len());
-            for argv in argvs {
-                let bin = bin.clone();
-                let root = root.clone();
-                let command = argv.clone();
-                let run_label = label.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        Command::new(&bin)
-                            .current_dir(&root)
-                            .args(&command)
-                            .output()
-                    })
-                    .await;
-                new_runs.push(run_from_output(&run_label, argv, result));
-            }
-            this.update(cx, |view, cx| {
-                view.runs.extend(new_runs);
-                view.action_task = None;
-                view.running = None;
-                view.drawer_open = true;
-                view.reload(cx);
-                cx.notify();
-            })
-            .ok();
-        }));
-    }
-
-    pub(crate) fn copy_id(&mut self, id: &str, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(id.to_string()));
-        let toast = self
-            .model
-            .as_ref()
-            .map_or_else(|| copy_toast_unknown(id), |model| copy_toast(model, id));
-        self.toast = Some(toast.clone());
-        let timer = cx.background_executor().timer(Duration::from_millis(2000));
-        self.toast_task = Some(cx.spawn(async move |this, cx| {
-            timer.await;
-            this.update(cx, |view, cx| {
-                view.toast = None;
-                view.toast_task = None;
-                cx.notify();
-            })
-            .ok();
-        }));
-        cx.notify();
-    }
-
-}
-
-fn copy_toast_unknown(id: &str) -> String {
-    format!("copied {}", id.chars().take(8).collect::<String>())
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -386,7 +268,6 @@ mod tests {
             fs::create_dir_all(&root).expect("create temp dir");
             TempDir { root }
         }
-
     }
 
     impl Drop for TempDir {
@@ -774,11 +655,7 @@ mod tests {
             "a missing explicit path falls through"
         );
         assert_eq!(
-            discover_binary(
-                None,
-                None,
-                vec![temp.root.join("no-such-dir")].into_iter()
-            ),
+            discover_binary(None, None, vec![temp.root.join("no-such-dir")].into_iter()),
             None,
             "PATH without deccy yields no binary"
         );
@@ -786,11 +663,8 @@ mod tests {
 
     /// Production source only: stop at the test module, as in the view source guards.
     fn discovery_production_source() -> String {
-        let source = fs::read_to_string(format!(
-            "{}/src/actions.rs",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .expect("read src/actions.rs");
+        let source = fs::read_to_string(format!("{}/src/actions.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("read src/actions.rs");
         let cut = source
             .find("\n#[cfg(test)]\nmod tests {")
             .expect("test-module marker in src/actions.rs");

@@ -1,6 +1,6 @@
 //! Contracts for the pure `Model → world geometry` projection.
 //!
-//! No gpui types live here. `layout()` returns world coordinates; the pane applies
+//! No UI types live here. `layout()` returns world coordinates; the pane applies
 //! `screen = world * zoom + pan`. The tests below are the gate.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -65,7 +65,10 @@ impl Rect {
     /// Touching edges do not overlap; only a strictly positive area in common does.
     #[allow(dead_code)] // part of the pure geometry contract, exercised by tests
     pub fn overlaps(&self, other: &Rect) -> bool {
-        self.x < other.right() && other.x < self.right() && self.y < other.bottom() && other.y < self.bottom()
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
     }
 }
 
@@ -278,11 +281,12 @@ fn reorder_layer(
             (barycentre, id.clone())
         })
         .collect();
-    keyed.sort_by(|left, right| left.0.total_cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    layers.insert(
-        rank,
-        keyed.into_iter().map(|(_, id)| id).collect(),
-    );
+    keyed.sort_by(|left, right| {
+        left.0
+            .total_cmp(&right.0)
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    layers.insert(rank, keyed.into_iter().map(|(_, id)| id).collect());
 }
 
 /// One planned arrow, before world coordinates are assigned.
@@ -314,9 +318,10 @@ fn plain_plans(model: &Model) -> Vec<Plan> {
 }
 
 fn is_connector(model: &Model, id: &str) -> bool {
-    model.nodes.get(id).is_some_and(|node| {
-        node.kind == deccy::record::Kind::Connector
-    })
+    model
+        .nodes
+        .get(id)
+        .is_some_and(|node| node.kind == deccy::record::Kind::Connector)
 }
 
 /// Walk forward through connector-only hops. Each branch keeps its own copy of `visited`, so
@@ -418,7 +423,8 @@ fn route_edges(
         let from_rank = ranks[&plan.from];
         let to_rank = ranks[&plan.to];
         // Ranks that do not increase leave no clean downward channel; loop those sideways.
-        let back = plan.flags.cycle || to_rank <= from_rank || to.y < from.bottom() + BACK_THRESHOLD;
+        let back =
+            plan.flags.cycle || to_rank <= from_rank || to.y < from.bottom() + BACK_THRESHOLD;
         let index = sibling.entry((from_rank, to_rank)).or_default();
         let k = *index;
         *index += 1;
@@ -449,13 +455,22 @@ fn route_edges(
             let bezier_hits = |c1: (f32, f32), c2: (f32, f32), obstacles: &[Rect]| -> bool {
                 obstacles.iter().any(|rect| {
                     (c1.0 > rect.x && c1.0 < rect.right() && c1.1 > rect.y && c1.1 < rect.bottom())
-                        || (c2.0 > rect.x && c2.0 < rect.right() && c2.1 > rect.y && c2.1 < rect.bottom())
+                        || (c2.0 > rect.x
+                            && c2.0 < rect.right()
+                            && c2.1 > rect.y
+                            && c2.1 < rect.bottom())
                 }) || (1..100).any(|step| {
                     let t = step as f32 / 100.;
                     let u = 1. - t;
                     let point = (
-                        u * u * u * start.0 + 3. * u * u * t * c1.0 + 3. * u * t * t * c2.0 + t * t * t * end.0,
-                        u * u * u * start.1 + 3. * u * u * t * c1.1 + 3. * u * t * t * c2.1 + t * t * t * end.1,
+                        u * u * u * start.0
+                            + 3. * u * u * t * c1.0
+                            + 3. * u * t * t * c2.0
+                            + t * t * t * end.0,
+                        u * u * u * start.1
+                            + 3. * u * u * t * c1.1
+                            + 3. * u * t * t * c2.1
+                            + t * t * t * end.1,
                     );
                     obstacles.iter().any(|rect| {
                         point.0 > rect.x
@@ -466,7 +481,10 @@ fn route_edges(
                 })
             };
             if !obstacles.is_empty() && bezier_hits(c1, c2, &obstacles) {
-                let max_right = obstacles.iter().map(|rect| rect.right()).fold(f32::MIN, f32::max);
+                let max_right = obstacles
+                    .iter()
+                    .map(|rect| rect.right())
+                    .fold(f32::MIN, f32::max);
                 let min_left = obstacles.iter().map(|rect| rect.x).fold(f32::MAX, f32::min);
                 let mut chosen: Option<(f32, f32)> = None;
                 for step in 0..24 {
@@ -512,10 +530,22 @@ fn bounds_of(cards: &[Card]) -> Rect {
             h: 1.,
         }
     } else {
-        let min_x = cards.iter().map(|card| card.rect.x).fold(f32::MAX, f32::min);
-        let min_y = cards.iter().map(|card| card.rect.y).fold(f32::MAX, f32::min);
-        let max_x = cards.iter().map(|card| card.rect.right()).fold(f32::MIN, f32::max);
-        let max_y = cards.iter().map(|card| card.rect.bottom()).fold(f32::MIN, f32::max);
+        let min_x = cards
+            .iter()
+            .map(|card| card.rect.x)
+            .fold(f32::MAX, f32::min);
+        let min_y = cards
+            .iter()
+            .map(|card| card.rect.y)
+            .fold(f32::MAX, f32::min);
+        let max_x = cards
+            .iter()
+            .map(|card| card.rect.right())
+            .fold(f32::MIN, f32::max);
+        let max_y = cards
+            .iter()
+            .map(|card| card.rect.bottom())
+            .fold(f32::MIN, f32::max);
         Rect {
             x: min_x - MARGIN,
             y: min_y - MARGIN,
@@ -539,18 +569,15 @@ fn all_visible_ids(model: &Model, hide: bool) -> BTreeSet<String> {
 
 /// The drawable subset of `visible`: known nodes (connectors only when not
 /// hidden) and known ghosts. Unknown ids are ignored.
-fn visible_ids(
-    model: &Model,
-    hide: bool,
-    visible: &BTreeSet<String>,
-) -> BTreeSet<String> {
+fn visible_ids(model: &Model, hide: bool, visible: &BTreeSet<String>) -> BTreeSet<String> {
     visible
         .iter()
         .filter(|id| {
             model.ghosts.contains_key(*id)
-                || model.nodes.get(*id).is_some_and(|node| {
-                    !hide || node.kind != deccy::record::Kind::Connector
-                })
+                || model
+                    .nodes
+                    .get(*id)
+                    .is_some_and(|node| !hide || node.kind != deccy::record::Kind::Connector)
         })
         .cloned()
         .collect()
@@ -560,11 +587,7 @@ fn visible_ids(
 /// the edges between kept endpoints. When connectors are hidden every
 /// connector node is kept (edges to hidden decisions/ghosts still drop) so
 /// condensation through them still generates the visible condensed arrows.
-fn filtered_visible_model(
-    model: &Model,
-    hide: bool,
-    visible: &BTreeSet<String>,
-) -> Model {
+fn filtered_visible_model(model: &Model, hide: bool, visible: &BTreeSet<String>) -> Model {
     let ids = visible_ids(model, hide, visible);
     let mut filtered = model.clone();
     filtered.nodes.retain(|id, node| {
@@ -582,7 +605,12 @@ fn filtered_visible_model(
 /// Plain projection without overrides; kept as part of the pure layout contract.
 #[allow(dead_code)]
 pub fn layout(model: &Model) -> Layout {
-    build_with_visible(model, &BTreeMap::new(), false, &all_visible_ids(model, false))
+    build_with_visible(
+        model,
+        &BTreeMap::new(),
+        false,
+        &all_visible_ids(model, false),
+    )
 }
 
 fn build_with_visible(
@@ -621,10 +649,7 @@ fn build_with_visible(
 
     let mut layers: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for id in &ids {
-        layers
-            .entry(ranks[id])
-            .or_default()
-            .push(id.clone());
+        layers.entry(ranks[id]).or_default().push(id.clone());
     }
     for layer in layers.values_mut() {
         layer.sort();
@@ -706,9 +731,7 @@ fn build_with_visible(
         cards,
         edges,
         bounds,
-        zoom_to_fit: ZoomToFit {
-            centre: (cx, cy),
-        },
+        zoom_to_fit: ZoomToFit { centre: (cx, cy) },
         lanes: Vec::new(),
     };
     if !positions.is_empty() {
@@ -743,6 +766,7 @@ pub fn layout_with(model: &Model, positions: &BTreeMap<String, (f32, f32)>) -> L
 }
 
 /// Like `layout_with`, but optionally condenses connector chains away.
+#[allow(dead_code)] // part of the pure layout contract, exercised by tests
 pub fn layout_visible(
     model: &Model,
     positions: &BTreeMap<String, (f32, f32)>,
@@ -756,6 +780,7 @@ pub fn layout_visible(
 /// `rect`/`header`/`label` (members filtered, empty lanes dropped), and
 /// edges survive only when both endpoints are visible cards. `bounds` and
 /// `zoom_to_fit.centre` are recomputed from the visible cards.
+#[allow(dead_code)] // part of the pure layout contract, exercised by tests
 pub fn filter_layout(full: &Layout, visible: &BTreeSet<String>) -> Layout {
     let cards: Vec<Card> = full
         .cards
@@ -867,9 +892,7 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
             cards: Vec::new(),
             edges: Vec::new(),
             bounds,
-            zoom_to_fit: ZoomToFit {
-                centre: (cx, cy),
-            },
+            zoom_to_fit: ZoomToFit { centre: (cx, cy) },
             lanes: Vec::new(),
         };
     }
@@ -897,8 +920,7 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
             None => has_untyped = true,
         }
     }
-    let mut lane_keys: Vec<Option<String>> =
-        named.into_iter().map(Some).collect();
+    let mut lane_keys: Vec<Option<String>> = named.into_iter().map(Some).collect();
     if has_untyped {
         lane_keys.push(None);
     }
@@ -907,7 +929,9 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
     let mut lane_index_of: BTreeMap<String, usize> = BTreeMap::new();
     for id in &ids {
         let key = key_of(id);
-        let index = lane_keys.iter().position(|candidate| candidate == &key)
+        let index = lane_keys
+            .iter()
+            .position(|candidate| candidate == &key)
             .expect("lane key was collected from the visible ids");
         lane_members[index].push(id.clone());
         lane_index_of.insert(id.clone(), index);
@@ -949,9 +973,7 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
     let gap_above = |rank_value: usize| -> f32 {
         match present_ranks.iter().position(|value| *value == rank_value) {
             Some(0) | None => (header_bottom + band_top[&rank_value]) * 0.5,
-            Some(index) => {
-                (band_bottom[&present_ranks[index - 1]] + band_top[&rank_value]) * 0.5
-            }
+            Some(index) => (band_bottom[&present_ranks[index - 1]] + band_top[&rank_value]) * 0.5,
         }
     };
     let gap_below = |rank_value: usize| -> f32 {
@@ -975,10 +997,7 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
                 by_rank.entry(ranks[member]).or_default().push(member);
             }
             for (_, row) in &by_rank {
-                let span: f32 = row
-                    .iter()
-                    .map(|id| card_size(model, id).0)
-                    .sum::<f32>()
+                let span: f32 = row.iter().map(|id| card_size(model, id).0).sum::<f32>()
                     + ROW_DY * row.len().saturating_sub(1) as f32;
                 inner = inner.max(span);
             }
@@ -1061,9 +1080,8 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
         let end = (to.x + to.w * 0.5, to.y);
         let from_rank = ranks[&plan.from];
         let to_rank = ranks[&plan.to];
-        let back = plan.flags.cycle
-            || to_rank <= from_rank
-            || to.y < from.bottom() + BACK_THRESHOLD;
+        let back =
+            plan.flags.cycle || to_rank <= from_rank || to.y < from.bottom() + BACK_THRESHOLD;
         let channel_x = if back {
             let offset = CHANNEL_OFFSET + 16. * (back_index % 2) as f32;
             back_index += 1;
@@ -1163,9 +1181,7 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
         cards,
         edges,
         bounds,
-        zoom_to_fit: ZoomToFit {
-            centre: (cx, cy),
-        },
+        zoom_to_fit: ZoomToFit { centre: (cx, cy) },
         lanes,
     }
 }
@@ -1180,10 +1196,7 @@ fn route_coordinates(mut values: Vec<f32>) -> Vec<f32> {
 
 fn point_inside_any(point: (f32, f32), obstacles: &[Rect]) -> bool {
     obstacles.iter().any(|rect| {
-        point.0 > rect.x
-            && point.0 < rect.right()
-            && point.1 > rect.y
-            && point.1 < rect.bottom()
+        point.0 > rect.x && point.0 < rect.right() && point.1 > rect.y && point.1 < rect.bottom()
     })
 }
 
@@ -1331,9 +1344,7 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
             cards: Vec::new(),
             edges: Vec::new(),
             bounds,
-            zoom_to_fit: ZoomToFit {
-                centre: (cx, cy),
-            },
+            zoom_to_fit: ZoomToFit { centre: (cx, cy) },
             lanes: Vec::new(),
         };
     }
@@ -1418,10 +1429,7 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
     let heights: Vec<f32> = rows_by_lane
         .iter()
         .map(|rows| {
-            let content: f32 = rows
-                .iter()
-                .map(|(_, row)| row_height(row))
-                .sum::<f32>()
+            let content: f32 = rows.iter().map(|(_, row)| row_height(row)).sum::<f32>()
                 + CLUSTER_ROW_GAP * rows.len().saturating_sub(1) as f32;
             CLUSTER_HEADER_TOP + LANE_HEADER_H + CLUSTER_HEADER_GAP + content + LANE_BOTTOM_PAD
         })
@@ -1512,10 +1520,22 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
 
     // Orthogonal routing grid: card boundaries plus clearances, with guaranteed
     // outside corridors for back/cycle edges.
-    let lane_min_x = lanes.iter().map(|lane| lane.rect.x).fold(f32::MAX, f32::min);
-    let lane_min_y = lanes.iter().map(|lane| lane.rect.y).fold(f32::MAX, f32::min);
-    let lane_max_x = lanes.iter().map(|lane| lane.rect.right()).fold(f32::MIN, f32::max);
-    let lane_max_y = lanes.iter().map(|lane| lane.rect.bottom()).fold(f32::MIN, f32::max);
+    let lane_min_x = lanes
+        .iter()
+        .map(|lane| lane.rect.x)
+        .fold(f32::MAX, f32::min);
+    let lane_min_y = lanes
+        .iter()
+        .map(|lane| lane.rect.y)
+        .fold(f32::MAX, f32::min);
+    let lane_max_x = lanes
+        .iter()
+        .map(|lane| lane.rect.right())
+        .fold(f32::MIN, f32::max);
+    let lane_max_y = lanes
+        .iter()
+        .map(|lane| lane.rect.bottom())
+        .fold(f32::MIN, f32::max);
     let outside_x = lane_max_x + 2. * ROUTE_GAP;
     let outside_y = (lane_min_y + lane_max_y) * 0.5;
     let mut xs = vec![lane_min_x - 2. * ROUTE_GAP, outside_x];
@@ -1554,9 +1574,8 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
         let end = (to.x + to.w * 0.5, to.y);
         let from_rank = ranks[&plan.from];
         let to_rank = ranks[&plan.to];
-        let back = plan.flags.cycle
-            || to_rank <= from_rank
-            || to.y < from.bottom() + BACK_THRESHOLD;
+        let back =
+            plan.flags.cycle || to_rank <= from_rank || to.y < from.bottom() + BACK_THRESHOLD;
         let path = if back {
             let waypoint = (outside_x, outside_y);
             match (
@@ -1567,7 +1586,13 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
                     first.extend(second.into_iter().skip(1));
                     first
                 }
-                _ => vec![start, (start.0, outside_y), waypoint, (end.0, outside_y), end],
+                _ => vec![
+                    start,
+                    (start.0, outside_y),
+                    waypoint,
+                    (end.0, outside_y),
+                    end,
+                ],
             }
         } else {
             route_on_grid(start, end, &xs, &ys, &obstacles)
@@ -1628,9 +1653,7 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
         cards,
         edges,
         bounds,
-        zoom_to_fit: ZoomToFit {
-            centre: (cx, cy),
-        },
+        zoom_to_fit: ZoomToFit { centre: (cx, cy) },
         lanes,
     }
 }
@@ -1714,10 +1737,16 @@ mod tests {
         Model {
             root: std::path::PathBuf::from("/unused"),
             vcs: deccy::vcs::Backend::None,
-            nodes: nodes.into_iter().map(|node| (node.id.clone(), node)).collect(),
+            nodes: nodes
+                .into_iter()
+                .map(|node| (node.id.clone(), node))
+                .collect(),
             order: Vec::new(),
             edges,
-            ghosts: ghosts.into_iter().map(|ghost| (ghost.id.clone(), ghost)).collect(),
+            ghosts: ghosts
+                .into_iter()
+                .map(|ghost| (ghost.id.clone(), ghost))
+                .collect(),
             findings: Vec::new(),
             counts: Counts::default(),
             conflicts: crate::conflicts::ConflictState::NoVcs,
@@ -1840,7 +1869,8 @@ mod tests {
     }
 
     fn path_crosses_card(path: &[(f32, f32)], rect: &Rect) -> bool {
-        path.windows(2).any(|pair| segment_crosses_card_interior(pair[0], pair[1], rect))
+        path.windows(2)
+            .any(|pair| segment_crosses_card_interior(pair[0], pair[1], rect))
     }
 
     /// A rich grouped fixture: a cross-type chain (ghost -> alpha -> beta -> alpha,
@@ -1895,7 +1925,8 @@ mod tests {
             .map(|(card_id, _)| card_id.clone())
             .collect();
         expected_cards.extend(input.ghosts.keys().cloned());
-        let actual_cards: BTreeSet<String> = result.cards.iter().map(|card| card.id.clone()).collect();
+        let actual_cards: BTreeSet<String> =
+            result.cards.iter().map(|card| card.id.clone()).collect();
         assert_eq!(
             actual_cards, expected_cards,
             "grouped cards must be exactly the visible nodes plus ghosts: {:#?}",
@@ -1912,11 +1943,21 @@ mod tests {
         let mut previous_named: Option<&str> = None;
         let mut seen_none = false;
         for (index, lane) in result.lanes.iter().enumerate() {
-            assert!(!lane.members.is_empty(), "lane {index} {:?} must not be empty", lane.kind_type);
+            assert!(
+                !lane.members.is_empty(),
+                "lane {index} {:?} must not be empty",
+                lane.kind_type
+            );
             match &lane.kind_type {
                 Some(kind_type) => {
-                    assert!(!seen_none, "named lane {kind_type:?} must not follow the untyped lane");
-                    assert_eq!(lane.label, *kind_type, "named lane label must be the exact type string");
+                    assert!(
+                        !seen_none,
+                        "named lane {kind_type:?} must not follow the untyped lane"
+                    );
+                    assert_eq!(
+                        lane.label, *kind_type,
+                        "named lane label must be the exact type string"
+                    );
                     if let Some(previous) = previous_named {
                         assert!(
                             previous < kind_type.as_str(),
@@ -1932,7 +1973,10 @@ mod tests {
                 None => {
                     assert!(!seen_none, "there must be a single shared untyped lane");
                     seen_none = true;
-                    assert_eq!(lane.label, "untyped", "the None lane must be labelled exactly \"untyped\"");
+                    assert_eq!(
+                        lane.label, "untyped",
+                        "the None lane must be labelled exactly \"untyped\""
+                    );
                 }
             }
         }
@@ -1946,18 +1990,30 @@ mod tests {
             );
         }
         for lane in &result.lanes {
-            assert!(lane.rect.w > 0.0 && lane.rect.h > 0.0, "lane rect must have area: {:?}", lane.rect);
+            assert!(
+                lane.rect.w > 0.0 && lane.rect.h > 0.0,
+                "lane rect must have area: {:?}",
+                lane.rect
+            );
             assert!(
                 contains_rect(&lane.rect, &lane.header),
                 "header {:?} must be inside its lane rect {:?}",
-                lane.header, lane.rect
+                lane.header,
+                lane.rect
             );
-            assert!(lane.header.w > 0.0 && lane.header.h > 0.0, "header band must have area: {:?}", lane.header);
+            assert!(
+                lane.header.w > 0.0 && lane.header.h > 0.0,
+                "header band must have area: {:?}",
+                lane.header
+            );
             for card in &result.cards {
                 assert!(
                     !overlaps(&lane.header, &card.rect),
                     "header {:?} of lane {:?} must never overlap card {} {:?}",
-                    lane.header, lane.kind_type, card.id, card.rect
+                    lane.header,
+                    lane.kind_type,
+                    card.id,
+                    card.rect
                 );
             }
         }
@@ -1967,7 +2023,11 @@ mod tests {
         for lane in &result.lanes {
             let mut lane_members: BTreeSet<String> = BTreeSet::new();
             for member in &lane.members {
-                assert!(lane_members.insert(member.clone()), "lane {:?} lists {member} twice", lane.kind_type);
+                assert!(
+                    lane_members.insert(member.clone()),
+                    "lane {:?} lists {member} twice",
+                    lane.kind_type
+                );
                 *membership.entry(member.clone()).or_insert(0) += 1;
             }
         }
@@ -1992,12 +2052,17 @@ mod tests {
             assert!(
                 contains_rect(&lane.rect, &card.rect),
                 "card {} {:?} must lie inside its lane {:?}: {:#?}",
-                card.id, card.rect, lane.kind_type, lane.rect
+                card.id,
+                card.rect,
+                lane.kind_type,
+                lane.rect
             );
             assert!(
                 card.rect.y + 0.01 >= lane.header.y + lane.header.h,
                 "card {} must start below its lane's reserved header {:?}: {:?}",
-                card.id, lane.header, card.rect
+                card.id,
+                lane.header,
+                card.rect
             );
         }
 
@@ -2007,7 +2072,10 @@ mod tests {
                 assert!(
                     !overlaps(&left.rect, &other.rect),
                     "cards {} and {} overlap: {:?} / {:?}",
-                    left.id, other.id, left.rect, other.rect
+                    left.id,
+                    other.id,
+                    left.rect,
+                    other.rect
                 );
             }
         }
@@ -2020,8 +2088,14 @@ mod tests {
         }
         let mut previous_band: Option<(usize, f32)> = None;
         for (rank, cards) in &by_rank {
-            let band_top = cards.iter().map(|card| card.rect.y).fold(f32::MAX, f32::min);
-            let band_bottom = cards.iter().map(|card| card.rect.y + card.rect.h).fold(f32::MIN, f32::max);
+            let band_top = cards
+                .iter()
+                .map(|card| card.rect.y)
+                .fold(f32::MAX, f32::min);
+            let band_bottom = cards
+                .iter()
+                .map(|card| card.rect.y + card.rect.h)
+                .fold(f32::MIN, f32::max);
             if let Some((previous_rank, previous_bottom)) = previous_band {
                 assert!(
                     previous_bottom <= band_top + 0.01,
@@ -2048,7 +2122,11 @@ mod tests {
         for lane in &result.lanes {
             let mut lane_ranks: BTreeMap<usize, Vec<&Card>> = BTreeMap::new();
             for member in &lane.members {
-                let card = result.cards.iter().find(|card| &card.id == member).expect("lane member has a card");
+                let card = result
+                    .cards
+                    .iter()
+                    .find(|card| &card.id == member)
+                    .expect("lane member has a card");
                 lane_ranks.entry(card.rank).or_default().push(card);
             }
             for (rank, mut cards) in lane_ranks {
@@ -2060,23 +2138,47 @@ mod tests {
                         lane.kind_type, pair[0].id, pair[0].rect, pair[1].id, pair[1].rect
                     );
                 }
-                let span_left = cards.iter().map(|card| card.rect.x).fold(f32::MAX, f32::min);
-                let span_right = cards.iter().map(|card| card.rect.x + card.rect.w).fold(f32::MIN, f32::max);
+                let span_left = cards
+                    .iter()
+                    .map(|card| card.rect.x)
+                    .fold(f32::MAX, f32::min);
+                let span_right = cards
+                    .iter()
+                    .map(|card| card.rect.x + card.rect.w)
+                    .fold(f32::MIN, f32::max);
                 assert!(
                     lane.rect.w + 0.01 >= span_right - span_left,
                     "lane {:?} width {} must fit its widest rank row span {} (rank {rank})",
-                    lane.kind_type, lane.rect.w, span_right - span_left
+                    lane.kind_type,
+                    lane.rect.w,
+                    span_right - span_left
                 );
             }
         }
 
         // --- Bounds include cards, lanes and headers; zoom centre is bounds centre ---
         for card in &result.cards {
-            assert!(contains_rect(&result.bounds, &card.rect), "bounds {:?} must contain card {} {:?}", result.bounds, card.id, card.rect);
+            assert!(
+                contains_rect(&result.bounds, &card.rect),
+                "bounds {:?} must contain card {} {:?}",
+                result.bounds,
+                card.id,
+                card.rect
+            );
         }
         for lane in &result.lanes {
-            assert!(contains_rect(&result.bounds, &lane.rect), "bounds {:?} must contain lane rect {:?}", result.bounds, lane.rect);
-            assert!(contains_rect(&result.bounds, &lane.header), "bounds {:?} must contain lane header {:?}", result.bounds, lane.header);
+            assert!(
+                contains_rect(&result.bounds, &lane.rect),
+                "bounds {:?} must contain lane rect {:?}",
+                result.bounds,
+                lane.rect
+            );
+            assert!(
+                contains_rect(&result.bounds, &lane.header),
+                "bounds {:?} must contain lane header {:?}",
+                result.bounds,
+                lane.header
+            );
         }
         assert_eq!(
             result.zoom_to_fit.centre,
@@ -2091,38 +2193,57 @@ mod tests {
             let expected_start = (from.x + from.w * 0.5, from.y + from.h);
             let expected_end = (to.x + to.w * 0.5, to.y);
             assert!(
-                (line.start.0 - expected_start.0).abs() <= 0.01 && (line.start.1 - expected_start.1).abs() <= 0.01,
+                (line.start.0 - expected_start.0).abs() <= 0.01
+                    && (line.start.1 - expected_start.1).abs() <= 0.01,
                 "grouped edge {} -> {} must start at the source bottom centre {:?}: {:?}",
-                line.from, line.to, expected_start, line.start
+                line.from,
+                line.to,
+                expected_start,
+                line.start
             );
             assert!(
-                (line.end.0 - expected_end.0).abs() <= 0.01 && (line.end.1 - expected_end.1).abs() <= 0.01,
+                (line.end.0 - expected_end.0).abs() <= 0.01
+                    && (line.end.1 - expected_end.1).abs() <= 0.01,
                 "grouped edge {} -> {} must end at the target top centre {:?}: {:?}",
-                line.from, line.to, expected_end, line.end
+                line.from,
+                line.to,
+                expected_end,
+                line.end
             );
             assert!(
                 line.path.len() >= 2,
                 "grouped edge {} -> {} must carry a full polyline including start and end: {:?}",
-                line.from, line.to, line.path
+                line.from,
+                line.to,
+                line.path
             );
             let first = line.path.first().copied().expect("non-empty path");
             let last = line.path.last().copied().expect("non-empty path");
             assert!(
                 (first.0 - line.start.0).abs() <= 0.01 && (first.1 - line.start.1).abs() <= 0.01,
                 "path of {} -> {} must begin exactly at start {:?}: first {:?}",
-                line.from, line.to, line.start, first
+                line.from,
+                line.to,
+                line.start,
+                first
             );
             assert!(
                 (last.0 - line.end.0).abs() <= 0.01 && (last.1 - line.end.1).abs() <= 0.01,
                 "path of {} -> {} must finish exactly at end {:?}: last {:?}",
-                line.from, line.to, line.end, last
+                line.from,
+                line.to,
+                line.end,
+                last
             );
             for pair in line.path.windows(2) {
                 let (p, q) = (pair[0], pair[1]);
                 assert!(
                     (p.0 - q.0).abs() <= 0.01 || (p.1 - q.1).abs() <= 0.01,
                     "grouped edge {} -> {} path segment {:?} -> {:?} must be orthogonal",
-                    line.from, line.to, p, q
+                    line.from,
+                    line.to,
+                    p,
+                    q
                 );
             }
             for card in &result.cards {
@@ -2133,9 +2254,15 @@ mod tests {
                 );
             }
             if line.back {
-                let loops_outside = line.path[1..line.path.len().saturating_sub(1)]
-                    .iter()
-                    .any(|point| result.lanes.iter().all(|lane| !point_in_rect(*point, &lane.rect)));
+                let loops_outside =
+                    line.path[1..line.path.len().saturating_sub(1)]
+                        .iter()
+                        .any(|point| {
+                            result
+                                .lanes
+                                .iter()
+                                .all(|lane| !point_in_rect(*point, &lane.rect))
+                        });
                 assert!(
                     loops_outside,
                     "back edge {} -> {} must loop outside all lane rectangles: path {:?} lanes {:?}",
@@ -2145,7 +2272,8 @@ mod tests {
                 assert!(
                     rank_of(result, &line.from) < rank_of(result, &line.to),
                     "forward grouped edge {} -> {} must go from a lower rank to a higher rank",
-                    line.from, line.to
+                    line.from,
+                    line.to
                 );
             }
         }
@@ -2175,12 +2303,18 @@ mod tests {
             "ranks should be {a} < {x} < {b}, got {rank_a}, {rank_x}, {rank_b}"
         );
         assert!(
-            result.edges.iter().any(|line| line.from == a && line.to == x),
+            result
+                .edges
+                .iter()
+                .any(|line| line.from == a && line.to == x),
             "missing edge {a} -> {x}: {:#?}",
             result.edges
         );
         assert!(
-            result.edges.iter().any(|line| line.from == x && line.to == b),
+            result
+                .edges
+                .iter()
+                .any(|line| line.from == x && line.to == b),
             "missing edge {x} -> {b}: {:#?}",
             result.edges
         );
@@ -2211,7 +2345,12 @@ mod tests {
         );
 
         let result = layout(&input);
-        assert_eq!(result.cards.len(), 5, "every node needs exactly one card: {:#?}", result.cards);
+        assert_eq!(
+            result.cards.len(),
+            5,
+            "every node needs exactly one card: {:#?}",
+            result.cards
+        );
         let mut seen = BTreeMap::new();
         for card in &result.cards {
             *seen.entry(card.id.clone()).or_insert(0usize) += 1;
@@ -2237,7 +2376,10 @@ mod tests {
             layers.entry(card.rank).or_default().push(card);
         }
         for (rank, cards) in &layers {
-            let mut xs: Vec<(String, f32)> = cards.iter().map(|card| (card.id.clone(), card.rect.x)).collect();
+            let mut xs: Vec<(String, f32)> = cards
+                .iter()
+                .map(|card| (card.id.clone(), card.rect.x))
+                .collect();
             xs.sort_by(|left, right| left.0.cmp(&right.0));
             for pair in xs.windows(2) {
                 assert!(
@@ -2256,7 +2398,11 @@ mod tests {
         let y = id('y');
         let z = id('w');
         let input = model(
-            vec![connector_card(&x, &[&y], &[]), connector_card(&y, &[&x], &[]), decision_card(&z)],
+            vec![
+                connector_card(&x, &[&y], &[]),
+                connector_card(&y, &[&x], &[]),
+                decision_card(&z),
+            ],
             vec![edge(&x, &y), edge(&y, &x)],
             Vec::new(),
         );
@@ -2269,7 +2415,12 @@ mod tests {
                 result.cards
             );
         }
-        assert_eq!(result.edges.len(), 2, "both cycle edges should be drawn: {:#?}", result.edges);
+        assert_eq!(
+            result.edges.len(),
+            2,
+            "both cycle edges should be drawn: {:#?}",
+            result.edges
+        );
         for line in &result.edges {
             if !line.back {
                 assert!(
@@ -2299,12 +2450,21 @@ mod tests {
                 decision_card(&b),
                 connector_card(&connector, &[&a], &[&b]),
             ],
-            vec![edge(&a, &connector), edge(&b, &connector), edge(&ghost_id, &connector)],
+            vec![
+                edge(&a, &connector),
+                edge(&b, &connector),
+                edge(&ghost_id, &connector),
+            ],
             vec![ghost],
         );
 
         let result = layout(&input);
-        assert_eq!(result.cards.len(), 4, "three nodes plus a ghost: {:#?}", result.cards);
+        assert_eq!(
+            result.cards.len(),
+            4,
+            "three nodes plus a ghost: {:#?}",
+            result.cards
+        );
         for (index, left) in result.cards.iter().enumerate() {
             for other in result.cards.iter().skip(index + 1) {
                 assert!(
@@ -2318,7 +2478,10 @@ mod tests {
             }
         }
         assert!(
-            result.cards.iter().any(|card| card.ghost && card.id == ghost_id),
+            result
+                .cards
+                .iter()
+                .any(|card| card.ghost && card.id == ghost_id),
             "the ghost needs its own card: {:#?}",
             result.cards
         );
@@ -2330,7 +2493,11 @@ mod tests {
         let x = id('y');
         let b = id('x');
         let input = model(
-            vec![decision_card(&a), connector_card(&x, &[&a], &[]), decision_card(&b)],
+            vec![
+                decision_card(&a),
+                connector_card(&x, &[&a], &[]),
+                decision_card(&b),
+            ],
             vec![edge(&a, &x), edge(&x, &b)],
             Vec::new(),
         );
@@ -2361,7 +2528,12 @@ mod tests {
                 "{node} is not in the same column as {a}: {rect:?} / {rect_a:?}"
             );
         }
-        assert_eq!(result.edges.len(), 2, "both chain edges exist: {:#?}", result.edges);
+        assert_eq!(
+            result.edges.len(),
+            2,
+            "both chain edges exist: {:#?}",
+            result.edges
+        );
         for line in &result.edges {
             let from = rect_of(&result, &line.from);
             let to = rect_of(&result, &line.to);
@@ -2376,8 +2548,7 @@ mod tests {
                 from
             );
             assert!(
-                (line.end.0 - (to.x + to.w * 0.5)).abs() <= 2.0
-                    && (line.end.1 - to.y).abs() <= 2.0,
+                (line.end.0 - (to.x + to.w * 0.5)).abs() <= 2.0 && (line.end.1 - to.y).abs() <= 2.0,
                 "edge {} -> {} does not enter {}'s top centre: {:?} / {:?}",
                 line.from,
                 line.to,
@@ -2390,12 +2561,20 @@ mod tests {
         let x = id('y');
         let y = id('w');
         let cycle = model(
-            vec![connector_card(&x, &[&y], &[]), connector_card(&y, &[&x], &[])],
+            vec![
+                connector_card(&x, &[&y], &[]),
+                connector_card(&y, &[&x], &[]),
+            ],
             vec![edge(&x, &y), edge(&y, &x)],
             Vec::new(),
         );
         let result = layout(&cycle);
-        assert_eq!(result.edges.len(), 2, "both cycle edges exist: {:#?}", result.edges);
+        assert_eq!(
+            result.edges.len(),
+            2,
+            "both cycle edges exist: {:#?}",
+            result.edges
+        );
         for line in &result.edges {
             if line.back {
                 assert!(
@@ -2412,7 +2591,11 @@ mod tests {
         let connector = id('y');
         let b = id('x');
         let input = model(
-            vec![decision_card(&a), connector_card(&connector, &[&a], &[]), decision_card(&b)],
+            vec![
+                decision_card(&a),
+                connector_card(&connector, &[&a], &[]),
+                decision_card(&b),
+            ],
             vec![edge(&a, &connector), edge(&connector, &b)],
             Vec::new(),
         );
@@ -2463,7 +2646,11 @@ mod tests {
         let b = id('y');
         let connector = id('x');
         let input = model(
-            vec![decision_card(&a), decision_card(&b), connector_card(&connector, &[&a, &b], &[])],
+            vec![
+                decision_card(&a),
+                decision_card(&b),
+                connector_card(&connector, &[&a, &b], &[]),
+            ],
             vec![edge(&a, &connector), edge(&b, &connector)],
             Vec::new(),
         );
@@ -2485,7 +2672,10 @@ mod tests {
         };
         let first = snapshot(&layout(&input));
         let second = snapshot(&layout(&input));
-        assert_eq!(first, second, "layout must be deterministic: {first:#?} / {second:#?}");
+        assert_eq!(
+            first, second,
+            "layout must be deterministic: {first:#?} / {second:#?}"
+        );
     }
 
     #[test]
@@ -2529,8 +2719,19 @@ mod tests {
         let sources: Vec<String> = ('o'..='z').rev().map(id).collect();
         assert_eq!(sources.len(), 12, "wide fan-in fixture");
         let mut nodes: Vec<VisNode> = sources.iter().map(|source| decision_card(source)).collect();
-        nodes.push(connector_card(&connector, &[], &sources.iter().map(String::as_str).collect::<Vec<_>>()));
-        let input = model(nodes, sources.iter().map(|source| edge(source, &connector)).collect(), Vec::new());
+        nodes.push(connector_card(
+            &connector,
+            &[],
+            &sources.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
+        let input = model(
+            nodes,
+            sources
+                .iter()
+                .map(|source| edge(source, &connector))
+                .collect(),
+            Vec::new(),
+        );
 
         let first = layout(&input);
         assert_eq!(first.cards.len(), 13, "cards: {:#?}", first.cards);
@@ -2590,7 +2791,11 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         };
-        assert_eq!(snapshot(&first), snapshot(&layout(&input)), "wide fan-in must be deterministic");
+        assert_eq!(
+            snapshot(&first),
+            snapshot(&layout(&input)),
+            "wide fan-in must be deterministic"
+        );
     }
 
     #[test]
@@ -2598,7 +2803,10 @@ mod tests {
         let x = id('z');
         let y = id('y');
         let input = model(
-            vec![connector_card(&x, &[&y], &[]), connector_card(&y, &[&x], &[])],
+            vec![
+                connector_card(&x, &[&y], &[]),
+                connector_card(&y, &[&x], &[]),
+            ],
             vec![edge(&x, &y), edge(&y, &x)],
             Vec::new(),
         );
@@ -2617,7 +2825,10 @@ mod tests {
             offsets.push(line.c1.0.to_bits());
         }
         offsets.sort();
-        assert_ne!(offsets[0], offsets[1], "sibling back edges need distinct offsets");
+        assert_ne!(
+            offsets[0], offsets[1],
+            "sibling back edges need distinct offsets"
+        );
         let snapshot = |result: &Layout| {
             (
                 result
@@ -2632,7 +2843,11 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         };
-        assert_eq!(snapshot(&first), snapshot(&layout(&input)), "cycle layout must be deterministic");
+        assert_eq!(
+            snapshot(&first),
+            snapshot(&layout(&input)),
+            "cycle layout must be deterministic"
+        );
     }
 
     #[test]
@@ -2641,7 +2856,11 @@ mod tests {
         let connector = id('y');
         let b = id('x');
         let input = model(
-            vec![decision_card(&a), connector_card(&connector, &[&a], &[]), decision_card(&b)],
+            vec![
+                decision_card(&a),
+                connector_card(&connector, &[&a], &[]),
+                decision_card(&b),
+            ],
             vec![edge(&a, &connector), edge(&connector, &b)],
             Vec::new(),
         );
@@ -2677,7 +2896,11 @@ mod tests {
         let connector = id('y');
         let b = id('x');
         let input = model(
-            vec![decision_card(&a), connector_card(&connector, &[&a], &[]), decision_card(&b)],
+            vec![
+                decision_card(&a),
+                connector_card(&connector, &[&a], &[]),
+                decision_card(&b),
+            ],
             vec![edge(&a, &connector), edge(&connector, &b), edge(&a, &b)],
             Vec::new(),
         );
@@ -2838,14 +3061,29 @@ mod tests {
             "only the two decisions may remain: {:#?}",
             hidden.cards
         );
-        assert_eq!(hidden.edges.len(), 1, "one condensed arrow: {:#?}", hidden.edges);
+        assert_eq!(
+            hidden.edges.len(),
+            1,
+            "one condensed arrow: {:#?}",
+            hidden.edges
+        );
         let line = &hidden.edges[0];
-        assert_eq!((line.from.as_str(), line.to.as_str()), (a.as_str(), b.as_str()));
+        assert_eq!(
+            (line.from.as_str(), line.to.as_str()),
+            (a.as_str(), b.as_str())
+        );
         let from = rect_of(&hidden, &a);
         let to = rect_of(&hidden, &b);
-        assert_eq!(line.start, (from.x + from.w * 0.5, from.bottom()), "start on A.bottom");
+        assert_eq!(
+            line.start,
+            (from.x + from.w * 0.5, from.bottom()),
+            "start on A.bottom"
+        );
         assert_eq!(line.end, (to.x + to.w * 0.5, to.y), "end on B.top");
-        assert!(line.flags.stale, "the stale hop's flag must survive: {line:?}");
+        assert!(
+            line.flags.stale,
+            "the stale hop's flag must survive: {line:?}"
+        );
     }
 
     #[test]
@@ -2861,13 +3099,22 @@ mod tests {
                 connector_card(&connector, &[&b], &[&a1, &a2]),
                 decision_card(&b),
             ],
-            vec![edge(&a1, &connector), edge(&a2, &connector), edge(&connector, &b)],
+            vec![
+                edge(&a1, &connector),
+                edge(&a2, &connector),
+                edge(&connector, &b),
+            ],
             Vec::new(),
         );
 
         let hidden = layout_visible(&input, &BTreeMap::new(), true);
         assert!(hidden.cards.iter().all(|card| card.id != connector));
-        assert_eq!(hidden.edges.len(), 2, "two premises, two arrows: {:#?}", hidden.edges);
+        assert_eq!(
+            hidden.edges.len(),
+            2,
+            "two premises, two arrows: {:#?}",
+            hidden.edges
+        );
         let pairs: std::collections::BTreeSet<(String, String)> = hidden
             .edges
             .iter()
@@ -2875,10 +3122,7 @@ mod tests {
             .collect();
         assert_eq!(
             pairs,
-            std::collections::BTreeSet::from([
-                (a1.clone(), b.clone()),
-                (a2.clone(), b.clone()),
-            ]),
+            std::collections::BTreeSet::from([(a1.clone(), b.clone()), (a2.clone(), b.clone()),]),
             "shared connector must fan out without collapsing distinct premises"
         );
         assert_eq!(pairs.len(), hidden.edges.len(), "no duplicate pairs");
@@ -2928,7 +3172,10 @@ mod tests {
             hidden.cards
         );
         assert!(
-            hidden.cards.iter().any(|card| card.id == ghost_id && card.ghost),
+            hidden
+                .cards
+                .iter()
+                .any(|card| card.id == ghost_id && card.ghost),
             "the ghost card must be kept"
         );
         let pairs: std::collections::BTreeSet<(String, String)> = hidden
@@ -2946,7 +3193,9 @@ mod tests {
             hidden.edges
         );
         assert!(
-            pairs.iter().all(|(from, to)| from != &no_tail && to != &no_tail),
+            pairs
+                .iter()
+                .all(|(from, to)| from != &no_tail && to != &no_tail),
             "a connector with no tail has no premise to condense from"
         );
     }
@@ -2965,26 +3214,58 @@ mod tests {
         third.dangling = true;
         third.cycle = true;
         let input = model(
-            vec![decision_card(&a), connector_card(&c1, &[], &[]), connector_card(&c2, &[&b], &[]), decision_card(&b)],
+            vec![
+                decision_card(&a),
+                connector_card(&c1, &[], &[]),
+                connector_card(&c2, &[&b], &[]),
+                decision_card(&b),
+            ],
             vec![first, second, third],
             Vec::new(),
         );
 
         let hidden = layout_visible(&input, &BTreeMap::new(), true);
-        assert_eq!(hidden.edges.len(), 1, "three hops collapse to one: {:#?}", hidden.edges);
+        assert_eq!(
+            hidden.edges.len(),
+            1,
+            "three hops collapse to one: {:#?}",
+            hidden.edges
+        );
         let line = &hidden.edges[0];
-        assert_eq!((line.from.as_str(), line.to.as_str()), (a.as_str(), b.as_str()));
+        assert_eq!(
+            (line.from.as_str(), line.to.as_str()),
+            (a.as_str(), b.as_str())
+        );
         let expected = EdgeFlags {
             stale: true,
             unpinned: true,
             dangling: true,
             cycle: true,
         };
-        assert_eq!(line.flags, expected, "flags must OR across every hop: {line:?}");
-        assert_eq!(line.flags, line.flags | EdgeFlags::default(), "BitOr with Default is identity");
-        let union = EdgeFlags { stale: true, ..Default::default() }
-            | EdgeFlags { cycle: true, ..Default::default() };
-        assert_eq!(union, EdgeFlags { stale: true, cycle: true, ..Default::default() });
+        assert_eq!(
+            line.flags, expected,
+            "flags must OR across every hop: {line:?}"
+        );
+        assert_eq!(
+            line.flags,
+            line.flags | EdgeFlags::default(),
+            "BitOr with Default is identity"
+        );
+        let union = EdgeFlags {
+            stale: true,
+            ..Default::default()
+        } | EdgeFlags {
+            cycle: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            union,
+            EdgeFlags {
+                stale: true,
+                cycle: true,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -2993,7 +3274,11 @@ mod tests {
         let connector = id('y');
         let b = id('x');
         let input = model(
-            vec![decision_card(&a), connector_card(&connector, &[&b], &[&a]), decision_card(&b)],
+            vec![
+                decision_card(&a),
+                connector_card(&connector, &[&b], &[&a]),
+                decision_card(&b),
+            ],
             vec![edge(&a, &connector), edge(&connector, &b)],
             Vec::new(),
         );
@@ -3001,7 +3286,10 @@ mod tests {
         positions.insert(connector.clone(), (700.0, 120.0));
         positions.insert(a.clone(), (240.0, 80.0));
         assert!(!positions.is_empty(), "the fixture needs real overrides");
-        assert_eq!(layout_visible(&input, &positions, false), layout_with(&input, &positions));
+        assert_eq!(
+            layout_visible(&input, &positions, false),
+            layout_with(&input, &positions)
+        );
     }
 
     #[test]
@@ -3010,7 +3298,11 @@ mod tests {
         let ghost_id = id('m');
         let sources: Vec<String> = ('o'..='z').rev().map(id).collect();
         let mut nodes: Vec<VisNode> = sources.iter().map(|source| decision_card(source)).collect();
-        nodes.push(connector_card(&connector, &[], &sources.iter().map(String::as_str).collect::<Vec<_>>()));
+        nodes.push(connector_card(
+            &connector,
+            &[],
+            &sources.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
         let fan = model(
             nodes,
             sources
@@ -3097,8 +3389,14 @@ mod tests {
                 ranks.entry(card.rank).or_default().push(card);
             }
             for (rank, cards) in &ranks {
-                let left = cards.iter().map(|card| card.rect.x).fold(f32::MAX, f32::min);
-                let right_edge = cards.iter().map(|card| right(&card.rect)).fold(f32::MIN, f32::max);
+                let left = cards
+                    .iter()
+                    .map(|card| card.rect.x)
+                    .fold(f32::MAX, f32::min);
+                let right_edge = cards
+                    .iter()
+                    .map(|card| right(&card.rect))
+                    .fold(f32::MIN, f32::max);
                 assert!(
                     ((left + right_edge) * 0.5 - first.bounds.centre().0).abs() <= 0.001,
                     "rank {rank} row [{left}, {right_edge}] is not centred in {:?}",
@@ -3123,7 +3421,11 @@ mod tests {
                 connector_card(&connector, &[&decision], &[]),
                 decision_card(&conclusion),
             ],
-            vec![edge(&decision, &connector), edge(&connector, &conclusion), edge(&ghost_id, &decision)],
+            vec![
+                edge(&decision, &connector),
+                edge(&connector, &conclusion),
+                edge(&ghost_id, &decision),
+            ],
             vec![Ghost {
                 id: ghost_id.clone(),
                 short: ghost_id[..8].to_string(),
@@ -3171,18 +3473,34 @@ mod tests {
             ("layout", layout(&input)),
             ("layout_with(empty)", layout_with(&input, &BTreeMap::new())),
             ("layout_with(positions)", layout_with(&input, &positions)),
-            ("layout_visible(false)", layout_visible(&input, &positions, false)),
-            ("layout_visible(true)", layout_visible(&input, &BTreeMap::new(), true)),
+            (
+                "layout_visible(false)",
+                layout_visible(&input, &positions, false),
+            ),
+            (
+                "layout_visible(true)",
+                layout_visible(&input, &BTreeMap::new(), true),
+            ),
         ] {
-            assert!(result.lanes.is_empty(), "{name} is a flow layout and must have lanes == []: {:#?}", result.lanes);
+            assert!(
+                result.lanes.is_empty(),
+                "{name} is a flow layout and must have lanes == []: {:#?}",
+                result.lanes
+            );
             for line in &result.edges {
                 assert!(
                     line.path.is_empty(),
                     "{name} edge {} -> {} must have path == [] in flow layout: {:?}",
-                    line.from, line.to, line.path
+                    line.from,
+                    line.to,
+                    line.path
                 );
             }
-            assert_eq!(result.zoom_to_fit.centre, result.bounds.centre(), "{name} zoom centre");
+            assert_eq!(
+                result.zoom_to_fit.centre,
+                result.bounds.centre(),
+                "{name} zoom centre"
+            );
         }
     }
 
@@ -3217,7 +3535,11 @@ mod tests {
 
         let result = layout_by_type(&input, false);
         assert_grouped_invariants(&input, &result, false);
-        let keys: Vec<Option<String>> = result.lanes.iter().map(|lane| lane.kind_type.clone()).collect();
+        let keys: Vec<Option<String>> = result
+            .lanes
+            .iter()
+            .map(|lane| lane.kind_type.clone())
+            .collect();
         assert_eq!(
             keys,
             vec![
@@ -3244,7 +3566,11 @@ mod tests {
         let untyped = lane_of(&result, &ghost_id);
         assert_eq!(untyped.kind_type, None);
         for member in [&empty, &whitespace, &ghost_id] {
-            assert!(untyped.members.contains(member), "{member} must be in the untyped lane: {:#?}", untyped.members);
+            assert!(
+                untyped.members.contains(member),
+                "{member} must be in the untyped lane: {:#?}",
+                untyped.members
+            );
         }
     }
 
@@ -3253,23 +3579,52 @@ mod tests {
         let (input, _ids) = rich_grouped_model();
         let result = layout_by_type(&input, false);
         assert_grouped_invariants(&input, &result, false);
-        assert!(!result.lanes.is_empty(), "grouped layout must produce lanes");
+        assert!(
+            !result.lanes.is_empty(),
+            "grouped layout must produce lanes"
+        );
         for lane in &result.lanes {
-            assert!(lane.header.h > 0.0, "header of {:?} must reserve vertical space: {:?}", lane.kind_type, lane.header);
-            assert!(contains_rect(&lane.rect, &lane.header), "header inside lane rect: {:?} / {:?}", lane.header, lane.rect);
-            assert!(contains_rect(&result.bounds, &lane.header), "bounds must include header {:?}", lane.header);
-            assert!(contains_rect(&result.bounds, &lane.rect), "bounds must include lane rect {:?}", lane.rect);
+            assert!(
+                lane.header.h > 0.0,
+                "header of {:?} must reserve vertical space: {:?}",
+                lane.kind_type,
+                lane.header
+            );
+            assert!(
+                contains_rect(&lane.rect, &lane.header),
+                "header inside lane rect: {:?} / {:?}",
+                lane.header,
+                lane.rect
+            );
+            assert!(
+                contains_rect(&result.bounds, &lane.header),
+                "bounds must include header {:?}",
+                lane.header
+            );
+            assert!(
+                contains_rect(&result.bounds, &lane.rect),
+                "bounds must include lane rect {:?}",
+                lane.rect
+            );
             for member in &lane.members {
                 let card_rect = rect_of(&result, member);
                 assert!(
                     card_rect.y >= lane.header.y + lane.header.h - 0.01,
                     "member {member} {:?} must sit below the reserved header {:?}",
-                    card_rect, lane.header
+                    card_rect,
+                    lane.header
                 );
-                assert!(!overlaps(&lane.header, &card_rect), "header must not overlap member {member}");
+                assert!(
+                    !overlaps(&lane.header, &card_rect),
+                    "header must not overlap member {member}"
+                );
             }
         }
-        assert_eq!(result.zoom_to_fit.centre, result.bounds.centre(), "grouped zoom-to-fit centre equals bounds centre");
+        assert_eq!(
+            result.zoom_to_fit.centre,
+            result.bounds.centre(),
+            "grouped zoom-to-fit centre equals bounds centre"
+        );
     }
 
     #[test]
@@ -3289,14 +3644,18 @@ mod tests {
         }
         // A concrete cross-lane same-rank pair: the two beta cards share a rank
         // in the beta lane, and alpha's target is strictly below both beta cards.
-        assert_eq!(rank_of(&grouped, &ids["beta_mid"]), rank_of(&grouped, &ids["beta_side"]));
+        assert_eq!(
+            rank_of(&grouped, &ids["beta_mid"]),
+            rank_of(&grouped, &ids["beta_side"])
+        );
         let alpha_target = rect_of(&grouped, &ids["alpha_target"]);
         for beta_card in [&ids["beta_mid"], &ids["beta_side"]] {
             let rect = rect_of(&grouped, beta_card);
             assert!(
                 rect.y + rect.h <= alpha_target.y + 0.01,
                 "the higher-rank alpha target must be below the beta row: {:?} / {:?}",
-                rect, alpha_target
+                rect,
+                alpha_target
             );
         }
         // Dependency direction still flows top-to-bottom in world y.
@@ -3349,8 +3708,17 @@ mod tests {
         assert_grouped_invariants(&input, &result, false);
         let lane = lane_of(&result, &source);
         assert_eq!(lane.kind_type.as_deref(), Some("wide"));
-        let wide_span_right = wide.iter().map(|card_id| { let r = rect_of(&result, card_id); r.x + r.w }).fold(f32::MIN, f32::max);
-        let wide_span_left = wide.iter().map(|card_id| rect_of(&result, card_id).x).fold(f32::MAX, f32::min);
+        let wide_span_right = wide
+            .iter()
+            .map(|card_id| {
+                let r = rect_of(&result, card_id);
+                r.x + r.w
+            })
+            .fold(f32::MIN, f32::max);
+        let wide_span_left = wide
+            .iter()
+            .map(|card_id| rect_of(&result, card_id).x)
+            .fold(f32::MAX, f32::min);
         assert!(
             wide_span_right - wide_span_left > rect_of(&result, &source).w,
             "fixture check: the three-card rank must be wider than the one-card rank"
@@ -3358,10 +3726,13 @@ mod tests {
         assert!(
             lane.rect.w + 0.01 >= wide_span_right - wide_span_left,
             "lane {:?} width {} must fit the widest (three-card) rank span {}",
-            lane.kind_type, lane.rect.w, wide_span_right - wide_span_left
+            lane.kind_type,
+            lane.rect.w,
+            wide_span_right - wide_span_left
         );
         assert!(
-            lane.rect.x <= wide_span_left + 0.01 && lane.rect.x + lane.rect.w + 0.01 >= wide_span_right,
+            lane.rect.x <= wide_span_left + 0.01
+                && lane.rect.x + lane.rect.w + 0.01 >= wide_span_right,
             "lane rect {:?} must horizontally contain the widest rank row",
             lane.rect
         );
@@ -3372,10 +3743,21 @@ mod tests {
         let empty_input = model(Vec::new(), Vec::new(), Vec::new());
         let empty_result = layout_by_type(&empty_input, false);
         assert!(empty_result.cards.is_empty());
-        assert!(empty_result.lanes.is_empty(), "no cards means no lanes (not even an untyped one): {:#?}", empty_result.lanes);
+        assert!(
+            empty_result.lanes.is_empty(),
+            "no cards means no lanes (not even an untyped one): {:#?}",
+            empty_result.lanes
+        );
         assert!(empty_result.edges.is_empty());
-        assert!(empty_result.bounds.w > 0.0 && empty_result.bounds.h > 0.0, "empty bounds stay well-formed: {:?}", empty_result.bounds);
-        assert_eq!(empty_result.zoom_to_fit.centre, empty_result.bounds.centre());
+        assert!(
+            empty_result.bounds.w > 0.0 && empty_result.bounds.h > 0.0,
+            "empty bounds stay well-formed: {:?}",
+            empty_result.bounds
+        );
+        assert_eq!(
+            empty_result.zoom_to_fit.centre,
+            empty_result.bounds.centre()
+        );
         assert_grouped_invariants(&empty_input, &empty_result, false);
 
         let ghost_id = id('z');
@@ -3391,7 +3773,12 @@ mod tests {
         );
         let result = layout_by_type(&input, false);
         assert_grouped_invariants(&input, &result, false);
-        assert_eq!(result.lanes.len(), 1, "only untyped cards means a single lane: {:#?}", result.lanes);
+        assert_eq!(
+            result.lanes.len(),
+            1,
+            "only untyped cards means a single lane: {:#?}",
+            result.lanes
+        );
         assert_eq!(result.lanes[0].kind_type, None);
         assert_eq!(result.lanes[0].label, "untyped");
     }
@@ -3415,8 +3802,15 @@ mod tests {
 
         let shown = layout_by_type(&input, false);
         assert_grouped_invariants(&input, &shown, false);
-        assert!(shown.cards.iter().any(|card| card.id == connector), "shown connectors get cards");
-        assert_eq!(lane_of(&shown, &connector).kind_type.as_deref(), Some("link"), "connectors group by their type too");
+        assert!(
+            shown.cards.iter().any(|card| card.id == connector),
+            "shown connectors get cards"
+        );
+        assert_eq!(
+            lane_of(&shown, &connector).kind_type.as_deref(),
+            Some("link"),
+            "connectors group by their type too"
+        );
         assert_eq!(shown.edges.len(), 2);
 
         let hidden = layout_by_type(&input, true);
@@ -3431,11 +3825,25 @@ mod tests {
             "a connector-only type must not leave an empty lane when connectors are hidden first: {:#?}",
             hidden.lanes
         );
-        assert_eq!(hidden.edges.len(), 1, "one condensed alpha->beta arrow: {:#?}", hidden.edges);
+        assert_eq!(
+            hidden.edges.len(),
+            1,
+            "one condensed alpha->beta arrow: {:#?}",
+            hidden.edges
+        );
         let line = &hidden.edges[0];
-        assert_eq!((line.from.as_str(), line.to.as_str()), (a.as_str(), b.as_str()));
-        assert!(line.flags.stale, "condensed flags must OR across hops: {line:?}");
-        assert!(!line.path.is_empty(), "condensed grouped edge still carries a full path: {line:?}");
+        assert_eq!(
+            (line.from.as_str(), line.to.as_str()),
+            (a.as_str(), b.as_str())
+        );
+        assert!(
+            line.flags.stale,
+            "condensed flags must OR across hops: {line:?}"
+        );
+        assert!(
+            !line.path.is_empty(),
+            "condensed grouped edge still carries a full path: {line:?}"
+        );
     }
 
     #[test]
@@ -3445,21 +3853,37 @@ mod tests {
         assert_grouped_invariants(&input, &result, false);
         assert!(!result.edges.is_empty());
         for line in &result.edges {
-            assert!(line.path.len() >= 2, "path must include start and end: {line:?}");
-            assert_eq!(line.path.first().copied(), Some(line.start), "path starts at start: {line:?}");
-            assert_eq!(line.path.last().copied(), Some(line.end), "path ends at end: {line:?}");
+            assert!(
+                line.path.len() >= 2,
+                "path must include start and end: {line:?}"
+            );
+            assert_eq!(
+                line.path.first().copied(),
+                Some(line.start),
+                "path starts at start: {line:?}"
+            );
+            assert_eq!(
+                line.path.last().copied(),
+                Some(line.end),
+                "path ends at end: {line:?}"
+            );
             for pair in line.path.windows(2) {
                 assert!(
                     pair[0].0 == pair[1].0 || pair[0].1 == pair[1].1,
                     "every grouped segment must be axis-aligned: {:?} -> {:?} in {line:?}",
-                    pair[0], pair[1]
+                    pair[0],
+                    pair[1]
                 );
             }
             for card in &result.cards {
                 assert!(
                     !path_crosses_card(&line.path, &card.rect),
                     "edge {} -> {} must not cross unrelated card {} {:?}: {:?}",
-                    line.from, line.to, card.id, card.rect, line.path
+                    line.from,
+                    line.to,
+                    card.id,
+                    card.rect,
+                    line.path
                 );
             }
         }
@@ -3509,7 +3933,8 @@ mod tests {
         let passes_beside_through_band = |line: &EdgeGeom, obstacle: &Rect| -> bool {
             line.path.windows(2).any(|pair| {
                 let (p, q) = (pair[0], pair[1]);
-                let band_overlap = q.1.max(p.1).min(obstacle.y + obstacle.h) - p.1.min(q.1).max(obstacle.y);
+                let band_overlap =
+                    q.1.max(p.1).min(obstacle.y + obstacle.h) - p.1.min(q.1).max(obstacle.y);
                 if band_overlap <= 0.01 {
                     return false;
                 }
@@ -3518,14 +3943,12 @@ mod tests {
                     p.0 <= obstacle.x + 0.01 || p.0 >= obstacle.x + obstacle.w - 0.01
                 } else {
                     // Horizontal segment at band height, disjoint from the card interior.
-                    p.0.max(q.0) <= obstacle.x + 0.01 || p.0.min(q.0) >= obstacle.x + obstacle.w - 0.01
+                    p.0.max(q.0) <= obstacle.x + 0.01
+                        || p.0.min(q.0) >= obstacle.x + obstacle.w - 0.01
                 }
             })
         };
-        for (from, to, obstacle_id) in [
-            (&a_src, &a_target, &a_mid),
-            (&a_src, &b_target, &b_mid),
-        ] {
+        for (from, to, obstacle_id) in [(&a_src, &a_target, &a_mid), (&a_src, &b_target, &b_mid)] {
             let line = result
                 .edges
                 .iter()
@@ -3536,14 +3959,19 @@ mod tests {
             assert!(
                 !path_crosses_card(&line.path, &obstacle),
                 "long edge {from} -> {to} must not route through intermediate card {} {:?}: {:?}",
-                obstacle_id, obstacle, line.path
+                obstacle_id,
+                obstacle,
+                line.path
             );
             assert!(
                 passes_beside_through_band(line, &obstacle),
                 "long edge {from} -> {to} must pass beside intermediate card {} through its rank band: {:?}",
                 obstacle_id, line.path
             );
-            assert!(line.path.len() >= 3, "routing around a card needs intermediate vertices: {line:?}");
+            assert!(
+                line.path.len() >= 3,
+                "routing around a card needs intermediate vertices: {line:?}"
+            );
         }
     }
 
@@ -3568,7 +3996,11 @@ mod tests {
         assert_grouped_invariants(&input, &result, false);
         assert_eq!(result.edges.len(), 3);
         for line in &result.edges {
-            assert!(line.back, "cycle hop {} -> {} must be a back edge: {line:?}", line.from, line.to);
+            assert!(
+                line.back,
+                "cycle hop {} -> {} must be a back edge: {line:?}",
+                line.from, line.to
+            );
             assert!(
                 line.path[1..line.path.len() - 1]
                     .iter()
@@ -3577,7 +4009,11 @@ mod tests {
                 line.from, line.to, line.path, result.lanes
             );
             for card in &result.cards {
-                assert!(!path_crosses_card(&line.path, &card.rect), "back edge must not cross card {}: {line:?}", card.id);
+                assert!(
+                    !path_crosses_card(&line.path, &card.rect),
+                    "back edge must not cross card {}: {line:?}",
+                    card.id
+                );
             }
         }
 
@@ -3604,11 +4040,17 @@ mod tests {
             .iter()
             .find(|line| line.from == p && line.to == q)
             .expect("cycle-flagged edge");
-        assert!(flagged_line.back && flagged_line.flags.cycle, "cycle flag must force a back edge: {flagged_line:?}");
+        assert!(
+            flagged_line.back && flagged_line.flags.cycle,
+            "cycle flag must force a back edge: {flagged_line:?}"
+        );
         assert!(
             flagged_line.path[1..flagged_line.path.len() - 1]
                 .iter()
-                .any(|point| chained.lanes.iter().all(|lane| !point_in_rect(*point, &lane.rect))),
+                .any(|point| chained
+                    .lanes
+                    .iter()
+                    .all(|lane| !point_in_rect(*point, &lane.rect))),
             "cycle-flagged edge must loop outside all lane rects: {:?}",
             flagged_line.path
         );
@@ -3619,7 +4061,10 @@ mod tests {
         let (input, _ids) = rich_grouped_model();
         let first = layout_by_type(&input, false);
         let second = layout_by_type(&input, false);
-        assert_eq!(first, second, "grouped layout must be byte-identical across runs");
+        assert_eq!(
+            first, second,
+            "grouped layout must be byte-identical across runs"
+        );
 
         let flow = layout(&input);
         let grouped_cards: BTreeMap<String, (usize, f32, f32)> = first
@@ -3632,7 +4077,10 @@ mod tests {
             .iter()
             .map(|card| (card.id.clone(), (card.rank, card.rect.w, card.rect.h)))
             .collect();
-        assert_eq!(grouped_cards, flow_cards, "grouping must preserve flow ranks and card sizes");
+        assert_eq!(
+            grouped_cards, flow_cards,
+            "grouping must preserve flow ranks and card sizes"
+        );
 
         // EdgeFlags has no Ord, so carry its fields explicitly in the set key.
         let edge_facts =
@@ -3672,10 +4120,26 @@ mod tests {
     fn grouped_bounds_include_every_lane_and_header() {
         let (input, _ids) = rich_grouped_model();
         let result = layout_by_type(&input, false);
-        let outer_x = result.lanes.iter().map(|lane| lane.rect.x).fold(f32::MAX, f32::min);
-        let outer_right = result.lanes.iter().map(|lane| lane.rect.x + lane.rect.w).fold(f32::MIN, f32::max);
-        let outer_y = result.lanes.iter().map(|lane| lane.rect.y).fold(f32::MAX, f32::min);
-        let outer_bottom = result.lanes.iter().map(|lane| lane.rect.y + lane.rect.h).fold(f32::MIN, f32::max);
+        let outer_x = result
+            .lanes
+            .iter()
+            .map(|lane| lane.rect.x)
+            .fold(f32::MAX, f32::min);
+        let outer_right = result
+            .lanes
+            .iter()
+            .map(|lane| lane.rect.x + lane.rect.w)
+            .fold(f32::MIN, f32::max);
+        let outer_y = result
+            .lanes
+            .iter()
+            .map(|lane| lane.rect.y)
+            .fold(f32::MAX, f32::min);
+        let outer_bottom = result
+            .lanes
+            .iter()
+            .map(|lane| lane.rect.y + lane.rect.h)
+            .fold(f32::MIN, f32::max);
         assert!(
             result.bounds.x <= outer_x
                 && result.bounds.y <= outer_y
@@ -3685,7 +4149,11 @@ mod tests {
             result.bounds, result.lanes
         );
         for lane in &result.lanes {
-            assert!(contains_rect(&result.bounds, &lane.header), "bounds must include header {:?}", lane.header);
+            assert!(
+                contains_rect(&result.bounds, &lane.header),
+                "bounds must include header {:?}",
+                lane.header
+            );
         }
         assert_eq!(result.zoom_to_fit.centre, result.bounds.centre());
     }
@@ -3701,7 +4169,14 @@ mod tests {
         // alpha->gamma edge, a right-to-left-lane forward edge, and back
         // edges from the last rank to the first rank.
         let (a0, b0, ghost, a1, b1, g1, g2, a2) = (
-            id('z'), id('y'), id('t'), id('x'), id('w'), id('v'), id('u'), id('s'),
+            id('z'),
+            id('y'),
+            id('t'),
+            id('x'),
+            id('w'),
+            id('v'),
+            id('u'),
+            id('s'),
         );
         // A separate two-node cycle component (its own fallback rank band), so
         // the back edges do not collapse the forward component's ranks.
@@ -3743,28 +4218,58 @@ mod tests {
         // the shorter alpha connector shares its band with taller decisions.
         let conn = rect_of(&result, &a1);
         let dec = rect_of(&result, &b1);
-        assert!(conn.h < dec.h, "fixture check: connector is shorter than a decision");
+        assert!(
+            conn.h < dec.h,
+            "fixture check: connector is shorter than a decision"
+        );
         let overlap_top = conn.y.max(dec.y);
         let overlap_bottom = (conn.y + conn.h).min(dec.y + dec.h);
-        assert!(overlap_top < overlap_bottom, "rank-1 cards in different lanes must share the aligned band: {conn:?} / {dec:?}");
+        assert!(
+            overlap_top < overlap_bottom,
+            "rank-1 cards in different lanes must share the aligned band: {conn:?} / {dec:?}"
+        );
         // Both cycle-component edges are back edges looping outside every
         // lane, and bounds cover their out-of-lane channel points.
         for (from, to) in [(&m, &n), (&n, &m)] {
-            let line = result.edges.iter().find(|l| &l.from == from && &l.to == to).expect("back edge present");
+            let line = result
+                .edges
+                .iter()
+                .find(|l| &l.from == from && &l.to == to)
+                .expect("back edge present");
             assert!(line.back, "cycle-component edge must be back: {line:?}");
             for card in &result.cards {
-                assert!(!path_crosses_card(&line.path, &card.rect), "back edge {line:?} must not cross card {}", card.id);
+                assert!(
+                    !path_crosses_card(&line.path, &card.rect),
+                    "back edge {line:?} must not cross card {}",
+                    card.id
+                );
             }
             for point in &line.path {
-                assert!(point.0 <= result.bounds.x + result.bounds.w && point.1 <= result.bounds.y + result.bounds.h, "bounds must fit back-edge channel point {point:?}: {:?}", result.bounds);
+                assert!(
+                    point.0 <= result.bounds.x + result.bounds.w
+                        && point.1 <= result.bounds.y + result.bounds.h,
+                    "bounds must fit back-edge channel point {point:?}: {:?}",
+                    result.bounds
+                );
             }
         }
         // Long skip edge is forward, orthogonal and card-free (helper-checked),
         // and the right-to-left forward edge is not misclassified as back.
-        let skip = result.edges.iter().find(|l| l.from == a0 && l.to == g2).expect("skip edge");
+        let skip = result
+            .edges
+            .iter()
+            .find(|l| l.from == a0 && l.to == g2)
+            .expect("skip edge");
         assert!(!skip.back, "rank-skipping edge must be forward: {skip:?}");
-        let rtl = result.edges.iter().find(|l| l.from == b1 && l.to == a2).expect("right-to-left edge");
-        assert!(!rtl.back, "forward edge into a leftward lane must stay forward: {rtl:?}");
+        let rtl = result
+            .edges
+            .iter()
+            .find(|l| l.from == b1 && l.to == a2)
+            .expect("right-to-left edge");
+        assert!(
+            !rtl.back,
+            "forward edge into a leftward lane must stay forward: {rtl:?}"
+        );
     }
 
     #[test]
@@ -3783,8 +4288,17 @@ mod tests {
         );
         let result = layout_by_type(&input, false);
         assert_grouped_invariants(&input, &result, false);
-        assert_eq!(result.edges.len(), 4, "cycle hops plus the self-loop: {:#?}", result.edges);
-        assert!(result.edges.iter().all(|l| l.back), "every pure-cycle/self-loop edge must be back: {:#?}", result.edges);
+        assert_eq!(
+            result.edges.len(),
+            4,
+            "cycle hops plus the self-loop: {:#?}",
+            result.edges
+        );
+        assert!(
+            result.edges.iter().all(|l| l.back),
+            "every pure-cycle/self-loop edge must be back: {:#?}",
+            result.edges
+        );
         // Single-rank fallback: all cards share one aligned band.
         assert_eq!(rank_of(&result, &a), rank_of(&result, &b));
         assert_eq!(rank_of(&result, &b), rank_of(&result, &c));
@@ -3807,11 +4321,25 @@ mod tests {
         let result = layout_by_type(&input, false);
         assert_grouped_invariants(&input, &result, false);
         assert_eq!(result.lanes.len(), 1);
-        let line = result.edges.iter().find(|l| l.from == c && l.to == a).expect("closing edge");
+        let line = result
+            .edges
+            .iter()
+            .find(|l| l.from == c && l.to == a)
+            .expect("closing edge");
         assert!(line.back, "closing edge must be back: {line:?}");
         let lane_right = result.lanes[0].rect.x + result.lanes[0].rect.w;
-        assert!(line.path[1..line.path.len() - 1].iter().any(|p| p.0 > lane_right), "single-lane back edge must channel right of the lane: {:?} lane right {lane_right}", line.path);
-        assert!(result.bounds.x + result.bounds.w > lane_right, "bounds must extend to the back channel: {:?}", result.bounds);
+        assert!(
+            line.path[1..line.path.len() - 1]
+                .iter()
+                .any(|p| p.0 > lane_right),
+            "single-lane back edge must channel right of the lane: {:?} lane right {lane_right}",
+            line.path
+        );
+        assert!(
+            result.bounds.x + result.bounds.w > lane_right,
+            "bounds must extend to the back channel: {:?}",
+            result.bounds
+        );
     }
 
     #[test]
@@ -3828,21 +4356,49 @@ mod tests {
                 typed_decision(&b, "beta"),
                 typed_decision(&c, "beta"),
             ],
-            vec![edge(&a, &link_a), edge(&link_a, &link_b), edge(&link_b, &b), edge(&link_b, &c)],
+            vec![
+                edge(&a, &link_a),
+                edge(&link_a, &link_b),
+                edge(&link_b, &b),
+                edge(&link_b, &c),
+            ],
             Vec::new(),
         );
         let shown = layout_by_type(&input, false);
         assert_grouped_invariants(&input, &shown, false);
-        let shown_keys: Vec<Option<String>> = shown.lanes.iter().map(|l| l.kind_type.clone()).collect();
-        assert_eq!(shown_keys, vec![Some("alpha".into()), Some("beta".into()), Some("link-a".into()), Some("link-b".into())]);
+        let shown_keys: Vec<Option<String>> =
+            shown.lanes.iter().map(|l| l.kind_type.clone()).collect();
+        assert_eq!(
+            shown_keys,
+            vec![
+                Some("alpha".into()),
+                Some("beta".into()),
+                Some("link-a".into()),
+                Some("link-b".into())
+            ]
+        );
         let hidden = layout_by_type(&input, true);
         assert_grouped_invariants(&input, &hidden, true);
-        let hidden_keys: Vec<Option<String>> = hidden.lanes.iter().map(|l| l.kind_type.clone()).collect();
-        assert_eq!(hidden_keys, vec![Some("alpha".into()), Some("beta".into())], "hidden connector types must leave no lane: {:#?}", hidden.lanes);
+        let hidden_keys: Vec<Option<String>> =
+            hidden.lanes.iter().map(|l| l.kind_type.clone()).collect();
+        assert_eq!(
+            hidden_keys,
+            vec![Some("alpha".into()), Some("beta".into())],
+            "hidden connector types must leave no lane: {:#?}",
+            hidden.lanes
+        );
         // Condensed edges match the flow hidden layout's endpoints.
         let flow_hidden = layout_visible(&input, &BTreeMap::new(), true);
-        let mut grouped_pairs: Vec<(String, String)> = hidden.edges.iter().map(|l| (l.from.clone(), l.to.clone())).collect();
-        let mut flow_pairs: Vec<(String, String)> = flow_hidden.edges.iter().map(|l| (l.from.clone(), l.to.clone())).collect();
+        let mut grouped_pairs: Vec<(String, String)> = hidden
+            .edges
+            .iter()
+            .map(|l| (l.from.clone(), l.to.clone()))
+            .collect();
+        let mut flow_pairs: Vec<(String, String)> = flow_hidden
+            .edges
+            .iter()
+            .map(|l| (l.from.clone(), l.to.clone()))
+            .collect();
         grouped_pairs.sort();
         flow_pairs.sort();
         assert_eq!(grouped_pairs, flow_pairs);
@@ -3905,7 +4461,10 @@ mod tests {
         let at = production
             .find("pub fn layout_by_type_clusters(")
             .unwrap_or_else(|| panic!("layout must expose `pub fn layout_by_type_clusters(model, hide)`: {production:?}"));
-        let open = at + production[at..].find('{').expect("layout_by_type_clusters body");
+        let open = at
+            + production[at..]
+                .find('{')
+                .expect("layout_by_type_clusters body");
         let mut depth = 0usize;
         let mut end = production.len();
         for (offset, ch) in production[open..].char_indices() {
@@ -4031,45 +4590,108 @@ mod tests {
             .map(|(card_id, _)| card_id.clone())
             .collect();
         expected_cards.extend(input.ghosts.keys().cloned());
-        let actual_cards: BTreeSet<String> = result.cards.iter().map(|card| card.id.clone()).collect();
-        assert_eq!(actual_cards, expected_cards, "clustered cards must be exactly the visible nodes plus ghosts: {:#?}", result.cards);
-        assert_eq!(result.cards.len(), expected_cards.len(), "every visible node/ghost gets exactly one card");
+        let actual_cards: BTreeSet<String> =
+            result.cards.iter().map(|card| card.id.clone()).collect();
+        assert_eq!(
+            actual_cards, expected_cards,
+            "clustered cards must be exactly the visible nodes plus ghosts: {:#?}",
+            result.cards
+        );
+        assert_eq!(
+            result.cards.len(),
+            expected_cards.len(),
+            "every visible node/ghost gets exactly one card"
+        );
 
         // Same grouping keys, labels and membership as the lane projection.
         let lanes = layout_by_type(input, hide);
-        let lane_keys: Vec<Option<String>> = lanes.lanes.iter().map(|lane| lane.kind_type.clone()).collect();
-        let cluster_keys: Vec<Option<String>> = result.lanes.iter().map(|lane| lane.kind_type.clone()).collect();
-        assert_eq!(cluster_keys, lane_keys, "clusters must use the same keys in the same order as lanes");
+        let lane_keys: Vec<Option<String>> = lanes
+            .lanes
+            .iter()
+            .map(|lane| lane.kind_type.clone())
+            .collect();
+        let cluster_keys: Vec<Option<String>> = result
+            .lanes
+            .iter()
+            .map(|lane| lane.kind_type.clone())
+            .collect();
+        assert_eq!(
+            cluster_keys, lane_keys,
+            "clusters must use the same keys in the same order as lanes"
+        );
         for (cluster, lane) in result.lanes.iter().zip(lanes.lanes.iter()) {
             let cluster_members: BTreeSet<String> = cluster.members.iter().cloned().collect();
             let lane_members: BTreeSet<String> = lane.members.iter().cloned().collect();
-            assert_eq!(cluster_members, lane_members, "cluster membership must match lane membership for {:?}", cluster.kind_type);
-            assert_eq!(cluster_members.len(), cluster.members.len(), "a cluster must not repeat members: {cluster:?}");
-            assert_eq!(cluster.label, lane.label, "cluster labels must match lane labels");
-            assert!(!cluster.members.is_empty(), "a cluster must not be empty: {cluster:?}");
+            assert_eq!(
+                cluster_members, lane_members,
+                "cluster membership must match lane membership for {:?}",
+                cluster.kind_type
+            );
+            assert_eq!(
+                cluster_members.len(),
+                cluster.members.len(),
+                "a cluster must not repeat members: {cluster:?}"
+            );
+            assert_eq!(
+                cluster.label, lane.label,
+                "cluster labels must match lane labels"
+            );
+            assert!(
+                !cluster.members.is_empty(),
+                "a cluster must not be empty: {cluster:?}"
+            );
         }
 
         // Compact boxes: header reserved at the top, every member wholly below it inside.
         for cluster in &result.lanes {
-            assert!(contains_rect(&cluster.rect, &cluster.header), "header must sit inside its cluster: {cluster:?}");
-            assert!(cluster.header.y >= cluster.rect.y - 0.01, "header inside top: {cluster:?}");
-            assert!(cluster.header.bottom() <= cluster.rect.bottom() + 0.01, "header inside bottom: {cluster:?}");
+            assert!(
+                contains_rect(&cluster.rect, &cluster.header),
+                "header must sit inside its cluster: {cluster:?}"
+            );
+            assert!(
+                cluster.header.y >= cluster.rect.y - 0.01,
+                "header inside top: {cluster:?}"
+            );
+            assert!(
+                cluster.header.bottom() <= cluster.rect.bottom() + 0.01,
+                "header inside bottom: {cluster:?}"
+            );
             for member in &cluster.members {
                 let card = rect_of(result, member);
-                assert!(contains_rect(&cluster.rect, &card), "card {member} {card:?} must sit wholly inside cluster {:?}", cluster.rect);
-                assert!(card.y >= cluster.header.bottom() - 0.01, "card {member} must sit below the cluster header: {card:?} vs {:?}", cluster.header);
+                assert!(
+                    contains_rect(&cluster.rect, &card),
+                    "card {member} {card:?} must sit wholly inside cluster {:?}",
+                    cluster.rect
+                );
+                assert!(
+                    card.y >= cluster.header.bottom() - 0.01,
+                    "card {member} must sit below the cluster header: {card:?} vs {:?}",
+                    cluster.header
+                );
             }
         }
 
         // Cluster boxes are disjoint with gaps, and no two cards overlap.
         for (index, left) in result.lanes.iter().enumerate() {
             for right in result.lanes.iter().skip(index + 1) {
-                assert!(!overlaps(&left.rect, &right.rect), "cluster boxes must be disjoint: {:?} vs {:?}", left.rect, right.rect);
+                assert!(
+                    !overlaps(&left.rect, &right.rect),
+                    "cluster boxes must be disjoint: {:?} vs {:?}",
+                    left.rect,
+                    right.rect
+                );
             }
         }
         for (index, left) in result.cards.iter().enumerate() {
             for right in result.cards.iter().skip(index + 1) {
-                assert!(!overlaps(&left.rect, &right.rect), "cards must not overlap: {} {:?} vs {} {:?}", left.id, left.rect, right.id, right.rect);
+                assert!(
+                    !overlaps(&left.rect, &right.rect),
+                    "cards must not overlap: {} {:?} vs {} {:?}",
+                    left.id,
+                    left.rect,
+                    right.id,
+                    right.rect
+                );
             }
         }
 
@@ -4085,7 +4707,8 @@ mod tests {
                 } else {
                     assert!(
                         cluster.rect.y > previous.y + 0.01,
-                        "grid rows must advance downward in key order: {previous:?} then {:?}", cluster.rect
+                        "grid rows must advance downward in key order: {previous:?} then {:?}",
+                        cluster.rect
                     );
                 }
             }
@@ -4094,8 +4717,16 @@ mod tests {
         if result.lanes.len() >= 4 {
             let columns = distinct_positions(result.lanes.iter().map(|lane| lane.rect.x));
             let rows = distinct_positions(result.lanes.iter().map(|lane| lane.rect.y));
-            assert!(columns >= 2, "a grid of {} clusters must be genuinely 2D (columns), not one column", result.lanes.len());
-            assert!(rows >= 2, "a grid of {} clusters must be genuinely 2D (rows), not one row", result.lanes.len());
+            assert!(
+                columns >= 2,
+                "a grid of {} clusters must be genuinely 2D (columns), not one column",
+                result.lanes.len()
+            );
+            assert!(
+                rows >= 2,
+                "a grid of {} clusters must be genuinely 2D (rows), not one row",
+                result.lanes.len()
+            );
             let expected = (result.lanes.len() as f32).sqrt().ceil() as usize;
             assert!(
                 columns <= expected + 1 && rows <= expected + 1,
@@ -4109,35 +4740,74 @@ mod tests {
         for cluster in &result.lanes {
             let mut by_rank: BTreeMap<usize, Vec<String>> = BTreeMap::new();
             for member in &cluster.members {
-                by_rank.entry(rank_of(result, member)).or_default().push(member.clone());
+                by_rank
+                    .entry(rank_of(result, member))
+                    .or_default()
+                    .push(member.clone());
             }
             let mut previous_bottom: Option<f32> = None;
             for (rank, row) in &by_rank {
                 let rects: Vec<Rect> = row.iter().map(|member| rect_of(result, member)).collect();
                 for rect in &rects {
                     if let Some(bottom) = previous_bottom {
-                        assert!(rect.y >= bottom - 0.01, "rank {rank} row must sit below the previous row: {rect:?} vs {bottom}");
+                        assert!(
+                            rect.y >= bottom - 0.01,
+                            "rank {rank} row must sit below the previous row: {rect:?} vs {bottom}"
+                        );
                     }
                 }
                 let mut sorted_ids = row.clone();
                 sorted_ids.sort();
                 let mut by_x = row.clone();
-                by_x.sort_by(|left, right| rect_of(result, left).x.total_cmp(&rect_of(result, right).x));
-                assert_eq!(by_x, sorted_ids, "within one cluster row, id order must go left-to-right: rank {rank} {row:?}");
+                by_x.sort_by(|left, right| {
+                    rect_of(result, left).x.total_cmp(&rect_of(result, right).x)
+                });
+                assert_eq!(
+                    by_x, sorted_ids,
+                    "within one cluster row, id order must go left-to-right: rank {rank} {row:?}"
+                );
                 for pair in rects.windows(2) {
-                    assert!(pair[0].right() <= pair[1].x + 0.01, "row cards must not overlap: {:?} vs {:?}", pair[0], pair[1]);
-                    assert!((pair[0].y - pair[1].y).abs() <= 0.01, "one rank row must share a top: {:?} vs {:?}", pair[0], pair[1]);
+                    assert!(
+                        pair[0].right() <= pair[1].x + 0.01,
+                        "row cards must not overlap: {:?} vs {:?}",
+                        pair[0],
+                        pair[1]
+                    );
+                    assert!(
+                        (pair[0].y - pair[1].y).abs() <= 0.01,
+                        "one rank row must share a top: {:?} vs {:?}",
+                        pair[0],
+                        pair[1]
+                    );
                 }
-                previous_bottom = Some(rects.iter().map(|rect| rect.bottom()).fold(f32::MIN, f32::max));
+                previous_bottom = Some(
+                    rects
+                        .iter()
+                        .map(|rect| rect.bottom())
+                        .fold(f32::MIN, f32::max),
+                );
             }
         }
 
         // Flow ranks, sizes and ghost flags are preserved.
         let flow = layout_visible(input, &BTreeMap::new(), hide);
         for card in &result.cards {
-            let flow_card = flow.cards.iter().find(|candidate| candidate.id == card.id).unwrap_or_else(|| panic!("no flow card for {}", card.id));
-            assert_eq!(card.rank, flow_card.rank, "clustered rank must equal the flow rank for {}", card.id);
-            assert_eq!((card.rect.w, card.rect.h), (flow_card.rect.w, flow_card.rect.h), "clustered size must equal the flow size for {}", card.id);
+            let flow_card = flow
+                .cards
+                .iter()
+                .find(|candidate| candidate.id == card.id)
+                .unwrap_or_else(|| panic!("no flow card for {}", card.id));
+            assert_eq!(
+                card.rank, flow_card.rank,
+                "clustered rank must equal the flow rank for {}",
+                card.id
+            );
+            assert_eq!(
+                (card.rect.w, card.rect.h),
+                (flow_card.rect.w, flow_card.rect.h),
+                "clustered size must equal the flow size for {}",
+                card.id
+            );
             assert_eq!(card.ghost, flow_card.ghost, "ghost flag for {}", card.id);
         }
 
@@ -4145,23 +4815,43 @@ mod tests {
         for line in &result.edges {
             let from = rect_of(result, &line.from);
             let to = rect_of(result, &line.to);
-            assert!(line.path.len() >= 2, "path must include start and end: {line:?}");
-            close_point(line.path[0], (from.x + from.w * 0.5, from.bottom()), "path starts at source bottom-centre");
-            close_point(*line.path.last().expect("path end"), (to.x + to.w * 0.5, to.y), "path ends at target top-centre");
+            assert!(
+                line.path.len() >= 2,
+                "path must include start and end: {line:?}"
+            );
+            close_point(
+                line.path[0],
+                (from.x + from.w * 0.5, from.bottom()),
+                "path starts at source bottom-centre",
+            );
+            close_point(
+                *line.path.last().expect("path end"),
+                (to.x + to.w * 0.5, to.y),
+                "path ends at target top-centre",
+            );
             close_point(line.start, line.path[0], "start field matches path");
-            close_point(line.end, *line.path.last().expect("path end"), "end field matches path");
+            close_point(
+                line.end,
+                *line.path.last().expect("path end"),
+                "end field matches path",
+            );
             for pair in line.path.windows(2) {
                 assert!(
                     pair[0].0 == pair[1].0 || pair[0].1 == pair[1].1,
                     "every clustered segment must be axis-aligned: {:?} -> {:?} in {line:?}",
-                    pair[0], pair[1]
+                    pair[0],
+                    pair[1]
                 );
             }
             for card in &result.cards {
                 assert!(
                     !path_crosses_card(&line.path, &card.rect),
                     "edge {} -> {} must not cross card {} {:?}: {:?}",
-                    line.from, line.to, card.id, card.rect, line.path
+                    line.from,
+                    line.to,
+                    card.id,
+                    card.rect,
+                    line.path
                 );
             }
             let from_rank = rank_of(result, &line.from);
@@ -4170,9 +4860,14 @@ mod tests {
                 assert!(from_rank < to_rank, "forward edge {} -> {} must go from lower to higher rank: {from_rank} -> {to_rank}", line.from, line.to);
             } else {
                 assert!(
-                    line.path.iter().any(|point| result.lanes.iter().all(|lane| !point_in_rect(*point, &lane.rect))),
+                    line.path.iter().any(|point| result
+                        .lanes
+                        .iter()
+                        .all(|lane| !point_in_rect(*point, &lane.rect))),
                     "back/cycle edge {} -> {} must loop outside every cluster: {:?}",
-                    line.from, line.to, line.path
+                    line.from,
+                    line.to,
+                    line.path
                 );
             }
         }
@@ -4195,7 +4890,11 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(edge_facts(result), edge_facts(&flow), "clusters must preserve edge pairs and flags");
+        assert_eq!(
+            edge_facts(result),
+            edge_facts(&flow),
+            "clusters must preserve edge pairs and flags"
+        );
 
         // Bounds enclose cards, cluster rects/headers and edge paths, plus the margin.
         let mut min_x = f32::MAX;
@@ -4223,11 +4922,31 @@ mod tests {
                 include(point.0, point.1);
             }
         }
-        assert!(result.bounds.x <= min_x - MARGIN + 0.01, "bounds must keep the left margin: {:?} vs min_x {min_x}", result.bounds);
-        assert!(result.bounds.y <= min_y - MARGIN + 0.01, "bounds must keep the top margin: {:?} vs min_y {min_y}", result.bounds);
-        assert!(result.bounds.right() >= max_x + MARGIN - 0.01, "bounds must keep the right margin: {:?} vs max_x {max_x}", result.bounds);
-        assert!(result.bounds.bottom() >= max_y + MARGIN - 0.01, "bounds must keep the bottom margin: {:?} vs max_y {max_y}", result.bounds);
-        assert_eq!(result.zoom_to_fit.centre, result.bounds.centre(), "zoom centre must equal bounds centre");
+        assert!(
+            result.bounds.x <= min_x - MARGIN + 0.01,
+            "bounds must keep the left margin: {:?} vs min_x {min_x}",
+            result.bounds
+        );
+        assert!(
+            result.bounds.y <= min_y - MARGIN + 0.01,
+            "bounds must keep the top margin: {:?} vs min_y {min_y}",
+            result.bounds
+        );
+        assert!(
+            result.bounds.right() >= max_x + MARGIN - 0.01,
+            "bounds must keep the right margin: {:?} vs max_x {max_x}",
+            result.bounds
+        );
+        assert!(
+            result.bounds.bottom() >= max_y + MARGIN - 0.01,
+            "bounds must keep the bottom margin: {:?} vs max_y {max_y}",
+            result.bounds
+        );
+        assert_eq!(
+            result.zoom_to_fit.centre,
+            result.bounds.centre(),
+            "zoom centre must equal bounds centre"
+        );
     }
 
     #[test]
@@ -4235,10 +4954,27 @@ mod tests {
         let (input, _ids) = cluster_many_type_model();
         let result = layout_by_type_clusters(&input, false);
         assert_clustered_invariants(&input, &result, false);
-        assert_eq!(result.lanes.len(), 8, "alpha, beta, gamma, delta, epsilon, zeta, link-type + untyped: {:#?}", result.lanes);
-        let tallest = result.lanes.iter().map(|lane| lane.rect.h).fold(0.0_f32, f32::max);
-        assert!(tallest < result.bounds.h, "clusters must be compact bounded boxes, not full-height lanes: {tallest} vs bounds {}", result.bounds.h);
-        assert_eq!(result, layout_by_type_clusters(&input, false), "clustered layout must be deterministic");
+        assert_eq!(
+            result.lanes.len(),
+            8,
+            "alpha, beta, gamma, delta, epsilon, zeta, link-type + untyped: {:#?}",
+            result.lanes
+        );
+        let tallest = result
+            .lanes
+            .iter()
+            .map(|lane| lane.rect.h)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            tallest < result.bounds.h,
+            "clusters must be compact bounded boxes, not full-height lanes: {tallest} vs bounds {}",
+            result.bounds.h
+        );
+        assert_eq!(
+            result,
+            layout_by_type_clusters(&input, false),
+            "clustered layout must be deterministic"
+        );
     }
 
     #[test]
@@ -4247,11 +4983,25 @@ mod tests {
         let shown = layout_by_type_clusters(&input, true);
         assert_clustered_invariants(&input, &shown, true);
         let lanes = layout_by_type(&input, true);
-        let cluster_keys: Vec<Option<String>> = shown.lanes.iter().map(|lane| lane.kind_type.clone()).collect();
-        let lane_keys: Vec<Option<String>> = lanes.lanes.iter().map(|lane| lane.kind_type.clone()).collect();
-        assert_eq!(cluster_keys, lane_keys, "hidden connector types must reflow exactly like lanes");
+        let cluster_keys: Vec<Option<String>> = shown
+            .lanes
+            .iter()
+            .map(|lane| lane.kind_type.clone())
+            .collect();
+        let lane_keys: Vec<Option<String>> = lanes
+            .lanes
+            .iter()
+            .map(|lane| lane.kind_type.clone())
+            .collect();
+        assert_eq!(
+            cluster_keys, lane_keys,
+            "hidden connector types must reflow exactly like lanes"
+        );
         assert!(
-            !shown.lanes.iter().any(|lane| lane.kind_type.as_deref() == Some("link-type")),
+            !shown
+                .lanes
+                .iter()
+                .any(|lane| lane.kind_type.as_deref() == Some("link-type")),
             "a hidden connector-only type must leave no phantom cluster: {:#?}",
             shown.lanes
         );
@@ -4262,15 +5012,25 @@ mod tests {
         let input = cluster_cycle_model();
         let result = layout_by_type_clusters(&input, false);
         assert_clustered_invariants(&input, &result, false);
-        assert!(result.edges.iter().any(|line| line.flags.cycle), "fixture must keep a cycle edge: {:#?}", result.edges);
+        assert!(
+            result.edges.iter().any(|line| line.flags.cycle),
+            "fixture must keep a cycle edge: {:#?}",
+            result.edges
+        );
         let self_loop = result
             .edges
             .iter()
             .find(|line| line.from == line.to)
             .expect("self-loop edge");
-        assert!(self_loop.back, "a self-loop must be classified back: {self_loop:?}");
         assert!(
-            self_loop.path.iter().any(|point| result.lanes.iter().all(|lane| !point_in_rect(*point, &lane.rect))),
+            self_loop.back,
+            "a self-loop must be classified back: {self_loop:?}"
+        );
+        assert!(
+            self_loop.path.iter().any(|point| result
+                .lanes
+                .iter()
+                .all(|lane| !point_in_rect(*point, &lane.rect))),
             "the self-loop must channel outside every cluster: {:?}",
             self_loop.path
         );
@@ -4280,9 +5040,21 @@ mod tests {
     fn clustered_empty_model_has_no_cards_edges_or_clusters() {
         let input = model(vec![], vec![], vec![]);
         let result = layout_by_type_clusters(&input, false);
-        assert!(result.cards.is_empty(), "empty model has no cards: {:#?}", result.cards);
-        assert!(result.edges.is_empty(), "empty model has no edges: {:#?}", result.edges);
-        assert!(result.lanes.is_empty(), "empty model has no clusters: {:#?}", result.lanes);
+        assert!(
+            result.cards.is_empty(),
+            "empty model has no cards: {:#?}",
+            result.cards
+        );
+        assert!(
+            result.edges.is_empty(),
+            "empty model has no edges: {:#?}",
+            result.edges
+        );
+        assert!(
+            result.lanes.is_empty(),
+            "empty model has no clusters: {:#?}",
+            result.lanes
+        );
         assert_eq!(result.zoom_to_fit.centre, result.bounds.centre());
     }
 
@@ -4313,21 +5085,48 @@ mod tests {
                 card("c", 600., 200., 160., 40., 2, true),
             ],
             edges: vec![geom("a", "b"), geom("b", "c"), geom("a", "c")],
-            bounds: Rect { x: -1000., y: -1000., w: 4000., h: 4000. },
-            zoom_to_fit: ZoomToFit { centre: (1000., 1000.) },
+            bounds: Rect {
+                x: -1000.,
+                y: -1000.,
+                w: 4000.,
+                h: 4000.,
+            },
+            zoom_to_fit: ZoomToFit {
+                centre: (1000., 1000.),
+            },
             lanes: vec![
                 Lane {
                     kind_type: Some("alpha".to_string()),
                     label: "alpha".to_string(),
-                    rect: Rect { x: -20., y: -10., w: 560., h: 400. },
-                    header: Rect { x: -12., y: 2., w: 544., h: 28. },
+                    rect: Rect {
+                        x: -20.,
+                        y: -10.,
+                        w: 560.,
+                        h: 400.,
+                    },
+                    header: Rect {
+                        x: -12.,
+                        y: 2.,
+                        w: 544.,
+                        h: 28.,
+                    },
                     members: vec!["a".to_string(), "b".to_string()],
                 },
                 Lane {
                     kind_type: Some("gamma".to_string()),
                     label: "gamma".to_string(),
-                    rect: Rect { x: 580., y: 180., w: 200., h: 100. },
-                    header: Rect { x: 588., y: 192., w: 184., h: 28. },
+                    rect: Rect {
+                        x: 580.,
+                        y: 180.,
+                        w: 200.,
+                        h: 100.,
+                    },
+                    header: Rect {
+                        x: 588.,
+                        y: 192.,
+                        w: 184.,
+                        h: 28.,
+                    },
                     members: vec!["c".to_string()],
                 },
             ],
@@ -4373,8 +5172,17 @@ mod tests {
         let visible: BTreeSet<String> = ["a".to_string()].into_iter().collect();
         let filtered = filter_layout(&full, &visible);
         assert_eq!(filtered.cards.len(), 1);
-        assert!(filtered.edges.is_empty(), "no edge has both endpoints visible: {:#?}", filtered.edges);
-        assert_eq!(filtered.lanes.len(), 1, "gamma lane must drop when c is hidden: {:#?}", filtered.lanes);
+        assert!(
+            filtered.edges.is_empty(),
+            "no edge has both endpoints visible: {:#?}",
+            filtered.edges
+        );
+        assert_eq!(
+            filtered.lanes.len(),
+            1,
+            "gamma lane must drop when c is hidden: {:#?}",
+            filtered.lanes
+        );
         assert_eq!(filtered.lanes[0].kind_type.as_deref(), Some("alpha"));
         assert_eq!(filtered.lanes[0].rect, full.lanes[0].rect);
     }
@@ -4383,8 +5191,18 @@ mod tests {
     fn filter_layout_with_nothing_visible_is_the_empty_layout() {
         let full = filter_fixture();
         let filtered = filter_layout(&full, &BTreeSet::new());
-        assert!(filtered.cards.is_empty() && filtered.edges.is_empty() && filtered.lanes.is_empty());
-        assert_eq!(filtered.bounds, Rect { x: 0., y: 0., w: 1., h: 1. });
+        assert!(
+            filtered.cards.is_empty() && filtered.edges.is_empty() && filtered.lanes.is_empty()
+        );
+        assert_eq!(
+            filtered.bounds,
+            Rect {
+                x: 0.,
+                y: 0.,
+                w: 1.,
+                h: 1.
+            }
+        );
         assert_eq!(filtered.zoom_to_fit.centre, (0.5, 0.5));
     }
 }

@@ -1,5 +1,5 @@
 //! Store watcher and pure reload-coalescing contracts. The notify handle is held by the
-//! view; this module itself has no gpui types.
+//! view; this module itself has no UI types.
 
 use std::path::{Component, Path};
 use std::sync::mpsc::Sender;
@@ -35,7 +35,20 @@ pub struct Watcher {
 
 /// Watch the store's nodes (required) and rationale (best effort). Relevant events are forwarded
 /// as unit notifications on `tx`; the view coalesces them with `debounce_interval`.
+#[allow(dead_code)] // convenience wrapper kept for tests; the app uses `spawn_with`.
 pub fn spawn(root: &Path, tx: Sender<()>) -> Result<Watcher, notify::Error> {
+    spawn_with(root, move || {
+        let _ = tx.send(());
+    })
+}
+
+/// Like [`spawn`], but runs `on_event` for every relevant store change. The
+/// callback owns delivery (for example sending on a channel *and* waking the
+/// UI); the watcher itself stays unaware of the app's plumbing.
+pub fn spawn_with<F>(root: &Path, on_event: F) -> Result<Watcher, notify::Error>
+where
+    F: Fn() + Send + 'static,
+{
     let mut inner = RecommendedWatcher::new(
         move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else {
@@ -46,7 +59,7 @@ pub fn spawn(root: &Path, tx: Sender<()>) -> Result<Watcher, notify::Error> {
                 EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
             );
             if relevant_kind && event.paths.iter().any(|path| is_relevant_path(path)) {
-                let _ = tx.send(());
+                on_event();
             }
         },
         Config::default(),
@@ -144,7 +157,10 @@ mod tests {
         assert!(state.reloading, "load is in flight");
         assert!(!state.again, "no queued follow-up yet");
         assert!(!state.finished(), "no follow-up after one request");
-        assert!(!state.reloading && !state.again, "finished clears the state");
+        assert!(
+            !state.reloading && !state.again,
+            "finished clears the state"
+        );
         assert!(state.request(), "a later request starts another load");
     }
 
@@ -153,7 +169,10 @@ mod tests {
         let mut state = ReloadState::default();
         assert!(state.request());
         assert!(!state.request(), "a request during a load coalesces");
-        assert!(state.reloading && state.again, "the follow-up is remembered");
+        assert!(
+            state.reloading && state.again,
+            "the follow-up is remembered"
+        );
         assert!(state.finished(), "finishing reports the queued follow-up");
         assert!(!state.reloading, "finished clears the in-flight flag");
         assert!(!state.again, "finished clears the queued flag");
@@ -215,7 +234,10 @@ mod tests {
 
         let (tx, rx) = std::sync::mpsc::channel();
         let Ok(_watcher) = spawn(&root, tx) else {
-            eprintln!("SKIP: platform watcher could not be started for {}", root.display());
+            eprintln!(
+                "SKIP: platform watcher could not be started for {}",
+                root.display()
+            );
             let _ = std::fs::remove_dir_all(&root);
             return;
         };

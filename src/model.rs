@@ -1,6 +1,6 @@
 //! Contracts for the view-facing projection of one `deccy` graph.
 //!
-//! This module deliberately contains no gpui types: `Model::load` reads a store once and joins
+//! This module deliberately contains no UI types: `Model::load` reads a store once and joins
 //! every `Graph` report into the rows, edges, findings and counts the view renders. The tests
 //! below are the gate for step 2.
 
@@ -191,7 +191,10 @@ fn pin_row(
 
 /// The node a structural problem belongs to, when its message names one we actually loaded.
 /// A collision names its owners in the evidence instead and is handled by the caller.
-fn problem_node(problem: &deccy::graph::Problem, nodes: &BTreeMap<String, VisNode>) -> Option<String> {
+fn problem_node(
+    problem: &deccy::graph::Problem,
+    nodes: &BTreeMap<String, VisNode>,
+) -> Option<String> {
     let named = problem
         .message
         .strip_prefix("node ")
@@ -222,7 +225,9 @@ impl Model {
                     (entry.connector.clone(), pin.end.to_string(), pin.id.clone()),
                     (pin.expects.clone(), pin.has.clone()),
                 );
-                *stale_by_connector.entry(entry.connector.clone()).or_default() += 1;
+                *stale_by_connector
+                    .entry(entry.connector.clone())
+                    .or_default() += 1;
             }
         }
         let mut unpinned_index: BTreeSet<PinKey> = BTreeSet::new();
@@ -264,13 +269,9 @@ impl Model {
         let mut missing_claim_index: BTreeMap<EdgeKey, String> = BTreeMap::new();
         let mut missing_claim_by_node: BTreeMap<String, usize> = BTreeMap::new();
         for entry in &graph.missing_claims {
-            missing_claim_index.insert(
-                (entry.id.clone(), entry.path.clone()),
-                entry.reason.clone(),
-            );
-            *missing_claim_by_node
-                .entry(entry.id.clone())
-                .or_default() += 1;
+            missing_claim_index
+                .insert((entry.id.clone(), entry.path.clone()), entry.reason.clone());
+            *missing_claim_by_node.entry(entry.id.clone()).or_default() += 1;
         }
         let missing_rationale: BTreeSet<&str> = graph
             .missing_rationales
@@ -279,7 +280,11 @@ impl Model {
             .collect();
         let orphans: BTreeSet<&str> = graph.orphans.iter().map(String::as_str).collect();
         let no_rationale: BTreeSet<&str> = graph.no_rationale.iter().map(String::as_str).collect();
-        let broken: BTreeSet<&str> = graph.broken.iter().map(|entry| entry.name.as_str()).collect();
+        let broken: BTreeSet<&str> = graph
+            .broken
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
 
         let mut in_cycle: BTreeSet<&str> = BTreeSet::new();
         let mut head_pairs: BTreeSet<EdgeKey> = BTreeSet::new();
@@ -419,11 +424,7 @@ impl Model {
                         (pin.id.clone(), connector.clone())
                     };
                     let key = (from.clone(), to.clone());
-                    let pkey = (
-                        connector.clone(),
-                        end_name.to_string(),
-                        pin.id.clone(),
-                    );
+                    let pkey = (connector.clone(), end_name.to_string(), pin.id.clone());
                     let end = if end_name == "head" {
                         End::Head
                     } else {
@@ -503,10 +504,12 @@ impl Model {
         for entry in &graph.stale {
             let lines = entry.lines();
             for (index, pin) in entry.pins.iter().enumerate() {
-                let line = lines
-                    .get(index + 1)
-                    .cloned()
-                    .unwrap_or_else(|| format!("{} {} expects {} has {}", pin.end, pin.id, pin.expects, pin.has));
+                let line = lines.get(index + 1).cloned().unwrap_or_else(|| {
+                    format!(
+                        "{} {} expects {} has {}",
+                        pin.end, pin.id, pin.expects, pin.has
+                    )
+                });
                 push(
                     "stale",
                     line.trim_start().to_string(),
@@ -852,6 +855,20 @@ mod tests {
         "0".repeat(64)
     }
 
+    /// `id` plus every node directly connected by an edge, both directions.
+    /// (The graph pane's copy is a UI module and is not compiled in Phase 1.)
+    fn neighbours(model: &Model, id: &str) -> std::collections::BTreeSet<String> {
+        let mut result = std::collections::BTreeSet::new();
+        result.insert(id.to_string());
+        for edge in &model.edges {
+            if edge.from == id || edge.to == id {
+                result.insert(edge.from.clone());
+                result.insert(edge.to.clone());
+            }
+        }
+        result
+    }
+
     fn pin_json(id: &str, at: &str) -> String {
         format!("{{\"at\": \"{at}\", \"id\": \"{id}\"}}")
     }
@@ -887,7 +904,16 @@ mod tests {
     }
 
     fn decision_json(id: &str, claims: &str, rationale: Option<&str>) -> String {
-        record_json(id, "decision", "text", "A decision", claims, rationale, "[]", "[]")
+        record_json(
+            id,
+            "decision",
+            "text",
+            "A decision",
+            claims,
+            rationale,
+            "[]",
+            "[]",
+        )
     }
 
     fn connector_json(id: &str, rationale: Option<&str>, head: &str, tail: &str) -> String {
@@ -1027,11 +1053,19 @@ mod tests {
         assert_eq!(model.edges.len(), 1, "edges: {:#?}", model.edges);
         let edge = &model.edges[0];
         assert_eq!(edge.from, connector, "a head pin leaves the connector");
-        assert_eq!(edge.to, decision, "a head pin enters the concluded decision");
+        assert_eq!(
+            edge.to, decision,
+            "a head pin enters the concluded decision"
+        );
         assert_eq!(edge.ends, vec![End::Head], "ends: {:?}", edge.ends);
 
         assert_eq!(model.nodes.len(), 2, "nodes: {:?}", model.nodes.keys());
-        assert_eq!(model.order.len(), model.nodes.len(), "order: {:?}", model.order);
+        assert_eq!(
+            model.order.len(),
+            model.nodes.len(),
+            "order: {:?}",
+            model.order
+        );
         assert_eq!(
             model.order,
             vec![decision.clone(), connector.clone()],
@@ -1059,7 +1093,10 @@ mod tests {
             &decision,
             &decision_json(&decision, "{}", Some("rationale/a.md")),
         );
-        store.write_node(&connector, &connector_json(&connector, Some("rationale/b.md"), "[]", "[]"));
+        store.write_node(
+            &connector,
+            &connector_json(&connector, Some("rationale/b.md"), "[]", "[]"),
+        );
 
         // A clean pin has to use the target's real digest; the model must not rehash it.
         let first = load(&store);
@@ -1122,10 +1159,21 @@ mod tests {
             .as_ref()
             .unwrap_or_else(|| panic!("zero digest pin should be stale: {row:?}"));
         assert_eq!(expected, &zero_digest(), "stale expected digest: {row:?}");
-        assert_eq!(actual, &digest_of(&model, &decision), "stale actual digest: {row:?}");
-        assert!(!row.unpinned && !row.dangling, "stale-only pin row: {row:?}");
+        assert_eq!(
+            actual,
+            &digest_of(&model, &decision),
+            "stale actual digest: {row:?}"
+        );
+        assert!(
+            !row.unpinned && !row.dangling,
+            "stale-only pin row: {row:?}"
+        );
 
-        assert!(model.edges[0].stale, "edge should be stale: {:#?}", model.edges);
+        assert!(
+            model.edges[0].stale,
+            "edge should be stale: {:#?}",
+            model.edges
+        );
         let stale: Vec<&Finding> = model
             .findings
             .iter()
@@ -1160,10 +1208,24 @@ mod tests {
         let model = load(&store);
         let row = &model.nodes[&connector].head[0];
         assert!(row.unpinned, "current pin should be unpinned: {row:?}");
-        assert!(row.stale.is_none(), "current pin must not also be stale: {row:?}");
-        assert!(!row.dangling, "current pin to an existing node is not dangling: {row:?}");
-        assert!(model.edges[0].unpinned, "edge should be unpinned: {:#?}", model.edges);
-        assert!(!model.edges[0].stale, "edge must not be stale: {:#?}", model.edges);
+        assert!(
+            row.stale.is_none(),
+            "current pin must not also be stale: {row:?}"
+        );
+        assert!(
+            !row.dangling,
+            "current pin to an existing node is not dangling: {row:?}"
+        );
+        assert!(
+            model.edges[0].unpinned,
+            "edge should be unpinned: {:#?}",
+            model.edges
+        );
+        assert!(
+            !model.edges[0].stale,
+            "edge must not be stale: {:#?}",
+            model.edges
+        );
 
         let lines = finding_lines(&model);
         assert!(
@@ -1173,8 +1235,11 @@ mod tests {
             "expected an unpinned finding on {connector}, got: {lines:#?}"
         );
         assert!(
-            !model.findings.iter().any(|finding| finding.code == "stale"
-                || finding.line.to_lowercase().contains("stale")),
+            !model
+                .findings
+                .iter()
+                .any(|finding| finding.code == "stale"
+                    || finding.line.to_lowercase().contains("stale")),
             "unpinned must not produce a stale finding, got: {lines:#?}"
         );
         assert_eq!(model.counts.unpinned, 1, "counts: {:?}", model.counts);
@@ -1198,9 +1263,19 @@ mod tests {
 
         let model = load(&store);
         let row = &model.nodes[&connector].head[0];
-        assert!(row.dangling, "pin to a missing id should be dangling: {row:?}");
-        assert!(row.stale.is_none(), "missing target cannot be stale: {row:?}");
-        assert!(model.edges[0].dangling, "edge should be dangling: {:#?}", model.edges);
+        assert!(
+            row.dangling,
+            "pin to a missing id should be dangling: {row:?}"
+        );
+        assert!(
+            row.stale.is_none(),
+            "missing target cannot be stale: {row:?}"
+        );
+        assert!(
+            model.edges[0].dangling,
+            "edge should be dangling: {:#?}",
+            model.edges
+        );
 
         let ghost = model
             .ghosts
@@ -1261,16 +1336,46 @@ mod tests {
             .edges
             .iter()
             .find(|edge| edge.from == decision && edge.to == connector)
-            .unwrap_or_else(|| panic!("missing tail edge {decision} -> {connector}: {:#?}", model.edges));
-        assert_eq!(tail.ends, vec![End::Tail], "tail edge ends: {:?}", tail.ends);
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing tail edge {decision} -> {connector}: {:#?}",
+                    model.edges
+                )
+            });
+        assert_eq!(
+            tail.ends,
+            vec![End::Tail],
+            "tail edge ends: {:?}",
+            tail.ends
+        );
         let head = model
             .edges
             .iter()
             .find(|edge| edge.from == connector && edge.to == decision)
-            .unwrap_or_else(|| panic!("missing head edge {connector} -> {decision}: {:#?}", model.edges));
-        assert_eq!(head.ends, vec![End::Head], "head edge ends: {:?}", head.ends);
-        assert_eq!(model.nodes[&connector].head.len(), 1, "head rows: {:#?}", model.nodes[&connector]);
-        assert_eq!(model.nodes[&connector].tail.len(), 1, "tail rows: {:#?}", model.nodes[&connector]);
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing head edge {connector} -> {decision}: {:#?}",
+                    model.edges
+                )
+            });
+        assert_eq!(
+            head.ends,
+            vec![End::Head],
+            "head edge ends: {:?}",
+            head.ends
+        );
+        assert_eq!(
+            model.nodes[&connector].head.len(),
+            1,
+            "head rows: {:#?}",
+            model.nodes[&connector]
+        );
+        assert_eq!(
+            model.nodes[&connector].tail.len(),
+            1,
+            "tail rows: {:#?}",
+            model.nodes[&connector]
+        );
     }
 
     #[test]
@@ -1287,7 +1392,11 @@ mod tests {
         );
 
         let before = load(&store);
-        assert_eq!(before.counts.drift, 0, "counts before edit: {:?}", before.counts);
+        assert_eq!(
+            before.counts.drift, 0,
+            "counts before edit: {:?}",
+            before.counts
+        );
         store.write_claim("alpha.md", "alpha\nedited\n");
 
         let model = load(&store);
@@ -1296,8 +1405,14 @@ mod tests {
             .first()
             .unwrap_or_else(|| panic!("decision has no claim row: {:#?}", model.nodes));
         assert_eq!(row.path, "alpha.md", "claim row: {row:?}");
-        assert_eq!(row.at, recorded, "claim row should keep the recorded digest: {row:?}");
-        assert!(row.drift.is_some(), "edited claim should have a drift digest: {row:?}");
+        assert_eq!(
+            row.at, recorded,
+            "claim row should keep the recorded digest: {row:?}"
+        );
+        assert!(
+            row.drift.is_some(),
+            "edited claim should have a drift digest: {row:?}"
+        );
         assert!(row.missing.is_none(), "claim file still exists: {row:?}");
 
         let lines = finding_lines(&model);
@@ -1332,7 +1447,10 @@ mod tests {
         store.write_claim("alpha.md", "alpha\nedited\n");
 
         let model = load(&store);
-        assert!(!model.findings.is_empty(), "fixture should produce findings");
+        assert!(
+            !model.findings.is_empty(),
+            "fixture should produce findings"
+        );
         for (node_id, node) in &model.nodes {
             for index in &node.findings {
                 assert!(
@@ -1387,7 +1505,11 @@ mod tests {
         );
         store.write_node(&orphan, &decision_json(&orphan, "{}", None));
         let digest = digest_of(&load(&store), &stale_target);
-        assert_ne!(digest, zero_digest(), "fixture needs a nonzero target digest");
+        assert_ne!(
+            digest,
+            zero_digest(),
+            "fixture needs a nonzero target digest"
+        );
         store.write_node(
             &connector,
             &connector_json(
@@ -1509,7 +1631,11 @@ mod tests {
             ("conflicted", model.counts.conflicted),
         ];
         assert_eq!(model_counts, status_counts, "counts must mirror status.rs");
-        assert_eq!(model, load(&store), "findings/edges/order/ghosts must be deterministic");
+        assert_eq!(
+            model,
+            load(&store),
+            "findings/edges/order/ghosts must be deterministic"
+        );
     }
 
     #[test]
@@ -1595,7 +1721,10 @@ mod tests {
             "both cycle steps must be represented on the drawn edge: {:?}",
             edge.ends
         );
-        assert!(edge.cycle, "the edge for both cycle steps must be marked: {edge:?}");
+        assert!(
+            edge.cycle,
+            "the edge for both cycle steps must be marked: {edge:?}"
+        );
         assert!(model.nodes[&x].bad.in_cycle && model.nodes[&y].bad.in_cycle);
         let cycles: Vec<&Finding> = model
             .findings
@@ -1631,16 +1760,39 @@ mod tests {
             .edges
             .iter()
             .find(|edge| edge.from == premise && edge.to == connector)
-            .unwrap_or_else(|| panic!("missing premise edge {premise} -> {connector}: {:#?}", model.edges));
-        assert_eq!(tail.ends, vec![End::Tail], "premise edge ends: {:?}", tail.ends);
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing premise edge {premise} -> {connector}: {:#?}",
+                    model.edges
+                )
+            });
+        assert_eq!(
+            tail.ends,
+            vec![End::Tail],
+            "premise edge ends: {:?}",
+            tail.ends
+        );
         let head = model
             .edges
             .iter()
             .find(|edge| edge.from == connector && edge.to == conclusion)
-            .unwrap_or_else(|| panic!("missing conclusion edge {connector} -> {conclusion}: {:#?}", model.edges));
-        assert_eq!(head.ends, vec![End::Head], "conclusion edge ends: {:?}", head.ends);
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing conclusion edge {connector} -> {conclusion}: {:#?}",
+                    model.edges
+                )
+            });
+        assert_eq!(
+            head.ends,
+            vec![End::Head],
+            "conclusion edge ends: {:?}",
+            head.ends
+        );
         assert!(
-            !model.edges.iter().any(|edge| edge.from == conclusion && edge.to == connector),
+            !model
+                .edges
+                .iter()
+                .any(|edge| edge.from == conclusion && edge.to == connector),
             "the conclusion must not point back at the connector: {:#?}",
             model.edges
         );
@@ -1693,10 +1845,17 @@ mod tests {
         for (id, expected) in [(&a, 0), (&x, 1), (&b, 2), (&y, 3), (&c, 4), (&d, 4)] {
             assert_eq!(rank_of(id), expected, "rank of {id}: {:#?}", result.cards);
         }
-        assert_eq!(rank_of(&c), rank_of(&d), "sibling conclusions share a layer");
+        assert_eq!(
+            rank_of(&c),
+            rank_of(&d),
+            "sibling conclusions share a layer"
+        );
         for (from, to) in [(&a, &x), (&x, &b), (&b, &y), (&y, &c), (&y, &d)] {
             assert!(
-                result.edges.iter().any(|edge| edge.from == *from && edge.to == *to),
+                result
+                    .edges
+                    .iter()
+                    .any(|edge| edge.from == *from && edge.to == *to),
                 "missing layout edge {from} -> {to}: {:#?}",
                 result.edges
             );
@@ -1721,9 +1880,20 @@ mod tests {
         let model = load(&store);
         assert_eq!(model.edges.len(), 1, "edges: {:#?}", model.edges);
         let edge = &model.edges[0];
-        assert_eq!(edge.from, connector, "a head pin leaves the connector: {edge:?}");
-        assert_eq!(edge.to, ghost_id, "a head pin points at the ghost: {edge:?}");
-        assert_eq!(edge.ends, vec![End::Head], "head edge ends: {:?}", edge.ends);
+        assert_eq!(
+            edge.from, connector,
+            "a head pin leaves the connector: {edge:?}"
+        );
+        assert_eq!(
+            edge.to, ghost_id,
+            "a head pin points at the ghost: {edge:?}"
+        );
+        assert_eq!(
+            edge.ends,
+            vec![End::Head],
+            "head edge ends: {:?}",
+            edge.ends
+        );
         assert!(edge.dangling, "the ghost edge must be dangling: {edge:?}");
         let ghost = model
             .ghosts
@@ -1772,7 +1942,10 @@ mod tests {
                 .find(|edge| edge.from == *from && edge.to == *to)
                 .unwrap_or_else(|| panic!("missing head edge {from} -> {to}: {:#?}", model.edges));
             assert_eq!(edge.ends, vec![End::Head], "edge {from} -> {to}: {edge:?}");
-            assert!(edge.cycle, "head-only cycle step {from} -> {to} unmarked: {edge:?}");
+            assert!(
+                edge.cycle,
+                "head-only cycle step {from} -> {to} unmarked: {edge:?}"
+            );
         }
         assert!(model.nodes[&x].bad.in_cycle && model.nodes[&y].bad.in_cycle);
         let cycles: Vec<&Finding> = model
@@ -1792,21 +1965,11 @@ mod tests {
         let y = id('y');
         store.write_node(
             &x,
-            &connector_json(
-                &x,
-                None,
-                "[]",
-                &pins_json(&[pin_json(&y, &zero_digest())]),
-            ),
+            &connector_json(&x, None, "[]", &pins_json(&[pin_json(&y, &zero_digest())])),
         );
         store.write_node(
             &y,
-            &connector_json(
-                &y,
-                None,
-                "[]",
-                &pins_json(&[pin_json(&x, &zero_digest())]),
-            ),
+            &connector_json(&y, None, "[]", &pins_json(&[pin_json(&x, &zero_digest())])),
         );
 
         let model = load(&store);
@@ -1818,7 +1981,10 @@ mod tests {
                 .find(|edge| edge.from == *from && edge.to == *to)
                 .unwrap_or_else(|| panic!("missing tail edge {from} -> {to}: {:#?}", model.edges));
             assert_eq!(edge.ends, vec![End::Tail], "edge {from} -> {to}: {edge:?}");
-            assert!(edge.cycle, "tail-only cycle step {from} -> {to} unmarked: {edge:?}");
+            assert!(
+                edge.cycle,
+                "tail-only cycle step {from} -> {to} unmarked: {edge:?}"
+            );
         }
         assert!(model.nodes[&x].bad.in_cycle && model.nodes[&y].bad.in_cycle);
         assert_eq!(model.counts.cycles, 1, "counts: {:?}", model.counts);
@@ -1841,13 +2007,9 @@ mod tests {
 
     /// Load one store as the `to` side through `deccy`'s own root loader.
     fn to_side(store: &Store) -> deccy::diff::Snapshot {
-        deccy::verbs::diff::load_root(deccy::verbs::diff::Side::To, store.path())
-            .unwrap_or_else(|error| {
-                panic!(
-                    "load {} as a to snapshot: {error}",
-                    store.path().display()
-                )
-            })
+        deccy::verbs::diff::load_root(deccy::verbs::diff::Side::To, store.path()).unwrap_or_else(
+            |error| panic!("load {} as a to snapshot: {error}", store.path().display()),
+        )
     }
 
     /// Every id a model abbreviates against: its nodes plus its ghosts, sorted and deduped.
@@ -2504,7 +2666,11 @@ mod tests {
             .iter()
             .find(|edge| edge.from == gone && edge.to == nowhere)
             .unwrap_or_else(|| panic!("the pin must still be an edge: {:#?}", out.edges));
-        assert_eq!(edge.ends, vec![End::Head], "a head pin runs connector -> target");
+        assert_eq!(
+            edge.ends,
+            vec![End::Head],
+            "a head pin runs connector -> target"
+        );
         assert!(
             !out.nodes.contains_key(&nowhere),
             "no card is minted for a pin target nobody owns: {:?}",
@@ -2567,8 +2733,16 @@ mod tests {
 
         assert_eq!(out.edges, base.edges, "a self pin is a flag, not an edge");
         let card = &out.nodes[&gone];
-        assert_eq!(card.head.len(), 1, "the head row is still carried: {card:?}");
-        assert_eq!(card.tail.len(), 1, "the tail row is still carried: {card:?}");
+        assert_eq!(
+            card.head.len(),
+            1,
+            "the head row is still carried: {card:?}"
+        );
+        assert_eq!(
+            card.tail.len(),
+            1,
+            "the tail row is still carried: {card:?}"
+        );
         assert_eq!(card.head[0].target, gone);
         assert!(!card.head[0].unpinned && !card.head[0].dangling);
         assert!(card.head[0].stale.is_none());
@@ -2605,7 +2779,7 @@ mod tests {
         assert!(!card.ghost, "it is a real card, not a ghost");
         assert_eq!(card.rank, 0, "an unconnected card sits in the first rank");
         assert_eq!(
-            crate::graph_pane::neighbours(&out, &gone),
+            neighbours(&out, &gone),
             std::collections::BTreeSet::from([gone.clone()]),
             "its neighbourhood is itself"
         );
@@ -2645,11 +2819,19 @@ mod tests {
         let out = with_removed(&base, &from);
 
         assert_eq!(out.nodes.len(), base.nodes.len() + ids.len());
-        assert_eq!(out.order.len(), out.nodes.len(), "order names every node once");
+        assert_eq!(
+            out.order.len(),
+            out.nodes.len(),
+            "order names every node once"
+        );
         let mut unique = out.order.clone();
         unique.sort();
         unique.dedup();
-        assert_eq!(unique.len(), out.order.len(), "order carries no duplicate: {out:?}");
+        assert_eq!(
+            unique.len(),
+            out.order.len(),
+            "order carries no duplicate: {out:?}"
+        );
         let known = known_ids(&out);
         for (id, node) in &out.nodes {
             assert_eq!(
@@ -2725,7 +2907,12 @@ mod tests {
             .edges
             .iter()
             .find(|edge| edge.from == gone && edge.to == check)
-            .unwrap_or_else(|| panic!("the removed connector's own pin is an edge: {:#?}", out.edges));
+            .unwrap_or_else(|| {
+                panic!(
+                    "the removed connector's own pin is an edge: {:#?}",
+                    out.edges
+                )
+            });
         assert_eq!(minted.ends, vec![End::Head]);
         assert!(
             !minted.stale && !minted.unpinned && !minted.cycle && !minted.dangling,
@@ -2733,7 +2920,10 @@ mod tests {
         );
         let layout = crate::layout::layout(&out);
         assert!(
-            layout.cards.iter().any(|card| card.id == gone && !card.ghost),
+            layout
+                .cards
+                .iter()
+                .any(|card| card.id == gone && !card.ghost),
             "the card is laid out as a real card: {:#?}",
             layout.cards
         );
@@ -2753,8 +2943,14 @@ mod tests {
         let looped_json = connector_json(
             &looped,
             None,
-            &pins_json(&[pin_json(&looped, &zero_digest()), pin_json(&b, &zero_digest())]),
-            &pins_json(&[pin_json(&looped, &zero_digest()), pin_json(&a, &zero_digest())]),
+            &pins_json(&[
+                pin_json(&looped, &zero_digest()),
+                pin_json(&b, &zero_digest()),
+            ]),
+            &pins_json(&[
+                pin_json(&looped, &zero_digest()),
+                pin_json(&a, &zero_digest()),
+            ]),
         );
         for store in [&base_store, &from_store] {
             store.write_node(&a, &decision_json(&a, "{}", None));
@@ -2770,8 +2966,14 @@ mod tests {
                 "Removed self-pinner",
                 "{}",
                 None,
-                &pins_json(&[pin_json(&gone, &zero_digest()), pin_json(&a, &zero_digest())]),
-                &pins_json(&[pin_json(&gone, &zero_digest()), pin_json(&b, &zero_digest())]),
+                &pins_json(&[
+                    pin_json(&gone, &zero_digest()),
+                    pin_json(&a, &zero_digest()),
+                ]),
+                &pins_json(&[
+                    pin_json(&gone, &zero_digest()),
+                    pin_json(&b, &zero_digest()),
+                ]),
             ),
         );
 
@@ -2780,7 +2982,8 @@ mod tests {
         let out = with_removed(&base, &from);
 
         for hide in [false, true] {
-            let layout = crate::layout::layout_visible(&out, &std::collections::BTreeMap::new(), hide);
+            let layout =
+                crate::layout::layout_visible(&out, &std::collections::BTreeMap::new(), hide);
             for edge in &layout.edges {
                 assert_ne!(
                     edge.from, edge.to,
@@ -2795,7 +2998,9 @@ mod tests {
             }
         }
         assert!(
-            !out.edges.iter().any(|edge| edge.from == gone && edge.to == gone),
+            !out.edges
+                .iter()
+                .any(|edge| edge.from == gone && edge.to == gone),
             "with_removed skips self pins: {:#?}",
             out.edges
         );
@@ -2995,8 +3200,10 @@ mod tests {
             );
         }
         assert!(
-            from_snapshot.findings.iter().all(|finding| derived_codes()
-                .contains(&finding.code.as_str())),
+            from_snapshot
+                .findings
+                .iter()
+                .all(|finding| derived_codes().contains(&finding.code.as_str())),
             "a revision side reports only work-item findings: {:#?}",
             finding_lines(&from_snapshot)
         );
@@ -3032,7 +3239,7 @@ mod tests {
     }
 
     #[test]
-fn from_snapshot_leaves_disk_dependent_reports_empty_and_keeps_root_and_vcs() {
+    fn from_snapshot_leaves_disk_dependent_reports_empty_and_keeps_root_and_vcs() {
         let store = Store::new("snapshot-disk-reports");
         let claims = BTreeMap::from([
             ("missing.md".to_string(), "a".repeat(64)),
@@ -3102,11 +3309,23 @@ fn from_snapshot_leaves_disk_dependent_reports_empty_and_keeps_root_and_vcs() {
         assert_eq!(model.vcs, vcs, "vcs is kept verbatim");
         assert_eq!(model.counts.nodes, 3, "every snapshot node gets a card");
         assert_eq!(model.counts.collisions, 1, "the collision is still derived");
-        assert_eq!(model.counts.dangling, 1, "the dangling pin is still derived");
-        assert_eq!(model.counts.unpinned, 1, "the unpinned pin is still derived");
-        assert!(model.ghosts.contains_key(&id('w')), "the ghost is still derived");
+        assert_eq!(
+            model.counts.dangling, 1,
+            "the dangling pin is still derived"
+        );
+        assert_eq!(
+            model.counts.unpinned, 1,
+            "the unpinned pin is still derived"
+        );
         assert!(
-            model.findings.iter().all(|finding| finding.level == Level::WorkItem),
+            model.ghosts.contains_key(&id('w')),
+            "the ghost is still derived"
+        );
+        assert!(
+            model
+                .findings
+                .iter()
+                .all(|finding| finding.level == Level::WorkItem),
             "a revision side has no working tree to validate: {:#?}",
             finding_lines(&model)
         );
@@ -3166,7 +3385,7 @@ fn from_snapshot_leaves_disk_dependent_reports_empty_and_keeps_root_and_vcs() {
     }
 
     #[test]
-fn from_snapshot_is_empty_for_an_empty_snapshot_and_matches_a_loaded_ghost() {
+    fn from_snapshot_is_empty_for_an_empty_snapshot_and_matches_a_loaded_ghost() {
         let store = Store::new("snapshot-empty-ghost");
         let empty =
             Model::from_snapshot(store.path(), &deccy::diff::Snapshot::new(), vcs_of(&store));
@@ -3212,7 +3431,10 @@ fn from_snapshot_is_empty_for_an_empty_snapshot_and_matches_a_loaded_ghost() {
             finding_lines(&model)
         );
         assert!(
-            model.findings.iter().all(|finding| finding.level == Level::WorkItem),
+            model
+                .findings
+                .iter()
+                .all(|finding| finding.level == Level::WorkItem),
             "an empty revision side has no problem findings: {:#?}",
             finding_lines(&model)
         );
