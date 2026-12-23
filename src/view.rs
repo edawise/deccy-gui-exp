@@ -1,8 +1,10 @@
 //! The window skeleton: chrome, rails, the graph pane and a refusal empty state.
 //! Detail panels and actions arrive in later steps.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,6 +66,40 @@ struct ArrangementKey {
     edges: Vec<(String, String, bool, bool, bool, bool)>,
 }
 
+/// Inputs that can change per-card dimming, hashed by cheap equality/key
+/// fields so `dim_level` reuses one neighbourhood/search computation per frame
+/// instead of rebuilding the expansion graph for every card and edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DimCacheKey {
+    model: usize,
+    layout_rev: u64,
+    expansion_rev: u64,
+    hide_connectors: bool,
+    selection: Selection,
+    search_query: String,
+    filters: Filters,
+    diff_overlay: bool,
+    diff_result_ptr: usize,
+    diff_generation: u64,
+}
+
+/// Cached visible order for one `(model, expansion, hide_connectors)` tuple.
+struct VisibleOrderCache {
+    model_order: usize,
+    model_order_len: usize,
+    model_edges: usize,
+    model_edges_len: usize,
+    expansion_rev: u64,
+    hide_connectors: bool,
+    order: Vec<String>,
+}
+
+pub(crate) struct DimCache {
+    pub(crate) selected_ids: Vec<String>,
+    pub(crate) neighbourhood: Option<BTreeSet<String>>,
+    pub(crate) search: Option<BTreeSet<String>>,
+}
+
 pub struct AppView {
     pub(crate) root: PathBuf,
     pub(crate) deccy_bin: Option<PathBuf>,
@@ -102,6 +138,13 @@ pub struct AppView {
     pub(crate) layout_rev: u64,
     /// Cached canvas draws for the last `CanvasCacheKey`; reused on a hit in `render_pane`.
     pub(crate) canvas_draws_cache: Option<(CanvasCacheKey, Arc<CanvasDraws>)>,
+    /// Expandable decisions for the current arrangement, computed once per
+    /// arrangement change and consulted by every card render/context menu.
+    pub(crate) expandable: BTreeSet<String>,
+    /// Per-frame selection/search cache backing `dim_level`/`search_ring`.
+    dim_cache: RefCell<Option<(DimCacheKey, Rc<DimCache>)>>,
+    /// Last visible node order, recomputed only when visibility inputs change.
+    visible_order_cache: RefCell<Option<VisibleOrderCache>>,
     /// Number of `render` calls, for measuring redraw behaviour (Stage B instrumentation).
     pub(crate) render_count: usize,
     pub(crate) viewport: Viewport,
@@ -241,6 +284,15 @@ pub(crate) struct ProseView {
 /// Clamp a panel's preferred minimum to the space its group actually has.
 fn available_min(preferred: f32, available: f32) -> f32 {
     preferred.min(available.max(0.))
+}
+
+fn visible_order_from(model: &Model, visible: &BTreeSet<String>) -> Vec<String> {
+    model
+        .order
+        .iter()
+        .filter(|id| visible.contains(*id) && model.nodes.contains_key(*id))
+        .cloned()
+        .collect()
 }
 
 /// Which side the canvas is showing: the working tree, or a revision (its label).
@@ -422,6 +474,9 @@ impl AppView {
             full_layout: None,
             layout_rev: 0,
             canvas_draws_cache: None,
+            expandable: BTreeSet::new(),
+            dim_cache: RefCell::new(None),
+            visible_order_cache: RefCell::new(None),
             render_count: 0,
             viewport: Viewport::new(),
             selected: None,
@@ -594,6 +649,8 @@ impl AppView {
         let Some(model) = self.model.as_ref() else {
             self.full_layout = None;
             self.layout = None;
+            self.expandable.clear();
+            *self.visible_order_cache.borrow_mut() = None;
             return;
         };
         let visible = crate::expansion::effective_visible_nodes(
@@ -602,6 +659,16 @@ impl AppView {
             self.hide_connectors,
             self.diff.is_some(),
         );
+        let order = visible_order_from(model, &visible);
+        *self.visible_order_cache.borrow_mut() = Some(VisibleOrderCache {
+            model_order: model.order.as_ptr() as usize,
+            model_order_len: model.order.len(),
+            model_edges: model.edges.as_ptr() as usize,
+            model_edges_len: model.edges.len(),
+            expansion_rev: self.expansion.revision(),
+            hide_connectors: self.hide_connectors,
+            order,
+        });
         let key = self.arrangement_key(model);
         // Visibility-only change: reuse the cached full arrangement and
         // filter it, so already-visible cards/lanes keep their exact rects.
@@ -643,8 +710,70 @@ impl AppView {
             layout_visible(model, &self.positions, self.hide_connectors, &all_ids)
         };
         let filtered = layout::filter_layout(&full, &visible);
+        self.expandable = crate::expansion::expandable_decisions(model);
         self.full_layout = Some((key, full));
         self.layout = Some(filtered);
+    }
+
+    /// Whether `id` is an expandable decision in the currently laid-out model.
+    pub(crate) fn is_expandable(&self, id: &str) -> bool {
+        self.expandable.contains(id)
+    }
+
+    /// Reuse the frame's selection neighbourhood and search matches across
+    /// every card/edge dimming query; recompute only when an input changed.
+    pub(crate) fn dim_cache(&self, model: &Model) -> Rc<DimCache> {
+        let overlay = self
+            .diff
+            .as_ref()
+            .filter(|diff| diff.overlay)
+            .and_then(|diff| diff.result.as_ref());
+        let key = DimCacheKey {
+            model: model as *const Model as usize,
+            layout_rev: self.layout_rev,
+            expansion_rev: self.expansion.revision(),
+            hide_connectors: self.hide_connectors,
+            selection: self.effective_selection(),
+            search_query: self.search.query.clone(),
+            filters: self.filters,
+            diff_overlay: overlay.is_some(),
+            diff_result_ptr: overlay.map_or(0, |result| Rc::as_ptr(result) as usize),
+            diff_generation: self.diff.as_ref().map_or(0, |diff| diff.generation),
+        };
+        {
+            let guard = self.dim_cache.borrow();
+            if let Some((cached_key, value)) = guard.as_ref() {
+                if *cached_key == key {
+                    return value.clone();
+                }
+            }
+        }
+        let selected_ids = self.selected_ids();
+        let neighbourhood = if selected_ids.is_empty() {
+            None
+        } else {
+            let mut union = BTreeSet::new();
+            for selected in &selected_ids {
+                union.extend(panels::visible_neighbours(
+                    model,
+                    selected,
+                    self.hide_connectors,
+                ));
+            }
+            Some(union)
+        };
+        let search = if self.search.is_empty() {
+            None
+        } else {
+            Some(panels::search_matches(model, &self.search.query))
+        };
+        let cache = Rc::new(DimCache {
+            selected_ids,
+            neighbourhood,
+            search,
+        });
+        *self.dim_cache.borrow_mut() = Some((key, cache.clone()));
+        cache
     }
 
     /// Which side the canvas is showing: the working tree, or a revision (its label).
@@ -2681,18 +2810,42 @@ impl AppView {
         let Some(model) = self.model.as_ref() else {
             return Vec::new();
         };
+        let key = (
+            model.order.as_ptr() as usize,
+            model.order.len(),
+            model.edges.as_ptr() as usize,
+            model.edges.len(),
+            self.expansion.revision(),
+            self.hide_connectors,
+        );
+        if let Some(cached) = self.visible_order_cache.borrow().as_ref() {
+            if cached.model_order == key.0
+                && cached.model_order_len == key.1
+                && cached.model_edges == key.2
+                && cached.model_edges_len == key.3
+                && cached.expansion_rev == key.4
+                && cached.hide_connectors == key.5
+            {
+                return cached.order.clone();
+            }
+        }
         let visible = crate::expansion::effective_visible_nodes(
             model,
             &self.expansion,
             self.hide_connectors,
             self.diff.is_some(),
         );
-        model
-            .order
-            .iter()
-            .filter(|id| visible.contains(*id) && model.nodes.contains_key(*id))
-            .cloned()
-            .collect()
+        let order = visible_order_from(model, &visible);
+        *self.visible_order_cache.borrow_mut() = Some(VisibleOrderCache {
+            model_order: key.0,
+            model_order_len: key.1,
+            model_edges: key.2,
+            model_edges_len: key.3,
+            expansion_rev: key.4,
+            hide_connectors: key.5,
+            order: order.clone(),
+        });
+        order
     }
 
     /// Reconcile the multi-selection state with a direct assignment to `self.selected`.

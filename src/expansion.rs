@@ -12,10 +12,21 @@ use deccy::record::Kind;
 
 use crate::model::Model;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ExpansionState {
     expanded: BTreeSet<String>,
+    /// Bumped by every mutation so callers can cache visibility derivations
+    /// without comparing the whole expanded set.
+    rev: u64,
 }
+
+impl PartialEq for ExpansionState {
+    fn eq(&self, other: &Self) -> bool {
+        self.expanded == other.expanded
+    }
+}
+
+impl Eq for ExpansionState {}
 
 impl ExpansionState {
     pub fn new() -> Self {
@@ -35,11 +46,16 @@ impl ExpansionState {
             return false;
         }
         self.expanded.insert(id.to_string());
+        self.touch();
         true
     }
 
     pub fn collapse(&mut self, id: &str) -> bool {
-        self.expanded.remove(id)
+        let removed = self.expanded.remove(id);
+        if removed {
+            self.touch();
+        }
+        removed
     }
 
     pub fn toggle(&mut self, model: &Model, id: &str) -> bool {
@@ -51,23 +67,34 @@ impl ExpansionState {
         } else {
             self.expanded.insert(id.to_string());
         }
+        self.touch();
         true
     }
 
     pub fn expand_all(&mut self, model: &Model) {
-        for id in decisions(model) {
-            if is_expandable(model, &id) {
-                self.expanded.insert(id);
-            }
-        }
+        self.expanded.extend(expandable_decisions(model));
+        self.touch();
     }
 
     pub fn collapse_all(&mut self) {
         self.expanded.clear();
+        self.touch();
     }
 
     pub fn prune(&mut self, model: &Model) {
+        let before = self.expanded.len();
         self.expanded.retain(|id| is_decision(model, id));
+        if self.expanded.len() != before {
+            self.touch();
+        }
+    }
+
+    fn touch(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.rev
     }
 }
 
@@ -123,7 +150,7 @@ fn directed_paths(
         model: &Model,
         adj: &BTreeMap<String, BTreeSet<String>>,
         current: &str,
-        visited: &BTreeSet<String>,
+        visited: &mut BTreeSet<String>,
         path: &mut Vec<String>,
         out: &mut Vec<(String, Vec<String>)>,
     ) {
@@ -132,21 +159,28 @@ fn directed_paths(
         };
         for next in neighbours {
             if is_connector(model, next) {
-                if visited.contains(next) {
+                if !visited.insert(next.clone()) {
                     continue;
                 }
-                let mut next_visited = visited.clone();
-                next_visited.insert(next.clone());
                 path.push(next.clone());
-                visit(model, adj, next, &next_visited, path, out);
+                visit(model, adj, next, visited, path, out);
                 path.pop();
+                visited.remove(next);
             } else {
                 out.push((next.clone(), path.clone()));
             }
         }
     }
     let mut out = Vec::new();
-    visit(model, adj, start, &BTreeSet::new(), &mut Vec::new(), &mut out);
+    let mut visited = BTreeSet::new();
+    visit(
+        model,
+        adj,
+        start,
+        &mut visited,
+        &mut Vec::new(),
+        &mut out,
+    );
     // Dedup identical (endpoint, connector set) results deterministically.
     let mut seen: BTreeSet<(String, BTreeSet<String>)> = BTreeSet::new();
     out.retain(|(end, path)| seen.insert((end.clone(), path.iter().cloned().collect())));
@@ -157,9 +191,16 @@ fn links_with_paths(
     model: &Model,
 ) -> BTreeMap<(String, String), Vec<BTreeSet<String>>> {
     let adj = adjacency(model, true);
+    links_from_adj(model, &adj)
+}
+
+fn links_from_adj(
+    model: &Model,
+    adj: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeMap<(String, String), Vec<BTreeSet<String>>> {
     let mut links: BTreeMap<(String, String), Vec<BTreeSet<String>>> = BTreeMap::new();
     for start in decisions(model) {
-        for (end, path) in directed_paths(model, &adj, &start) {
+        for (end, path) in directed_paths(model, adj, &start) {
             if end == start || !is_decision(model, &end) {
                 continue;
             }
@@ -178,9 +219,17 @@ fn ghost_links_with_paths(
 ) -> BTreeMap<(String, String), Vec<BTreeSet<String>>> {
     let forward = adjacency(model, true);
     let backward = adjacency(model, false);
+    ghost_links_from_adj(model, &forward, &backward)
+}
+
+fn ghost_links_from_adj(
+    model: &Model,
+    forward: &BTreeMap<String, BTreeSet<String>>,
+    backward: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeMap<(String, String), Vec<BTreeSet<String>>> {
     let mut links: BTreeMap<(String, String), Vec<BTreeSet<String>>> = BTreeMap::new();
     for start in decisions(model) {
-        for adj in [&forward, &backward] {
+        for adj in [forward, backward] {
             for (end, path) in directed_paths(model, adj, &start) {
                 if !is_ghost(model, &end) {
                     continue;
@@ -201,13 +250,21 @@ pub fn decision_links(model: &Model) -> BTreeSet<(String, String)> {
 }
 
 fn neighbour_map(model: &Model) -> BTreeMap<String, BTreeSet<String>> {
+    let links = links_with_paths(model);
+    neighbour_map_from_links(model, &links)
+}
+
+fn neighbour_map_from_links(
+    model: &Model,
+    links: &BTreeMap<(String, String), Vec<BTreeSet<String>>>,
+) -> BTreeMap<String, BTreeSet<String>> {
     let mut map: BTreeMap<String, BTreeSet<String>> = decisions(model)
         .into_iter()
         .map(|id| (id, BTreeSet::new()))
         .collect();
-    for (from, to) in decision_links(model) {
+    for (from, to) in links.keys() {
         map.entry(from.clone()).or_default().insert(to.clone());
-        map.entry(to).or_default().insert(from);
+        map.entry(to.clone()).or_default().insert(from.clone());
     }
     map
 }
@@ -231,24 +288,72 @@ pub fn ghost_neighbours(model: &Model, id: &str) -> BTreeSet<String> {
 }
 
 pub fn is_expandable(model: &Model, id: &str) -> bool {
-    is_decision(model, id)
-        && (!decision_neighbours(model, id).is_empty()
-            || !ghost_neighbours(model, id).is_empty())
+    if !is_decision(model, id) {
+        return false;
+    }
+    let mut forward: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut backward: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for edge in &model.edges {
+        forward.entry(edge.from.as_str()).or_default().push(edge.to.as_str());
+        backward.entry(edge.to.as_str()).or_default().push(edge.from.as_str());
+    }
+    let reaches_target = |adj: &BTreeMap<&str, Vec<&str>>| -> bool {
+        let mut stack = vec![id];
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        seen.insert(id);
+        while let Some(current) = stack.pop() {
+            let Some(nexts) = adj.get(current) else {
+                continue;
+            };
+            for &next in nexts {
+                if is_connector(model, next) {
+                    if seen.insert(next) {
+                        stack.push(next);
+                    }
+                } else if next != id && (is_decision(model, next) || is_ghost(model, next)) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    reaches_target(&forward) || reaches_target(&backward)
 }
 
-pub fn root_decisions(model: &Model) -> BTreeSet<String> {
+/// Every decision that `is_expandable` would accept, computed in one graph pass.
+pub fn expandable_decisions(model: &Model) -> BTreeSet<String> {
+    let forward = adjacency(model, true);
+    let backward = adjacency(model, false);
+    let links = links_from_adj(model, &forward);
+    let neighbours = neighbour_map_from_links(model, &links);
+    let ghost_starts: BTreeSet<String> = ghost_links_from_adj(model, &forward, &backward)
+        .into_keys()
+        .map(|(decision, _)| decision)
+        .collect();
+    decisions(model)
+        .into_iter()
+        .filter(|id| {
+            neighbours.get(id).is_some_and(|nexts| !nexts.is_empty())
+                || ghost_starts.contains(id)
+        })
+        .collect()
+}
+
+fn roots_and_neighbours(
+    model: &Model,
+    links: &BTreeMap<(String, String), Vec<BTreeSet<String>>>,
+) -> (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>) {
     let all: BTreeSet<String> = decisions(model).into_iter().collect();
-    let links = decision_links(model);
-    let has_incoming: BTreeSet<String> = links.iter().map(|(_, to)| to.clone()).collect();
+    let has_incoming: BTreeSet<&str> = links.keys().map(|(_, to)| to.as_str()).collect();
     let mut roots: BTreeSet<String> = all
         .iter()
-        .filter(|id| !has_incoming.contains(*id))
+        .filter(|id| !has_incoming.contains(id.as_str()))
         .cloned()
         .collect();
 
     // Undirected components over decision links; a component with no
     // in-degree-0 member (a pure cycle) seeds its lowest id.
-    let neighbours = neighbour_map(model);
+    let neighbours = neighbour_map_from_links(model, links);
     let mut visited: BTreeSet<String> = BTreeSet::new();
     for start in &all {
         if !visited.insert(start.clone()) {
@@ -273,30 +378,40 @@ pub fn root_decisions(model: &Model) -> BTreeSet<String> {
             }
         }
     }
-    roots
+    (roots, neighbours)
 }
 
-pub fn visible_decisions(model: &Model, state: &ExpansionState) -> BTreeSet<String> {
-    let neighbours = neighbour_map(model);
-    let mut visible = root_decisions(model);
-    loop {
-        let mut added = false;
-        for id in visible.clone() {
-            if state.is_expanded(&id) {
-                if let Some(nexts) = neighbours.get(&id) {
-                    for next in nexts {
-                        if visible.insert(next.clone()) {
-                            added = true;
-                        }
-                    }
+pub fn root_decisions(model: &Model) -> BTreeSet<String> {
+    let links = links_with_paths(model);
+    roots_and_neighbours(model, &links).0
+}
+
+fn visible_from(
+    roots: BTreeSet<String>,
+    neighbours: &BTreeMap<String, BTreeSet<String>>,
+    state: &ExpansionState,
+) -> BTreeSet<String> {
+    let mut visible = roots;
+    let mut queue: VecDeque<String> = visible.iter().cloned().collect();
+    while let Some(id) = queue.pop_front() {
+        if !state.is_expanded(&id) {
+            continue;
+        }
+        if let Some(nexts) = neighbours.get(&id) {
+            for next in nexts {
+                if visible.insert(next.clone()) {
+                    queue.push_back(next.clone());
                 }
             }
         }
-        if !added {
-            break;
-        }
     }
     visible
+}
+
+pub fn visible_decisions(model: &Model, state: &ExpansionState) -> BTreeSet<String> {
+    let links = links_with_paths(model);
+    let (roots, neighbours) = roots_and_neighbours(model, &links);
+    visible_from(roots, &neighbours, state)
 }
 
 pub fn visible_nodes(
@@ -304,23 +419,28 @@ pub fn visible_nodes(
     state: &ExpansionState,
     hide_connectors: bool,
 ) -> BTreeSet<String> {
-    let visible = visible_decisions(model, state);
+    let forward = adjacency(model, true);
+    let backward = adjacency(model, false);
+    let links = links_from_adj(model, &forward);
+    let ghost_links = ghost_links_from_adj(model, &forward, &backward);
+    let (roots, neighbours) = roots_and_neighbours(model, &links);
+    let visible = visible_from(roots, &neighbours, state);
     let mut result = visible.clone();
     if !hide_connectors {
-        for ((from, to), paths) in links_with_paths(model) {
-            if visible.contains(&from) && visible.contains(&to) {
+        for ((from, to), paths) in &links {
+            if visible.contains(from) && visible.contains(to) {
                 for path in paths {
-                    result.extend(path);
+                    result.extend(path.iter().cloned());
                 }
             }
         }
     }
-    for ((decision, ghost), paths) in ghost_links_with_paths(model) {
-        if visible.contains(&decision) && state.is_expanded(&decision) {
-            result.insert(ghost);
+    for ((decision, ghost), paths) in &ghost_links {
+        if visible.contains(decision) && state.is_expanded(decision) {
+            result.insert(ghost.clone());
             if !hide_connectors {
                 for path in paths {
-                    result.extend(path);
+                    result.extend(path.iter().cloned());
                 }
             }
         }
@@ -470,6 +590,9 @@ pub fn reveal_for_search(
             }
         }
         // Unknown targets change nothing.
+    }
+    if result.expanded != state.expanded {
+        result.touch();
     }
     result
 }

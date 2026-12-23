@@ -218,21 +218,12 @@ pub(crate) fn visible_neighbours(
 /// outside that neighbourhood, and generic causes (search/filter miss inside the
 /// neighbourhood, or with no selection) fall back to `Dim`.
 pub(crate) fn dim_level(view: &AppView, model: &Model, id: &str) -> DimLevel {
-    let search_miss = !view.search.is_empty()
-        && !search_matches(model, &view.search.query).contains(id);
+    let cache = view.dim_cache(model);
+    let search_miss = cache.search.as_ref().is_some_and(|set| !set.contains(id));
     let filter_miss = view.filters.any_active() && !view.filters.matches(model, id);
-    let selected_ids = view.selected_ids();
-    let neighbourhood = if selected_ids.is_empty() {
-        None
-    } else {
-        let mut union = BTreeSet::new();
-        for selected in &selected_ids {
-            union.extend(visible_neighbours(model, selected, view.hide_connectors));
-        }
-        Some(union)
-    };
-    let outside = neighbourhood.as_ref().is_some_and(|set| !set.contains(id));
-    let inside = neighbourhood.as_ref().is_some_and(|set| set.contains(id));
+    let neighbourhood = cache.neighbourhood.as_ref();
+    let outside = neighbourhood.is_some_and(|set| !set.contains(id));
+    let inside = neighbourhood.is_some_and(|set| set.contains(id));
     let overlay_on = view
         .diff
         .as_ref()
@@ -282,7 +273,13 @@ pub(crate) fn diff_edge_alpha(view: &AppView, from: &str, to: &str) -> f32 {
 
 /// Real (non-ghost) search hits get the accent ring; selection rings are applied by the pane.
 pub(crate) fn search_ring(view: &AppView, model: &Model, id: &str) -> bool {
-    !view.search.is_empty() && search_matches(model, &view.search.query).contains(id)
+    if view.search.is_empty() {
+        return false;
+    }
+    view.dim_cache(model)
+        .search
+        .as_ref()
+        .is_some_and(|set| set.contains(id))
 }
 
 /// Ghosts have no searchable or filterable fields, so any active query/filter dims them;

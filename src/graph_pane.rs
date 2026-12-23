@@ -1301,7 +1301,7 @@ pub(crate) fn render_pane(
                     .text_color(if custom_color.is_some() { contrast } else { *theme::MUTED })
                     .child(node.short.clone()),
             );
-        if crate::expansion::is_expandable(model, &card.id) && view.diff.is_none() {
+        if view.is_expandable(&card.id) && view.diff.is_none() {
             let toggle_id = card.id.clone();
             let sign = if view.expansion.is_expanded(&card.id) { "-" } else { "+" };
             top = top.child(
@@ -1391,10 +1391,7 @@ pub(crate) fn render_pane(
                         view.shows_working_tree(),
                         view.shows_working_tree() && view.diff.is_none(),
                         view.agent_ask_count(&card_id),
-                        view.diff.is_none()
-                            && view.model.as_ref().is_some_and(|model| {
-                                crate::expansion::is_expandable(model, &card_id)
-                            }),
+                        view.diff.is_none() && view.is_expandable(&card_id),
                         view.expansion.is_expanded(&card_id),
                     )
                 });
