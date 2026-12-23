@@ -23,6 +23,8 @@ mod overlays;
 pub(crate) mod terminal_view;
 pub(crate) mod theme;
 mod widgets;
+#[cfg(test)]
+mod stage3a_tests;
 
 use std::rc::Rc;
 

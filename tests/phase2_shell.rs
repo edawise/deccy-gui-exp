@@ -820,7 +820,14 @@ fn view_modules_do_no_file_or_process_io() {
     if let Ok(entries) = fs::read_dir(&ui_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "rs") {
+            // Test-only modules under src/ui (e.g. stage3a_tests.rs) may read
+            // source text for design-system source scans; production view
+            // modules remain covered by the I/O guard.
+            let is_test_module = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with("_tests.rs"));
+            if path.extension().is_some_and(|ext| ext == "rs") && !is_test_module {
                 sources.push(path);
             }
         }
