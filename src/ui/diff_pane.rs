@@ -141,6 +141,14 @@ fn side_toggles(state: &AppState, t: &Theme) -> El {
                 .color(t.base.text_secondary),
         )
         .child(
+            toolbar_button("⇄", t)
+                .key("diff-swap")
+                .on_press(|s: &mut AppState| {
+                    std::mem::swap(&mut s.diff.from, &mut s.diff.to);
+                    crate::background::start_diff_compute(s);
+                }),
+        )
+        .child(
             el().key("diff-side-to")
                 .h(24.0)
                 .px(8.0)
@@ -171,33 +179,33 @@ fn history(state: &AppState, t: &Theme) -> El {
         .gap(1.0)
         .scroll(ScrollSpec::default());
 
-    // The pinned working-tree row is always usable, even without a VCS.
+    // The pinned working-tree row is always usable, even without a VCS. Under
+    // jj the working copy is the active change itself and already has a row
+    // (`@`), so there is no separate working-tree row to add.
     let working_selected = matches!(state.diff.from, DiffSide::WorkingTree)
         || matches!(state.diff.to, DiffSide::WorkingTree);
-    let head_parent = state
+    // Clicking the working-tree row previews the working tree against HEAD (the
+    // change it sits on top of), never against HEAD's parent.
+    let head = state
         .diff
         .history
         .iter()
         .find(|entry| entry.working_copy)
-        .map(|entry| {
-            entry
-                .parents
-                .first()
-                .cloned()
-                .unwrap_or_else(|| entry.revision.clone())
-        });
-    list = list.child(
-        history_row(
-            "diff-history-working-tree",
-            "working tree",
-            None,
-            working_selected,
-            t,
-        )
-        .on_press(move |s: &mut AppState| {
-            choose_history(s, DiffSide::WorkingTree, head_parent.clone());
-        }),
-    );
+        .map(|entry| entry.revision.clone());
+    if state.diff.backend != deccy::vcs::Backend::Jj {
+        list = list.child(
+            history_row(
+                "diff-history-working-tree",
+                "working tree",
+                None,
+                working_selected,
+                t,
+            )
+            .on_press(move |s: &mut AppState| {
+                choose_history(s, DiffSide::WorkingTree, head.clone());
+            }),
+        );
+    }
 
     if state.diff.backend == deccy::vcs::Backend::None {
         list = list.child(
@@ -241,7 +249,9 @@ fn history(state: &AppState, t: &Theme) -> El {
     }
     for entry in &state.diff.history {
         let revision = entry.revision.clone();
-        let row_short = short(&entry.revision);
+        // The row's 8-character id is the jj change id when jj supplied one,
+        // otherwise the commit id; the side itself always names the commit.
+        let row_short = short(entry.change_id.as_deref().unwrap_or(&entry.revision));
         let selected = matches!(&state.diff.from, DiffSide::Revision(r) if *r == revision)
             || matches!(&state.diff.to, DiffSide::Revision(r) if *r == revision);
         let subject = if entry.description.is_empty() {
@@ -365,22 +375,186 @@ fn changelist(state: &AppState, t: &Theme) -> El {
             .child(badge(&format!("~{changed} changed"), t.warn, t)),
     );
 
+    // Impact rows: one per derived category with a delta, in deccy's order.
+    for impact in impact_rows(state, result, t) {
+        list = list.child(impact);
+    }
+
+    // The added/removed/changed sections, each with one row per node.
+    for section in node_sections(state, result, t) {
+        list = list.child(section);
+    }
+
+    list = list.child(divider(t).key("diff-changelist-divider"));
+    list = list.child(changes(state, result, t));
+    list
+}
+
+/// One impact row per category with a delta: `<label> +<introduced> −<resolved>`.
+/// The row is pressable when every delta in the category names the same node
+/// and that node is part of the displayed graph.
+fn impact_rows(
+    state: &AppState,
+    result: &crate::diff_engine::DiffResult,
+    t: &Theme,
+) -> Vec<El> {
+    use deccy::diff::Delta;
+
+    let impact = &result.graph.impact;
+    let mut rows = Vec::new();
+    let mut add = |label: &'static str, ids: Vec<String>, introduced: usize, resolved: usize| {
+        if introduced == 0 && resolved == 0 {
+            return;
+        }
+        let unique: std::collections::BTreeSet<&String> = ids.iter().collect();
+        let selectable = if unique.len() == 1 {
+            let id = unique.iter().next().map(|id| (*id).clone());
+            id.filter(|id| super::selectable_order(state).contains(id))
+        } else {
+            None
+        };
+        let mut row = row()
+            .key(format!("diff-impact-{label}"))
+            .w_full()
+            .min_h(22.0)
+            .px(6.0)
+            .gap(6.0)
+            .items_center()
+            .radius(4.0)
+            .child(
+                text(format!("{label} +{introduced} −{resolved}"))
+                    .font(type_::MONO_CAPTION)
+                    .color(t.warn),
+            );
+        if let Some(id) = selectable {
+            row = row.on_press(move |s: &mut AppState| select_marked(s, &id));
+        }
+        rows.push(row);
+    };
+
+    let nodes = |deltas: &mut dyn Iterator<Item = (&str, Delta)>| {
+        let mut ids = Vec::new();
+        let mut introduced = 0;
+        let mut resolved = 0;
+        for (id, delta) in deltas {
+            ids.push(id.to_string());
+            match delta {
+                Delta::Introduced => introduced += 1,
+                Delta::Resolved => resolved += 1,
+            }
+        }
+        (ids, introduced, resolved)
+    };
+
+    let (ids, i, r) = nodes(
+        &mut impact
+            .stale
+            .iter()
+            .map(|delta| (delta.connector.as_str(), delta.change)),
+    );
+    add("stale", ids, i, r);
+    let (ids, i, r) = nodes(
+        &mut impact
+            .dangling
+            .iter()
+            .map(|delta| (delta.connector.as_str(), delta.change)),
+    );
+    add("dangling", ids, i, r);
+    let (ids, i, r) = nodes(&mut impact.collisions.iter().map(|delta| {
+        (delta.owners.first().map(String::as_str).unwrap_or(""), delta.change)
+    }));
+    add("collisions", ids, i, r);
+    let (ids, i, r) = nodes(&mut impact.cycles.iter().map(|delta| {
+        (delta.ids.first().map(String::as_str).unwrap_or(""), delta.change)
+    }));
+    add("cycles", ids, i, r);
+    let (ids, i, r) = nodes(
+        &mut impact
+            .orphans
+            .iter()
+            .map(|delta| (delta.id.as_str(), delta.change)),
+    );
+    add("orphans", ids, i, r);
+    rows
+}
+
+/// The `added N` / `removed N` / `changed N` node sections.
+fn node_sections(
+    state: &AppState,
+    result: &crate::diff_engine::DiffResult,
+    t: &Theme,
+) -> Vec<El> {
+    let mut sections = Vec::new();
     let model = state.active_model();
-    for (id, mark) in &result.marks {
-        let title = model
-            .and_then(|model| model.nodes.get(id))
-            .map(|node| {
-                if node.title.is_empty() {
-                    "(untitled)".to_string()
-                } else {
-                    node.title.clone()
-                }
-            })
-            .unwrap_or_else(|| "(not in the displayed graph)".to_string());
-        let row_id = id.clone();
-        list = list.child(
-            row()
-                .key(format!("diff-mark-{}-{id}", mark_slug(*mark)))
+    let working = state.model.as_ref();
+    for (mark, count) in [
+        (Mark::Added, result.graph.added.len()),
+        (Mark::Removed, result.graph.removed.len()),
+        (Mark::Changed, result.graph.changed.len()),
+    ] {
+        let slug = mark_slug(mark);
+        let mut section = col()
+            .key(format!("diff-section-{slug}"))
+            .w_full()
+            .gap(1.0)
+            .child(heading(&format!("{slug} {count}"), t));
+        let ids: Vec<String> = match mark {
+            Mark::Added => result.graph.added.iter().map(|s| s.id.clone()).collect(),
+            Mark::Removed => result.graph.removed.iter().map(|s| s.id.clone()).collect(),
+            Mark::Changed => result.graph.changed.iter().map(|s| s.id.clone()).collect(),
+        };
+        for id in ids {
+            let node = model.and_then(|model| model.nodes.get(&id));
+            let title = node
+                .map(|node| {
+                    if node.title.is_empty() {
+                        "(untitled)".to_string()
+                    } else {
+                        node.title.clone()
+                    }
+                })
+                .unwrap_or_else(|| "(not in the displayed graph)".to_string());
+            let kind_type = node
+                .map(|node| {
+                    format!(
+                        "{} · {}",
+                        match node.kind {
+                            deccy::record::Kind::Decision => "decision",
+                            deccy::record::Kind::Connector => "connector",
+                        },
+                        node.kind_type
+                    )
+                })
+                .or_else(|| match mark {
+                    Mark::Added => result
+                        .graph
+                        .added
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| format!("{} · {}", kind_label(s.kind), s.kind_type)),
+                    Mark::Removed => result
+                        .graph
+                        .removed
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| format!("{} · {}", kind_label(s.kind), s.kind_type)),
+                    Mark::Changed => None,
+                })
+                .unwrap_or_default();
+            let detail = match mark {
+                Mark::Changed => result
+                    .graph
+                    .changed
+                    .iter()
+                    .find(|change| change.id == id)
+                    .map(change_summary)
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            let absent = working.is_none_or(|model| !model.nodes.contains_key(&id));
+            let row_id = id.clone();
+            let mut row = row()
+                .key(format!("diff-mark-{slug}-{id}"))
                 .w_full()
                 .min_h(24.0)
                 .px(6.0)
@@ -389,37 +563,123 @@ fn changelist(state: &AppState, t: &Theme) -> El {
                 .radius(4.0)
                 .on_press(move |s: &mut AppState| select_marked(s, &row_id))
                 .child(
-                    text(mark_glyph(*mark))
+                    text(mark_glyph(mark))
                         .font(type_::MONO_CAPTION)
-                        .color(mark_color(*mark, t)),
+                        .color(mark_color(mark, t)),
                 )
                 .child(
                     text(id.chars().take(8).collect::<String>())
                         .font(type_::MONO_CAPTION)
-                        .color(mark_color(*mark, t)),
+                        .color(mark_color(mark, t)),
                 )
                 .child(
-                    text(title)
-                        .font(type_::BODY)
-                        .color(t.base.text)
-                        .truncate()
-                        .grow(1.0),
-                ),
-        );
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(title)
+                                .font(type_::BODY)
+                                .color(if mark == Mark::Removed {
+                                    t.danger
+                                } else {
+                                    t.base.text
+                                })
+                                .truncate(),
+                        )
+                        .child(
+                            text(if detail.is_empty() {
+                                kind_type
+                            } else {
+                                format!("{kind_type} · {detail}")
+                            })
+                            .font(type_::MONO_CAPTION)
+                            .color(t.base.text_secondary)
+                            .truncate(),
+                        ),
+                );
+            if absent {
+                row = row.child(
+                    text("not in the working tree")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.base.text_secondary),
+                );
+            }
+            section = section.child(row);
+        }
+        sections.push(section);
     }
+    sections
+}
 
-    list = list.child(divider(t).key("diff-changelist-divider"));
-    list = list.child(changes(state, result, t));
-    list
+fn kind_label(kind: deccy::record::Kind) -> &'static str {
+    match kind {
+        deccy::record::Kind::Decision => "decision",
+        deccy::record::Kind::Connector => "connector",
+    }
+}
+
+/// One-line summary of a changed node's facts, in record order.
+fn change_summary(change: &deccy::diff::NodeChange) -> String {
+    let mut parts = Vec::new();
+    for field in &change.fields {
+        parts.push(match field {
+            deccy::diff::FieldChange::Kind { from, to } => {
+                format!("kind {} → {}", kind_label(*from), kind_label(*to))
+            }
+            deccy::diff::FieldChange::Type { from, to } => format!("type \"{from}\" → \"{to}\""),
+            deccy::diff::FieldChange::Title { from, to } => {
+                format!("title \"{from}\" → \"{to}\"")
+            }
+            deccy::diff::FieldChange::Rationale { from, to } => format!(
+                "rationale {} → {}",
+                from.as_deref().unwrap_or("null"),
+                to.as_deref().unwrap_or("null")
+            ),
+        });
+    }
+    if let Some(prose) = &change.prose {
+        parts.push(format!(
+            "rationale {} → {} bytes",
+            prose.from_bytes, prose.to_bytes
+        ));
+    }
+    let mut claims = [0usize; 3];
+    for claim in &change.claims {
+        match claim {
+            deccy::diff::ClaimChange::Added { .. } => claims[0] += 1,
+            deccy::diff::ClaimChange::Rehashed { .. } => claims[1] += 1,
+            deccy::diff::ClaimChange::Removed { .. } => claims[2] += 1,
+        }
+    }
+    if claims.iter().any(|count| *count > 0) {
+        parts.push(format!(
+            "claims +{} ~{} −{}",
+            claims[0], claims[1], claims[2]
+        ));
+    }
+    let mut pins = [0usize; 3];
+    for pin in &change.pins {
+        match pin {
+            deccy::diff::PinChange::Added { .. } => pins[0] += 1,
+            deccy::diff::PinChange::Repinned { .. } => pins[1] += 1,
+            deccy::diff::PinChange::Removed { .. } => pins[2] += 1,
+        }
+    }
+    if pins.iter().any(|count| *count > 0) {
+        parts.push(format!("pins +{} ~{} −{}", pins[0], pins[1], pins[2]));
+    }
+    parts.join(" · ")
 }
 
 fn select_marked(state: &mut AppState, id: &str) {
-    state.diff.selected = Some(id.to_string());
+    // A row whose node is not in the displayed graph is inert.
     let order = super::selectable_order(state);
-    if order.iter().any(|candidate| candidate == id) {
-        state.selection.select_only(id, &order);
-        state.graph.focused = Some(id.to_string());
+    if !order.iter().any(|candidate| candidate == id) {
+        return;
     }
+    state.diff.selected = Some(id.to_string());
+    state.selection.select_only(id, &order);
+    state.graph.focused = Some(id.to_string());
     state.refresh_rationale_cache();
 }
 
@@ -445,6 +705,16 @@ fn changes(state: &AppState, result: &crate::diff_engine::DiffResult, t: &Theme)
     ));
 
     if let Some(change) = result.graph.changed.iter().find(|change| change.id == id) {
+        section = section.child(
+            text(format!(
+                "digest {} → {}",
+                change.from.chars().take(8).collect::<String>(),
+                change.to.chars().take(8).collect::<String>()
+            ))
+            .key(format!("diff-digest-{id}"))
+            .font(type_::MONO_CAPTION)
+            .color(t.base.text_secondary),
+        );
         for field in &change.fields {
             match field {
                 deccy::diff::FieldChange::Rationale { from, to } => {
@@ -464,8 +734,20 @@ fn changes(state: &AppState, result: &crate::diff_engine::DiffResult, t: &Theme)
                     );
                 }
                 other => {
+                    let label = match other {
+                        deccy::diff::FieldChange::Kind { from, to } => {
+                            format!("kind {} → {}", kind_label(*from), kind_label(*to))
+                        }
+                        deccy::diff::FieldChange::Type { from, to } => {
+                            format!("type \"{from}\" → \"{to}\"")
+                        }
+                        deccy::diff::FieldChange::Title { from, to } => {
+                            format!("title \"{from}\" → \"{to}\"")
+                        }
+                        deccy::diff::FieldChange::Rationale { .. } => unreachable!(),
+                    };
                     section = section.child(
-                        text(format!("{} changed", other.name()))
+                        text(label)
                             .key(format!("diff-field-{}-{}", id, other.name()))
                             .font(type_::MONO_CAPTION)
                             .color(t.base.text_secondary),
@@ -488,17 +770,19 @@ fn changes(state: &AppState, result: &crate::diff_engine::DiffResult, t: &Theme)
             );
         }
         for (index, claim) in change.claims.iter().enumerate() {
-            let (glyph, path) = match claim {
-                deccy::diff::ClaimChange::Added { path, .. } => ("+", path),
-                deccy::diff::ClaimChange::Removed { path, .. } => ("−", path),
-                deccy::diff::ClaimChange::Rehashed { path, .. } => ("~", path),
+            let (glyph, path, detail) = match claim {
+                deccy::diff::ClaimChange::Added { path, hash } => ("+", path, hash.clone()),
+                deccy::diff::ClaimChange::Removed { path, hash } => ("−", path, hash.clone()),
+                deccy::diff::ClaimChange::Rehashed { path, from, to } => {
+                    ("~", path, format!("{from} → {to}"))
+                }
             };
             let claim_path = path.clone();
             let node = id.clone();
             section = section.child(
                 fact_row(
                     &format!("diff-fact-claim-{id}-{index}"),
-                    &format!("claim {glyph} {path}"),
+                    &format!("claim {glyph} {path} {detail}"),
                     t,
                 )
                 .on_press(move |s: &mut AppState| {
@@ -507,29 +791,54 @@ fn changes(state: &AppState, result: &crate::diff_engine::DiffResult, t: &Theme)
             );
         }
         for (index, pin) in change.pins.iter().enumerate() {
+            let (glyph, end, target, detail) = match pin {
+                deccy::diff::PinChange::Added { end, id, at } => ("+", *end, id, at.clone()),
+                deccy::diff::PinChange::Removed { end, id, at } => ("−", *end, id, at.clone()),
+                deccy::diff::PinChange::Repinned { end, id, from, to } => {
+                    ("~", *end, id, format!("{from} → {to}"))
+                }
+            };
             section = section.child(
-                text(format!("pin {pin:?}"))
-                    .key(format!("diff-pin-{id}-{index}"))
-                    .font(type_::MONO_CAPTION)
-                    .color(t.base.text_secondary),
+                text(format!(
+                    "pin {glyph} {} {} {detail}",
+                    end.as_str(),
+                    target.chars().take(8).collect::<String>()
+                ))
+                .key(format!("diff-pin-{id}-{index}"))
+                .font(type_::MONO_CAPTION)
+                .color(t.base.text_secondary),
             );
         }
-    } else if result.graph.added.iter().any(|summary| summary.id == id) {
+    } else if let Some(summary) = result.graph.added.iter().find(|summary| summary.id == id) {
         section = section.child(
-            text(format!("added kind · {id}"))
-                .key(format!("diff-summary-{id}"))
-                .font(type_::MONO_CAPTION)
-                .color(t.ok),
+            text(format!(
+                "added {} · {}",
+                kind_label(summary.kind),
+                summary.kind_type
+            ))
+            .key(format!("diff-summary-{id}"))
+            .font(type_::MONO_CAPTION)
+            .color(t.ok),
         );
         section = section.child(rationale_row(result, &id, t));
-    } else if result.graph.removed.iter().any(|summary| summary.id == id) {
+        for row in claim_fact_rows(&result.to_snapshot, &id, "+", t) {
+            section = section.child(row);
+        }
+    } else if let Some(summary) = result.graph.removed.iter().find(|summary| summary.id == id) {
         section = section.child(
-            text(format!("removed kind · {id}"))
-                .key(format!("diff-summary-{id}"))
-                .font(type_::MONO_CAPTION)
-                .color(t.danger),
+            text(format!(
+                "removed {} · {}",
+                kind_label(summary.kind),
+                summary.kind_type
+            ))
+            .key(format!("diff-summary-{id}"))
+            .font(type_::MONO_CAPTION)
+            .color(t.danger),
         );
         section = section.child(rationale_row(result, &id, t));
+        for row in claim_fact_rows(&result.from_snapshot, &id, "−", t) {
+            section = section.child(row);
+        }
     } else {
         section = section.child(
             text("no recorded change")
@@ -539,6 +848,37 @@ fn changes(state: &AppState, result: &crate::diff_engine::DiffResult, t: &Theme)
         );
     }
     section
+}
+
+/// One clickable claim row per claim recorded on `snapshot`'s node.
+fn claim_fact_rows(
+    snapshot: &deccy::diff::Snapshot,
+    id: &str,
+    glyph: &str,
+    t: &Theme,
+) -> Vec<El> {
+    let Some(entry) = snapshot.node(id) else {
+        return Vec::new();
+    };
+    entry
+        .node
+        .record
+        .claims
+        .iter()
+        .enumerate()
+        .map(|(index, (path, hash))| {
+            let claim_path = path.clone();
+            let node = id.to_string();
+            fact_row(
+                &format!("diff-fact-claim-{id}-{index}"),
+                &format!("claim {glyph} {path} {hash}"),
+                t,
+            )
+            .on_press(move |s: &mut AppState| {
+                crate::background::start_diff_text(s, &node, &claim_path, &claim_path);
+            })
+        })
+        .collect()
 }
 
 fn rationale_row(result: &crate::diff_engine::DiffResult, id: &str, t: &Theme) -> El {
@@ -606,12 +946,14 @@ fn fact_row(key: &str, label: &str, t: &Theme) -> El {
 /// The centre pane while a fact text diff is open, or `None`.
 pub fn text_viewer(state: &AppState, t: &Theme) -> Option<El> {
     let view = state.diff.text.as_ref()?;
-    let mut body = col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(1.0)
-        .scroll(ScrollSpec::default());
+    let mut body = col().w_full().grow(1.0).min_h(0.0).gap(1.0);
+    // Wrapping constrains rows to the pane width (vertical scroll only);
+    // without it long lines keep their natural width and scroll sideways too.
+    body = if view.wrap {
+        body.scroll(ScrollSpec::default())
+    } else {
+        body.scroll_xy()
+    };
     match &view.status {
         TextDiffStatus::Loading => {
             body = body.child(
@@ -669,24 +1011,31 @@ pub fn text_viewer(state: &AppState, t: &Theme) -> Option<El> {
                     (None, Some(new)) => format!("{:>5} {new:>5}", ""),
                     (None, None) => "          ".to_string(),
                 };
+                let mut content = text(line.text.clone()).font(type_::MONO_CAPTION).color(
+                    if line.kind == LineKind::Context {
+                        t.base.text
+                    } else {
+                        color
+                    },
+                );
+                if view.wrap {
+                    content = content.wrap().min_w(0.0).grow(1.0);
+                }
+                let mut line_row = row().w_full().gap(6.0);
+                line_row = if view.wrap {
+                    line_row.items_start()
+                } else {
+                    line_row.items_center()
+                };
                 body = body.child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .gap(6.0)
+                    line_row
                         .child(
                             text(gutter)
                                 .font(type_::MONO_CAPTION)
                                 .color(t.base.text_secondary),
                         )
                         .child(text(marker).font(type_::MONO_CAPTION).color(color))
-                        .child(text(line.text.clone()).font(type_::MONO_CAPTION).color(
-                            if line.kind == LineKind::Context {
-                                t.base.text
-                            } else {
-                                color
-                            },
-                        )),
+                        .child(content),
                 );
             }
         }

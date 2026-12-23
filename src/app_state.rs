@@ -13,7 +13,7 @@ use crate::actions::Run;
 use crate::agent_run::{AgentLog, AgentSession};
 use crate::agent_ui::AgentStatus;
 use crate::background::{
-    self, AppWaker, ConflictLoadLatest, ConflictResolveLatest, DefaultFromLatest,
+    self, AgentStartLatest, AppWaker, ConflictLoadLatest, ConflictResolveLatest, DefaultFromLatest,
     DiffComputeLatest, DiffTextLatest, HistoryLatest, ReloadLatest, ReloadResult,
 };
 use crate::conflicts::{ConflictDocument, ConflictState, RegionChoice};
@@ -162,7 +162,6 @@ pub(crate) struct ConflictPaneState {
     pub(crate) state: ConflictState,
     pub(crate) document: Option<ConflictDocument>,
     pub(crate) selected: Option<usize>,
-    pub(crate) scroll: usize,
     /// A document load is in flight for the selected row.
     pub(crate) loading: bool,
     pub(crate) load_error: Option<String>,
@@ -185,7 +184,6 @@ impl Default for ConflictPaneState {
             state: ConflictState::default(),
             document: None,
             selected: None,
-            scroll: 0,
             loading: false,
             load_error: None,
             generation: 0,
@@ -316,6 +314,12 @@ pub(crate) struct AgentState {
     pub(crate) note: String,
     pub(crate) note_edit: Field,
     pub(crate) running: bool,
+    /// A spawn is queued on a worker; the composer waits for its answer.
+    pub(crate) starting: bool,
+    /// What the composer showed when a stored submit error was recorded, so a
+    /// selection or agent-config change can clear the stale error while the
+    /// note is preserved.
+    pub(crate) composer_context: Option<(Vec<String>, Option<String>)>,
     pub(crate) status: Option<AgentStatus>,
     pub(crate) log: AgentLog,
     pub(crate) quit_armed: bool,
@@ -334,6 +338,9 @@ pub(crate) struct TerminalState {
     pub(crate) session: Option<Session>,
     pub(crate) size: Option<Size>,
     pub(crate) selection: Option<TermSelection>,
+    /// Cell where the current pointer drag started; a move turns it into a
+    /// selection, while a plain click just clears the old one.
+    pub(crate) drag_anchor: Option<(usize, usize)>,
     /// Last measured terminal pane size `(w, h)`, written by the layout watch.
     pub(crate) pane_size: Option<(f32, f32)>,
     /// Unspent wheel travel, so fractional deltas add up to whole rows.
@@ -358,7 +365,12 @@ pub(crate) struct AppState {
     pub(crate) expansion: ExpansionState,
     pub(crate) settings: Settings,
     pub(crate) reload: ReloadState,
+    /// The latest requested store generation (bumped when a load is asked for).
     pub(crate) generation: u64,
+    /// The generation whose model was actually applied last. Caches keyed on
+    /// store content use this, never the request generation, so an in-flight
+    /// reload cannot populate them from the old model under the new number.
+    pub(crate) applied_generation: u64,
     pub(crate) watcher: Option<Watcher>,
     /// Unit notifications from the store watcher (drained in `poll`).
     pub(crate) watch_rx: Option<Receiver<()>>,
@@ -376,6 +388,7 @@ pub(crate) struct AppState {
     /// Latest-wins slots for conflict document loads and resolutions.
     pub(crate) conflict_load_latest: ConflictLoadLatest,
     pub(crate) conflict_resolve_latest: ConflictResolveLatest,
+    pub(crate) agent_start_latest: AgentStartLatest,
     pub(crate) runs: Vec<Run>,
     /// Sender cloned into CLI worker threads.
     pub(crate) run_tx: Option<Sender<Run>>,
@@ -402,7 +415,7 @@ pub(crate) struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
-            root: PathBuf::from("."),
+            root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             deccy_bin: None,
             resolved_bin: None,
             model: None,
@@ -413,6 +426,7 @@ impl Default for AppState {
             settings: Settings::default(),
             reload: ReloadState::default(),
             generation: 0,
+            applied_generation: 0,
             watcher: None,
             watch_rx: None,
             watch_due: None,
@@ -424,6 +438,7 @@ impl Default for AppState {
             diff_text_latest: DiffTextLatest::default(),
             conflict_load_latest: ConflictLoadLatest::default(),
             conflict_resolve_latest: ConflictResolveLatest::default(),
+            agent_start_latest: AgentStartLatest::default(),
             runs: Vec::new(),
             run_tx: None,
             settings_tx: None,
@@ -547,6 +562,12 @@ impl AppState {
         self.model.as_ref()
     }
 
+    /// Whether diff mode is showing a revision on its `to` side. Working-tree
+    /// actions (and anything that would write the store) are withheld there.
+    pub(crate) fn on_revision_basis(&self) -> bool {
+        self.diff.open && matches!(self.diff.to, DiffSide::Revision(_))
+    }
+
     /// Ids the graph currently draws: expansion decides which decisions (and
     /// their connector/ghost paths) are present, then connectors follow the
     /// hide-evaluation setting.
@@ -596,6 +617,27 @@ impl AppState {
         self.panels.inspector.as_deref() == Some("rationale")
     }
 
+    /// The composer's selection + agent-configuration identity. A stored
+    /// submit error belongs to one identity: when it changes, the error is
+    /// stale and clears while the draft note survives.
+    pub(crate) fn agent_composer_context(&self) -> (Vec<String>, Option<String>) {
+        let ids = self
+            .model
+            .as_ref()
+            .map(|model| self.selection.ids_in_order(&model.order))
+            .unwrap_or_default();
+        let agent = Some(format!(
+            "{}|{}",
+            self.settings
+                .agent
+                .as_ref()
+                .map(|config| config.command.join("\u{1f}"))
+                .unwrap_or_default(),
+            self.settings.agent_error.as_deref().unwrap_or("")
+        ));
+        (ids, agent)
+    }
+
     /// Refresh the cached rationale prose for the current selection.
     ///
     /// Called after every selection change, tab switch and reload. The cache
@@ -603,6 +645,12 @@ impl AppState {
     /// the key is unchanged this is a no-op and the render path stays free of
     /// disk I/O. A missing/unreadable file is cached as its error too.
     pub(crate) fn refresh_rationale_cache(&mut self) {
+        // Diff mode renders rationale from the comparison's snapshots; never
+        // read a working-tree file for it.
+        if self.diff.open {
+            self.rationale_cache = None;
+            return;
+        }
         if !self.rationale_tab_active() {
             self.rationale_cache = None;
             return;
@@ -620,7 +668,7 @@ impl AppState {
             self.rationale_cache = None;
             return;
         };
-        let key = (id, pointer, self.generation);
+        let key = (id, pointer, self.applied_generation);
         if self
             .rationale_cache
             .as_ref()
@@ -640,7 +688,8 @@ impl AppState {
     pub(crate) fn rationale_prose(&self, node: &VisNode) -> Option<&Result<String, String>> {
         let pointer = node.rationale.as_ref()?;
         self.rationale_cache.as_ref().and_then(|(key, value)| {
-            (key.0 == node.id && &key.1 == pointer && key.2 == self.generation).then_some(value)
+            (key.0 == node.id && &key.1 == pointer && key.2 == self.applied_generation)
+                .then_some(value)
         })
     }
 
@@ -684,9 +733,14 @@ impl AppState {
         if loaded.generation == self.generation {
             match loaded.result {
                 Ok(model) => {
+                    self.applied_generation = loaded.generation;
+                    // The model changed: cached prose from the previous model
+                    // must never answer under the new generation.
+                    self.rationale_cache = None;
                     self.expansion.prune(&model);
                     self.selection.retain(&model.order);
                     self.conflicts.state = model.conflicts.clone();
+                    self.reconcile_conflict_document();
                     self.model = Some(model);
                     self.load_error = None;
                     // While diff mode is open the canvas keeps showing the
@@ -840,6 +894,35 @@ impl AppState {
             self.close_conflict_mode();
         } else {
             self.open_conflict_mode();
+        }
+    }
+
+    /// After a reload, reconcile the open conflict workspace with the fresh
+    /// conflict list: still conflicted reloads it (resetting region choices),
+    /// no longer listed closes it with the resolved notice.
+    fn reconcile_conflict_document(&mut self) {
+        if !self.panels.conflict_mode {
+            return;
+        }
+        let Some(path) = self.conflicts.document.as_ref().map(|doc| doc.path.clone()) else {
+            return;
+        };
+        let index = match &self.conflicts.state {
+            ConflictState::Ready(rows) => rows.iter().position(|row| row.path == path),
+            _ => None,
+        };
+        match index {
+            Some(index) => {
+                self.conflicts.selected = Some(index);
+                crate::background::start_conflict_load(self, &path);
+            }
+            None => {
+                self.conflicts.document = None;
+                self.conflicts.selected = None;
+                self.conflicts.region_choices.clear();
+                self.conflicts.notice = Some(format!("resolved {path}"));
+                self.conflicts.notice_error = false;
+            }
         }
     }
 

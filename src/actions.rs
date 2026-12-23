@@ -158,7 +158,11 @@ impl Run {
     /// `$ <argv joined by spaces>`, then trimmed stdout, then trimmed stderr. Internal lines
     /// are kept verbatim; trailing blank lines are dropped.
     pub fn body(&self) -> String {
-        let mut lines = vec![format!("$ {}", self.argv.join(" "))];
+        // A synthetic run (for example a diff refusal) has no argv to echo.
+        let mut lines = Vec::new();
+        if !self.argv.is_empty() {
+            lines.push(format!("$ {}", self.argv.join(" ")));
+        }
         let stdout = self.stdout.trim_end();
         if !stdout.is_empty() {
             lines.push(stdout.to_string());

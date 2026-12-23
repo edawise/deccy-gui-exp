@@ -20,9 +20,9 @@ use std::sync::mpsc::{Receiver, Sender};
 use rune::{Latest, Tx, Waker};
 
 use crate::actions::{self, Action, Run};
-use crate::agent_run::AgentEvent;
-use crate::agent_ui::AgentStatus;
-use crate::app_state::{AppState, TextDiffStatus, TextDiffView};
+use crate::agent_run::{AgentEvent, AgentSession};
+use crate::agent_ui::{self, AgentStatus};
+use crate::app_state::{AppState, DrawerTab, TextDiffStatus, TextDiffView};
 use crate::diff_engine::{self, DiffRequest, DiffResult, DiffSide, TextDiff, MAX_TEXT_BYTES};
 use crate::model::Model;
 use crate::revisions::{self, HistoryEntry};
@@ -92,6 +92,15 @@ pub(crate) type DiffTextLatest = Latest<DiffTextResult>;
 pub(crate) type ConflictLoadLatest = Latest<ConflictLoadResult>;
 pub(crate) type ConflictResolveLatest = Latest<ConflictResolveResult>;
 
+/// One background agent spawn: the process handle, or the OS error.
+pub(crate) struct AgentStartResult {
+    /// The literal command template recorded when the run starts.
+    pub(crate) command: String,
+    pub(crate) session: Result<AgentSession, String>,
+}
+
+pub(crate) type AgentStartLatest = Latest<AgentStartResult>;
+
 /// Load the store at `root`, or explain why there is nothing to load.
 pub(crate) fn load_store(root: &std::path::Path) -> Result<Model, String> {
     if !root.join(".deccy").is_dir() {
@@ -110,6 +119,7 @@ pub(crate) fn setup(state: &mut AppState, waker: Waker) {
     state.diff_text_latest.set_waker(waker.clone());
     state.conflict_load_latest.set_waker(waker.clone());
     state.conflict_resolve_latest.set_waker(waker.clone());
+    state.agent_start_latest.set_waker(waker.clone());
     state.waker = Some(waker);
     start_watcher(state);
 }
@@ -289,6 +299,11 @@ fn apply_diff_compute(state: &mut AppState, answer: DiffComputeResult) {
     state.diff.loading = false;
     match answer.result {
         Ok(result) => {
+            // A later successful recompute clears the refusal notice it
+            // posted, without disturbing unrelated notices.
+            if state.panels.toast == state.diff.error {
+                state.panels.toast = None;
+            }
             state.diff.error = None;
             let vcs = state
                 .model
@@ -309,9 +324,22 @@ fn apply_diff_compute(state: &mut AppState, answer: DiffComputeResult) {
             state.rebuild_layout();
         }
         Err(error) => {
-            state.diff.error = Some(error);
+            state.diff.error = Some(error.clone());
             state.diff.result = None;
             state.diff.display_model = None;
+            // The refusal is visible three ways: the changelist's own red
+            // line, the bottom feedback notice, and a `diff` entry in the
+            // drawer's Outputs (no argv, no exit code, the refusal as stderr).
+            state.panels.toast = Some(error.clone());
+            state.panels.drawer_open = true;
+            state.panels.drawer_tab = DrawerTab::Outputs;
+            state.runs.push(Run {
+                label: "diff".to_string(),
+                argv: Vec::new(),
+                exit: None,
+                stdout: String::new(),
+                stderr: error,
+            });
             state.rebuild_layout();
         }
     }
@@ -326,6 +354,23 @@ pub(crate) fn start_diff_text(state: &mut AppState, node: &str, path: &str, titl
     let Some(result) = state.diff.result.clone() else {
         return;
     };
+    // A dirty editor owns the centre and refuses the viewer; a clean one is
+    // fine and still paints over the viewer until it closes.
+    if state.editor.open && state.editor.dirty {
+        state.panels.toast =
+            Some("unsaved changes: save or close the editor first".to_string());
+        return;
+    }
+    // Clicking the already-open fact toggles the viewer closed.
+    if state
+        .diff
+        .text
+        .as_ref()
+        .is_some_and(|view| view.node == node && view.path == path)
+    {
+        state.close_diff_text();
+        return;
+    }
     state.diff.text_generation += 1;
     let generation = state.diff.text_generation;
     let from = result.from.clone();
@@ -486,6 +531,7 @@ fn apply_conflict_load(state: &mut AppState, answer: ConflictLoadResult) {
 }
 
 /// What a resolution button asked for.
+#[derive(Clone)]
 pub(crate) enum ResolveRequest {
     TakeSide(usize),
     Regions(Vec<Option<crate::conflicts::RegionChoice>>),
@@ -495,6 +541,14 @@ pub(crate) enum ResolveRequest {
 /// Run one explicit resolution off the UI thread and land its outcome in poll.
 pub(crate) fn start_conflict_resolve(state: &mut AppState, request: ResolveRequest) {
     if !state.panels.conflict_mode || state.conflicts.resolving {
+        return;
+    }
+    // One writer at a time: a running CLI action or agent blocks resolution.
+    if state.running.is_some() || state.agent.running {
+        state.conflicts.notice = Some(
+            "busy: an action or agent is running; conflict resolution refused".to_string(),
+        );
+        state.conflicts.notice_error = true;
         return;
     }
     let Some(document) = state.conflicts.document.clone() else {
@@ -651,6 +705,25 @@ pub(crate) fn poll(state: &mut AppState, now: f64, tx: &mut AppTx) -> bool {
         changed = true;
         tx.instant();
     }
+    if let Some(answer) = state.agent_start_latest.take() {
+        apply_agent_start(state, answer);
+        changed = true;
+        tx.instant();
+    }
+    // A stored composer error belongs to the selection/agent config that
+    // produced it; changing either clears it (the draft note is untouched).
+    let context = state.agent_composer_context();
+    if state
+        .agent
+        .composer_context
+        .as_ref()
+        .is_some_and(|recorded| *recorded != context)
+    {
+        state.agent.spawn_error = None;
+        state.agent.composer_context = Some(context);
+        changed = true;
+        tx.instant();
+    }
 
     if poll_terminal(state, tx) {
         changed = true;
@@ -726,12 +799,20 @@ fn poll_terminal(state: &mut AppState, tx: &mut AppTx) -> bool {
     if changed {
         tx.instant();
     }
-    if state.terminal.session.is_some() && !state.terminal.exited {
+    if state.terminal.session.is_some() && !state.terminal.exited && terminal_visible(state) {
         // A PTY read is not tied to Rune's waker, so poll keeps asking for
-        // the next frame while the shell can still produce output.
+        // the next frame while the shell can still produce output. A closed
+        // or hidden drawer does not need 60 Hz: output waits in the channel
+        // and is drained when the Terminal tab is next shown.
         tx.wake_after(std::time::Duration::from_millis(16));
     }
     changed
+}
+
+/// Whether the Terminal tab is actually on screen (and so worth polling at
+/// frame rate). The PTY keeps running while hidden either way.
+fn terminal_visible(state: &AppState) -> bool {
+    state.panels.drawer_open && state.panels.drawer_tab == DrawerTab::Terminal
 }
 
 /// Collect streaming agent events, land them in the log, and record the exit.
@@ -759,6 +840,7 @@ fn poll_agent(state: &mut AppState, tx: &mut AppTx) -> bool {
                 state.agent.running = false;
                 state.agent.quit_armed = false;
                 state.agent.session = None;
+                clear_agent_quit_notice(state);
                 state.request_reload();
                 changed = true;
             }
@@ -773,16 +855,67 @@ fn poll_agent(state: &mut AppState, tx: &mut AppTx) -> bool {
     changed
 }
 
+/// Land a finished background spawn: on success adopt the session and close the
+/// composer; on failure keep the draft and report the OS error inline.
+fn apply_agent_start(state: &mut AppState, answer: AgentStartResult) -> bool {
+    state.agent.starting = false;
+    match answer.session {
+        Ok(session) => {
+            state.agent.session = Some(session);
+            state.agent.running = true;
+            state.agent.status = Some(AgentStatus::Running);
+            state.agent.log = crate::agent_run::AgentLog::new();
+            state.agent.command = Some(answer.command);
+            state.agent.spawn_error = None;
+            state.agent.quit_armed = false;
+            clear_agent_quit_notice(state);
+            state.agent.composer_open = false;
+            state.panels.drawer_open = true;
+            state.panels.drawer_tab = DrawerTab::Agent;
+        }
+        Err(error) => {
+            state.agent.spawn_error = Some(error);
+        }
+    }
+    true
+}
+
+/// Drop only the agent quit warning, leaving unrelated notices alone.
+pub(crate) fn clear_agent_quit_notice(state: &mut AppState) {
+    if state
+        .panels
+        .toast
+        .as_deref()
+        .is_some_and(agent_ui::is_agent_quit_notice)
+    {
+        state.panels.toast = None;
+        state.toast_due = None;
+    }
+}
+
 /// Run one `deccy` action on worker threads and deliver its [`Run`]s back.
 ///
 /// The binary is resolved once at startup (`--deccy-bin`, `$DECCY_BIN`, then
 /// `PATH`), so a press never touches the filesystem for discovery.
 pub(crate) fn start_action(state: &mut AppState, action: Action) {
+    // A revision basis has no working tree to validate or rewrite.
+    if state.on_revision_basis() {
+        state.panels.toast =
+            Some("this diff shows a revision — actions need the working tree".to_string());
+        return;
+    }
     if state.running.is_some() {
         state.panels.toast = Some(format!(
             "{} is still running; wait for it to finish",
             state.running.as_deref().unwrap_or("an action")
         ));
+        return;
+    }
+    if state.agent.running || state.agent.starting {
+        // Do not steal the drawer from the Agent tab: the agent owns the UI
+        // until it finishes or is cancelled.
+        state.panels.toast =
+            Some("agent is running; wait for it to finish or cancel it".to_string());
         return;
     }
     let argvs = action.argvs();

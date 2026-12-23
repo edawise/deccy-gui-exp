@@ -760,3 +760,85 @@ fn mark_resolved_stages_a_manually_edited_file_without_rewriting_it() {
     );
     assert_mentions(&tree, "resolved");
 }
+
+// ---------------------------------------------------------------------------
+// 5. Review additions: working-tree preview and the read-only guarantee
+// ---------------------------------------------------------------------------
+
+/// Clicking the pinned working-tree row with no marker armed previews the
+/// working tree against `HEAD` (the change it sits on top of), not against
+/// `HEAD`'s parent. The fixture's working tree equals `HEAD`, so a correct
+/// preview reports no changed node at all.
+#[test]
+fn clicking_the_working_tree_row_previews_against_head_not_its_parent() {
+    let scratch = Scratch::new("working-tree-preview");
+    let (store, _first, _second) = git_history_store(&scratch, "store");
+
+    let tree = script_tree(
+        &scratch,
+        "working-tree-preview",
+        json!([
+            {"t": 0.1, "type": "key", "name": "d"},
+            {"t": 0.2, "type": "tap", "key": "diff-history-working-tree", "wait_s": 2},
+            {"t": 0.3, "type": "mark", "name": "end"}
+        ]),
+        &store,
+    );
+
+    assert_no_key(&tree, &format!("diff-mark-changed-{NODE_ID}"));
+}
+
+/// Entering diff mode, opening a fact text diff and closing it again reads the
+/// repository only: the working tree and `HEAD` are exactly as they were.
+#[test]
+fn diff_inspection_never_writes_to_the_repository() {
+    let scratch = Scratch::new("diff-read-only");
+    let (store, _first, _second) = git_history_store(&scratch, "store");
+    let head_before = rev(&store, "HEAD");
+    assert_eq!(git(&store, &["status", "--porcelain"]), "");
+
+    let tree = script_tree(
+        &scratch,
+        "diff-read-only",
+        json!([
+            {"t": 0.1, "type": "key", "name": "d"},
+            {"t": 0.2, "type": "tap", "key": format!("diff-mark-changed-{NODE_ID}"), "wait_s": 2},
+            {"t": 0.3, "type": "tap", "key": format!("card-{NODE_ID}"), "wait_s": 1},
+            {"t": 0.4, "type": "tap", "key": format!("diff-fact-rationale-{NODE_ID}"), "wait_s": 2},
+            {"t": 0.5, "type": "mark", "name": "end"}
+        ]),
+        &store,
+    );
+
+    assert_key(&tree, "diff-text-pane");
+    assert_eq!(rev(&store, "HEAD"), head_before, "HEAD must not move");
+    assert_eq!(
+        git(&store, &["status", "--porcelain"]),
+        "",
+        "diff mode must leave the working tree untouched"
+    );
+}
+
+/// A revision basis withholds the working-tree-only CLI actions: the actions
+/// menu has no action rows and says why instead.
+#[test]
+fn a_revision_basis_withholds_the_working_tree_actions() {
+    let scratch = Scratch::new("revision-actions");
+    let (store, _first, second) = git_history_store(&scratch, "store");
+
+    let tree = script_tree(
+        &scratch,
+        "revision-actions",
+        json!([
+            {"t": 0.1, "type": "key", "name": "d"},
+            {"t": 0.2, "type": "tap", "key": "diff-side-to", "wait_s": 1},
+            {"t": 0.3, "type": "tap", "key": format!("diff-history-row-{}", short(&second)), "wait_s": 2},
+            {"t": 0.4, "type": "tap", "key": "actions-button", "wait_s": 1},
+            {"t": 0.5, "type": "mark", "name": "end"}
+        ]),
+        &store,
+    );
+
+    assert_no_key(&tree, "action-validate");
+    assert_mentions(&tree, "this diff shows a revision");
+}

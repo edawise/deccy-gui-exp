@@ -119,6 +119,14 @@ impl AgentStatus {
     }
 }
 
+/// The status-bar warning shown on the first quit while an agent runs.
+pub const AGENT_QUIT_NOTICE: &str = "agent running — ⌘q again to quit";
+
+/// Whether a toast is the agent quit warning (so a start/exit clears only it).
+pub fn is_agent_quit_notice(text: &str) -> bool {
+    text.starts_with("agent running")
+}
+
 /// What a `⌘q` press should do given editor and agent state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuitDecision {

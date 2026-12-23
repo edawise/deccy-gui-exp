@@ -29,7 +29,7 @@ pub(crate) fn start(state: &mut AppState) -> Result<(), String> {
         &state.agent.note,
         config.as_ref(),
         state.settings.agent_error.as_deref(),
-        state.agent.running,
+        state.agent.running || state.agent.starting,
         state.running.is_some(),
     );
     if let Some(blocker) = blocker {
@@ -44,15 +44,37 @@ pub(crate) fn start(state: &mut AppState) -> Result<(), String> {
     let prompt = agent::build_prompt(model, &ids, &state.agent.note)?;
     let invocation = config.invocation(&prompt)?;
     let command = agent_ui::command_preview(&config.command);
+
+    // Spawning a process can block briefly (fork/exec, slow filesystems), so it
+    // runs on Rune's worker pool when one is available; `poll` adopts the
+    // session. Headless unit states without a waker take the synchronous path.
+    state.agent.composer_context = Some(state.agent_composer_context());
+    if state.waker.is_some() {
+        state.agent.starting = true;
+        let root = state.root.clone();
+        let argv = invocation.argv.clone();
+        let stdin = invocation.stdin.clone();
+        state.agent_start_latest.request((), move |()| {
+            crate::background::AgentStartResult {
+                command,
+                session: AgentSession::spawn(&root, &argv, stdin),
+            }
+        });
+        return Ok(());
+    }
+
     let session = AgentSession::spawn(&state.root, &invocation.argv, invocation.stdin)?;
 
     state.agent.session = Some(session);
     state.agent.running = true;
+    state.agent.starting = false;
     state.agent.status = Some(AgentStatus::Running);
     state.agent.log = AgentLog::new();
     state.agent.command = Some(command);
     state.agent.spawn_error = None;
+    state.agent.composer_context = None;
     state.agent.quit_armed = false;
+    crate::background::clear_agent_quit_notice(state);
     state.agent.composer_open = false;
     state.panels.drawer_open = true;
     state.panels.drawer_tab = DrawerTab::Agent;
@@ -76,6 +98,10 @@ pub(crate) fn agent_tab(state: &AppState, t: &Theme) -> El {
         .unwrap_or_else(|| "idle".to_string());
     let mono = type_::BODY.mono();
 
+    let running = state
+        .agent
+        .status
+        .is_some_and(|status| status.is_running());
     let mut header = row()
         .w_full()
         .items_center()
@@ -83,11 +109,7 @@ pub(crate) fn agent_tab(state: &AppState, t: &Theme) -> El {
         .child(heading("agent", t))
         .child(badge(
             &status,
-            if state.agent.running {
-                t.warn
-            } else {
-                t.base.text_secondary
-            },
+            if running { t.warn } else { t.base.text_secondary },
             t,
         ))
         .child(el_grow());

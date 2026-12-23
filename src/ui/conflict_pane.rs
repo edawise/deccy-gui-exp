@@ -185,6 +185,7 @@ pub fn workspace(state: &AppState, t: &Theme) -> El {
     };
     let path = entry.path.clone();
     let role = role_group(&entry.role).1.to_string();
+    let editor_path = path.clone();
 
     pane = pane.child(
         row()
@@ -205,32 +206,29 @@ pub fn workspace(state: &AppState, t: &Theme) -> El {
             .child(badge(&role, t.accent, t))
             .child(badge(backend_label(state), t.base.text_secondary, t))
             .child(
+                toolbar_button("open in editor", t)
+                    .key("conflict-open-editor")
+                    .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                        open_working_file(s, tx, &editor_path);
+                    }),
+            )
+            .child(if state.conflicts.document.is_some() {
+                resolution_button(
+                    "mark resolved",
+                    "conflict-mark-resolved",
+                    state,
+                    t,
+                    crate::background::ResolveRequest::MarkResolved,
+                )
+            } else {
+                el().w(0.0)
+            })
+            .child(
                 toolbar_button("✕", t)
                     .key("conflict-workspace-close")
                     .on_press(close_workspace),
             ),
     );
-    // Resolution controls only exist once the document they act on loaded.
-    if state.conflicts.document.is_some() {
-        pane = pane.child(
-            row()
-                .w_full()
-                .px(10.0)
-                .pb(6.0)
-                .items_center()
-                .gap(8.0)
-                .child(
-                    toolbar_button("mark resolved", t)
-                        .key("conflict-mark-resolved")
-                        .on_press(|s: &mut AppState| {
-                            crate::background::start_conflict_resolve(
-                                s,
-                                crate::background::ResolveRequest::MarkResolved,
-                            );
-                        }),
-                ),
-        );
-    }
     pane = pane.child(
         el().key("conflict-workspace-divider")
             .w_full()
@@ -275,7 +273,7 @@ pub fn workspace(state: &AppState, t: &Theme) -> El {
         .padding(10.0)
         .scroll(ScrollSpec::default());
 
-    body = body.child(document_sides(document, t));
+    body = body.child(document_sides(state, document, t));
     body = body.child(divider(t).key("conflict-sides-divider"));
     body = body.child(raw_working_file(document, t));
     if !document.regions.is_empty() {
@@ -293,6 +291,50 @@ pub fn workspace(state: &AppState, t: &Theme) -> El {
     pane.child(body)
 }
 
+/// A `deccy` action or an agent run blocks every resolution button.
+fn resolution_busy(state: &AppState) -> bool {
+    state.running.is_some() || state.agent.running || state.conflicts.resolving
+}
+
+/// One whole-side resolution control, disabled while busy.
+fn resolution_button(
+    label: &str,
+    key: &str,
+    state: &AppState,
+    t: &Theme,
+    request: crate::background::ResolveRequest,
+) -> El {
+    let busy = resolution_busy(state);
+    let mut button = toolbar_button(label, t).key(key.to_string());
+    if busy {
+        button = button.disabled(true);
+    } else {
+        button = button.on_press(move |s: &mut AppState| {
+            crate::background::start_conflict_resolve(s, request.clone());
+        });
+    }
+    button
+}
+
+/// Open the conflicted working file in the built-in editor (only when it
+/// exists), through the conflict path validator.
+fn open_working_file(state: &mut AppState, tx: &mut rune::Tx, path: &str) {
+    match crate::conflicts::validate_path(&state.root, path) {
+        Ok(safe) => {
+            if safe.full.exists() {
+                super::editor_pane::open(state, safe.full, tx);
+            } else {
+                state.conflicts.notice = Some(format!("{} does not exist", safe.relative));
+                state.conflicts.notice_error = true;
+            }
+        }
+        Err(refusal) => {
+            state.conflicts.notice = Some(refusal.to_string());
+            state.conflicts.notice_error = true;
+        }
+    }
+}
+
 fn close_workspace(state: &mut AppState) {
     state.conflicts.selected = None;
     state.conflicts.document = None;
@@ -308,27 +350,58 @@ fn present(state: &SideState) -> String {
     }
 }
 
-fn document_sides(document: &ConflictDocument, t: &Theme) -> El {
+fn document_sides(state: &AppState, document: &ConflictDocument, t: &Theme) -> El {
     let mut sides = col().key("conflict-sides").w_full().gap(2.0);
     sides = sides.child(heading("sides", t).key("conflict-sides-heading"));
-    if let Some(base) = &document.base {
-        sides = sides.child(
-            row()
-                .key("conflict-side-base")
-                .w_full()
-                .min_h(26.0)
-                .px(6.0)
-                .gap(8.0)
-                .items_center()
-                .child(
-                    text(format!("{}: {}", base.label, present(&base.state)))
-                        .font(type_::MONO_CAPTION)
-                        .color(t.base.text_secondary)
-                        .grow(1.0),
-                ),
-        );
-    }
+    sides = sides.child(match &document.base {
+        Some(base) => row()
+            .key("conflict-side-base")
+            .w_full()
+            .min_h(26.0)
+            .px(6.0)
+            .gap(8.0)
+            .items_center()
+            .child(
+                text(format!("{}: {}", base.label, present(&base.state)))
+                    .font(type_::MONO_CAPTION)
+                    .color(t.base.text_secondary)
+                    .grow(1.0),
+            ),
+        // The VCS materialized no base: say so instead of omitting the row.
+        None => row()
+            .key("conflict-side-base")
+            .w_full()
+            .min_h(26.0)
+            .px(6.0)
+            .gap(8.0)
+            .items_center()
+            .child(
+                text("base: absent")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.base.text_secondary)
+                    .grow(1.0),
+            ),
+    });
+    let busy = resolution_busy(state);
     for (index, side) in document.sides.iter().enumerate() {
+        let mut take = el()
+            .key(format!("conflict-take-side-{index}"))
+            .h(22.0)
+            .px(8.0)
+            .radius(4.0)
+            .center()
+            .fill(t.raised)
+            .child(text("take side").font(type_::MONO_CAPTION).color(t.accent));
+        if busy {
+            take = take.disabled(true);
+        } else {
+            take = take.on_press(move |s: &mut AppState| {
+                crate::background::start_conflict_resolve(
+                    s,
+                    crate::background::ResolveRequest::TakeSide(index),
+                );
+            });
+        }
         sides = sides.child(
             row()
                 .key(format!("conflict-side-{index}"))
@@ -345,21 +418,7 @@ fn document_sides(document: &ConflictDocument, t: &Theme) -> El {
                         .color(t.base.text)
                         .grow(1.0),
                 )
-                .child(
-                    el().key(format!("conflict-take-side-{index}"))
-                        .h(22.0)
-                        .px(8.0)
-                        .radius(4.0)
-                        .center()
-                        .fill(t.raised)
-                        .on_press(move |s: &mut AppState| {
-                            crate::background::start_conflict_resolve(
-                                s,
-                                crate::background::ResolveRequest::TakeSide(index),
-                            );
-                        })
-                        .child(text("take side").font(type_::MONO_CAPTION).color(t.accent)),
-                ),
+                .child(take),
         );
     }
     sides
@@ -508,6 +567,20 @@ fn region_merge(state: &AppState, document: &ConflictDocument, t: &Theme) -> El 
     }
 
     let complete = !choices.is_empty() && choices.iter().all(Option::is_some);
+    if complete {
+        // A live preview of the merged file while every region has a choice.
+        if let Ok(bytes) = crate::conflicts::resolve_regions(document, choices) {
+            section = section.child(
+                text(String::from_utf8_lossy(&bytes).into_owned())
+                    .key("conflict-merged-preview")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.base.text_secondary)
+                    .w_full(),
+            );
+        }
+    }
+    let busy = resolution_busy(state);
+    let can_apply = complete && !busy;
     section = section.child(
         row()
             .key("conflict-regions-apply")
@@ -524,31 +597,32 @@ fn region_merge(state: &AppState, document: &ConflictDocument, t: &Theme) -> El 
                 .color(t.base.text_secondary)
                 .grow(1.0),
             )
-            .child(
-                el().key("conflict-apply-regions")
+            .child({
+                let mut button = el()
+                    .key("conflict-apply-regions")
                     .h(24.0)
                     .px(10.0)
                     .radius(5.0)
                     .center()
-                    .fill(if complete { t.accent } else { t.raised })
-                    .on_press(|s: &mut AppState| {
+                    .fill(if can_apply { t.accent } else { t.raised })
+                    .child(
+                        text("apply regions")
+                            .font(type_::MONO_CAPTION)
+                            .color(if can_apply { t.base.bg } else { t.base.text }),
+                    );
+                if can_apply {
+                    button = button.on_press(|s: &mut AppState| {
                         let choices = s.conflicts.region_choices.clone();
-                        if choices.is_empty() || choices.iter().any(Option::is_none) {
-                            s.conflicts.notice = Some("choose a side for every region".to_string());
-                            s.conflicts.notice_error = true;
-                            return;
-                        }
                         crate::background::start_conflict_resolve(
                             s,
                             crate::background::ResolveRequest::Regions(choices),
                         );
-                    })
-                    .child(
-                        text("apply regions")
-                            .font(type_::MONO_CAPTION)
-                            .color(if complete { t.base.bg } else { t.base.text }),
-                    ),
-            ),
+                    });
+                } else {
+                    button = button.disabled(true);
+                }
+                button
+            }),
     );
     section
 }

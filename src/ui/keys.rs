@@ -248,8 +248,7 @@ pub fn copy_selected(state: &mut AppState, tx: &mut Tx) {
     };
     tx.copy(id.clone());
     let toast = state
-        .model
-        .as_ref()
+        .active_model()
         .map(|model| crate::actions::copy_toast(model, &id))
         .unwrap_or_else(|| format!("copied {}", &id.chars().take(8).collect::<String>()));
     state.panels.toast = Some(toast);
@@ -273,7 +272,9 @@ pub fn on_quit_request(state: &mut AppState, tx: &mut Tx) -> QuitResponse {
         agent_ui::QuitDecision::Warn => {
             state.agent.quit_armed = true;
             state.panels.toast = Some(if state.agent.running {
-                "agent running — ⌘q again to quit (quit again to cancel it)".to_string()
+                // The Agent tab carries the "quit again to cancel it" hint; the
+                // status bar keeps the documented one-line warning.
+                agent_ui::AGENT_QUIT_NOTICE.to_string()
             } else {
                 "unsaved changes: quit again to discard and quit".to_string()
             });

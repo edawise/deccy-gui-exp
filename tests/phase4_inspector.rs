@@ -1113,3 +1113,192 @@ fn search_filters_the_left_rail_and_enter_selects_a_match() {
         "the selected id {selected:?} is a real node"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Containment and inspector/menu affordances
+// ---------------------------------------------------------------------------
+
+/// Rewrite one claim path (keeping its digest) in the temp node record.
+fn rename_claim(store: &Path, id: &str, from: &str, to: &str) {
+    let node_path = store.join(".deccy/nodes").join(format!("{id}.json"));
+    let mut record: Value =
+        serde_json::from_str(&fs::read_to_string(&node_path).expect("read temp node record"))
+            .expect("temp node record is JSON");
+    let claims = record["claims"]
+        .as_object_mut()
+        .expect("node record has a claims object");
+    let digest = claims.remove(from).expect("the old claim is present");
+    claims.insert(to.to_string(), digest);
+    fs::write(
+        &node_path,
+        serde_json::to_string_pretty(&record).expect("encode node record"),
+    )
+    .expect("write temp node record");
+}
+
+#[test]
+fn an_escaping_claim_path_is_refused_instead_of_opened() {
+    let scratch = Scratch::new("claim-escape");
+    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let escape = "../phase4-escape.md";
+    rename_claim(&store, &id, &claim, escape);
+
+    let tree = script_tree(
+        &scratch,
+        "claim-escape",
+        &script(vec![
+            tap_at(0.1, &format!("rail-{id}")),
+            tap_at(0.3, &format!("claim-{escape}")),
+        ]),
+        &store,
+    );
+
+    assert!(
+        !has_key(&tree, "code-editor"),
+        "a claim escaping the store root must not open in the editor\ntree:\n{}",
+        truncate(&tree, 4000)
+    );
+    assert_text_contains(&tree, "escapes", "the refusal names the escape");
+    assert_text_contains(&tree, "claim", "the refusal names the claim path");
+}
+
+#[test]
+fn card_context_menu_opens_the_claimed_file() {
+    let scratch = Scratch::new("card-menu-claim");
+    let (_graph, store, id, claim) = claim_setup(&scratch);
+
+    let tree = script_tree(
+        &scratch,
+        "card-menu-claim",
+        &script(vec![
+            tap_at(0.1, &format!("rail-{id}")),
+            json!({"t": 0.2, "type": "secondary-click", "key": format!("card-{id}")}),
+            tap_at(0.3, "card-menu-open-claims"),
+        ]),
+        &store,
+    );
+
+    assert_key(&tree, "code-editor", "the card menu opens a claimed file");
+    assert!(
+        texts_under_key(&tree, "editor-path").join("").contains(&claim),
+        "the editor must show the claimed file, not another one\npath: {:?}",
+        texts_under_key(&tree, "editor-path")
+    );
+}
+
+#[test]
+fn claim_context_menu_opens_the_same_claimed_file() {
+    let scratch = Scratch::new("claim-menu");
+    let (_graph, store, id, claim) = claim_setup(&scratch);
+
+    let tree = script_tree(
+        &scratch,
+        "claim-menu",
+        &script(vec![
+            tap_at(0.1, &format!("rail-{id}")),
+            json!({"t": 0.2, "type": "secondary-click", "key": format!("claim-{claim}")}),
+            tap_at(0.3, "claim-menu-open"),
+        ]),
+        &store,
+    );
+
+    assert_key(&tree, "code-editor", "the claim menu opens the file");
+    assert!(
+        texts_under_key(&tree, "editor-path").join("").contains(&claim),
+        "the claim menu must open the right-clicked claim\npath: {:?}",
+        texts_under_key(&tree, "editor-path")
+    );
+}
+
+#[test]
+fn settings_modal_opens_the_settings_file_in_the_editor() {
+    let scratch = Scratch::new("settings-open");
+    let store = temp_store(&scratch);
+
+    let tree = script_tree(
+        &scratch,
+        "settings-open",
+        &script(vec![
+            json!({"t": 0.1, "type": "key", "name": ",", "cmd": true}),
+            tap_at(0.3, "open-settings-json"),
+        ]),
+        &store,
+    );
+
+    assert_key(&tree, "code-editor", "open settings.json opens the editor");
+    assert!(
+        texts_under_key(&tree, "editor-path")
+            .join("")
+            .contains("settings.json"),
+        "the editor must open `.deccy/settings.json`\npath: {:?}",
+        texts_under_key(&tree, "editor-path")
+    );
+}
+
+#[test]
+fn card_context_menu_opens_the_rationale_file() {
+    let scratch = Scratch::new("card-menu-rationale");
+    let store = Path::new(FIXTURE_STORE);
+    let graph = fixture_graph();
+    let base = tree_for(&scratch, "base.json", store);
+    let id = pick_visible(&graph, &base, "a visible node with a rationale", |node| {
+        node.rationale.is_some()
+    });
+    let pointer = graph.nodes[&id]
+        .rationale
+        .clone()
+        .expect("picked node has a rationale pointer");
+
+    let tree = script_tree(
+        &scratch,
+        "card-menu-rationale",
+        &script(vec![
+            tap_at(0.1, &format!("rail-{id}")),
+            json!({"t": 0.2, "type": "secondary-click", "key": format!("card-{id}")}),
+            tap_at(0.3, "card-menu-open-rationale"),
+        ]),
+        store,
+    );
+
+    assert_key(&tree, "code-editor", "the card menu opens the rationale file");
+    assert!(
+        texts_under_key(&tree, "editor-path")
+            .join("")
+            .contains(pointer.rsplit('/').next().unwrap_or(&pointer)),
+        "the editor must show the node's rationale file\npath: {:?}",
+        texts_under_key(&tree, "editor-path")
+    );
+}
+
+#[test]
+fn a_claim_symlink_cannot_escape_the_store_root() {
+    use std::os::unix::fs::symlink;
+
+    let scratch = Scratch::new("claim-symlink");
+    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let outside = scratch.file("outside");
+    fs::create_dir_all(&outside).expect("create the outside directory");
+    fs::write(outside.join("secret.md"), "PHASE4-SYMLINK-SECRET\n").expect("write the outside file");
+    symlink(&outside, store.join("linkdir")).expect("link a directory into the store");
+    rename_claim(&store, &id, &claim, "linkdir/secret.md");
+
+    let tree = script_tree(
+        &scratch,
+        "claim-symlink",
+        &script(vec![
+            tap_at(0.1, &format!("rail-{id}")),
+            tap_at(0.3, "claim-linkdir/secret.md"),
+        ]),
+        &store,
+    );
+
+    assert!(
+        !has_key(&tree, "code-editor"),
+        "a claim reaching outside the store through a symlink must not open"
+    );
+    assert_text_absent(
+        &tree,
+        "PHASE4-SYMLINK-SECRET",
+        "the outside file's content must not be shown",
+    );
+}

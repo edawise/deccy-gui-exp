@@ -65,51 +65,81 @@ fn actions_menu(state: &AppState, t: &Theme) -> Option<El> {
         return None;
     }
     let mut menu = popover("actions-menu", "actions-button", t, 260.0);
-    let available = state
-        .model
-        .as_ref()
-        .map(|model| actions::available_actions(model, state.selection.primary()));
-    if let Some(available) = available {
-        for action in available {
-            let label = action.label();
-            let key = format!("action-{}", label.replace(' ', "-"));
-            menu = menu.child(
-                menu_row(&label, t)
-                    .key(key)
-                    .on_press(move |s: &mut AppState| {
-                        s.panels.actions_open = false;
-                        crate::background::start_action(s, action.clone());
-                    }),
-            );
-        }
-    } else {
+    if state.on_revision_basis() {
         menu = menu.child(
-            text("no store loaded")
+            text("this diff shows a revision — actions need the working tree")
+                .key("actions-revision-note")
                 .font(type_::BODY)
                 .color(t.base.text_secondary)
                 .padding(8.0),
         );
+    } else {
+        let available = state
+            .model
+            .as_ref()
+            .map(|model| actions::available_actions(model, state.selection.primary()));
+        if let Some(available) = available {
+            for action in available {
+                let label = action.label();
+                let key = format!("action-{}", label.replace(' ', "-"));
+                menu = menu.child(
+                    menu_row(&label, t)
+                        .key(key)
+                        .disabled(state.agent.running || state.agent.starting)
+                        .on_press(move |s: &mut AppState| {
+                            s.panels.actions_open = false;
+                            crate::background::start_action(s, action.clone());
+                        }),
+                );
+            }
+        } else {
+            menu = menu.child(
+                text("no store loaded")
+                    .font(type_::BODY)
+                    .color(t.base.text_secondary)
+                    .padding(8.0),
+            );
+        }
     }
     let conflicts = state.conflict_count();
-    menu.child(divider(t))
-        .child(menu_row("expand all", t).on_press(|s: &mut AppState| {
+    let diff_open = state.diff.open;
+    let mut expand_all = menu_row("expand all", t).key("action-expand-all");
+    let mut collapse_all = menu_row("collapse all", t).key("action-collapse-all");
+    if diff_open {
+        expand_all = expand_all.disabled(true);
+        collapse_all = collapse_all.disabled(true);
+    } else {
+        expand_all = expand_all.on_press(|s: &mut AppState| {
             s.panels.actions_open = false;
             s.expand_all();
-        }))
-        .child(menu_row("collapse all", t).on_press(|s: &mut AppState| {
+        });
+        collapse_all = collapse_all.on_press(|s: &mut AppState| {
             s.panels.actions_open = false;
             s.collapse_all();
-        }))
+        });
+    }
+    menu.child(divider(t))
+        .child(expand_all)
+        .child(collapse_all)
         .child(
-            menu_row(&format!("conflicts ({conflicts})"), t).on_press(|s: &mut AppState| {
+            menu_row(&format!("conflicts ({conflicts})"), t)
+                .key("action-conflicts")
+                .on_press(|s: &mut AppState| {
+                    s.panels.actions_open = false;
+                    s.toggle_conflict_mode();
+                }),
+        )
+        .child(
+            menu_row(
+                if diff_open { "diff (on)" } else { "diff" },
+                t,
+            )
+            .key("action-diff")
+            .on_press(|s: &mut AppState| {
                 s.panels.actions_open = false;
-                s.toggle_conflict_mode();
+                s.toggle_diff();
             }),
         )
-        .child(menu_row("diff", t).on_press(|s: &mut AppState| {
-            s.panels.actions_open = false;
-            s.toggle_diff();
-        }))
         .into()
 }
 
@@ -231,7 +261,9 @@ fn hover_card(state: &AppState, t: &Theme) -> Option<El> {
 
 fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
     let id = state.panels.context_menu.clone()?;
-    let model = state.model.as_ref();
+    // Inspect what the canvas shows: a diff's `to` graph (with removed cards)
+    // rather than the working-tree model behind it.
+    let model = state.active_model();
     let node = model.and_then(|model| model.nodes.get(&id));
     let selected_count = state.selection.len().max(1);
     let mut menu = col()
@@ -245,11 +277,14 @@ fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
         .border(1.0, t.border)
         .on_escape(|s: &mut AppState, _| s.panels.context_menu = None);
 
-    let ask_label = format!("ask agent ({selected_count})…");
-    menu = menu.child(menu_row(&ask_label, t).on_press(|s: &mut AppState| {
-        s.panels.context_menu = None;
-        s.agent.composer_open = true;
-    }));
+    // `ask agent` is a working-tree affordance: absent in every diff mode.
+    if !state.diff.open {
+        let ask_label = format!("ask agent ({selected_count})…");
+        menu = menu.child(menu_row(&ask_label, t).on_press(|s: &mut AppState| {
+            s.panels.context_menu = None;
+            s.agent.composer_open = true;
+        }));
+    }
 
     let copy_id = id.clone();
     menu = menu.child(menu_row("copy id", t).on_press(
@@ -257,8 +292,7 @@ fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
             s.panels.context_menu = None;
             tx.copy(copy_id.clone());
             let toast = s
-                .model
-                .as_ref()
+                .active_model()
                 .map(|model| actions::copy_toast(model, &copy_id))
                 .unwrap_or_else(|| {
                     format!("copied {}", &copy_id.chars().take(8).collect::<String>())
@@ -312,14 +346,17 @@ fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
 
     let is_expanded = state.expansion.is_expanded(&id);
     let expand_id = id.clone();
-    menu = menu.child(
-        menu_row(if is_expanded { "collapse" } else { "expand" }, t).on_press(
-            move |s: &mut AppState| {
-                s.panels.context_menu = None;
-                s.toggle_expansion(&expand_id);
-            },
-        ),
-    );
+    let expand_row = menu_row(if is_expanded { "collapse" } else { "expand" }, t)
+        .key("card-menu-expand");
+    menu = menu.child(if state.diff.open {
+        // Expansion is frozen while a diff overlay is displayed.
+        expand_row.disabled(true)
+    } else {
+        expand_row.on_press(move |s: &mut AppState| {
+            s.panels.context_menu = None;
+            s.toggle_expansion(&expand_id);
+        })
+    });
     let centre_id = id.clone();
     menu = menu.child(
         menu_row("centre on card", t).on_press(move |s: &mut AppState| {
@@ -334,12 +371,16 @@ fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
         }),
     );
     if node.is_some() {
-        menu = menu
-            .child(divider(t))
-            .child(menu_row("validate store", t).on_press(|s: &mut AppState| {
+        let validate = menu_row("validate store", t).key("card-menu-validate");
+        menu = menu.child(divider(t)).child(if state.on_revision_basis() {
+            // A revision has no working tree to validate.
+            validate.disabled(true)
+        } else {
+            validate.on_press(|s: &mut AppState| {
                 s.panels.context_menu = None;
                 crate::background::start_action(s, Action::Validate);
-            }));
+            })
+        });
     }
     Some(menu)
 }
@@ -567,6 +608,7 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
         );
     }
     for entry in &rows {
+        let remove_id = entry.id.clone();
         selected = selected.child(
             row()
                 .w_full()
@@ -583,6 +625,16 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                         .color(t.base.text)
                         .truncate()
                         .grow(1.0),
+                )
+                .child(
+                    toolbar_button("✕", t)
+                        .key(format!("agent-remove-{}", entry.id))
+                        .on_press(move |s: &mut AppState| {
+                            let order = super::selectable_order(s);
+                            s.selection.toggle(&remove_id, &order);
+                            s.agent.spawn_error = None;
+                            s.refresh_rationale_cache();
+                        }),
                 ),
         );
     }
@@ -638,12 +690,16 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                             .color(t.base.text_secondary)
                             .w_full(),
                     )
-                    .child(if let Some(error) = &state.agent.spawn_error {
-                        text(error.clone()).font(type_::BODY).color(t.danger)
-                    } else if let Some(blocker) = &blocker {
+                    .child(if let Some(blocker) = &blocker {
                         text(blocker.clone()).font(type_::BODY).color(t.warn)
                     } else {
                         el().h(0.0)
+                    })
+                    .child(match &state.agent.spawn_error {
+                        Some(error) if Some(error) != blocker.as_ref() => {
+                            text(error.clone()).font(type_::BODY).color(t.danger)
+                        }
+                        _ => el().h(0.0),
                     })
                     .child(
                         row()
@@ -658,11 +714,15 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                                     if !can_run {
                                         // Keep the composer open and explain why.
                                         if let Some(blocker) = &blocker {
+                                            s.agent.composer_context =
+                                                Some(s.agent_composer_context());
                                             s.agent.spawn_error = Some(blocker.clone());
                                         }
                                         return;
                                     }
                                     if let Err(error) = super::agent_view::start(s) {
+                                        s.agent.composer_context =
+                                            Some(s.agent_composer_context());
                                         s.agent.spawn_error = Some(error);
                                     }
                                 },

@@ -68,6 +68,8 @@ pub(crate) fn paste(state: &mut AppState, content: &str) {
     };
     let _ = session.write(content.as_bytes());
     session.scroll_to(0);
+    // Pasting jumps back to the prompt, so a selection of the old screen goes.
+    state.terminal.selection = None;
 }
 
 /// The terminal body: styled screen rows, cursor, scrollback control and any
@@ -94,7 +96,8 @@ pub(crate) fn terminal_tab(state: &AppState, t: &Theme) -> El {
             }
         })
         .on_key(on_key)
-        .on_wheel(wheel);
+        .on_wheel(wheel)
+        .on_drag(on_drag);
 
     if let Some(error) = &state.terminal.error {
         pane = pane.child(text(error.clone()).font(mono).color(t.danger).w_full());
@@ -128,6 +131,34 @@ pub(crate) fn terminal_tab(state: &AppState, t: &Theme) -> El {
     }
 
     let mut grid = col().w_full().grow(1.0).min_h(0.0);
+    // Selection highlight first, so the background wash sits under the glyphs.
+    // Each contiguous selected span in a row becomes one absolute rectangle;
+    // `selection_contains` decides membership cell by cell and wide
+    // continuation cells simply fall inside the same span.
+    if let Some(selection) = &state.terminal.selection {
+        for row_index in 0..rows {
+            let mut span_start: Option<usize> = None;
+            for col_index in 0..=usize::from(screen.size().1) {
+                let inside = col_index < usize::from(screen.size().1)
+                    && terminal::selection_contains(selection, col_index, usize::from(row_index));
+                match (span_start, inside) {
+                    (None, true) => span_start = Some(col_index),
+                    (Some(start), false) => {
+                        grid = grid.child(
+                            el().absolute(
+                                start as f32 * cell_w,
+                                f32::from(row_index) * cell_h,
+                            )
+                            .size((col_index - start) as f32 * cell_w, cell_h)
+                            .fill(t.selection),
+                        );
+                        span_start = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     for row_index in 0..rows {
         let mut line = row().w_full().h(cell_h).items_center();
         for run in terminal::row_runs(screen, row_index) {
@@ -193,15 +224,36 @@ fn on_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     };
 
-    // ⌘C / Ctrl+C with a selection copies it; without one it interrupts.
-    if event.is_command('c') && !event.mods.ctrl {
-        if let Some(selection) = state.terminal.selection.take() {
+    // The copy chord is ⌘C on macOS and Ctrl+C elsewhere (`is_command`). It
+    // copies only when a selection exists: off macOS Ctrl+C must still reach
+    // the shell as 0x03 otherwise, and macOS Control+C keeps interrupting.
+    let ctrl_c = event.mods.ctrl
+        && match &event.key {
+            Key::Command(value) => value.eq_ignore_ascii_case(&'c'),
+            Key::Text(value) => value.eq_ignore_ascii_case("c"),
+            _ => false,
+        };
+    if event.is_command('c') {
+        if let Some(selection) = &state.terminal.selection {
             let copied = terminal::selected_text(session.screen(), &selection);
             if !copied.is_empty() {
                 tx.copy(copied);
                 return true;
             }
         }
+        // macOS ⌘C without a selection is a no-op; off macOS Ctrl+C falls
+        // through to the shell below.
+        if !ctrl_c {
+            return false;
+        }
+    }
+    if ctrl_c {
+        if session.write(&[0x03]).is_err() {
+            return false;
+        }
+        state.terminal.selection = None;
+        session.scroll_to(0);
+        return true;
     }
 
     let key = key_name(&event.key);
@@ -247,7 +299,54 @@ fn wheel(state: &mut AppState, event: WheelEvent, _tx: &mut Tx) -> bool {
         current.saturating_sub((-steps) as usize)
     };
     session.scroll_to(next);
+    // The selection names visible cells, which the scroll just replaced.
+    state.terminal.selection = None;
     true
+}
+
+/// Drag inside the pane selects visible cells: press anchors, move extends,
+/// release finalizes (a press without a move is just a click and clears).
+fn on_drag(state: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx) {
+    tx.focus("terminal-pane", false);
+    state.terminal.open = true;
+    let Some(session) = state.terminal.session.as_ref() else {
+        return;
+    };
+    let (cell_w, cell_h) = terminal::cell_metrics(TERM_FONT);
+    let screen = session.screen();
+    let (rows, cols) = screen.size();
+    // The scrollback control is the only flow child above the grid.
+    let grid_top = if screen.scrollback() > 0 { 28.0 } else { 0.0 };
+    let cell = terminal::cell_at(drag.x, drag.y - grid_top, cell_w, cell_h, cols, rows);
+    match drag.phase {
+        rune::Phase::Down => {
+            // A press starts a fresh gesture: the old selection goes now, and
+            // only a move turns the anchor into a selection (a click does not).
+            state.terminal.selection = None;
+            state.terminal.drag_anchor = Some(cell);
+        }
+        rune::Phase::Move => {
+            if let Some(anchor) = state.terminal.drag_anchor {
+                match &mut state.terminal.selection {
+                    Some(selection) => selection.head = cell,
+                    None => {
+                        state.terminal.selection = Some(terminal::TermSelection {
+                            anchor,
+                            head: cell,
+                        });
+                    }
+                }
+            }
+        }
+        rune::Phase::Up => {
+            state.terminal.drag_anchor = None;
+            if let Some(selection) = state.terminal.selection {
+                if selection.anchor == selection.head {
+                    state.terminal.selection = None;
+                }
+            }
+        }
+    }
 }
 
 fn key_name(key: &Key) -> String {

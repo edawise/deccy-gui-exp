@@ -199,6 +199,7 @@ fn graph_canvas(
         t,
         highlighted.as_ref(),
         &marks,
+        state.diff.result.as_ref(),
         state.graph.marquee,
     );
 
@@ -228,6 +229,35 @@ fn graph_canvas(
             .size(pane.0, pane.1)
             .shape(shape),
     );
+
+    if let Some(result) = &state.diff.result {
+        canvas = canvas.child(
+            row()
+                .key("diff-legend")
+                .absolute(8.0, 8.0)
+                .items_center()
+                .gap(8.0)
+                .padding(4.0)
+                .radius(5.0)
+                .fill(t.base.card)
+                .border(1.0, t.border)
+                .child(
+                    text(format!("+{} added", result.graph.added.len()))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.ok),
+                )
+                .child(
+                    text(format!("~{} changed", result.graph.changed.len()))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.warn),
+                )
+                .child(
+                    text(format!("−{} removed", result.graph.removed.len()))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.danger),
+                ),
+        );
+    }
 
     // Lane headers paint below the cards and take no presses.
     for lane in &layout.lanes {
@@ -276,6 +306,7 @@ fn graph_canvas(
             state.expansion.is_expanded(&card.id),
             opacity,
             marks.get(card.id.as_str()).copied(),
+            state.diff.open,
             t,
         ));
     }
@@ -289,6 +320,7 @@ fn canvas_shape(
     t: &Theme,
     highlighted: Option<&BTreeSet<String>>,
     marks: &BTreeMap<&str, Mark>,
+    result: Option<&crate::diff_engine::DiffResult>,
     marquee: Option<[f32; 4]>,
 ) -> Shape {
     let zoom = viewport.zoom.max(0.05);
@@ -333,21 +365,59 @@ fn canvas_shape(
         }
         let dim =
             highlighted.is_some_and(|set| !set.contains(&edge.from) && !set.contains(&edge.to));
-        let mut color = edge_color(t, edge.flags);
-        if dim {
+        let marked = result.and_then(|result| edge_mark(result, &edge.from, &edge.to));
+        // In diff view amber means exclusively "changed": the stale edge tint
+        // is suppressed under an answered overlay.
+        let mut color = edge_color(
+            t,
+            if result.is_some() {
+                EdgeFlags {
+                    stale: false,
+                    ..edge.flags
+                }
+            } else {
+                edge.flags
+            },
+        );
+        let mut width = EDGE_WIDTH;
+        let mut style = if edge.flags.stale || edge.flags.unpinned || edge.flags.dangling {
+            StrokeStyle::new().with_dash_array([6.0 * zoom, 4.0 * zoom])
+        } else {
+            StrokeStyle::new()
+        };
+        if let Some(mark) = marked {
+            // A marked edge is solid and thick in the mark colour whatever
+            // its stale/unpinned/dangling flags say.
+            color = mark_color(mark, t);
+            width = EDGE_WIDTH * 2.0;
+            style = StrokeStyle::new();
+        } else if dim {
             // Legacy edge alpha semantics: an edge outside the selected
             // neighbourhood fades to DIFF_EDGE_DIM_ALPHA (0.15), not the
             // generic half-strength dim; edges touching the neighbourhood stay
             // at full strength.
             color = color.alpha(color.a * super::theme::DIFF_EDGE_DIM_ALPHA);
+        } else if let Some(result) = result {
+            // Under an answered overlay edges scale by their endpoints' marks:
+            // 15% when neither is marked, 45% when exactly one is, full when
+            // both are (or either endpoint is removed).
+            let from_marked = marks.contains_key(edge.from.as_str());
+            let to_marked = marks.contains_key(edge.to.as_str());
+            let removed_endpoint = result
+                .graph
+                .removed
+                .iter()
+                .any(|summary| summary.id == edge.from || summary.id == edge.to);
+            let alpha = if removed_endpoint || (from_marked && to_marked) {
+                1.0
+            } else if from_marked || to_marked {
+                0.45
+            } else {
+                0.15
+            };
+            color = color.alpha(color.a * alpha);
         }
-        let dashed = edge.flags.stale || edge.flags.unpinned || edge.flags.dangling;
-        let style = if dashed {
-            StrokeStyle::new().with_dash_array([6.0 * zoom, 4.0 * zoom])
-        } else {
-            StrokeStyle::new()
-        };
-        shape = shape.stroke_styled(points.clone(), false, EDGE_WIDTH, style, color);
+        shape = shape.stroke_styled(points.clone(), false, width, style, color);
         let arrow = graph::arrowhead(
             viewport.screen(edge.end),
             if points.len() >= 2 {
@@ -418,12 +488,13 @@ fn card_el(
     expanded: bool,
     opacity: f32,
     mark: Option<Mark>,
+    diff_open: bool,
     t: &Theme,
 ) -> El {
     let id = card.id.clone();
     let node = model.and_then(|model| model.nodes.get(&id));
     let ghost = model.and_then(|model| model.ghosts.get(&id));
-    let (short, title, kind, accent) = match (node, ghost) {
+    let (short, title, _kind, accent) = match (node, ghost) {
         (Some(node), _) => {
             let kind = match node.kind {
                 deccy::record::Kind::Decision => "decision",
@@ -457,7 +528,10 @@ fn card_el(
             t.danger,
         ),
     };
-    let expandable = model.is_some_and(|model| crate::expansion::is_expandable(model, &id));
+    // Expansion is frozen while a diff overlay is displayed: the +/- chip is
+    // hidden and the menu rows are disabled.
+    let expandable = !diff_open
+        && model.is_some_and(|model| crate::expansion::is_expandable(model, &id));
 
     // Everything inside a card tracks the projected card size, exactly like the
     // legacy pane's `theme::scale`: typography, padding, gaps, radii, borders and
@@ -486,11 +560,8 @@ fn card_el(
     // zoom-out they no longer shrink with the card).
     let labels_fit = rect.w >= 8.0;
     if labels_fit {
+        // Card faces carry the short id and title only: no kind glyphs.
         head = head.child(text(short).font(caption).color(accent));
-        // The kind label goes first: at fit zoom it is illegible anyway.
-        if zoom >= 0.3 {
-            head = head.child(text(kind).font(caption).color(t.base.text_secondary));
-        }
     }
     head = head.child(el().grow(1.0));
     if expandable {
@@ -581,7 +652,11 @@ fn card_el(
         .child(
             text(title)
                 .font(body)
-                .color(t.base.text)
+                .color(if mark == Some(Mark::Removed) {
+                    t.danger
+                } else {
+                    t.base.text
+                })
                 .truncate()
                 .w_full(),
         )
@@ -826,6 +901,60 @@ fn mark_color(mark: Mark, t: &Theme) -> Color {
         Mark::Changed => t.warn,
         Mark::Removed => t.danger,
     }
+}
+
+/// Priority among edge marks: Removed > Added > Changed.
+fn stronger(current: Option<Mark>, next: Mark) -> Mark {
+    let rank = |mark: Mark| match mark {
+        Mark::Removed => 3,
+        Mark::Added => 2,
+        Mark::Changed => 1,
+    };
+    match current {
+        Some(current) if rank(current) >= rank(next) => current,
+        _ => next,
+    }
+}
+
+/// The diff mark for one drawn edge: an added/removed endpoint, or an added,
+/// removed or repinned pin between the two ends (a merely changed endpoint
+/// does not mark its edges).
+fn edge_mark(result: &crate::diff_engine::DiffResult, from: &str, to: &str) -> Option<Mark> {
+    let mut mark = None;
+    for change in &result.graph.changed {
+        for pin in &change.pins {
+            let (a, b) = match pin.end() {
+                deccy::diff::End::Head => (change.id.as_str(), pin.id()),
+                deccy::diff::End::Tail => (pin.id(), change.id.as_str()),
+            };
+            if a == from && b == to {
+                mark = Some(stronger(
+                    mark,
+                    match pin {
+                        deccy::diff::PinChange::Added { .. } => Mark::Added,
+                        deccy::diff::PinChange::Removed { .. } => Mark::Removed,
+                        deccy::diff::PinChange::Repinned { .. } => Mark::Changed,
+                    },
+                ));
+            }
+        }
+    }
+    if result
+        .graph
+        .removed
+        .iter()
+        .any(|summary| summary.id == from || summary.id == to)
+    {
+        mark = Some(Mark::Removed);
+    } else if result
+        .graph
+        .added
+        .iter()
+        .any(|summary| summary.id == from || summary.id == to)
+    {
+        mark = Some(stronger(mark, Mark::Added));
+    }
+    mark
 }
 
 fn lane_color(t: &Theme, kind_type: Option<&str>) -> Color {

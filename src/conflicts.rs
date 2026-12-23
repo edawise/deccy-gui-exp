@@ -1983,10 +1983,6 @@ pub fn mark_resolved(
 
 // --- Stage 5 per-region resolution ---------------------------------------
 
-pub fn region_choices_needed(doc: &ConflictDocument) -> bool {
-    doc.kind == ConflictContentKind::Text && !doc.regions.is_empty()
-}
-
 pub fn resolve_regions(
     doc: &ConflictDocument,
     choices: &[Option<RegionChoice>],

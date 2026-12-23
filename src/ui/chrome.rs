@@ -86,6 +86,30 @@ pub fn toolbar(state: &AppState, t: &Theme) -> El {
                 )
                 .child(search),
         )
+        .child({
+            let conflicts = state.conflict_count();
+            if conflicts > 0 || state.panels.conflict_mode {
+                el().key("conflicts-button")
+                    .h(28.0)
+                    .px(10.0)
+                    .radius(6.0)
+                    .center()
+                    .fill(t.raised)
+                    .on_press(|s: &mut AppState| s.toggle_conflict_mode())
+                    .child(
+                        text(format!("conflicts {conflicts}"))
+                            .font(type_::LABEL)
+                            .color(if conflicts > 0 { t.danger } else { t.base.text }),
+                    )
+            } else {
+                el().w(0.0)
+            }
+        })
+        .child(
+            toolbar_button("diff", t)
+                .key("diff-button")
+                .on_press(|s: &mut AppState| s.toggle_diff()),
+        )
         .child(
             toolbar_button("actions ▾", t)
                 .key("actions-button")
@@ -361,12 +385,13 @@ pub fn right_rail(state: &AppState, t: &Theme) -> El {
                 }),
         );
 
-    let selected = state.selection.primary().and_then(|id| {
-        state
-            .model
-            .as_ref()
-            .and_then(|model| model.nodes.get(id).map(|node| (node, model)))
-    });
+    // Diff mode inspects the shown `to` graph (removed cards included), not
+    // the working-tree model behind it.
+    let active = state.active_model();
+    let selected = state
+        .selection
+        .primary()
+        .and_then(|id| active.and_then(|model| model.nodes.get(id).map(|node| (node, model))));
     let body = match selected {
         Some((node, _)) if tab == "rationale" => rationale_body(state, node, t),
         Some((node, model)) => details_body(state, node, model, t),
@@ -381,16 +406,50 @@ pub fn right_rail(state: &AppState, t: &Theme) -> El {
         .fill(t.base.card)
         .child(tabs);
     if let Some((node, _)) = selected {
-        rail = rail.child(warning_strip(node, t));
+        let mark = state
+            .diff
+            .result
+            .as_ref()
+            .and_then(|result| result.marks.get(&node.id))
+            .copied();
+        rail = rail.child(warning_strip(node, mark, t));
     }
     rail.child(el().w_full().h(1.0).fill(t.border)).child(body)
+}
+
+/// The rationale prose for `node` from the answered diff's snapshots.
+fn diff_rationale(
+    state: &AppState,
+    node: &crate::model::VisNode,
+) -> Option<Result<String, String>> {
+    let result = state.diff.result.as_ref()?;
+    let entry = result
+        .to_snapshot
+        .node(&node.id)
+        .or_else(|| result.from_snapshot.node(&node.id))?;
+    match entry.node.record.rationale {
+        Some(_) => Some(Ok(String::from_utf8_lossy(
+            entry.node.rationale.as_deref().unwrap_or(&[]),
+        )
+        .into_owned())),
+        None => None,
+    }
 }
 
 /// The status strip under the inspector tabs: the selected node's warnings as
 /// plain coloured text joined by `·` (amber for work items, red for problems,
 /// muted for an absent rationale).
-fn warning_strip(node: &crate::model::VisNode, t: &Theme) -> El {
+fn warning_strip(node: &crate::model::VisNode, mark: Option<crate::diff_engine::Mark>, t: &Theme) -> El {
     let mut parts: Vec<(String, rune::Color)> = Vec::new();
+    if let Some(mark) = mark {
+        use crate::diff_engine::Mark;
+        let (label, color) = match mark {
+            Mark::Added => ("+ added", t.ok),
+            Mark::Changed => ("~ changed", t.warn),
+            Mark::Removed => ("− removed", t.danger),
+        };
+        parts.push((label.to_string(), color));
+    }
     if node.bad.stale > 0 {
         parts.push((format!("stale {}", node.bad.stale), t.warn));
     }
@@ -556,9 +615,11 @@ fn details_body(
         .w_full()
         .gap(3.0)
         .child(meta_row("Claims", node.claims.len(), t));
+    let claim_node = node.id.clone();
     for claim in &node.claims {
         let path = claim.path.clone();
         let menu_path = claim.path.clone();
+        let editor_node = claim_node.clone();
         let mut flags = Vec::new();
         if claim.drift.is_some() {
             flags.push("drift".to_string());
@@ -576,7 +637,13 @@ fn details_body(
                 .gap(6.0)
                 .items_center()
                 .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-                    super::editor_pane::open_claim(s, &path, tx);
+                    // In diff mode a claim path opens its content diff in the
+                    // centre viewer; outside it opens the working-tree file.
+                    if s.diff.open {
+                        crate::background::start_diff_text(s, &editor_node, &path, &path);
+                    } else {
+                        super::editor_pane::open_claim(s, &path, tx);
+                    }
                 })
                 .on_secondary_press(move |s: &mut AppState, _press, _tx| {
                     s.panels.context_menu = None;
@@ -705,7 +772,15 @@ fn rationale_body(state: &AppState, node: &crate::model::VisNode, t: &Theme) -> 
                 },
             )),
     );
-    match state.rationale_prose(node) {
+    let prose = if state.diff.open {
+        // A revision basis (and any diff overlay) reads prose from the
+        // answered comparison's snapshots: the `to` side, or the `from` side
+        // for a card only that side has.
+        diff_rationale(state, node)
+    } else {
+        state.rationale_prose(node).cloned()
+    };
+    match &prose {
         Some(Ok(prose)) => body.child(
             text(prose.clone())
                 .font(type_::BODY.mono())
@@ -782,10 +857,24 @@ pub fn status_bar(state: &AppState, t: &Theme) -> El {
                 .truncate()
                 .grow(1.0),
         )
+        .child(if state.agent.running || state.agent.starting {
+            text("running agent")
+                .font(type_::MONO_CAPTION)
+                .color(t.warn)
+        } else {
+            el().w(0.0)
+        })
         .child(if let Some(running) = &state.running {
             text(format!("running {running}…"))
                 .font(type_::MONO_CAPTION)
                 .color(t.warn)
+        } else {
+            el().w(0.0)
+        })
+        .child(if state.diff.open && state.diff.loading {
+            text("computing diff")
+                .font(type_::MONO_CAPTION)
+                .color(t.base.text_secondary)
         } else {
             el().w(0.0)
         })

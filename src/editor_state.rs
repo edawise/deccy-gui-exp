@@ -88,28 +88,78 @@ pub(crate) fn normalize_lexically(path: &Path) -> PathBuf {
     out
 }
 
+/// `base` made absolute (against the process directory) and lexically clean.
+fn absolute_base(base: &Path) -> PathBuf {
+    if base.is_absolute() {
+        normalize_lexically(base)
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => normalize_lexically(&cwd.join(base)),
+            Err(_) => normalize_lexically(base),
+        }
+    }
+}
+
+/// Walk `path`'s components from `start`, following every symlink on the way.
+///
+/// Existing components are canonicalized (so a symlink is replaced by its
+/// target); a component that does not exist yet is appended literally. `..`
+/// is resolved against the *already followed* location, never lexically, so
+/// `link/..` cannot be tricked into leaving the store.
+fn resolve_components(start: PathBuf, path: &Path) -> PathBuf {
+    let mut current = start;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => current = PathBuf::from(prefix.as_os_str()),
+            Component::RootDir => current = PathBuf::from(std::path::MAIN_SEPARATOR.to_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let parent = current.join("..");
+                current = std::fs::canonicalize(&parent)
+                    .unwrap_or_else(|_| normalize_lexically(&parent));
+            }
+            Component::Normal(name) => {
+                let next = current.join(name);
+                current = match std::fs::symlink_metadata(&next) {
+                    Ok(_) => std::fs::canonicalize(&next).unwrap_or(next),
+                    Err(_) => next,
+                };
+            }
+        }
+    }
+    normalize_lexically(&current)
+}
+
 /// Resolve `path` against `base` and require the result to stay inside it.
 ///
-/// This is a lexical containment check (no symlink following): the returned
-/// path is normalized, so `../outside`, absolute escapes and similar inputs are
-/// rejected before any file is opened or written.
+/// The base is made absolute and canonical, then every existing component of
+/// the target is resolved through the filesystem (following symlinks) before
+/// containment is checked. A path that does not exist yet is resolved through
+/// its nearest existing ancestor, so a save cannot create a file outside the
+/// store through a symlinked parent. `../outside`, absolute escapes and
+/// symlinked final paths pointing outside are all rejected before any file is
+/// opened or written.
 pub(crate) fn resolve_under(base: &Path, path: &str, what: &str) -> Result<PathBuf, String> {
     if path.trim().is_empty() {
         return Err(format!("{what} path is empty"));
     }
-    let base = normalize_lexically(base);
+    let base_abs = absolute_base(base);
+    let base_canon = std::fs::canonicalize(&base_abs).unwrap_or(base_abs);
     let candidate = Path::new(path);
-    let resolved = if candidate.is_absolute() {
-        normalize_lexically(candidate)
+    // An absolute target starts at the filesystem root; a relative one starts
+    // at the (canonical) store root.
+    let start = if candidate.is_absolute() {
+        PathBuf::from(std::path::MAIN_SEPARATOR.to_string())
     } else {
-        normalize_lexically(&base.join(candidate))
+        base_canon.clone()
     };
-    if resolved.starts_with(&base) {
+    let resolved = resolve_components(start, candidate);
+    if resolved.starts_with(&base_canon) {
         Ok(resolved)
     } else {
         Err(format!(
             "{what} path {path:?} escapes {}; refusing to open it",
-            base.display()
+            base_canon.display()
         ))
     }
 }
@@ -308,5 +358,88 @@ mod tests {
                 "refusal for {escape:?} should name the escape: {error:?}"
             );
         }
+    }
+
+    /// A unique scratch directory under the system temp dir, removed on drop.
+    struct Scratch {
+        path: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "deccy-gui-editor-state-{label}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create scratch");
+            Self { path }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn a_symlinked_directory_cannot_carry_a_claim_outside_the_store() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = Scratch::new("symlink-dir");
+        let store = scratch.path.join("store");
+        let outside = scratch.path.join("outside");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, store.join("linkdir")).unwrap();
+
+        let error = resolve_claim(&store, "linkdir/secret.md")
+            .expect_err("a symlinked parent escaping the store must be refused");
+        assert!(error.contains("escapes"), "{error}");
+        // The same target named absolutely is refused too.
+        let absolute = outside.join("secret.md").display().to_string();
+        assert!(resolve_claim(&store, &absolute).is_err());
+    }
+
+    #[test]
+    fn a_symlinked_file_cannot_escape_the_store() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = Scratch::new("symlink-file");
+        let store = scratch.path.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let outside = scratch.path.join("outside.md");
+        std::fs::write(&outside, "secret\n").unwrap();
+        symlink(&outside, store.join("secret.md")).unwrap();
+
+        assert!(resolve_claim(&store, "secret.md").is_err());
+        // A contained symlink is fine.
+        std::fs::write(store.join("real.md"), "ok\n").unwrap();
+        symlink(store.join("real.md"), store.join("alias.md")).unwrap();
+        assert_eq!(
+            resolve_claim(&store, "alias.md").unwrap(),
+            std::fs::canonicalize(store.join("real.md")).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_missing_leaf_is_checked_through_its_nearest_existing_ancestor() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = Scratch::new("missing-leaf");
+        let store = scratch.path.join("store");
+        let outside = scratch.path.join("outside");
+        std::fs::create_dir_all(store.join("real")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, store.join("linkdir")).unwrap();
+
+        // Saving a new file under a real directory stays inside.
+        let inside = resolve_claim(&store, "real/new.md").unwrap();
+        assert!(inside.starts_with(std::fs::canonicalize(&store).unwrap()));
+        // A new leaf under a symlinked parent is refused.
+        assert!(resolve_claim(&store, "linkdir/new.md").is_err());
+        // A symlink then `..` resolves against the followed location, not lexically.
+        assert!(resolve_claim(&store, "linkdir/../new.md").is_err());
     }
 }

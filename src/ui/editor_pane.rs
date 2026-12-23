@@ -28,6 +28,8 @@ pub(crate) fn open(state: &mut AppState, path: PathBuf, tx: &mut Tx) {
     }
     match state.editor.open_path(path) {
         Ok(()) => {
+            // A real editor replaces the centre text-diff viewer.
+            state.close_diff_text();
             state.panels.toast = Some(format!("editing {}", state.editor.path.display()));
             tx.focus_when_shown("code-editor", false);
         }
