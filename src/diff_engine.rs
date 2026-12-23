@@ -45,7 +45,7 @@ pub enum Mark {
 
 /// Where one side of a comparison comes from.
 #[allow(dead_code)] // pure diff contract; the diff pane lands later, tests cover it now
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DiffSide {
     /// The store exactly as it is on disk right now.
     WorkingTree,
@@ -151,6 +151,33 @@ pub fn from_snapshots(
         from_snapshot: from_snapshot.clone(),
         to_snapshot: to_snapshot.clone(),
         marks,
+    }
+}
+
+/// Load one side's snapshot at `root`, reusing the same loaders as [`compute`].
+/// The side marker passed to `deccy` is `from`; snapshot content is side-independent.
+pub(crate) fn load_snapshot(
+    root: &Path,
+    path: &OsStr,
+    side: &DiffSide,
+) -> Result<deccy::diff::Snapshot, DiffError> {
+    match side {
+        DiffSide::WorkingTree => deccy::verbs::diff::load_root(
+            deccy::verbs::diff::Side::From,
+            root,
+        )
+        .map_err(DiffError::Refusal),
+        DiffSide::Revision(revision) => {
+            let oracle = deccy::vcs::open(root, path)
+                .map_err(DiffError::Refusal)?
+                .ok_or(DiffError::NoRepository)?;
+            deccy::verbs::diff::load_revision(
+                &oracle,
+                deccy::verbs::diff::Side::From,
+                revision,
+            )
+            .map_err(DiffError::Refusal)
+        }
     }
 }
 

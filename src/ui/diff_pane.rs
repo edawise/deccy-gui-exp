@@ -1082,9 +1082,7 @@ pub fn text_viewer(state: &AppState, t: &Theme) -> Option<El> {
                                 if let Some(view) = s.diff.text.as_mut() {
                                     view.wrap = !view.wrap;
                                 }
-                            } else if let Some(view) =
-                                s.history_lens.as_mut().and_then(|lens| lens.text.as_mut())
-                            {
+                            } else if let Some(view) = s.history_text.as_mut() {
                                 view.wrap = !view.wrap;
                             }
                         },

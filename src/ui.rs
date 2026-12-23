@@ -11,7 +11,7 @@
 //! state fields for each already exist here.
 
 pub(crate) mod agent_view;
-mod centre;
+pub(crate) mod centre;
 mod chrome;
 mod conflict_pane;
 mod diff_pane;
@@ -24,6 +24,7 @@ mod overlays;
 mod stage3a_tests;
 pub(crate) mod terminal_view;
 pub(crate) mod theme;
+mod vcs_graph;
 mod widgets;
 
 use std::rc::Rc;

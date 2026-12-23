@@ -45,11 +45,7 @@ pub fn on_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
                     if let Some(view) = state.diff.text.as_mut() {
                         view.wrap = !view.wrap;
                     }
-                } else if let Some(view) = state
-                    .history_lens
-                    .as_mut()
-                    .and_then(|lens| lens.text.as_mut())
-                {
+                } else if let Some(view) = state.history_text.as_mut() {
                     view.wrap = !view.wrap;
                 }
                 return true;

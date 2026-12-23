@@ -314,7 +314,7 @@ fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
         }
     }
 
-    let is_expanded = state.expansion.is_expanded(&id);
+    let is_expanded = state.effective_expansion().is_expanded(&id);
     let expand_id = id.clone();
     let expand_row =
         menu_row(if is_expanded { "collapse" } else { "expand" }, t).key("card-menu-expand");

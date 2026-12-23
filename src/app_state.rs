@@ -6,7 +6,7 @@
 //! the type aliases in `src/background.rs`.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -16,9 +16,9 @@ use crate::actions::Run;
 use crate::agent_run::{AgentLog, AgentSession};
 use crate::agent_ui::AgentStatus;
 use crate::background::{
-    self, AgentStartLatest, AppWaker, ConflictLoadLatest, ConflictResolveLatest, DefaultFromLatest,
-    DiffComputeLatest, DiffTextLatest, HistoryLatest, HistoryLensLatest, HistoryListLatest,
-    ReloadLatest, ReloadResult,
+    self, AccumulatedLatest, AgentStartLatest, AppWaker, ConflictLoadLatest, ConflictResolveLatest,
+    DefaultFromLatest, DiffComputeLatest, DiffTextLatest, HistoryLatest, HistoryLensLatest,
+    HistoryListLatest, ReloadLatest, ReloadResult, SharedReplaySnapshots,
 };
 use crate::conflicts::{ConflictDocument, ConflictState, RegionChoice};
 use crate::diff_engine::{DiffLine, DiffRequest, DiffResult, DiffSide};
@@ -29,13 +29,15 @@ use crate::graph::WorldGeometry;
 use crate::graph_cache::{
     read_cache, write_cache, GraphCache, NeighbourhoodKey, SettingsKey, VisibleIdsKey, VisibleKey,
 };
-use crate::history::{RevealConfig, RevisionId};
+use crate::history::RevisionId;
 use crate::history_view::{
     side_from_revision, HistoryListing, HistoryVersionEntry, HistoryVersions, HistoryView,
     StackInfo,
 };
 use crate::layout::{self, Layout};
 use crate::model::{Level, Model, VisNode};
+use crate::replay::{AccumulatedView, ReplaySelection};
+use crate::revisions::{HistoryEntry, HistoryGraph, HistoryRef};
 use crate::selection::Selection;
 use crate::settings::{self, GroupLayout, Settings};
 use crate::terminal::{Session, Size, TermSelection};
@@ -425,9 +427,41 @@ pub(crate) struct AppState {
     pub(crate) generation: u64,
     /// Persistent history panel and lens state.
     pub(crate) history: HistoryView,
+    /// Raw revision listing retained for the VCS graph overlay and replay tracks.
+    pub(crate) history_entries: Rc<Vec<HistoryEntry>>,
+    pub(crate) history_refs: Rc<Vec<HistoryRef>>,
+    pub(crate) history_heads: Rc<Vec<crate::replay::BranchHead>>,
+    /// Cached lane graph, revision->row index and keyed row names for the listing.
+    pub(crate) history_graph: Rc<HistoryGraph>,
+    pub(crate) history_row_index: Rc<HashMap<String, usize>>,
+    pub(crate) history_row_keys: Rc<Vec<String>>,
+    pub(crate) history_gutter_keys: Rc<Vec<String>>,
+    pub(crate) history_working_copy_index: Option<usize>,
+    /// Selected branches, their replay bases/foci and the accumulated view.
+    pub(crate) replay: ReplaySelection,
+    pub(crate) replay_results:
+        BTreeMap<String, BTreeMap<(DiffSide, DiffSide), Rc<DiffResult>>>,
+    pub(crate) accumulated: Option<AccumulatedView>,
+    pub(crate) history_display_model: Option<Model>,
+    pub(crate) history_scroll_y: f32,
+    pub(crate) history_scroll_viewport_h: f32,
+    pub(crate) accumulated_generation: u64,
+    /// Bumped whenever the active graph overlay marks can change; keys the
+    /// cached `OverlayState` so per-frame views only clone an `Rc`.
+    pub(crate) overlay_rev: u64,
+    pub(crate) overlay_cache: RefCell<Option<(u64, Rc<crate::ui::centre::OverlayState>)>>,
+    pub(crate) accumulated_latest: AccumulatedLatest,
+    pub(crate) replay_snapshots: SharedReplaySnapshots,
+    /// The normal-view history text diff viewer.
+    pub(crate) history_text: Option<TextDiffView>,
+    pub(crate) history_text_generation: u64,
     pub(crate) history_lens: Option<HistoryLens>,
     pub(crate) history_auto: BTreeSet<String>,
-    /// Bumped whenever `history_auto` changes.
+    /// Cards the user collapsed while they were expanded only by the temporary
+    /// history reveal. Subtracted from `effective_expansion`, never from the
+    /// base expansion.
+    pub(crate) history_collapsed: BTreeSet<String>,
+    /// Bumped whenever `history_auto` or `history_collapsed` changes.
     pub(crate) history_auto_rev: u64,
     /// Bumped whenever the active/displayed model can have changed.
     pub(crate) active_model_rev: u64,
@@ -506,8 +540,33 @@ impl Default for AppState {
             reload: ReloadState::default(),
             generation: 0,
             history: HistoryView::new(),
+            history_entries: Rc::new(Vec::new()),
+            history_refs: Rc::new(Vec::new()),
+            history_heads: Rc::new(Vec::new()),
+            history_graph: Rc::new(HistoryGraph {
+                rows: Vec::new(),
+                lane_count: 0,
+            }),
+            history_row_index: Rc::new(HashMap::new()),
+            history_row_keys: Rc::new(Vec::new()),
+            history_gutter_keys: Rc::new(Vec::new()),
+            history_working_copy_index: None,
+            replay: ReplaySelection::new(),
+            replay_results: BTreeMap::new(),
+            accumulated: None,
+            history_display_model: None,
+            history_scroll_y: 0.0,
+            history_scroll_viewport_h: 400.0,
+            accumulated_generation: 0,
+            overlay_rev: 0,
+            overlay_cache: RefCell::new(None),
+            accumulated_latest: AccumulatedLatest::default(),
+            replay_snapshots: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
+            history_text: None,
+            history_text_generation: 0,
             history_lens: None,
             history_auto: BTreeSet::new(),
+            history_collapsed: BTreeSet::new(),
             history_auto_rev: 0,
             active_model_rev: 0,
             graph_cache: RefCell::new(GraphCache::default()),
@@ -594,16 +653,129 @@ impl AppState {
         self.active_model_rev = self.active_model_rev.wrapping_add(1);
     }
 
+    /// Invalidate the cached overlay mark structure used by the graph canvas.
+    pub(crate) fn touch_overlay(&mut self) {
+        self.overlay_rev = self.overlay_rev.wrapping_add(1);
+    }
+
+    /// The cached mark/dim overlay structure for the current diff/accumulated
+    /// view. Only the `Rc` is cloned per frame.
+    pub(crate) fn overlay_state(&self) -> Rc<crate::ui::centre::OverlayState> {
+        let key = self.overlay_rev;
+        let cached = {
+            let cache = self.overlay_cache.borrow();
+            cache
+                .as_ref()
+                .filter(|(rev, _)| *rev == key)
+                .map(|(_, value)| value.clone())
+        };
+        if let Some(cached) = cached {
+            return cached;
+        }
+        let value = Rc::new(crate::ui::centre::OverlayState::from_state(self));
+        *self.overlay_cache.borrow_mut() = Some((key, value.clone()));
+        value
+    }
+
+    /// Whether `node` has a provenance entry in the active accumulated view.
+    pub(crate) fn has_accumulated_provenance(&self, node: &str) -> bool {
+        !self.diff.open
+            && self
+                .accumulated
+                .as_ref()
+                .is_some_and(|view| view.provenance.contains_key(node))
+    }
+
+    /// Whether clicking a fact (claim/rationale) should open the centre text
+    /// diff instead of the editor: Compare, a historical focus, or a node with
+    /// an accumulated provenance mark.
+    pub(crate) fn should_open_fact_diff(&self, node: &str) -> bool {
+        self.diff.open || self.on_revision_basis() || self.has_accumulated_provenance(node)
+    }
+
+    /// Install a freshly listed revision history, caching the lane graph, row
+    /// index and row keys once per listing.
+    pub(crate) fn install_history_listing(
+        &mut self,
+        entries: Vec<HistoryEntry>,
+        refs: Vec<HistoryRef>,
+    ) {
+        let heads = crate::replay::branch_heads(&entries, &refs);
+        let graph = crate::revisions::history_graph(&entries);
+        let mut index: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+        let mut row_keys = Vec::with_capacity(entries.len());
+        let mut gutter_keys = Vec::with_capacity(entries.len());
+        let mut working_copy_index = None;
+        let mut used = BTreeSet::new();
+        for (position, entry) in entries.iter().enumerate() {
+            index.insert(entry.revision.clone(), position);
+            if entry.working_copy && working_copy_index.is_none() {
+                working_copy_index = Some(position);
+            }
+            let base: String = entry.revision.chars().take(8).collect();
+            let suffix = if base.is_empty() {
+                position.to_string()
+            } else if used.insert(base.clone()) {
+                base
+            } else {
+                format!("{base}-{position}")
+            };
+            row_keys.push(format!("vcs-row-{suffix}"));
+            gutter_keys.push(format!("vcs-gutter-{suffix}"));
+        }
+        self.history_entries = Rc::new(entries);
+        self.history_refs = Rc::new(refs);
+        self.history_heads = Rc::new(heads);
+        self.history_graph = Rc::new(graph);
+        self.history_row_index = Rc::new(index);
+        self.history_row_keys = Rc::new(row_keys);
+        self.history_gutter_keys = Rc::new(gutter_keys);
+        self.history_working_copy_index = working_copy_index;
+    }
+
+    /// Drop the cached raw listing after a failed listing.
+    pub(crate) fn clear_history_listing(&mut self) {
+        self.history_entries = Rc::new(Vec::new());
+        self.history_refs = Rc::new(Vec::new());
+        self.history_heads = Rc::new(Vec::new());
+        self.history_graph = Rc::new(HistoryGraph {
+            rows: Vec::new(),
+            lane_count: 0,
+        });
+        self.history_row_index = Rc::new(HashMap::new());
+        self.history_row_keys = Rc::new(Vec::new());
+        self.history_gutter_keys = Rc::new(Vec::new());
+        self.history_working_copy_index = None;
+    }
+
     pub(crate) fn set_history_auto(&mut self, revealed: BTreeSet<String>) {
-        if self.history_auto != revealed {
-            self.history_auto = revealed;
+        let collapsed: BTreeSet<String> = self
+            .history_collapsed
+            .intersection(&revealed)
+            .cloned()
+            .collect();
+        self.set_history_reveal_state(revealed, collapsed);
+    }
+
+    pub(crate) fn clear_history_auto(&mut self) {
+        self.set_history_reveal_state(BTreeSet::new(), BTreeSet::new());
+    }
+
+    fn set_history_reveal_state(
+        &mut self,
+        auto: BTreeSet<String>,
+        collapsed: BTreeSet<String>,
+    ) {
+        if self.history_auto != auto || self.history_collapsed != collapsed {
+            self.history_auto = auto;
+            self.history_collapsed = collapsed;
             self.history_auto_rev = self.history_auto_rev.wrapping_add(1);
         }
     }
 
-    pub(crate) fn clear_history_auto(&mut self) {
-        if !self.history_auto.is_empty() {
-            self.history_auto.clear();
+    fn set_history_collapsed(&mut self, collapsed: BTreeSet<String>) {
+        if self.history_collapsed != collapsed {
+            self.history_collapsed = collapsed;
             self.history_auto_rev = self.history_auto_rev.wrapping_add(1);
         }
     }
@@ -620,10 +792,64 @@ impl AppState {
     /// Toggle one decision's expansion (the card's +/- chip or a menu row) and
     /// rebuild the layout so the visible card set follows the expansion state.
     pub(crate) fn toggle_expansion(&mut self, id: &str) {
-        let changed = match &self.model {
-            Some(model) => self.expansion.toggle(model, id),
-            None => false,
-        };
+        if self.active_model().is_none() {
+            return;
+        }
+        let effective = self.effective_expansion();
+        let was_effective = effective.is_expanded(id);
+        let base = self.expansion.is_expanded(id);
+        let auto = self.history_auto.contains(id);
+        let collapsed = self.history_collapsed.contains(id);
+        let mut changed = false;
+        if was_effective {
+            if base {
+                // Normal base-expanded card: collapse base expansion. If the
+                // temporary reveal also includes it, suppress that too so the
+                // click is visibly effective.
+                if self.expansion.collapse(id) {
+                    changed = true;
+                }
+                if auto && !collapsed {
+                    let mut next = self.history_collapsed.clone();
+                    next.insert(id.to_string());
+                    self.set_history_collapsed(next);
+                }
+            } else if auto && !collapsed {
+                // History-revealed only: collapse via override without
+                // touching the user's base expansion.
+                let mut next = self.history_collapsed.clone();
+                next.insert(id.to_string());
+                self.set_history_collapsed(next);
+                changed = true;
+            }
+        } else if auto && collapsed {
+            // Undo a previous temporary-reveal collapse without polluting base.
+            let mut next = self.history_collapsed.clone();
+            next.remove(id);
+            self.set_history_collapsed(next);
+            changed = true;
+        } else {
+            let basis = self.basis();
+            let model = Self::select_active_model(
+                self.diff.open,
+                self.diff.display_model.as_ref(),
+                self.history_display_model.as_ref(),
+                matches!(basis, Basis::WorkingTree),
+                self.model.as_ref(),
+            );
+            let changed_base = match model {
+                Some(model) => self.expansion.expand(model, id),
+                None => false,
+            };
+            if changed_base {
+                changed = true;
+                if collapsed {
+                    let mut next = self.history_collapsed.clone();
+                    next.remove(id);
+                    self.set_history_collapsed(next);
+                }
+            }
+        }
         if changed {
             self.rebuild_layout();
         }
@@ -633,19 +859,47 @@ impl AppState {
     /// like the card's own +/- chip (expand all must not only update the rail).
     pub(crate) fn expand_all(&mut self) {
         let before = self.expansion.clone();
-        if let Some(model) = &self.model {
-            self.expansion.expand_all(model);
+        {
+            let basis = self.basis();
+            let model = Self::select_active_model(
+                self.diff.open,
+                self.diff.display_model.as_ref(),
+                self.history_display_model.as_ref(),
+                matches!(basis, Basis::WorkingTree),
+                self.model.as_ref(),
+            );
+            if let Some(model) = model {
+                self.expansion.expand_all(model);
+            }
         }
-        if self.expansion != before {
+        let had_collapsed = !self.history_collapsed.is_empty();
+        if had_collapsed {
+            self.set_history_collapsed(BTreeSet::new());
+        }
+        if self.expansion != before || had_collapsed {
+            self.update_history_reveal();
             self.rebuild_layout();
         }
     }
 
     pub(crate) fn collapse_all(&mut self) {
-        if self.expansion.expanded().is_empty() {
+        let base_nonempty = !self.expansion.expanded().is_empty();
+        let auto_to_collapse = self
+            .history_auto
+            .iter()
+            .any(|id| !self.history_collapsed.contains(id));
+        if !base_nonempty && !auto_to_collapse {
             return;
         }
         self.expansion.collapse_all();
+        // Recompute the temporary reveal over the now-collapsed base, then
+        // override every auto-revealed card so "collapse all" collapses the
+        // effective view too without disposing of the reveal itself.
+        self.update_history_reveal();
+        if !self.history_auto.is_empty() {
+            let collapsed = self.history_auto.clone();
+            self.set_history_collapsed(collapsed);
+        }
         self.rebuild_layout();
     }
 
@@ -674,38 +928,70 @@ impl AppState {
     /// while diff mode shows an answered comparison, otherwise the loaded
     /// working-tree model.
     pub(crate) fn active_model(&self) -> Option<&Model> {
-        if self.diff.open {
-            if let Some(display) = &self.diff.display_model {
+        Self::select_active_model(
+            self.diff.open,
+            self.diff.display_model.as_ref(),
+            self.history_display_model.as_ref(),
+            matches!(self.basis(), Basis::WorkingTree),
+            self.model.as_ref(),
+        )
+    }
+
+    /// Select the displayed model from disjoint field borrows so callers can
+    /// mutate unrelated state (e.g. expansion) while validating against it.
+    fn select_active_model<'a>(
+        diff_open: bool,
+        diff_display: Option<&'a Model>,
+        history_display: Option<&'a Model>,
+        working_tree: bool,
+        model: Option<&'a Model>,
+    ) -> Option<&'a Model> {
+        if diff_open {
+            if let Some(display) = diff_display {
                 return Some(display);
             }
             // A revision side while loading or after a refusal has no answered
             // model: never fall back to the working tree behind it.
-            return if matches!(self.basis(), Basis::WorkingTree) {
-                self.model.as_ref()
-            } else {
-                None
-            };
+            return if working_tree { model } else { None };
         }
-        if let Some(lens) = &self.history_lens {
-            if let Some(display) = &lens.display_model {
-                return Some(display);
-            }
+        if let Some(display) = history_display {
+            return Some(display);
         }
-        if matches!(self.basis(), Basis::WorkingTree) {
-            self.model.as_ref()
+        if working_tree {
+            model
         } else {
             None
         }
     }
 
-    /// The comparison the canvas paints: Compare when open, otherwise the history lens.
+    /// The comparison the canvas paints for Compare. The normal view uses
+    /// [`Self::accumulated`] instead, so this stays Compare-only.
     pub(crate) fn active_result(&self) -> Option<&DiffResult> {
         if self.diff.open {
             self.diff.result.as_ref()
         } else {
-            self.history_lens
+            None
+        }
+    }
+
+    /// The accumulated union of the selected branches' replay ranges.
+    pub(crate) fn accumulated_view(&self) -> Option<&AccumulatedView> {
+        if self.diff.open {
+            None
+        } else {
+            self.accumulated.as_ref()
+        }
+    }
+
+    /// The active overlay mark for one node id: Compare marks when Compare is
+    /// open, otherwise the accumulated normal-view mark.
+    pub(crate) fn active_mark(&self, id: &str) -> Option<crate::diff_engine::Mark> {
+        if self.diff.open {
+            self.diff.result.as_ref().and_then(|result| result.marks.get(id).copied())
+        } else {
+            self.accumulated
                 .as_ref()
-                .and_then(|lens| lens.result.as_ref())
+                .and_then(|view| view.marks.get(id).copied())
         }
     }
 
@@ -714,9 +1000,7 @@ impl AppState {
         if self.diff.open {
             self.diff.text.as_ref()
         } else {
-            self.history_lens
-                .as_ref()
-                .and_then(|lens| lens.text.as_ref())
+            self.history_text.as_ref()
         }
     }
 
@@ -730,15 +1014,11 @@ impl AppState {
                 DiffSide::WorkingTree => Basis::WorkingTree,
             };
         }
-        if let Some(lens) = self.history_lens.as_ref() {
-            if let DiffSide::Revision(revision) = &lens.request.to {
-                return Basis::Revision(revision.clone());
-            }
-        }
-        if !self.history.allows_mutation() {
-            if let RevisionId::Commit(revision) = self.history.focus() {
-                return Basis::Revision(revision);
-            }
+        if let Some(track) = self.replay.primary_track() {
+            return match &track.focus {
+                RevisionId::Commit(revision) => Basis::Revision(revision.clone()),
+                RevisionId::WorkingTree => Basis::WorkingTree,
+            };
         }
         Basis::WorkingTree
     }
@@ -751,7 +1031,7 @@ impl AppState {
     /// The scope guard for mutating actions: the displayed version must be the
     /// working tree and the history cursor must not be parked on a revision.
     pub(crate) fn can_mutate(&self) -> bool {
-        self.shows_working_tree() && self.history.allows_mutation()
+        self.shows_working_tree()
     }
 
     /// Whether a revision basis or historical focus is showing. Working-tree
@@ -767,10 +1047,16 @@ impl AppState {
         if let Some(cached) = read_cache(&self.graph_cache, |cache| cache.expansion.get(&key)) {
             return cached;
         }
-        let value = Rc::new(if self.history_auto.is_empty() {
+        let auto_visible: BTreeSet<String> = self
+            .history_auto
+            .iter()
+            .filter(|id| !self.history_collapsed.contains(*id))
+            .cloned()
+            .collect();
+        let value = Rc::new(if auto_visible.is_empty() {
             self.expansion.clone()
         } else {
-            self.expansion.union(&self.history_auto)
+            self.expansion.union(&auto_visible)
         });
         write_cache(&self.graph_cache, |cache| {
             cache.expansion.set(key, value.clone())
@@ -802,12 +1088,26 @@ impl AppState {
         }
         let expansion = self.effective_expansion();
         let value = match self.active_model() {
-            Some(model) => Rc::new(crate::expansion::effective_visible_nodes(
-                model,
-                &expansion,
-                key.settings.hide_evaluation,
-                key.diff_active,
-            )),
+            Some(model) => {
+                let mut visible = crate::expansion::effective_visible_nodes(
+                    model,
+                    &expansion,
+                    key.settings.hide_evaluation,
+                    key.diff_active,
+                );
+                if !self.diff.open {
+                    if let Some(accumulated) = &self.accumulated {
+                        // Accumulated marks (added/removed/changed) are always
+                        // shown, even under the collapsed default expansion.
+                        for id in accumulated.marks.keys() {
+                            if model.nodes.contains_key(id) {
+                                visible.insert(id.clone());
+                            }
+                        }
+                    }
+                }
+                Rc::new(visible)
+            }
             None => Rc::new(BTreeSet::new()),
         };
         write_cache(&self.graph_cache, |cache| {
@@ -1202,36 +1502,30 @@ impl AppState {
                     self.conflicts.state = model.conflicts.clone();
                     self.reconcile_conflict_document();
                     // Working-tree history content is generation-scoped: a store
-                    // reload invalidates its lens answer while immutable revision
-                    // layers stay cached.
-                    let working_lens = self
-                        .history_lens
-                        .as_ref()
-                        .is_some_and(|lens| matches!(lens.request.to, DiffSide::WorkingTree));
-                    let working_focus = self.history.scope().is_working_tree();
+                    // reload invalidates working-tree replay answers while
+                    // immutable revision ranges stay cached.
                     self.history.bump_working();
-                    if working_lens || working_focus {
-                        self.history_lens = None;
-                        self.history_request = None;
-                        self.history_range_request = None;
-                        self.history_range_rx = None;
-                        self.clear_history_auto();
-                        self.history_lens_latest.cancel();
+                    self.clear_history_auto();
+                    self.history_text = None;
+                    self.history_text_generation += 1;
+                    for results in self.replay_results.values_mut() {
+                        results.retain(|(from, to), _| {
+                            !matches!(from, DiffSide::WorkingTree)
+                                && !matches!(to, DiffSide::WorkingTree)
+                        });
                     }
+                    self.replay_results.retain(|_, results| !results.is_empty());
                     self.model = Some(model);
                     self.load_error = None;
                     // While diff mode is open the canvas keeps showing the
                     // answered comparison; the fresh working model only feeds
-                    // a recompute. Otherwise the layout follows the reload, and
-                    // a working-tree history focus recomputes its uncommitted lens.
+                    // a recompute. Otherwise the layout follows the reload.
                     if self.diff.open {
                         background::start_diff_compute(self);
                     } else {
-                        self.refresh_history_display();
+                        self.sync_replay_state();
                         self.rebuild_layout();
-                        if working_focus {
-                            self.apply_history_focus();
-                        }
+                        background::start_accumulated(self);
                     }
                     // A store created after launch was not watchable at setup;
                     // start_watcher is a no-op while one is already live.
@@ -1484,29 +1778,17 @@ impl AppState {
         self.apply_history_focus();
     }
 
-    /// The listed revisions oldest first, the order previous/next step through.
-    fn history_revision_order(&self) -> Vec<String> {
-        match self.history.listing() {
-            HistoryListing::Ready(rows) => {
-                rows.iter().rev().map(|row| row.revision.clone()).collect()
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    /// Step the history focus to the previous listed revision.
+    /// Step the primary replay focus to the previous revision position.
     pub(crate) fn history_previous_change(&mut self) {
-        let order = self.history_revision_order();
-        if self.history.previous_change(&order).is_some() {
-            self.apply_history_focus();
+        if self.replay.step_primary_focus(-1) {
+            self.replay_changed();
         }
     }
 
-    /// Step the history focus to the next listed revision.
+    /// Step the primary replay focus to the next revision position.
     pub(crate) fn history_next_change(&mut self) {
-        let order = self.history_revision_order();
-        if self.history.next_change(&order).is_some() {
-            self.apply_history_focus();
+        if self.replay.step_primary_focus(1) {
+            self.replay_changed();
         }
     }
 
@@ -1618,222 +1900,360 @@ impl AppState {
         true
     }
 
-    /// Recompute the history lens' display model from the working model and result.
-    pub(crate) fn refresh_history_display(&mut self) {
+    // -- replay selection and accumulated diff ----------------------------
+
+    /// Rebuild the raw listing's selection from the current listing, keeping
+    /// selected branches and their focus where they still exist.
+    pub(crate) fn reconcile_replay_selection(&mut self) {
+        let dag = self.history.dag();
+        let entries = self.history_entries.clone();
+        let refs = self.history_refs.clone();
+        let heads = self.history_heads.clone();
+        if self.replay.primary().is_none() {
+            self.replay = ReplaySelection::from_listing(&entries, &refs, &dag);
+            return;
+        }
+        let selected: Vec<String> = self
+            .replay
+            .selected_branches()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let old = self.replay.clone();
+        let mut next = ReplaySelection::new();
+        for branch in selected {
+            if !heads.iter().any(|head| head.branch == branch) {
+                continue;
+            }
+            if next.toggle_branch(&branch, &heads, &entries, &refs, &dag) {
+                if let Some(old_track) = old.track(&branch) {
+                    if let Some(track) = next.track_mut(&branch) {
+                        if track.positions.contains(&old_track.focus) {
+                            track.focus = old_track.focus.clone();
+                        }
+                    }
+                }
+            }
+        }
+        if next.primary().is_none() {
+            next = ReplaySelection::from_listing(&entries, &refs, &dag);
+        }
+        self.replay = next;
+    }
+
+    /// Recompute the cached accumulated view and display model from the
+    /// current selection plus whatever per-branch results are cached.
+    pub(crate) fn sync_replay_state(&mut self) {
+        let mut results: BTreeMap<String, Rc<DiffResult>> = BTreeMap::new();
+        let tracks: Vec<(String, DiffSide, DiffSide)> = self
+            .replay
+            .merge_order()
+            .iter()
+            .map(|track| {
+                let range = track.range();
+                (track.branch.clone(), range.0, range.1)
+            })
+            .collect();
+        for (branch, from, to) in &tracks {
+            if let Some(cached) = self
+                .replay_results
+                .get(branch)
+                .and_then(|map| map.get(&(from.clone(), to.clone())))
+            {
+                results.insert(branch.clone(), cached.clone());
+            }
+        }
+        let primary_present = self
+            .replay
+            .primary_track()
+            .is_some_and(|track| results.contains_key(&track.branch));
+        let new_accumulated = if primary_present {
+            Some(AccumulatedView::from_results_rc(&self.replay, &results))
+        } else {
+            None
+        };
+        let new_display = if let (Some(accumulated), Some(model)) = (&new_accumulated, &self.model) {
+            let vcs = model.vcs;
+            let primary = self.replay.primary_track();
+            let primary_result = primary.and_then(|track| results.get(&track.branch));
+            let base_model = match (primary, primary_result) {
+                (Some(track), Some(result)) => {
+                    if track.is_working_tree_focus() {
+                        Some(model.clone())
+                    } else {
+                        Some(Model::from_snapshot(
+                            &self.root,
+                            &result.to_snapshot,
+                            vcs,
+                        ))
+                    }
+                }
+                _ => None,
+            };
+            base_model.map(|base| {
+                let mut snapshots: Vec<&deccy::diff::Snapshot> = Vec::new();
+                let mut seen: BTreeSet<DiffSide> = BTreeSet::new();
+                for side in &accumulated.removed_sides {
+                    if !seen.insert(side.clone()) {
+                        continue;
+                    }
+                    if let Some(result) = results.values().find(|result| {
+                        result.from == *side
+                            && result.marks.values().any(|mark| {
+                                *mark == crate::diff_engine::Mark::Removed
+                            })
+                    }) {
+                        snapshots.push(&result.from_snapshot);
+                    }
+                }
+                if snapshots.is_empty() {
+                    base
+                } else {
+                    crate::model::with_removed_snapshots(&base, &snapshots)
+                }
+            })
+        } else {
+            None
+        };
+        if new_accumulated != self.accumulated
+            || new_display.as_ref() != self.history_display_model.as_ref()
+        {
+            self.accumulated = new_accumulated;
+            self.history_display_model = new_display;
+            self.touch_active_model();
+            self.touch_overlay();
+        }
+        self.update_history_reveal();
+    }
+
+    /// Keep the temporary history reveal in step with the accumulated marks:
+    /// path expansions reveal the changed nodes' ancestors, never the whole
+    /// snapshot. The reveal is recomputed fresh from the current base expansion
+    /// and current marks/focus, so switching focus or branches cannot leak an
+    /// old reveal into a view where those nodes are no longer needed.
+    fn update_history_reveal(&mut self) {
         if self.diff.open {
             return;
         }
-        let Some(result) = self
-            .history_lens
-            .as_ref()
-            .and_then(|lens| lens.result.clone())
-        else {
-            if let Some(lens) = self.history_lens.as_mut() {
-                if lens.display_model.take().is_some() {
-                    self.touch_active_model();
-                }
+        let targets: BTreeSet<String> = match &self.accumulated {
+            Some(accumulated) if !accumulated.marks.is_empty() => {
+                accumulated.marks.keys().cloned().collect()
             }
-            return;
+            _ => BTreeSet::new(),
         };
-        let revision_basis = matches!(self.basis(), Basis::Revision(_));
-        let display = if revision_basis {
-            let Some(working) = self.model.as_ref() else {
-                if let Some(lens) = self.history_lens.as_mut() {
-                    if lens.display_model.take().is_some() {
-                        self.touch_active_model();
+        let mut next = BTreeSet::new();
+        if !targets.is_empty() {
+            if let Some(model) = self.active_model() {
+                let revealed =
+                    crate::expansion::reveal_for_search(model, &self.expansion, &targets);
+                for id in revealed.expanded() {
+                    if !self.expansion.is_expanded(id) {
+                        next.insert(id.clone());
                     }
                 }
+            }
+        } else if !self.shows_working_tree() {
+            // A historical range with no marks can still be scrubbed between
+            // revisions on the same branch; keep only root-level reveals that
+            // remain valid roots in the displayed snapshot so scrubbing does
+            // not drop the ancestor level an existing focus showed, while
+            // deeper stale reveals are dropped rather than leaking.
+            let Some(model) = self.active_model() else {
+                // The historical snapshot is still landing; keep the previous
+                // reveal until the new model can be recomputed against.
                 return;
             };
-            let base = Model::from_snapshot(&working.root, &result.to_snapshot, working.vcs);
-            Some(crate::model::with_removed(&base, &result.from_snapshot))
-        } else {
-            // The working model is already the active model; no clone needed.
-            None
-        };
-        if let Some(lens) = self.history_lens.as_mut() {
-            if lens.display_model.as_ref() != display.as_ref() {
-                lens.display_model = display;
-                self.touch_active_model();
-            }
-        }
-    }
-
-    /// Recompute the lens and temporary reveal from the current history focus.
-    pub(crate) fn apply_history_focus(&mut self) {
-        self.apply_history_focus_with_follow(true);
-    }
-
-    fn apply_history_focus_with_follow(&mut self, follow: bool) {
-        self.touch_active_model();
-        let dag = self.history.dag();
-        let base = self.expansion.expanded().clone();
-        let reveal = self.history.reveal(&dag, &base, RevealConfig::new(64));
-        self.set_history_auto(reveal.revealed);
-
-        let anchored = self
-            .history
-            .selection()
-            .primary()
-            .and_then(|branch| self.history.selection().cursor(branch))
-            .and_then(|cursor| cursor.anchor())
-            .is_some();
-        if anchored {
-            background::start_history_range(self);
-        } else {
-            self.history_range_request = None;
-            self.history_range_rx = None;
-        }
-
-        let request = self
-            .history
-            .lens_request(&dag)
-            .map(|(from, to)| DiffRequest {
-                from: side_from_revision(&from),
-                to: side_from_revision(&to),
-            });
-        let Some(request) = request else {
-            self.history_lens = None;
-            self.history_lens_latest.cancel();
-            self.history_request = None;
-            self.history_range_request = None;
-            self.history_range_rx = None;
-            self.rebuild_layout();
-            return;
-        };
-
-        let working_tree = matches!(request.to, DiffSide::WorkingTree);
-        let lens_edge = self.history.lens_edges(&dag).first().cloned();
-        let cached_result = lens_edge.as_ref().and_then(|edge| {
-            if working_tree {
-                self.history
-                    .working_cached_result(self.history.working_key(), edge)
-            } else {
-                self.history.cached_lens_result(edge)
-            }
-        });
-
-        let same = self
-            .history_lens
-            .as_ref()
-            .is_some_and(|lens| lens.request == request);
-        if same {
-            if let Some(result) = cached_result {
-                if let Some(lens) = self.history_lens.as_mut() {
-                    if lens.result.is_none() {
-                        lens.result = Some((*result).clone());
-                        lens.error = None;
-                        lens.loading = false;
-                    }
+            let roots = crate::expansion::root_decisions(model);
+            for id in &self.history_auto {
+                if roots.contains(id) && !self.expansion.is_expanded(id) {
+                    next.insert(id.clone());
                 }
             }
-            self.refresh_history_display();
-            self.rebuild_layout();
-            if follow {
-                self.follow_history_focus();
-            }
+        }
+        // Collapse overrides only apply while the card is still auto-revealed.
+        let collapsed: BTreeSet<String> = self
+            .history_collapsed
+            .iter()
+            .filter(|id| next.contains(*id) && !self.expansion.is_expanded(id))
+            .cloned()
+            .collect();
+        self.set_history_reveal_state(next, collapsed);
+    }
+
+    /// React to any replay selection/focus/base change: refresh caches, graph
+    /// layout and schedule any missing range computes.
+    pub(crate) fn replay_changed(&mut self) {
+        let had_state = self.replay.primary().is_some()
+            || self.accumulated.is_some()
+            || self.history_display_model.is_some();
+        self.sync_replay_state();
+        let has_state = self.replay.primary().is_some()
+            || self.accumulated.is_some()
+            || self.history_display_model.is_some();
+        if !had_state && !has_state {
             return;
         }
-
-        let lens = HistoryLens {
-            request: request.clone(),
-            result: cached_result.as_ref().map(|result| (**result).clone()),
-            error: None,
-            loading: false,
-            generation: self.history_lens_serial,
-            display_model: None,
-            text: None,
-            text_generation: 0,
-            follow,
-        };
-        self.history_request = None;
-        if lens.result.is_some() {
-            self.history_lens = Some(lens);
-            self.history_lens_latest.cancel();
-        } else {
-            let request_id = if working_tree || anchored {
-                None
-            } else {
-                self.history.request_for_focus(&dag)
-            };
-            if request_id.is_some() || working_tree || anchored {
-                self.history_request = request_id;
-                self.history_lens = Some(lens);
-                background::start_history_lens(self);
-            } else {
-                let mut lens = lens;
-                lens.loading = false;
-                self.history_lens = Some(lens);
-                self.history_lens_latest.cancel();
-            }
-        }
-        self.refresh_history_display();
+        self.touch_active_model();
         self.rebuild_layout();
-        if follow {
-            self.follow_history_focus();
+        background::start_accumulated(self);
+    }
+
+    /// The branch a branch-head press should act on.
+    pub(crate) fn press_replay_branch(&mut self, branch: &str) {
+        let dag = self.history.dag();
+        let entries = self.history_entries.clone();
+        let refs = self.history_refs.clone();
+        let heads = self.history_heads.clone();
+        let current = ReplaySelection::current_branch_label(&entries, &refs);
+        let selected = self.replay.is_selected(branch);
+        let primary = self.replay.primary() == Some(branch);
+        let mut changed = false;
+        if !selected {
+            changed = self.replay.toggle_branch(branch, &heads, &entries, &refs, &dag);
+        } else if primary {
+            let count = self.replay.selected_branches().len();
+            if count > 1 {
+                changed = self.replay.toggle_branch(branch, &heads, &entries, &refs, &dag);
+            }
+        } else if current.as_deref() == Some(branch) {
+            changed = self.replay.promote_branch(branch);
+        } else {
+            changed = self.replay.toggle_branch(branch, &heads, &entries, &refs, &dag);
+        }
+        if changed {
+            self.replay_changed();
         }
     }
 
-    /// Apply one history lens answer; a superseded generation writes nothing.
+    /// Focus the primary branch on a clicked revision row.
+    pub(crate) fn click_replay_row(&mut self, revision: &str) {
+        let Some(branch) = self.replay.primary().map(str::to_string) else {
+            return;
+        };
+        if self
+            .replay
+            .set_focus(&branch, RevisionId::commit(revision))
+        {
+            self.replay_changed();
+        }
+    }
+
+    /// Focus the primary branch on the working-tree pseudo row.
+    pub(crate) fn click_replay_worktree_row(&mut self) {
+        let Some(branch) = self.replay.primary().map(str::to_string) else {
+            return;
+        };
+        if self
+            .replay
+            .set_focus(&branch, RevisionId::WorkingTree)
+        {
+            self.replay_changed();
+            return;
+        }
+        let entries = self.history_entries.clone();
+        let refs = self.history_refs.clone();
+        let heads = self.history_heads.clone();
+        let dag = self.history.dag();
+        if let Some(current) = ReplaySelection::current_branch_label(&entries, &refs) {
+            if !self.replay.is_selected(&current) {
+                self.replay
+                    .toggle_branch(&current, &heads, &entries, &refs, &dag);
+            } else {
+                self.replay.promote_branch(&current);
+            }
+            if self
+                .replay
+                .set_focus(&current, RevisionId::WorkingTree)
+            {
+                self.replay_changed();
+            }
+        }
+    }
+
+    /// Secondary-click on a revision row: lift the primary branch's base to it.
+    pub(crate) fn set_replay_base_at(&mut self, revision: &str) {
+        let Some(branch) = self.replay.primary().map(str::to_string) else {
+            return;
+        };
+        let dag = self.history.dag();
+        if self.replay.set_base(&branch, revision, &dag) {
+            self.replay_changed();
+        }
+    }
+
+    /// Reset the primary branch's base to its fork/base root.
+    pub(crate) fn reset_replay_base(&mut self) {
+        let Some(branch) = self.replay.primary().map(str::to_string) else {
+            return;
+        };
+        let dag = self.history.dag();
+        let other_heads: Vec<String> = self
+            .history_heads
+            .iter()
+            .filter(|head| head.branch != branch)
+            .map(|head| head.revision.clone())
+            .collect();
+        if self.replay.reset_base(&branch, &other_heads, &dag) {
+            self.replay_changed();
+        }
+    }
+
+    /// Return to the current branch's working tree and clear read-only scope.
+    pub(crate) fn return_to_working_tree(&mut self) {
+        let entries = self.history_entries.clone();
+        let refs = self.history_refs.clone();
+        let heads = self.history_heads.clone();
+        let dag = self.history.dag();
+        let current = ReplaySelection::current_branch_label(&entries, &refs);
+        let branch = if let Some(current) = current {
+            if !self.replay.is_selected(&current) {
+                self.replay
+                    .toggle_branch(&current, &heads, &entries, &refs, &dag);
+            } else {
+                self.replay.promote_branch(&current);
+            }
+            Some(current)
+        } else {
+            self.replay.primary().map(str::to_string)
+        };
+        if let Some(branch) = branch {
+            if self
+                .replay
+                .set_focus(&branch, RevisionId::WorkingTree)
+            {
+                self.replay_changed();
+            }
+        }
+    }
+
+    /// The primary track's primary branch base override state.
+    pub(crate) fn replay_base_overridden(&self) -> bool {
+        self.replay
+            .primary_track()
+            .is_some_and(|track| track.base_overridden)
+    }
+
+    /// Retired single-edge lens answer path (kept as a no-op for old callers).
     pub(crate) fn apply_history_lens_answer(
         &mut self,
-        generation: u64,
-        outcome: Result<DiffResult, String>,
+        _generation: u64,
+        _outcome: Result<DiffResult, String>,
     ) {
-        let matches = self
-            .history_lens
-            .as_ref()
-            .is_some_and(|lens| lens.generation == generation);
-        if !matches {
-            return;
-        }
-        self.touch_active_model();
-        let Some(lens) = self.history_lens.as_mut() else {
-            return;
-        };
-        lens.loading = false;
-        match outcome {
-            Ok(result) => {
-                lens.error = None;
-                lens.result = Some(result.clone());
-                let from = crate::history_view::revision_from_side(&lens.request.from);
-                let to = crate::history_view::revision_from_side(&lens.request.to);
-                let edge = crate::history::EdgeKey::new(from, to.clone());
-                let layer = crate::history_view::layer_from_result(&edge, &result);
-                let working = matches!(lens.request.to, DiffSide::WorkingTree);
-                if working {
-                    let key = self.history.working_key();
-                    self.history.set_working_layer(key, layer);
-                    self.history
-                        .set_working_result(key, edge, std::rc::Rc::new(result));
-                } else {
-                    if let Some(request) = self.history_request.take() {
-                        self.history.apply_answer(request, layer);
-                    }
-                    self.history
-                        .store_lens_result(edge, std::rc::Rc::new(result));
-                }
-                let dag = self.history.dag();
-                let base = self.expansion.expanded().clone();
-                let revealed = self
-                    .history
-                    .reveal(&dag, &base, RevealConfig::new(64))
-                    .revealed;
-                self.set_history_auto(revealed);
-                let follow = self.history_lens.as_ref().is_some_and(|lens| lens.follow);
-                self.refresh_history_display();
-                self.rebuild_layout();
-                if follow {
-                    self.follow_history_focus();
-                }
-            }
-            Err(error) => {
-                lens.error = Some(error);
-                lens.result = None;
-                lens.display_model = None;
-                self.rebuild_layout();
-            }
-        }
+    }
+
+    /// Compatibility shim for older call sites; the replay selection owns focus
+    /// and the accumulated diff now.
+    pub(crate) fn apply_history_focus(&mut self) {
+        self.replay_changed();
+    }
+
+    fn apply_history_focus_with_follow(&mut self, _follow: bool) {
+        self.replay_changed();
+    }
+
+    /// Recompute the history display model (normal view uses the replay sync).
+    pub(crate) fn refresh_history_display(&mut self) {
+        self.sync_replay_state();
     }
 
     /// The version stack of the selected conflict, when conflict mode owns the
@@ -1915,6 +2335,7 @@ impl AppState {
         self.diff.history_error = None;
         self.diff.history_loading = true;
         self.touch_active_model();
+        self.touch_overlay();
         self.rebuild_layout();
         background::start_diff_history(self);
         background::start_diff_default(self);
@@ -1941,8 +2362,11 @@ impl AppState {
         self.diff_text_latest.cancel();
         self.diff_default_latest.cancel();
         self.touch_active_model();
-        self.refresh_history_display();
+        self.sync_replay_state();
+        self.touch_active_model();
+        self.touch_overlay();
         self.rebuild_layout();
+        background::start_accumulated(self);
     }
 
     /// `d`: toggle diff mode (closing conflict mode when it opens).
@@ -1966,12 +2390,10 @@ impl AppState {
 
     /// Close the history lens' centre text-diff viewer only.
     pub(crate) fn close_history_text(&mut self) {
-        if let Some(lens) = self.history_lens.as_mut() {
-            if lens.text.is_some() {
-                lens.text = None;
-                lens.text_generation += 1;
-                self.diff_text_latest.cancel();
-            }
+        if self.history_text.is_some() {
+            self.history_text = None;
+            self.history_text_generation += 1;
+            self.diff_text_latest.cancel();
         }
     }
 

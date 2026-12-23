@@ -29,6 +29,68 @@ use super::theme::{Theme, DRAWER_HEADER_H, STATUS_H, TOOLBAR_H};
 const EDGE_WIDTH: f32 = 1.4;
 const ARROW_SIZE: f32 = 9.0;
 
+/// The mark/dim overlay shared by Compare (derived from its `DiffResult`) and
+/// the normal view (derived from the accumulated multi-branch view).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct OverlayState {
+    active: bool,
+    marks: BTreeMap<String, Mark>,
+    added: BTreeSet<String>,
+    removed: BTreeSet<String>,
+    edge_marks: BTreeMap<(String, String), Mark>,
+}
+
+impl OverlayState {
+    pub(crate) fn from_result(result: &crate::diff_engine::DiffResult) -> Self {
+        let mut edge_marks = BTreeMap::new();
+        crate::replay::add_result_edges(&mut edge_marks, result);
+        Self {
+            active: true,
+            marks: result.marks.clone(),
+            added: result
+                .graph
+                .added
+                .iter()
+                .map(|summary| summary.id.clone())
+                .collect(),
+            removed: result
+                .graph
+                .removed
+                .iter()
+                .map(|summary| summary.id.clone())
+                .collect(),
+            edge_marks,
+        }
+    }
+
+    pub(crate) fn from_accumulated(view: &crate::replay::AccumulatedView) -> Self {
+        Self {
+            active: !view.marks.is_empty() || !view.edge_marks.is_empty(),
+            marks: view.marks.clone(),
+            added: view.added.clone(),
+            removed: view.removed.clone(),
+            edge_marks: view.edge_marks.clone(),
+        }
+    }
+
+    pub(crate) fn from_state(state: &AppState) -> Self {
+        if state.diff.open {
+            state
+                .diff
+                .result
+                .as_ref()
+                .map(Self::from_result)
+                .unwrap_or_default()
+        } else {
+            state
+                .accumulated
+                .as_ref()
+                .map(Self::from_accumulated)
+                .unwrap_or_default()
+        }
+    }
+}
+
 // Fixed world typography and card geometry. The world container's live scale
 // scales the whole layer (Rune buckets live text at quarter-octave steps), so
 // cards never need per-zoom font sizes or padding.
@@ -126,21 +188,13 @@ fn graph_canvas(
     let highlighted = state.cached_selected_neighbourhood();
     let query = state.panels.search.trim().to_lowercase();
     let result = state.active_result();
-    let marks: BTreeMap<&str, Mark> = result
-        .map(|result| {
-            result
-                .marks
-                .iter()
-                .map(|(id, mark)| (id.as_str(), *mark))
-                .collect()
-        })
-        .unwrap_or_default();
+    let overlay = state.overlay_state();
     let geom = world_geometry_for(state, layout);
     let origin = (layout.bounds.x, layout.bounds.y);
 
-    let shape_version = shape_version(state, highlighted.as_deref(), &marks);
+    let shape_version = shape_version(state, highlighted.as_deref(), &overlay);
     let shape_el = memo("graph-world-shape", shape_version, || {
-        let shape = world_shape(&geom, highlighted.as_deref(), &marks, result, t);
+        let shape = world_shape(&geom, highlighted.as_deref(), &overlay, t);
         el().absolute(0.0, 0.0)
             .origin(0.0, 0.0)
             .size(geom.width, geom.height)
@@ -202,8 +256,8 @@ fn graph_canvas(
     for card in &layout.cards {
         let matches = query.is_empty() || state.search_matches(&card.id, &query);
         let filter_match = model.is_none_or(|model| state.panels.filters.matches(model, &card.id));
-        let marked = marks.contains_key(card.id.as_str());
-        let overlay_on = result.is_some();
+        let marked = overlay.marks.contains_key(card.id.as_str());
+        let overlay_on = overlay.active;
         let inside = highlighted
             .as_ref()
             .is_some_and(|set| set.contains(&card.id));
@@ -240,7 +294,7 @@ fn graph_canvas(
             effective_expansion.is_expanded(&card.id),
             expandable_set.contains(card.id.as_str()),
             &opacity_live,
-            marks.get(card.id.as_str()).copied(),
+            overlay.marks.get(card.id.as_str()).copied(),
             history_stacks.get(&card.id).copied(),
             t,
         ));
@@ -340,12 +394,15 @@ fn world_geometry_for(state: &AppState, layout: &Layout) -> Rc<WorldGeometry> {
 fn shape_version(
     state: &AppState,
     highlighted: Option<&BTreeSet<String>>,
-    marks: &BTreeMap<&str, Mark>,
+    _overlay: &OverlayState,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     state.layout_rev.hash(&mut h);
     state.active_model_rev.hash(&mut h);
     state.diff.open.hash(&mut h);
+    // The overlay content is cached under `overlay_rev`; hashing the revision
+    // avoids walking every mark and edge mark on each frame.
+    state.overlay_rev.hash(&mut h);
     match highlighted {
         None => 0u8.hash(&mut h),
         Some(set) => {
@@ -356,11 +413,6 @@ fn shape_version(
             }
         }
     }
-    marks.len().hash(&mut h);
-    for (id, mark) in marks {
-        id.hash(&mut h);
-        mark_code(*mark).hash(&mut h);
-    }
     h.finish()
 }
 
@@ -369,8 +421,7 @@ fn shape_version(
 fn world_shape(
     geom: &WorldGeometry,
     highlighted: Option<&BTreeSet<String>>,
-    marks: &BTreeMap<&str, Mark>,
-    result: Option<&crate::diff_engine::DiffResult>,
+    overlay: &OverlayState,
     t: &Theme,
 ) -> Shape {
     let mut shape = Shape::new();
@@ -390,46 +441,18 @@ fn world_shape(
         );
     }
 
-    // Pre-index the diff's pin marks and added/removed ids once per shape
-    // build instead of scanning every change for every edge.
-    let mut pin_marks: BTreeMap<(&str, &str), Mark> = BTreeMap::new();
-    let mut added_ids: BTreeSet<&str> = BTreeSet::new();
-    let mut removed_ids: BTreeSet<&str> = BTreeSet::new();
-    if let Some(result) = result {
-        for change in &result.graph.changed {
-            for pin in &change.pins {
-                let (a, b) = match pin.end() {
-                    deccy::diff::End::Head => (change.id.as_str(), pin.id()),
-                    deccy::diff::End::Tail => (pin.id(), change.id.as_str()),
-                };
-                let mark = match pin {
-                    deccy::diff::PinChange::Added { .. } => Mark::Added,
-                    deccy::diff::PinChange::Removed { .. } => Mark::Removed,
-                    deccy::diff::PinChange::Repinned { .. } => Mark::Changed,
-                };
-                let entry = pin_marks.entry((a, b)).or_insert(mark);
-                *entry = stronger(Some(*entry), mark);
-            }
-        }
-        for summary in &result.graph.added {
-            added_ids.insert(summary.id.as_str());
-        }
-        for summary in &result.graph.removed {
-            removed_ids.insert(summary.id.as_str());
-        }
-    }
-
     for edge in &geom.edges {
         let dim =
             highlighted.is_some_and(|set| !set.contains(&edge.from) && !set.contains(&edge.to));
         let marked =
-            if removed_ids.contains(edge.from.as_str()) || removed_ids.contains(edge.to.as_str()) {
+            if overlay.removed.contains(&edge.from) || overlay.removed.contains(&edge.to) {
                 Some(Mark::Removed)
             } else {
-                let mut mark = pin_marks
-                    .get(&(edge.from.as_str(), edge.to.as_str()))
+                let mut mark = overlay
+                    .edge_marks
+                    .get(&(edge.from.clone(), edge.to.clone()))
                     .copied();
-                if added_ids.contains(edge.from.as_str()) || added_ids.contains(edge.to.as_str()) {
+                if overlay.added.contains(&edge.from) || overlay.added.contains(&edge.to) {
                     mark = Some(stronger(mark, Mark::Added));
                 }
                 mark
@@ -438,7 +461,7 @@ fn world_shape(
         // is suppressed under an answered overlay.
         let mut color = edge_color(
             t,
-            if result.is_some() {
+            if overlay.active {
                 EdgeFlags {
                     stale: false,
                     ..edge.flags
@@ -461,11 +484,11 @@ fn world_shape(
             style = StrokeStyle::new();
         } else if dim {
             color = color.alpha(color.a * super::theme::DIFF_EDGE_DIM_ALPHA);
-        } else if let Some(result) = result {
-            let from_marked = marks.contains_key(edge.from.as_str());
-            let to_marked = marks.contains_key(edge.to.as_str());
-            let removed_endpoint =
-                removed_ids.contains(edge.from.as_str()) || removed_ids.contains(edge.to.as_str());
+        } else if overlay.active {
+            let from_marked = overlay.marks.contains_key(&edge.from);
+            let to_marked = overlay.marks.contains_key(&edge.to);
+            let removed_endpoint = overlay.removed.contains(&edge.from)
+                || overlay.removed.contains(&edge.to);
             let alpha = if removed_endpoint || (from_marked && to_marked) {
                 1.0
             } else if from_marked || to_marked {
@@ -496,7 +519,7 @@ fn world_shape(
             );
             continue;
         }
-        if let Some(mark) = marks.get(card.id.as_str()) {
+        if let Some(mark) = overlay.marks.get(&card.id) {
             let color = mark_color(*mark, t);
             let ring = Rect {
                 x: card.rect.x - 3.0,
@@ -742,7 +765,7 @@ fn card_head(
                 .center()
                 .fill(t.raised)
                 .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
-                    let was_expanded = s.expansion.is_expanded(&expand_id);
+                    let was_expanded = s.effective_expansion().is_expanded(&expand_id);
                     s.toggle_expansion(&expand_id);
                     s.panels.toast = Some(format!(
                         "{} {}",

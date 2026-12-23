@@ -14,7 +14,9 @@
 //! Everything here is plain data and std plumbing: no Rune element is built in
 //! this module.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender};
 
 use rune::{Latest, Tx, Waker};
@@ -119,6 +121,65 @@ pub(crate) type HistoryListLatest = Latest<HistoryListResult>;
 pub(crate) type HistoryLensLatest = Latest<HistoryLensResult>;
 pub(crate) type ConflictResolveLatest = Latest<ConflictResolveResult>;
 
+/// One background range answer for a selected branch's replay track.
+pub(crate) struct ReplayRangeAnswer {
+    pub(crate) branch: String,
+    pub(crate) from: DiffSide,
+    pub(crate) to: DiffSide,
+    pub(crate) result: Result<DiffResult, String>,
+}
+
+/// One accumulated-diff background job's answers.
+pub(crate) struct AccumulatedResult {
+    pub(crate) generation: u64,
+    pub(crate) answers: Vec<ReplayRangeAnswer>,
+}
+
+pub(crate) type AccumulatedLatest = Latest<AccumulatedResult>;
+
+/// Cache key for immutable revision snapshots and generation-scoped working
+/// tree snapshots.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SnapshotCacheKey {
+    kind: u8,
+    id: String,
+    generation: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct ReplaySnapshotCache {
+    entries: BTreeMap<SnapshotCacheKey, deccy::diff::Snapshot>,
+}
+
+impl ReplaySnapshotCache {
+    fn key(side: &DiffSide, working_generation: u64) -> SnapshotCacheKey {
+        match side {
+            DiffSide::WorkingTree => SnapshotCacheKey {
+                kind: 0,
+                id: String::new(),
+                generation: working_generation,
+            },
+            DiffSide::Revision(revision) => SnapshotCacheKey {
+                kind: 1,
+                id: revision.clone(),
+                generation: 0,
+            },
+        }
+    }
+
+    fn insert(&mut self, key: SnapshotCacheKey, snapshot: deccy::diff::Snapshot) {
+        if self.entries.len() >= 128 && !self.entries.contains_key(&key) {
+            if let Some(first) = self.entries.keys().next().cloned() {
+                self.entries.remove(&first);
+            }
+        }
+        self.entries.insert(key, snapshot);
+    }
+}
+
+pub(crate) type SharedReplaySnapshots =
+    std::sync::Arc<std::sync::Mutex<ReplaySnapshotCache>>;
+
 /// One background agent spawn: the process handle, or the OS error.
 pub(crate) struct AgentStartResult {
     /// The literal command template recorded when the run starts.
@@ -146,6 +207,7 @@ pub(crate) fn setup(state: &mut AppState, waker: Waker) {
     state.diff_text_latest.set_waker(waker.clone());
     state.history_list_latest.set_waker(waker.clone());
     state.history_lens_latest.set_waker(waker.clone());
+    state.accumulated_latest.set_waker(waker.clone());
     state.conflict_load_latest.set_waker(waker.clone());
     state.conflict_resolve_latest.set_waker(waker.clone());
     state.agent_start_latest.set_waker(waker.clone());
@@ -254,34 +316,147 @@ fn apply_history_listing(state: &mut AppState, answer: HistoryListResult) {
             let rows = history_rows(&entries, &answer.refs);
             state
                 .history
-                .set_listing(HistoryListing::Ready(rows.clone()));
-            let primary = answer
-                .refs
-                .iter()
-                .find(|named| named.current)
-                .map(|named| named.name.clone())
-                .or_else(|| answer.refs.first().map(|named| named.name.clone()))
-                .or_else(|| rows.first().map(|row| row.branch.clone()))
-                .filter(|name| !name.is_empty());
-            if let Some(branch) = primary {
-                let head = answer
-                    .refs
-                    .iter()
-                    .find(|named| named.name == branch)
-                    .map(|named| named.revision.clone())
-                    .or_else(|| {
-                        rows.iter()
-                            .find(|row| row.branch == branch)
-                            .map(|row| row.revision.clone())
-                    })
-                    .unwrap_or_default();
-                if !head.is_empty() {
-                    state.select_history_branch_initial(&branch, &head);
-                }
-            }
+                .set_listing(HistoryListing::Ready(rows));
+            state.install_history_listing(entries, answer.refs);
+            state.reconcile_replay_selection();
+            state.replay_changed();
         }
-        Err(error) => state.history.set_listing(HistoryListing::Failed(error)),
+        Err(error) => {
+            state.history.set_listing(HistoryListing::Failed(error));
+            state.clear_history_listing();
+            state.reconcile_replay_selection();
+            state.replay_changed();
+        }
     }
+}
+
+fn snapshot_key(side: &DiffSide, working_generation: u64) -> SnapshotCacheKey {
+    ReplaySnapshotCache::key(side, working_generation)
+}
+
+fn load_snapshot_cached(
+    root: &std::path::Path,
+    path: &std::ffi::OsStr,
+    side: &DiffSide,
+    working_generation: u64,
+    cache: &SharedReplaySnapshots,
+) -> Result<deccy::diff::Snapshot, String> {
+    let key = snapshot_key(side, working_generation);
+    if let Some(found) = cache
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .entries
+        .get(&key)
+        .cloned()
+    {
+        return Ok(found);
+    }
+    let loaded = diff_engine::load_snapshot(root, path, side).map_err(|error| error.to_string())?;
+    cache
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(key, loaded.clone());
+    Ok(loaded)
+}
+
+fn compute_range_cached(
+    root: &std::path::Path,
+    path: &std::ffi::OsStr,
+    from: &DiffSide,
+    to: &DiffSide,
+    working_generation: u64,
+    cache: &SharedReplaySnapshots,
+) -> Result<DiffResult, String> {
+    let from_snapshot = load_snapshot_cached(root, path, from, working_generation, cache)?;
+    let to_snapshot = load_snapshot_cached(root, path, to, working_generation, cache)?;
+    Ok(diff_engine::from_snapshots(
+        from.clone(),
+        to.clone(),
+        &from_snapshot,
+        &to_snapshot,
+    ))
+}
+
+/// Compute every missing selected-branch replay range off the UI thread.
+pub(crate) fn start_accumulated(state: &mut AppState) {
+    state.accumulated_generation = state.accumulated_generation.wrapping_add(1);
+    let generation = state.accumulated_generation;
+    let tracks: Vec<(String, DiffSide, DiffSide)> = state
+        .replay
+        .merge_order()
+        .into_iter()
+        .map(|track| {
+            let (from, to) = track.range();
+            (track.branch.clone(), from, to)
+        })
+        .collect();
+    let missing: Vec<(String, DiffSide, DiffSide)> = tracks
+        .into_iter()
+        .filter(|(branch, from, to)| {
+            !state
+                .replay_results
+                .get(branch)
+                .is_some_and(|map| map.contains_key(&(from.clone(), to.clone())))
+        })
+        .collect();
+    if missing.is_empty() {
+        state.accumulated_latest.cancel();
+        return;
+    }
+    let root = state.root.clone();
+    let path = path_var();
+    let working_generation = state.applied_generation;
+    let cache = state.replay_snapshots.clone();
+    let work = move |generation| {
+        let answers = missing
+            .into_iter()
+            .map(|(branch, from, to)| {
+                let result = compute_range_cached(
+                    &root,
+                    &path,
+                    &from,
+                    &to,
+                    working_generation,
+                    &cache,
+                );
+                ReplayRangeAnswer {
+                    branch,
+                    from,
+                    to,
+                    result,
+                }
+            })
+            .collect();
+        AccumulatedResult {
+            generation,
+            answers,
+        }
+    };
+    if state.waker.is_some() {
+        state.accumulated_latest.request(generation, work);
+    } else {
+        let answer = work(generation);
+        apply_accumulated(state, answer);
+    }
+}
+
+fn apply_accumulated(state: &mut AppState, answer: AccumulatedResult) {
+    if answer.generation != state.accumulated_generation {
+        return;
+    }
+    for answer in answer.answers {
+        if let Ok(result) = answer.result {
+            state
+                .replay_results
+                .entry(answer.branch)
+                .or_default()
+                .insert((answer.from, answer.to), Rc::new(result));
+        }
+    }
+    state.sync_replay_state();
+    state.touch_active_model();
+    state.touch_overlay();
+    state.rebuild_layout();
 }
 
 /// Compute the history lens' current comparison in the background.
@@ -530,6 +705,7 @@ pub(crate) fn start_diff_compute(state: &mut AppState) {
     state.diff.text_generation += 1;
     state.diff_text_latest.cancel();
     state.touch_active_model();
+    state.touch_overlay();
     state.rebuild_layout();
     let root = state.root.clone();
     let path = path_var();
@@ -576,6 +752,7 @@ fn apply_diff_compute(state: &mut AppState, answer: DiffComputeResult) {
                 base.map(|model| crate::model::with_removed(&model, &result.from_snapshot));
             state.diff.result = Some(result);
             state.touch_active_model();
+            state.touch_overlay();
             state.rebuild_layout();
         }
         Err(error) => {
@@ -583,6 +760,7 @@ fn apply_diff_compute(state: &mut AppState, answer: DiffComputeResult) {
             state.diff.result = None;
             state.diff.display_model = None;
             state.touch_active_model();
+            state.touch_overlay();
             // The refusal is visible three ways: the changelist's own red
             // line, the bottom feedback notice, and a `diff` entry in the
             // drawer's Outputs (no argv, no exit code, the refusal as stderr).
@@ -608,29 +786,14 @@ fn apply_diff_compute(state: &mut AppState, answer: DiffComputeResult) {
 /// the worker, so a revision side comes from the VCS, not the working tree.
 pub(crate) fn start_diff_text(state: &mut AppState, node: &str, path: &str, title: &str) {
     let history_owner = !state.diff.open;
-    let result = if history_owner {
-        state
-            .history_lens
-            .as_ref()
-            .and_then(|lens| lens.result.clone())
-    } else {
-        state.diff.result.clone()
-    };
-    let Some(result) = result else {
-        return;
-    };
     // A dirty editor owns the centre and refuses the viewer; a clean one is
     // fine and still paints over the viewer until it closes.
     if state.editor.open && state.editor.dirty {
         state.panels.toast = Some("unsaved changes: save or close the editor first".to_string());
         return;
     }
-    // Clicking the already-open fact toggles the viewer closed.
     let already_open = if history_owner {
-        state
-            .history_lens
-            .as_ref()
-            .and_then(|lens| lens.text.as_ref())
+        state.history_text.as_ref()
     } else {
         state.diff.text.as_ref()
     }
@@ -645,35 +808,11 @@ pub(crate) fn start_diff_text(state: &mut AppState, node: &str, path: &str, titl
     }
     let wrap = if history_owner {
         state
-            .history_lens
+            .history_text
             .as_ref()
-            .and_then(|lens| lens.text.as_ref())
             .is_some_and(|view| view.wrap)
     } else {
         state.diff.text.as_ref().is_some_and(|view| view.wrap)
-    };
-    let from = result.from.clone();
-    let to = result.to.clone();
-    let view = TextDiffView {
-        title: title.to_string(),
-        path: path.to_string(),
-        node: node.to_string(),
-        from: from.clone(),
-        to: to.clone(),
-        status: TextDiffStatus::Loading,
-        wrap,
-    };
-    let generation = if history_owner {
-        let Some(lens) = state.history_lens.as_mut() else {
-            return;
-        };
-        lens.text_generation += 1;
-        lens.text = Some(view);
-        lens.text_generation
-    } else {
-        state.diff.text_generation += 1;
-        state.diff.text = Some(view);
-        state.diff.text_generation
     };
     let root = state.root.clone();
     let path_var = path_var();
@@ -681,19 +820,98 @@ pub(crate) fn start_diff_text(state: &mut AppState, node: &str, path: &str, titl
     let path = path.to_string();
     let title = title.to_string();
     let rationale = path.starts_with("rationale/");
+
+    let (from, to, generation, from_rationale, to_rationale) = if history_owner {
+        let sides = state
+            .accumulated
+            .as_ref()
+            .and_then(|view| view.provenance.get(&node))
+            .map(|prov| {
+                (
+                    prov.branch.clone(),
+                    prov.from.clone(),
+                    prov.to.clone(),
+                )
+            })
+            .or_else(|| {
+                state.replay.primary_track().map(|track| {
+                    let (from, to) = track.range();
+                    (track.branch.clone(), from, to)
+                })
+            });
+        let Some((branch, from, to)) = sides else {
+            return;
+        };
+        let cached = state
+            .replay_results
+            .get(&branch)
+            .and_then(|map| map.get(&(from.clone(), to.clone())))
+            .cloned();
+        let from_rationale = cached
+            .as_ref()
+            .and_then(|result| {
+                result
+                    .from_snapshot
+                    .node(&node)
+                    .and_then(|entry| entry.node.rationale.clone())
+            })
+            .unwrap_or_default();
+        let to_rationale = cached
+            .as_ref()
+            .and_then(|result| {
+                result
+                    .to_snapshot
+                    .node(&node)
+                    .and_then(|entry| entry.node.rationale.clone())
+            })
+            .unwrap_or_default();
+        let view = TextDiffView {
+            title: title.clone(),
+            path: path.clone(),
+            node: node.clone(),
+            from: from.clone(),
+            to: to.clone(),
+            status: TextDiffStatus::Loading,
+            wrap,
+        };
+        state.history_text_generation += 1;
+        let generation = state.history_text_generation;
+        state.history_text = Some(view);
+        (from, to, generation, from_rationale, to_rationale)
+    } else {
+        let Some(result) = state.diff.result.as_ref() else {
+            return;
+        };
+        let from = result.from.clone();
+        let to = result.to.clone();
+        let from_rationale = result
+            .from_snapshot
+            .node(&node)
+            .and_then(|entry| entry.node.rationale.clone())
+            .unwrap_or_default();
+        let to_rationale = result
+            .to_snapshot
+            .node(&node)
+            .and_then(|entry| entry.node.rationale.clone())
+            .unwrap_or_default();
+        let view = TextDiffView {
+            title: title.clone(),
+            path: path.clone(),
+            node: node.clone(),
+            from: from.clone(),
+            to: to.clone(),
+            status: TextDiffStatus::Loading,
+            wrap,
+        };
+        state.diff.text_generation += 1;
+        let generation = state.diff.text_generation;
+        state.diff.text = Some(view);
+        (from, to, generation, from_rationale, to_rationale)
+    };
+
     let work = move |generation| {
         let status = if rationale {
-            let from_bytes = result
-                .from_snapshot
-                .node(&node)
-                .and_then(|entry| entry.node.rationale.clone())
-                .unwrap_or_default();
-            let to_bytes = result
-                .to_snapshot
-                .node(&node)
-                .and_then(|entry| entry.node.rationale.clone())
-                .unwrap_or_default();
-            text_status(diff_engine::text_diff_full(&from_bytes, &to_bytes))
+            text_status(diff_engine::text_diff_full(&from_rationale, &to_rationale))
         } else {
             let oracle = deccy::vcs::open(&root, &path_var).ok().flatten();
             let read = |side: &DiffSide| {
@@ -754,13 +972,10 @@ fn text_status(diff: TextDiff) -> TextDiffStatus {
 
 fn apply_diff_text(state: &mut AppState, answer: DiffTextResult) {
     if answer.history {
-        let Some(lens) = state.history_lens.as_mut() else {
-            return;
-        };
-        if answer.generation != lens.text_generation {
+        if answer.generation != state.history_text_generation {
             return;
         }
-        let Some(view) = lens.text.as_mut() else {
+        let Some(view) = state.history_text.as_mut() else {
             return;
         };
         if view.node != answer.node || view.path != answer.path {
@@ -1012,6 +1227,11 @@ pub(crate) fn poll(state: &mut AppState, now: f64, tx: &mut AppTx) -> bool {
     }
     if let Some(answer) = state.history_lens_latest.take() {
         apply_history_lens(state, answer);
+        changed = true;
+        tx.instant();
+    }
+    if let Some(answer) = state.accumulated_latest.take() {
+        apply_accumulated(state, answer);
         changed = true;
         tx.instant();
     }

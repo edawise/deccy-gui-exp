@@ -226,10 +226,7 @@ pub fn right_rail(state: &AppState, t: &Theme) -> El {
         .fill(t.base.card)
         .child(tabs);
     if let Some((node, _)) = selected {
-        let mark = state
-            .active_result()
-            .and_then(|result| result.marks.get(&node.id))
-            .copied();
+        let mark = state.active_mark(&node.id);
         if let Some(strip) = warning_strip(node, mark, t) {
             rail = rail.child(strip);
         }
@@ -238,15 +235,14 @@ pub fn right_rail(state: &AppState, t: &Theme) -> El {
 }
 
 /// The rationale prose for `node` from the answered diff's snapshots.
-fn diff_rationale(
-    state: &AppState,
-    node: &crate::model::VisNode,
+fn snapshot_rationale(
+    result: &crate::diff_engine::DiffResult,
+    id: &str,
 ) -> Option<Result<String, String>> {
-    let result = state.active_result()?;
     let entry = result
         .to_snapshot
-        .node(&node.id)
-        .or_else(|| result.from_snapshot.node(&node.id))?;
+        .node(id)
+        .or_else(|| result.from_snapshot.node(id))?;
     match entry.node.record.rationale {
         Some(_) => Some(Ok(String::from_utf8_lossy(
             entry.node.rationale.as_deref().unwrap_or(&[]),
@@ -254,6 +250,22 @@ fn diff_rationale(
         .into_owned())),
         None => None,
     }
+}
+
+fn diff_rationale(
+    state: &AppState,
+    node: &crate::model::VisNode,
+) -> Option<Result<String, String>> {
+    if let Some(result) = state.active_result() {
+        return snapshot_rationale(result, &node.id);
+    }
+    let view = state.accumulated.as_ref()?;
+    let prov = view.provenance.get(&node.id)?;
+    let result = state
+        .replay_results
+        .get(&prov.branch)?
+        .get(&(prov.from.clone(), prov.to.clone()))?;
+    snapshot_rationale(result, &node.id)
 }
 
 /// The status strip under the inspector tabs: the selected node's warnings as
@@ -448,10 +460,11 @@ fn details_body(
                 .gap(6.0)
                 .items_center()
                 .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-                    // In Compare or a history lens a claim path opens its
-                    // content diff in the centre viewer; outside it opens the
-                    // working-tree file.
-                    if s.diff.open || s.active_result().is_some() {
+                    // In Compare, on a historical revision, or on a node with
+                    // accumulated provenance a claim path opens its content diff
+                    // in the centre viewer; an unchanged working-tree claim
+                    // still opens the file in the editor.
+                    if s.should_open_fact_diff(&editor_node) {
                         crate::background::start_diff_text(s, &editor_node, &path, &path);
                     } else {
                         super::editor_pane::open_claim(s, &path, tx);
@@ -568,6 +581,7 @@ fn rationale_body(state: &AppState, node: &crate::model::VisNode, t: &Theme) -> 
         );
     };
     let pointer_for_edit = pointer.clone();
+    let node_for_edit = node.id.clone();
     body = body.child(
         row()
             .w_full()
@@ -582,7 +596,16 @@ fn rationale_body(state: &AppState, node: &crate::model::VisNode, t: &Theme) -> 
             )
             .child(toolbar_button("edit", t).key("edit-rationale").on_press(
                 move |s: &mut AppState, tx: &mut rune::Tx| {
-                    super::editor_pane::open_rationale(s, &pointer_for_edit, tx);
+                    if s.should_open_fact_diff(&node_for_edit) {
+                        crate::background::start_diff_text(
+                            s,
+                            &node_for_edit,
+                            &pointer_for_edit,
+                            "rationale",
+                        );
+                    } else {
+                        super::editor_pane::open_rationale(s, &pointer_for_edit, tx);
+                    }
                 },
             )),
     );

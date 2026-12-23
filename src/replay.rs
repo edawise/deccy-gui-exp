@@ -8,6 +8,7 @@
 #![allow(dead_code)] // Pure core stage: the history overlay adopts these APIs in Stage 4B.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use crate::diff_engine::{DiffResult, DiffSide, Mark};
 use crate::history::{ChangeKind, HistoryDag, RevisionId};
@@ -348,6 +349,20 @@ impl ReplaySelection {
         true
     }
 
+    /// Make an already selected branch primary without dropping any branch,
+    /// preserving its focus and base.
+    pub fn promote_branch(&mut self, branch: &str) -> bool {
+        let Some(index) = self.tracks.iter().position(|track| track.branch == branch) else {
+            return false;
+        };
+        if index + 1 == self.tracks.len() {
+            return true;
+        }
+        let track = self.tracks.remove(index);
+        self.tracks.push(track);
+        true
+    }
+
     /// Whether `branch` is selected.
     pub fn is_selected(&self, branch: &str) -> bool {
         self.tracks.iter().any(|track| track.branch == branch)
@@ -545,6 +560,13 @@ fn summarize_change(change: &deccy::diff::NodeChange) -> String {
     }
 }
 
+pub(crate) fn add_result_edges(
+    map: &mut BTreeMap<(String, String), Mark>,
+    result: &DiffResult,
+) {
+    collect_edges(map, result);
+}
+
 fn collect_edges(map: &mut BTreeMap<(String, String), Mark>, result: &DiffResult) {
     for summary in &result.graph.added {
         let Some(entry) = result.to_snapshot.node(&summary.id) else {
@@ -668,6 +690,24 @@ impl AccumulatedView {
         selection: &ReplaySelection,
         results: &BTreeMap<String, DiffResult>,
     ) -> Self {
+        Self::from_results_with(selection, |branch| results.get(branch))
+    }
+
+    /// Like [`Self::from_results`], but over shared `Rc<DiffResult>` caches so
+    /// the UI can merge replay results without deep-cloning every snapshot.
+    pub fn from_results_rc(
+        selection: &ReplaySelection,
+        results: &BTreeMap<String, Rc<DiffResult>>,
+    ) -> Self {
+        Self::from_results_with(selection, |branch| {
+            results.get(branch).map(|result| result.as_ref())
+        })
+    }
+
+    fn from_results_with<'a>(
+        selection: &ReplaySelection,
+        result_for: impl Fn(&str) -> Option<&'a DiffResult>,
+    ) -> Self {
         let tracks = selection.merge_order();
         let mut marks = BTreeMap::new();
         let mut provenance = BTreeMap::new();
@@ -675,7 +715,7 @@ impl AccumulatedView {
         let mut changed_summaries = BTreeMap::new();
 
         for track in &tracks {
-            let Some(result) = results.get(&track.branch) else {
+            let Some(result) = result_for(&track.branch) else {
                 continue;
             };
             for (node, mark) in &result.marks {
@@ -724,7 +764,7 @@ impl AccumulatedView {
                 let Some(prov) = provenance.get(node) else {
                     continue;
                 };
-                let Some(result) = results.get(&prov.branch) else {
+                let Some(result) = result_for(&prov.branch) else {
                     continue;
                 };
                 snapshot_paths(result, node, *mark, |node, path, kind| {
@@ -738,7 +778,7 @@ impl AccumulatedView {
                 let Some(prov) = provenance.get(node) else {
                     continue;
                 };
-                let Some(result) = results.get(&prov.branch) else {
+                let Some(result) = result_for(&prov.branch) else {
                     continue;
                 };
                 snapshot_paths(result, node, *mark, |node, path, kind| {
@@ -764,7 +804,7 @@ impl AccumulatedView {
         }
         let mut removed_sides = Vec::new();
         for track in ordered {
-            let Some(result) = results.get(&track.branch) else {
+            let Some(result) = result_for(&track.branch) else {
                 continue;
             };
             if result.marks.values().any(|mark| *mark == Mark::Removed)

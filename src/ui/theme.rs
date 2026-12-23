@@ -21,6 +21,7 @@ pub const MAX_DRAWER_H: f32 = 620.0;
 pub const DIFF_EDGE_DIM_ALPHA: f32 = 0.15;
 
 /// The dark palette used by every surface in the shell.
+#[derive(Clone)]
 pub struct Theme {
     /// Rune's own semantic tokens (background, card, text, separators, ...).
     pub base: tok::Theme,
