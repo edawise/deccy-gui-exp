@@ -21,58 +21,59 @@ pub enum ButtonVariant {
 
 /// A semantic button with hover, press, focus-ring and variant treatment.
 pub fn button(label: &str, variant: ButtonVariant, t: &Theme) -> El {
-    let (fill, hover_fill, press_fill, fg, border, hover_border, press_border, min_h) = match variant {
-        ButtonVariant::Primary => (
-            t.accent,
-            t.accent_hover,
-            t.accent_press,
-            t.canvas,
-            t.accent,
-            t.accent_hover,
-            t.accent_press,
-            30.0,
-        ),
-        ButtonVariant::Secondary => (
-            t.surface_raised,
-            t.raised,
-            t.surface_overlay,
-            t.text,
-            t.border,
-            t.border_strong,
-            t.border,
-            30.0,
-        ),
-        ButtonVariant::Ghost => (
-            Color::TRANSPARENT,
-            t.hover,
-            t.pressed,
-            t.text_secondary,
-            Color::TRANSPARENT,
-            t.border_subtle,
-            Color::TRANSPARENT,
-            28.0,
-        ),
-        ButtonVariant::Icon => (
-            Color::TRANSPARENT,
-            t.hover,
-            t.pressed,
-            t.text_secondary,
-            Color::TRANSPARENT,
-            t.border_subtle,
-            Color::TRANSPARENT,
-            28.0,
-        ),
-        ButtonVariant::Danger => (
-            Color::TRANSPARENT,
-            t.danger.alpha(0.18),
-            t.danger.alpha(0.28),
-            t.danger,
-            t.danger.alpha(0.45),
-            t.danger,
-            t.danger.alpha(0.7),
-            30.0,
-        ),
-    };
+    let (fill, hover_fill, press_fill, fg, border, hover_border, press_border, min_h) =
+        match variant {
+            ButtonVariant::Primary => (
+                t.accent,
+                t.accent_hover,
+                t.accent_press,
+                t.canvas,
+                t.accent,
+                t.accent_hover,
+                t.accent_press,
+                30.0,
+            ),
+            ButtonVariant::Secondary => (
+                t.surface_raised,
+                t.raised,
+                t.surface_overlay,
+                t.text,
+                t.border,
+                t.border_strong,
+                t.border,
+                30.0,
+            ),
+            ButtonVariant::Ghost => (
+                Color::TRANSPARENT,
+                t.hover,
+                t.pressed,
+                t.text_secondary,
+                Color::TRANSPARENT,
+                t.border_subtle,
+                Color::TRANSPARENT,
+                28.0,
+            ),
+            ButtonVariant::Icon => (
+                Color::TRANSPARENT,
+                t.hover,
+                t.pressed,
+                t.text_secondary,
+                Color::TRANSPARENT,
+                t.border_subtle,
+                Color::TRANSPARENT,
+                28.0,
+            ),
+            ButtonVariant::Danger => (
+                Color::TRANSPARENT,
+                t.danger.alpha(0.18),
+                t.danger.alpha(0.28),
+                t.danger,
+                t.danger.alpha(0.45),
+                t.danger,
+                t.danger.alpha(0.7),
+                30.0,
+            ),
+        };
 
     let is_icon = matches!(variant, ButtonVariant::Icon);
     let px = if is_icon { 0.0 } else { t.space_3 };
@@ -151,11 +152,7 @@ pub fn segmented_control(segments: &[(&str, bool)], t: &Theme) -> El {
             } else {
                 Color::TRANSPARENT
             })
-            .hover_fill(if active {
-                t.accent_selected
-            } else {
-                t.hover
-            })
+            .hover_fill(if active { t.accent_selected } else { t.hover })
             .press_fill(t.pressed)
             .focusable(true)
             .focus_ring(2.0, -2.0, t.accent)
@@ -166,11 +163,7 @@ pub fn segmented_control(segments: &[(&str, bool)], t: &Theme) -> El {
             .child(
                 text(label)
                     .font(t.text_body())
-                    .color(if active {
-                        t.text
-                    } else {
-                        t.text_secondary
-                    })
+                    .color(if active { t.text } else { t.text_secondary })
                     .truncate()
                     .min_w(0.0),
             );
@@ -239,29 +232,17 @@ pub fn checkbox_row(label: &str, checked: bool, t: &Theme) -> El {
         .label(label)
         .checked(checked)
         .child(
-            el()
-                .size(15.0, 15.0)
+            el().size(15.0, 15.0)
                 .center()
                 .radius(t.radius_sm)
-                .fill(if checked {
-                    t.accent
-                } else {
-                    t.surface_raised
-                })
-                .border(
-                    1.0,
-                    if checked { t.accent } else { t.border_strong },
-                )
+                .fill(if checked { t.accent } else { t.surface_raised })
+                .border(1.0, if checked { t.accent } else { t.border_strong })
                 .child(text(mark).font(t.text_caption()).color(t.canvas)),
         )
         .child(
             text(label)
                 .font(t.text_body())
-                .color(if checked {
-                    t.text
-                } else {
-                    t.text_secondary
-                })
+                .color(if checked { t.text } else { t.text_secondary })
                 .truncate()
                 .min_w(0.0)
                 .grow(1.0),
@@ -297,8 +278,7 @@ pub fn toggle_row(label: &str, checked: bool, t: &Theme) -> El {
                 .grow(1.0),
         )
         .child(
-            el()
-                .w(34.0)
+            el().w(34.0)
                 .h(18.0)
                 .radius(9.0)
                 .fill(if checked { t.accent } else { t.border })
@@ -308,8 +288,7 @@ pub fn toggle_row(label: &str, checked: bool, t: &Theme) -> El {
                     t.border_strong
                 })
                 .child(
-                    el()
-                        .size(14.0, 14.0)
+                    el().size(14.0, 14.0)
                         .radius(7.0)
                         .absolute(knob_x, 2.0)
                         .fill(t.text),
@@ -373,10 +352,7 @@ pub fn truncating(label: &str, style: TextStyle, color: Color) -> El {
 /// A compact circular status dot (never a pill/badge container).
 pub fn status_dot(color: Color, t: &Theme) -> El {
     let size = t.space_1 * 2.0;
-    el()
-        .size(size, size)
-        .radius(size / 2.0)
-        .fill(color)
+    el().size(size, size).radius(size / 2.0).fill(color)
 }
 
 /// Compact semantic count/status text: plain caption text in the supplied
@@ -421,8 +397,7 @@ pub fn tooltip_with_shortcut(el: El, text: &str, shortcut: &str, _t: &Theme) -> 
 /// Circular slider handle, larger and accent-filled while active.
 pub fn slider_handle(t: &Theme, color: Color, active: bool) -> El {
     let size = if active { 16.0 } else { 12.0 };
-    el()
-        .size(size, size)
+    el().size(size, size)
         .radius(size / 2.0)
         .fill(if active { color } else { t.surface_raised })
         .border(
@@ -440,8 +415,7 @@ pub fn slider_track(vertical: bool, length: f32, t: &Theme, color: Color) -> El 
     } else {
         (length, thickness)
     };
-    el()
-        .size(w, h)
+    el().size(w, h)
         .radius(thickness / 2.0)
         .fill(t.border)
         .border(1.0, color.alpha(0.35))

@@ -191,23 +191,14 @@ fn directed_paths(
     }
     let mut out = Vec::new();
     let mut visited = BTreeSet::new();
-    visit(
-        model,
-        adj,
-        start,
-        &mut visited,
-        &mut Vec::new(),
-        &mut out,
-    );
+    visit(model, adj, start, &mut visited, &mut Vec::new(), &mut out);
     // Dedup identical (endpoint, connector set) results deterministically.
     let mut seen: BTreeSet<(String, BTreeSet<String>)> = BTreeSet::new();
     out.retain(|(end, path)| seen.insert((end.clone(), path.iter().cloned().collect())));
     out
 }
 
-fn links_with_paths(
-    model: &Model,
-) -> BTreeMap<(String, String), Vec<BTreeSet<String>>> {
+fn links_with_paths(model: &Model) -> BTreeMap<(String, String), Vec<BTreeSet<String>>> {
     let adj = adjacency(model, true);
     links_from_adj(model, &adj)
 }
@@ -232,9 +223,7 @@ fn links_from_adj(
     links
 }
 
-fn ghost_links_with_paths(
-    model: &Model,
-) -> BTreeMap<(String, String), Vec<BTreeSet<String>>> {
+fn ghost_links_with_paths(model: &Model) -> BTreeMap<(String, String), Vec<BTreeSet<String>>> {
     let forward = adjacency(model, true);
     let backward = adjacency(model, false);
     ghost_links_from_adj(model, &forward, &backward)
@@ -288,10 +277,7 @@ fn neighbour_map_from_links(
 }
 
 pub fn decision_neighbours(model: &Model, id: &str) -> BTreeSet<String> {
-    neighbour_map(model)
-        .get(id)
-        .cloned()
-        .unwrap_or_default()
+    neighbour_map(model).get(id).cloned().unwrap_or_default()
 }
 
 pub fn ghost_neighbours(model: &Model, id: &str) -> BTreeSet<String> {
@@ -312,8 +298,14 @@ pub fn is_expandable(model: &Model, id: &str) -> bool {
     let mut forward: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut backward: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for edge in &model.edges {
-        forward.entry(edge.from.as_str()).or_default().push(edge.to.as_str());
-        backward.entry(edge.to.as_str()).or_default().push(edge.from.as_str());
+        forward
+            .entry(edge.from.as_str())
+            .or_default()
+            .push(edge.to.as_str());
+        backward
+            .entry(edge.to.as_str())
+            .or_default()
+            .push(edge.from.as_str());
     }
     let reaches_target = |adj: &BTreeMap<&str, Vec<&str>>| -> bool {
         let mut stack = vec![id];
@@ -351,8 +343,7 @@ pub fn expandable_decisions(model: &Model) -> BTreeSet<String> {
     decisions(model)
         .into_iter()
         .filter(|id| {
-            neighbours.get(id).is_some_and(|nexts| !nexts.is_empty())
-                || ghost_starts.contains(id)
+            neighbours.get(id).is_some_and(|nexts| !nexts.is_empty()) || ghost_starts.contains(id)
         })
         .collect()
 }
@@ -553,9 +544,10 @@ pub fn reveal_for_search(
                     let mut set = path_expansions(&path);
                     set.insert(decision.clone());
                     let candidate = (path.len(), decision.clone(), set);
-                    if best.as_ref().is_none_or(|current| {
-                        (candidate.0, &candidate.1) < (current.0, &current.1)
-                    }) {
+                    if best
+                        .as_ref()
+                        .is_none_or(|current| (candidate.0, &candidate.1) < (current.0, &current.1))
+                    {
                         best = Some(candidate);
                     }
                 }
@@ -570,9 +562,10 @@ pub fn reveal_for_search(
             let mut best: Option<(usize, String, BTreeSet<String>)> = None;
             let mut consider = |score: usize, key: String, set: BTreeSet<String>| {
                 let candidate = (score, key, set);
-                if best.as_ref().is_none_or(|current| {
-                    (candidate.0, &candidate.1) < (current.0, &current.1)
-                }) {
+                if best
+                    .as_ref()
+                    .is_none_or(|current| (candidate.0, &candidate.1) < (current.0, &current.1))
+                {
                     best = Some(candidate);
                 }
             };
@@ -580,17 +573,12 @@ pub fn reveal_for_search(
                 if !paths.iter().any(|path| path.contains(target)) {
                     continue;
                 }
-                if let (Some(p_from), Some(p_to)) = (
-                    bfs_decision_path(model, from),
-                    bfs_decision_path(model, to),
-                ) {
+                if let (Some(p_from), Some(p_to)) =
+                    (bfs_decision_path(model, from), bfs_decision_path(model, to))
+                {
                     let mut set = path_expansions(&p_from);
                     set.extend(path_expansions(&p_to));
-                    consider(
-                        p_from.len() + p_to.len(),
-                        format!("link:{from}->{to}"),
-                        set,
-                    );
+                    consider(p_from.len() + p_to.len(), format!("link:{from}->{to}"), set);
                 }
             }
             for ((decision, ghost), paths) in &ghost_links {

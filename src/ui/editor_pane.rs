@@ -100,8 +100,7 @@ pub(crate) fn save(state: &mut AppState, _tx: &mut Tx) {
     // working tree behind the revision the canvas is showing.
     if !state.diff.open && !state.can_mutate() {
         state.panels.toast = Some(
-            "the history lens is showing a revision — return to the working tree first"
-                .to_string(),
+            "the history lens is showing a revision — return to the working tree first".to_string(),
         );
         return;
     }

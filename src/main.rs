@@ -34,6 +34,7 @@ mod history_view;
 mod layout;
 mod model;
 mod prose;
+mod replay;
 mod revisions;
 mod selection;
 mod settings;
@@ -217,6 +218,8 @@ mod conflict_resolve_tests;
 #[cfg(test)]
 mod history_tests;
 #[cfg(test)]
+mod stage1a_judge_tests;
+#[cfg(test)]
 mod stage1a_tests;
 #[cfg(test)]
-mod stage1a_judge_tests;
+mod stage4a_tests;

@@ -59,23 +59,17 @@ fn measure_nodes(node_count: usize) -> (f64, f64) {
     let store = SyntheticStore::new(node_count);
     let scratch = TempDir::new(&format!("stage1b-wheel-{node_count}"));
     let base_path = scratch.file(&format!("base-{node_count}.tree.json"));
-    let (base_tree, startup) = gui_tree_timed(
-        &base_path,
-        store.root(),
-        VIEWPORT,
-        &[],
-        TIMEOUT,
-    );
+    let (base_tree, startup) = gui_tree_timed(&base_path, store.root(), VIEWPORT, &[], TIMEOUT);
     let base_snapshot = TreeSnapshot::parse(&base_tree);
     assert!(
         base_snapshot.element_by_key("graph-canvas").is_some(),
         "synthetic {node_count}-node store must render the graph canvas"
     );
     assert!(
-        base_snapshot
-            .elements
-            .iter()
-            .any(|element| element.key.as_deref().is_some_and(|key| key.starts_with("card-"))),
+        base_snapshot.elements.iter().any(|element| element
+            .key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("card-"))),
         "synthetic {node_count}-node store must render cards"
     );
 
@@ -98,10 +92,10 @@ fn measure_nodes(node_count: usize) -> (f64, f64) {
         "wheel script tree must still have the graph canvas"
     );
     assert!(
-        snapshot
-            .elements
-            .iter()
-            .any(|element| element.key.as_deref().is_some_and(|key| key.starts_with("card-"))),
+        snapshot.elements.iter().any(|element| element
+            .key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("card-"))),
         "wheel script must leave cards visible"
     );
 
@@ -175,7 +169,9 @@ fn selection_and_search_on_300_nodes_stays_bounded() {
         "selection/search tree must keep the search field"
     );
     assert_eq!(
-        snapshot.element_by_key("search").and_then(|element| element.text.as_deref()),
+        snapshot
+            .element_by_key("search")
+            .and_then(|element| element.text.as_deref()),
         Some("storage"),
         "the scripted query should reach the search field"
     );

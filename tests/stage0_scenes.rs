@@ -76,7 +76,8 @@ fn every_scene_renders_a_png_and_trees_at_three_viewports() {
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
-        let bytes = fs::read(&png).unwrap_or_else(|error| panic!("scene {scene}: read PNG: {error}"));
+        let bytes =
+            fs::read(&png).unwrap_or_else(|error| panic!("scene {scene}: read PNG: {error}"));
         assert!(
             bytes.len() > 100,
             "scene {scene}: snapshot PNG suspiciously small ({} bytes)",
@@ -97,8 +98,15 @@ fn every_scene_renders_a_png_and_trees_at_three_viewports() {
                 &["--scene", scene],
             );
             let snapshot = TreeSnapshot::parse(&tree);
-            assert_eq!(snapshot.viewport, parse_size(size), "scene {scene} viewport");
-            assert!(!snapshot.elements.is_empty(), "scene {scene} rendered no elements");
+            assert_eq!(
+                snapshot.viewport,
+                parse_size(size),
+                "scene {scene} viewport"
+            );
+            assert!(
+                !snapshot.elements.is_empty(),
+                "scene {scene} rendered no elements"
+            );
             check_scene_key(scene, &snapshot);
         }
     }

@@ -465,9 +465,7 @@ fn details_inspector_lists_connector_pins() {
         }
     }
     let (expand, connector) = opened.unwrap_or_else(|| {
-        panic!(
-            "expanding a visible decision must reveal a connector card; tried {expand_keys:?}"
-        )
+        panic!("expanding a visible decision must reveal a connector card; tried {expand_keys:?}")
     });
     let node = &graph.nodes[&connector];
 
@@ -705,10 +703,7 @@ fn copying_the_id_shows_the_copied_toast() {
         "copied",
         &with_close(
             &base,
-            vec![
-                tap_at(0.1, &format!("card-{id}")),
-                tap_at(0.3, "copy-id"),
-            ],
+            vec![tap_at(0.1, &format!("card-{id}")), tap_at(0.3, "copy-id")],
         ),
         store,
     );
@@ -1121,8 +1116,10 @@ fn search_filters_the_graph_and_enter_selects_a_match() {
         .keys()
         .find(|id| details.contains(id.as_str()))
         .unwrap_or_else(|| {
-            panic!("Enter must select a matching card and show its id in the inspector
-{details}")
+            panic!(
+                "Enter must select a matching card and show its id in the inspector
+{details}"
+            )
         });
     let node = &graph.nodes[selected];
     let query = "objective";
@@ -1216,7 +1213,9 @@ fn card_context_menu_opens_the_claimed_file() {
 
     assert_key(&tree, "code-editor", "the card menu opens a claimed file");
     assert!(
-        texts_under_key(&tree, "editor-path").join("").contains(&claim),
+        texts_under_key(&tree, "editor-path")
+            .join("")
+            .contains(&claim),
         "the editor must show the claimed file, not another one\npath: {:?}",
         texts_under_key(&tree, "editor-path")
     );
@@ -1243,7 +1242,9 @@ fn claim_context_menu_opens_the_same_claimed_file() {
 
     assert_key(&tree, "code-editor", "the claim menu opens the file");
     assert!(
-        texts_under_key(&tree, "editor-path").join("").contains(&claim),
+        texts_under_key(&tree, "editor-path")
+            .join("")
+            .contains(&claim),
         "the claim menu must open the right-clicked claim\npath: {:?}",
         texts_under_key(&tree, "editor-path")
     );
@@ -1302,7 +1303,11 @@ fn card_context_menu_opens_the_rationale_file() {
         store,
     );
 
-    assert_key(&tree, "code-editor", "the card menu opens the rationale file");
+    assert_key(
+        &tree,
+        "code-editor",
+        "the card menu opens the rationale file",
+    );
     assert!(
         texts_under_key(&tree, "editor-path")
             .join("")
@@ -1320,7 +1325,8 @@ fn a_claim_symlink_cannot_escape_the_store_root() {
     let (_graph, store, id, claim, base) = claim_setup(&scratch);
     let outside = scratch.file("outside");
     fs::create_dir_all(&outside).expect("create the outside directory");
-    fs::write(outside.join("secret.md"), "PHASE4-SYMLINK-SECRET\n").expect("write the outside file");
+    fs::write(outside.join("secret.md"), "PHASE4-SYMLINK-SECRET\n")
+        .expect("write the outside file");
     symlink(&outside, store.join("linkdir")).expect("link a directory into the store");
     rename_claim(&store, &id, &claim, "linkdir/secret.md");
 

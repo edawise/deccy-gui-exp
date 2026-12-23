@@ -50,8 +50,16 @@ fn synthetic_store_is_clean_and_loads_in_gui() {
     assert_eq!(store.connectors.len(), 40);
     assert_eq!(store.claim_paths.len(), 100);
     for id in &store.nodes {
-        assert!(store.deccy_dir().join("nodes").join(format!("{id}.json")).is_file());
-        assert!(store.deccy_dir().join("rationale").join(format!("{id}.md")).is_file());
+        assert!(store
+            .deccy_dir()
+            .join("nodes")
+            .join(format!("{id}.json"))
+            .is_file());
+        assert!(store
+            .deccy_dir()
+            .join("rationale")
+            .join(format!("{id}.md"))
+            .is_file());
         let claim = &store.claim_paths[id];
         assert!(store.root().join(claim).is_file(), "claim {claim} missing");
     }
@@ -73,7 +81,10 @@ fn synthetic_store_is_clean_and_loads_in_gui() {
         "collisions",
         "orphans",
     ] {
-        assert_eq!(status[key], 0, "synthetic store {key} should be 0: {status}");
+        assert_eq!(
+            status[key], 0,
+            "synthetic store {key} should be 0: {status}"
+        );
     }
 
     let scratch = TempDir::new("synthetic-check");
@@ -118,7 +129,10 @@ fn git_fixture_has_branches_commits_and_working_tree_changes() {
         &fixture.feature_commit,
         &fixture.other_commit,
     ] {
-        assert!(commits.contains(commit), "commit {commit} not in log: {commits:?}");
+        assert!(
+            commits.contains(commit),
+            "commit {commit} not in log: {commits:?}"
+        );
     }
 
     let branches: BTreeSet<String> = fixture
@@ -127,7 +141,10 @@ fn git_fixture_has_branches_commits_and_working_tree_changes() {
         .map(str::to_string)
         .collect();
     for branch in ["main", "feature", "other"] {
-        assert!(branches.contains(branch), "missing branch {branch}: {branches:?}");
+        assert!(
+            branches.contains(branch),
+            "missing branch {branch}: {branches:?}"
+        );
     }
     assert_eq!(fixture.git(&["rev-parse", "--abbrev-ref", "HEAD"]), "main");
 
@@ -152,7 +169,10 @@ fn git_fixture_has_branches_commits_and_working_tree_changes() {
     let status_json = deccy_status_json(fixture.root());
     assert_eq!(status_json["ok"], Value::Bool(true), "{status_json}");
     assert_eq!(status_json["nodes"], 9, "{status_json}");
-    assert_eq!(status_json["drift"], 1, "F's uncommitted claim edit should drift: {status_json}");
+    assert_eq!(
+        status_json["drift"], 1,
+        "F's uncommitted claim edit should drift: {status_json}"
+    );
     assert_eq!(status_json["stale"], 0, "{status_json}");
     assert_eq!(status_json["unpinned"], 0, "{status_json}");
     assert_eq!(status_json["broken"], 0, "{status_json}");

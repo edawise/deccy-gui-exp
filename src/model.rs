@@ -710,16 +710,18 @@ impl Model {
 /// are the base's. The function is pure: `base` is never mutated, and applying it twice equals
 /// applying it once.
 pub fn with_removed(base: &Model, from: &deccy::diff::Snapshot) -> Model {
-    let mut out = base.clone();
-    // "From-only" is decided against the base's own nodes, never against the snapshot: an id
-    // the working tree already owns keeps the card it has.
-    let from_only: Vec<String> = from
-        .nodes
-        .keys()
-        .filter(|id| !base.nodes.contains_key(*id))
-        .cloned()
-        .collect();
+    with_removed_snapshots(base, &[from])
+}
 
+/// Like [`with_removed`], but merges removed cards from several base snapshots.
+///
+/// Each snapshot contributes one card per id absent from `base`'s own nodes, with duplicate ids
+/// across snapshots added once. Connector edges from every snapshot are merged by `(from, to)`
+/// and end without duplicates. Ghosts replaced by a new card are pruned, `order` is re-sorted
+/// and every `short` is recomputed once over nodes plus ghosts. An empty snapshot list returns
+/// the base unchanged, and reapplying the same snapshots is idempotent.
+pub fn with_removed_snapshots(base: &Model, from: &[&deccy::diff::Snapshot]) -> Model {
+    let mut out = base.clone();
     let pin_row = |pin: &deccy::record::Pin| PinRow {
         target: pin.id.clone(),
         at: pin.at.clone(),
@@ -727,90 +729,108 @@ pub fn with_removed(base: &Model, from: &deccy::diff::Snapshot) -> Model {
         unpinned: pin.at == "current",
         dangling: false,
     };
-    for id in &from_only {
-        let Some(entry) = from.nodes.get(id) else {
-            continue;
-        };
-        let record = &entry.node.record;
-        out.nodes.insert(
-            id.clone(),
-            VisNode {
-                id: id.clone(),
-                // Filled in below, once every id the projection knows is settled.
-                short: String::new(),
-                kind: record.kind,
-                kind_type: record.kind_type.clone(),
-                title: record.title.clone(),
-                digest: entry.digest.clone(),
-                rationale: record.rationale.clone(),
-                claims: record
-                    .claims
-                    .iter()
-                    .map(|(path, at)| ClaimRow {
-                        path: path.clone(),
-                        at: at.clone(),
-                        drift: None,
-                        missing: None,
-                    })
-                    .collect(),
-                head: record.head.iter().map(pin_row).collect(),
-                tail: record.tail.iter().map(pin_row).collect(),
-                bad: Badness::default(),
-                findings: Vec::new(),
-            },
-        );
-    }
 
-    // A removed connector's pins draw the same pairs the working tree would have drawn.
-    for id in &from_only {
-        let Some(entry) = from.nodes.get(id) else {
-            continue;
-        };
-        let record = &entry.node.record;
-        if record.kind != deccy::record::Kind::Connector {
-            continue;
-        }
-        for (end, pins) in [
-            (End::Head, record.head.as_slice()),
-            (End::Tail, record.tail.as_slice()),
-        ] {
-            for pin in pins {
-                if pin.id == *id {
-                    continue; // self-pins are a flag, not an edge
-                }
-                let (from_id, to_id) = match end {
-                    End::Head => (id.clone(), pin.id.clone()),
-                    End::Tail => (pin.id.clone(), id.clone()),
-                };
-                let existing = out
-                    .edges
-                    .iter()
-                    .position(|edge| edge.from == from_id && edge.to == to_id);
-                match existing {
-                    // Merging only ever adds the end: an existing edge keeps its own flags.
-                    Some(index) => {
-                        if !out.edges[index].ends.contains(&end) {
-                            out.edges[index].ends.push(end);
-                        }
+    let mut added_ids: Vec<String> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    for snapshot in from {
+        // "From-only" is decided against the base's own nodes, never against the
+        // accumulated snapshots: an id the working tree already owns keeps its card.
+        let from_only: Vec<String> = snapshot
+            .nodes
+            .keys()
+            .filter(|id| !base.nodes.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in &from_only {
+            if seen_ids.insert(id.clone()) {
+                added_ids.push(id.clone());
+            }
+            let Some(entry) = snapshot.nodes.get(id) else {
+                continue;
+            };
+            if out.nodes.contains_key(id) {
+                // A duplicate id across snapshots keeps the first card.
+            } else {
+                let record = &entry.node.record;
+                out.nodes.insert(
+                    id.clone(),
+                    VisNode {
+                        id: id.clone(),
+                        // Filled in below, once every id the projection knows is settled.
+                        short: String::new(),
+                        kind: record.kind,
+                        kind_type: record.kind_type.clone(),
+                        title: record.title.clone(),
+                        digest: entry.digest.clone(),
+                        rationale: record.rationale.clone(),
+                        claims: record
+                            .claims
+                            .iter()
+                            .map(|(path, at)| ClaimRow {
+                                path: path.clone(),
+                                at: at.clone(),
+                                drift: None,
+                                missing: None,
+                            })
+                            .collect(),
+                        head: record.head.iter().map(pin_row).collect(),
+                        tail: record.tail.iter().map(pin_row).collect(),
+                        bad: Badness::default(),
+                        findings: Vec::new(),
+                    },
+                );
+            }
+            // A removed connector's pins draw the same pairs the working tree would have drawn.
+            let record = &entry.node.record;
+            if record.kind != deccy::record::Kind::Connector {
+                continue;
+            }
+            for (end, pins) in [
+                (End::Head, record.head.as_slice()),
+                (End::Tail, record.tail.as_slice()),
+            ] {
+                for pin in pins {
+                    if pin.id == *id {
+                        continue; // self-pins are a flag, not an edge
                     }
-                    None => out.edges.push(VisEdge {
-                        from: from_id,
-                        to: to_id,
-                        ends: vec![end],
-                        stale: false,
-                        unpinned: false,
-                        cycle: false,
-                        dangling: false,
-                    }),
+                    let (from_id, to_id) = match end {
+                        End::Head => (id.clone(), pin.id.clone()),
+                        End::Tail => (pin.id.clone(), id.clone()),
+                    };
+                    let existing = out
+                        .edges
+                        .iter()
+                        .position(|edge| edge.from == from_id && edge.to == to_id);
+                    match existing {
+                        // Merging only ever adds the end: an existing edge keeps its own flags.
+                        Some(index) => {
+                            if !out.edges[index].ends.contains(&end) {
+                                out.edges[index].ends.push(end);
+                            }
+                        }
+                        None => out.edges.push(VisEdge {
+                            from: from_id,
+                            to: to_id,
+                            ends: vec![end],
+                            stale: false,
+                            unpinned: false,
+                            cycle: false,
+                            dangling: false,
+                        }),
+                    }
                 }
             }
         }
     }
 
+    if added_ids.is_empty() {
+        return out;
+    }
+
     // The card a removed id now has makes its ghost redundant; every other ghost stays.
     out.ghosts.retain(|id, _| !out.nodes.contains_key(id));
 
-    out.order.extend(from_only.iter().cloned());
+    out.order.extend(added_ids);
     let nodes = &out.nodes;
     out.order.sort_by(|left, right| {
         let rank = |id: &String| match nodes.get(id).map(|node| node.kind) {

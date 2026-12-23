@@ -135,7 +135,6 @@ impl Viewport {
     }
 }
 
-
 /// World-space graph geometry for the canvas shape layer.
 ///
 /// All coordinates are local to the world container: the layout's world bounds
@@ -205,10 +204,7 @@ pub fn world_geometry(layout: &Layout, arrow_size: f32) -> WorldGeometry {
                     .map(|(x, y)| [x - ox, y - oy])
                     .collect()
             } else {
-                edge.path
-                    .iter()
-                    .map(|(x, y)| [x - ox, y - oy])
-                    .collect()
+                edge.path.iter().map(|(x, y)| [x - ox, y - oy]).collect()
             };
             if points.len() < 2 {
                 return None;

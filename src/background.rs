@@ -24,11 +24,9 @@ use crate::agent_run::{AgentEvent, AgentSession};
 use crate::agent_ui::{self, AgentStatus};
 use crate::app_state::{AppState, DrawerTab, TextDiffStatus, TextDiffView};
 use crate::diff_engine::{self, DiffRequest, DiffResult, DiffSide, TextDiff, MAX_TEXT_BYTES};
-use crate::model::Model;
 use crate::history::{EdgeKey, RequestId};
-use crate::history_view::{
-    history_rows, layer_from_result, side_from_revision, HistoryListing,
-};
+use crate::history_view::{history_rows, layer_from_result, side_from_revision, HistoryListing};
+use crate::model::Model;
 use crate::revisions::{self, HistoryEntry, HistoryRef};
 use crate::watch::{self, Watcher};
 
@@ -312,8 +310,7 @@ pub(crate) fn start_history_lens(state: &mut AppState) {
 }
 
 fn apply_history_lens(state: &mut AppState, answer: HistoryLensResult) {
-    state
-        .apply_history_lens_answer(answer.generation, answer.result);
+    state.apply_history_lens_answer(answer.generation, answer.result);
 }
 
 /// Prefetch every missing edge of an anchored history range, nearest focus first.
@@ -370,8 +367,8 @@ pub(crate) fn start_history_range(state: &mut AppState) {
                     from: side_from_revision(edge.parent()),
                     to: side_from_revision(edge.child()),
                 };
-                let result = diff_engine::compute(&root, &path, &ask)
-                    .map_err(|error| error.to_string());
+                let result =
+                    diff_engine::compute(&root, &path, &ask).map_err(|error| error.to_string());
                 let answer = HistoryRangeAnswer {
                     request,
                     edge,
@@ -403,10 +400,9 @@ fn apply_history_range(state: &mut AppState, answer: HistoryRangeAnswer) {
                     | crate::history::CacheStatus::Replaced
                     | crate::history::CacheStatus::Unchanged
             ) {
-                state.history.store_lens_result(
-                    answer.edge.clone(),
-                    std::rc::Rc::new(result),
-                );
+                state
+                    .history
+                    .store_lens_result(answer.edge.clone(), std::rc::Rc::new(result));
             }
             let dag = state.history.dag();
             let base = state.expansion.expanded().clone();
@@ -626,8 +622,7 @@ pub(crate) fn start_diff_text(state: &mut AppState, node: &str, path: &str, titl
     // A dirty editor owns the centre and refuses the viewer; a clean one is
     // fine and still paints over the viewer until it closes.
     if state.editor.open && state.editor.dirty {
-        state.panels.toast =
-            Some("unsaved changes: save or close the editor first".to_string());
+        state.panels.toast = Some("unsaved changes: save or close the editor first".to_string());
         return;
     }
     // Clicking the already-open fact toggles the viewer closed.
@@ -861,9 +856,8 @@ pub(crate) fn start_conflict_resolve(state: &mut AppState, request: ResolveReque
     }
     // One writer at a time: a running CLI action or agent blocks resolution.
     if state.running.is_some() || state.agent.running {
-        state.conflicts.notice = Some(
-            "busy: an action or agent is running; conflict resolution refused".to_string(),
-        );
+        state.conflicts.notice =
+            Some("busy: an action or agent is running; conflict resolution refused".to_string());
         state.conflicts.notice_error = true;
         return;
     }

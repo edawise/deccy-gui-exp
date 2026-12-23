@@ -200,11 +200,18 @@ fn condensed_small_diamond_chain_keeps_the_condensed_edge_and_flags() {
         BTreeSet::from([start.clone(), end.clone()]),
         "only the decision endpoints should be visible with hide_connectors"
     );
-    assert_eq!(result.edges.len(), 1, "parallel connector paths must condense to one edge");
+    assert_eq!(
+        result.edges.len(),
+        1,
+        "parallel connector paths must condense to one edge"
+    );
     let only = &result.edges[0];
     assert_eq!(only.from, start);
     assert_eq!(only.to, end);
-    assert!(only.flags.stale, "flags along the condensed path must be ORed");
+    assert!(
+        only.flags.stale,
+        "flags along the condensed path must be ORed"
+    );
     assert_visible_edge_invariants(&result, &start, &end);
 }
 
@@ -243,7 +250,9 @@ fn condensed_plans_chain_of_diamonds_completes_quickly() {
 
 fn clustered_model(node_count: usize, type_count: usize, edges_per_node: usize) -> Model {
     let types = ["storage", "model", "schema", "architecture", "framework"];
-    let ids: Vec<String> = (0..node_count).map(|index| format!("decision-{index:04}")).collect();
+    let ids: Vec<String> = (0..node_count)
+        .map(|index| format!("decision-{index:04}"))
+        .collect();
     let nodes: Vec<VisNode> = ids
         .iter()
         .enumerate()
@@ -336,7 +345,10 @@ fn cluster_layout_seventy_nodes_completes_within_three_seconds() {
             );
             let actual_ids: BTreeSet<String> =
                 result.cards.iter().map(|card| card.id.clone()).collect();
-            assert_eq!(actual_ids, expected_ids, "cluster layout must keep every card");
+            assert_eq!(
+                actual_ids, expected_ids,
+                "cluster layout must keep every card"
+            );
             assert_eq!(
                 result.cards.len(),
                 expected_ids.len(),
@@ -347,7 +359,10 @@ fn cluster_layout_seventy_nodes_completes_within_three_seconds() {
                 .iter()
                 .map(|edge| (edge.from.clone(), edge.to.clone()))
                 .collect();
-            assert_eq!(actual_edges, expected_edges, "cluster layout must keep every edge once");
+            assert_eq!(
+                actual_edges, expected_edges,
+                "cluster layout must keep every edge once"
+            );
             for edge in &result.edges {
                 assert!(
                     edge.path.len() >= 2,
@@ -398,8 +413,7 @@ fn large_three_hundred_node_layouts_stay_bounded() {
     let started = Instant::now();
     thread::spawn(move || {
         let flow = layout::layout_visible(&input, &BTreeMap::new(), false);
-        let grouped =
-            layout::layout_by_type_with_visible(&input, false, &visible);
+        let grouped = layout::layout_by_type_with_visible(&input, false, &visible);
         let _ = tx.send((flow, grouped));
     });
     match rx.recv_timeout(Duration::from_secs(8)) {
@@ -428,9 +442,9 @@ fn large_three_hundred_node_layouts_stay_bounded() {
                 );
             }
         }
-        Err(error) => panic!(
-            "300-node flow + grouped layouts did not finish within 8s ({error:?})"
-        ),
+        Err(error) => {
+            panic!("300-node flow + grouped layouts did not finish within 8s ({error:?})")
+        }
     }
 }
 
@@ -478,10 +492,7 @@ fn history_fixture(branch_count: usize, chain_len: usize, nodes_per_layer: usize
         let mut parent = root.clone();
         for step in 0..chain_len {
             let revision = format!("b{branch_index}rev{step:04}");
-            let edge = EdgeKey::new(
-                RevisionId::commit(&parent),
-                RevisionId::commit(&revision),
-            );
+            let edge = EdgeKey::new(RevisionId::commit(&parent), RevisionId::commit(&revision));
             let mut layer = ChangeLayer::new(edge, RevisionId::commit(&revision));
             for node_offset in 0..nodes_per_layer {
                 let node = format!("node-{node_offset:03}");
@@ -535,12 +546,24 @@ fn history_derived_reads_do_not_recompute_layers_on_every_call() {
     // Correctness baseline: the composed state/marks actually contain the cached
     // layers' data, so an implementation cannot "speed up" by returning empties.
     let state = view.contributed_state(&dag);
-    assert_eq!(state.len(), 80, "contributed state should hold all 80 nodes");
+    assert_eq!(
+        state.len(),
+        80,
+        "contributed state should hold all 80 nodes"
+    );
     assert!(state.contains(sample_node));
     let marks = view.range_marks(&dag);
-    assert_eq!(marks.len(), 80, "range marks should cover every recorded node");
+    assert_eq!(
+        marks.len(),
+        80,
+        "range marks should cover every recorded node"
+    );
     let paths = view.range_paths(&dag);
-    assert_eq!(paths.len(), 80, "range paths should cover every recorded node");
+    assert_eq!(
+        paths.len(),
+        80,
+        "range paths should cover every recorded node"
+    );
     let stack = view
         .stack_info(&dag, sample_node)
         .expect("sample node stack");

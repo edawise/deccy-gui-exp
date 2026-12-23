@@ -25,24 +25,23 @@ use crate::diff_engine::{DiffLine, DiffRequest, DiffResult, DiffSide};
 use crate::editor_state::EditorState;
 use crate::expansion::ExpansionState;
 use crate::field::Field;
+use crate::graph::WorldGeometry;
 use crate::graph_cache::{
-    read_cache, write_cache, GraphCache, NeighbourhoodKey, SettingsKey, VisibleIdsKey,
-    VisibleKey,
+    read_cache, write_cache, GraphCache, NeighbourhoodKey, SettingsKey, VisibleIdsKey, VisibleKey,
 };
 use crate::history::{RevealConfig, RevisionId};
 use crate::history_view::{
     side_from_revision, HistoryListing, HistoryVersionEntry, HistoryVersions, HistoryView,
     StackInfo,
 };
-use crate::graph::WorldGeometry;
 use crate::layout::{self, Layout};
 use crate::model::{Level, Model, VisNode};
 use crate::selection::Selection;
 use crate::settings::{self, GroupLayout, Settings};
 use crate::terminal::{Session, Size, TermSelection};
 use crate::watch::{ReloadState, Watcher};
-use rune as ru;
 use ru::{Live, LiveText};
+use rune as ru;
 
 /// Default right rail width and drawer height, in points.
 pub(crate) const DEFAULT_RIGHT_W: f32 = 380.0;
@@ -704,7 +703,9 @@ impl AppState {
         if self.diff.open {
             self.diff.result.as_ref()
         } else {
-            self.history_lens.as_ref().and_then(|lens| lens.result.as_ref())
+            self.history_lens
+                .as_ref()
+                .and_then(|lens| lens.result.as_ref())
         }
     }
 
@@ -713,7 +714,9 @@ impl AppState {
         if self.diff.open {
             self.diff.text.as_ref()
         } else {
-            self.history_lens.as_ref().and_then(|lens| lens.text.as_ref())
+            self.history_lens
+                .as_ref()
+                .and_then(|lens| lens.text.as_ref())
         }
     }
 
@@ -794,9 +797,7 @@ impl AppState {
     /// hide-evaluation setting.
     pub(crate) fn graph_visible_nodes(&self) -> Rc<BTreeSet<String>> {
         let key = self.visible_key();
-        if let Some(cached) =
-            read_cache(&self.graph_cache, |cache| cache.visible_nodes.get(&key))
-        {
+        if let Some(cached) = read_cache(&self.graph_cache, |cache| cache.visible_nodes.get(&key)) {
             return cached;
         }
         let expansion = self.effective_expansion();
@@ -818,9 +819,7 @@ impl AppState {
     /// Store nodes in rail order with hidden evaluation connectors dropped.
     pub(crate) fn cached_store_order(&self) -> Rc<Vec<String>> {
         let key = (self.active_model_rev, self.settings_key());
-        if let Some(cached) =
-            read_cache(&self.graph_cache, |cache| cache.store_order.get(&key))
-        {
+        if let Some(cached) = read_cache(&self.graph_cache, |cache| cache.store_order.get(&key)) {
             return cached;
         }
         let value = Rc::new(match self.active_model() {
@@ -864,11 +863,11 @@ impl AppState {
         value
     }
 
-    fn cached_search_index(&self) -> Rc<std::collections::BTreeMap<String, crate::graph_cache::SearchHaystack>> {
+    fn cached_search_index(
+        &self,
+    ) -> Rc<std::collections::BTreeMap<String, crate::graph_cache::SearchHaystack>> {
         let key = self.active_model_rev;
-        if let Some(cached) =
-            read_cache(&self.graph_cache, |cache| cache.search_index.get(&key))
-        {
+        if let Some(cached) = read_cache(&self.graph_cache, |cache| cache.search_index.get(&key)) {
             return cached;
         }
         let value = Rc::new(match self.active_model() {
@@ -896,9 +895,7 @@ impl AppState {
             filters: self.panels.filters,
             search: self.panels.search.clone(),
         };
-        if let Some(cached) =
-            read_cache(&self.graph_cache, |cache| cache.visible_ids.get(&key))
-        {
+        if let Some(cached) = read_cache(&self.graph_cache, |cache| cache.visible_ids.get(&key)) {
             return cached;
         }
         let query = self.panels.search.trim().to_lowercase();
@@ -926,9 +923,7 @@ impl AppState {
 
     fn cached_adjacency(&self) -> Rc<std::collections::BTreeMap<String, BTreeSet<String>>> {
         let key = self.active_model_rev;
-        if let Some(cached) =
-            read_cache(&self.graph_cache, |cache| cache.adjacency.get(&key))
-        {
+        if let Some(cached) = read_cache(&self.graph_cache, |cache| cache.adjacency.get(&key)) {
             return cached;
         }
         let value = Rc::new(match self.active_model() {
@@ -948,9 +943,7 @@ impl AppState {
             settings: self.settings_key(),
             selection: self.selection.clone(),
         };
-        if let Some(cached) =
-            read_cache(&self.graph_cache, |cache| cache.neighbourhood.get(&key))
-        {
+        if let Some(cached) = read_cache(&self.graph_cache, |cache| cache.neighbourhood.get(&key)) {
             return cached;
         }
         let value = match self.active_model() {
@@ -991,9 +984,7 @@ impl AppState {
             return;
         }
         let built = {
-            let model = self
-                .active_model()
-                .expect("active model checked above");
+            let model = self.active_model().expect("active model checked above");
             let hide = self.settings.hide_evaluation;
             let visible = self.graph_visible_nodes();
             let layout = if self.settings.group_by_type {
@@ -1062,9 +1053,10 @@ impl AppState {
             .as_ref()
             .map(|layout| (layout.bounds.x, layout.bounds.y))
             .unwrap_or((0.0, 0.0));
-        self.graph
-            .cam_pan
-            .set([viewport.pan.0 + ox * viewport.zoom, viewport.pan.1 + oy * viewport.zoom]);
+        self.graph.cam_pan.set([
+            viewport.pan.0 + ox * viewport.zoom,
+            viewport.pan.1 + oy * viewport.zoom,
+        ]);
         self.graph.cam_zoom.set(viewport.zoom);
         self.graph
             .zoom_text
@@ -1212,9 +1204,10 @@ impl AppState {
                     // Working-tree history content is generation-scoped: a store
                     // reload invalidates its lens answer while immutable revision
                     // layers stay cached.
-                    let working_lens = self.history_lens.as_ref().is_some_and(|lens| {
-                        matches!(lens.request.to, DiffSide::WorkingTree)
-                    });
+                    let working_lens = self
+                        .history_lens
+                        .as_ref()
+                        .is_some_and(|lens| matches!(lens.request.to, DiffSide::WorkingTree));
                     let working_focus = self.history.scope().is_working_tree();
                     self.history.bump_working();
                     if working_lens || working_focus {
@@ -1485,12 +1478,7 @@ impl AppState {
 
     /// Return the history focus to the working tree and drop the temporary reveal.
     pub(crate) fn focus_history_working_tree(&mut self) {
-        if let Some(branch) = self
-            .history
-            .selection()
-            .primary()
-            .map(str::to_string)
-        {
+        if let Some(branch) = self.history.selection().primary().map(str::to_string) {
             self.history.focus_working_tree(&branch);
         }
         self.apply_history_focus();
@@ -1657,8 +1645,7 @@ impl AppState {
                 }
                 return;
             };
-            let base =
-                Model::from_snapshot(&working.root, &result.to_snapshot, working.vcs);
+            let base = Model::from_snapshot(&working.root, &result.to_snapshot, working.vcs);
             Some(crate::model::with_removed(&base, &result.from_snapshot))
         } else {
             // The working model is already the active model; no clone needed.
@@ -1698,10 +1685,13 @@ impl AppState {
             self.history_range_rx = None;
         }
 
-        let request = self.history.lens_request(&dag).map(|(from, to)| DiffRequest {
-            from: side_from_revision(&from),
-            to: side_from_revision(&to),
-        });
+        let request = self
+            .history
+            .lens_request(&dag)
+            .map(|(from, to)| DiffRequest {
+                from: side_from_revision(&from),
+                to: side_from_revision(&to),
+            });
         let Some(request) = request else {
             self.history_lens = None;
             self.history_lens_latest.cancel();
@@ -1814,7 +1804,8 @@ impl AppState {
                 if working {
                     let key = self.history.working_key();
                     self.history.set_working_layer(key, layer);
-                    self.history.set_working_result(key, edge, std::rc::Rc::new(result));
+                    self.history
+                        .set_working_result(key, edge, std::rc::Rc::new(result));
                 } else {
                     if let Some(request) = self.history_request.take() {
                         self.history.apply_answer(request, layer);
@@ -1824,7 +1815,10 @@ impl AppState {
                 }
                 let dag = self.history.dag();
                 let base = self.expansion.expanded().clone();
-                let revealed = self.history.reveal(&dag, &base, RevealConfig::new(64)).revealed;
+                let revealed = self
+                    .history
+                    .reveal(&dag, &base, RevealConfig::new(64))
+                    .revealed;
                 self.set_history_auto(revealed);
                 let follow = self.history_lens.as_ref().is_some_and(|lens| lens.follow);
                 self.refresh_history_display();
@@ -1850,12 +1844,13 @@ impl AppState {
             return None;
         }
         let document = self.conflicts.document.as_ref()?;
-        let selected_row = self.conflicts.selected.and_then(|index| {
-            match &self.conflicts.state {
+        let selected_row = self
+            .conflicts
+            .selected
+            .and_then(|index| match &self.conflicts.state {
                 ConflictState::Ready(rows) => rows.get(index),
                 _ => None,
-            }
-        });
+            });
         Some(match selected_row {
             Some(row) => crate::conflicts::ConflictStack::for_row(row, document),
             None => crate::conflicts::ConflictStack::from_document(document),

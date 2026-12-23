@@ -145,12 +145,9 @@ pub(crate) fn terminal_tab(state: &AppState, t: &Theme) -> El {
                     (None, true) => span_start = Some(col_index),
                     (Some(start), false) => {
                         grid = grid.child(
-                            el().absolute(
-                                start as f32 * cell_w,
-                                f32::from(row_index) * cell_h,
-                            )
-                            .size((col_index - start) as f32 * cell_w, cell_h)
-                            .fill(t.selection),
+                            el().absolute(start as f32 * cell_w, f32::from(row_index) * cell_h)
+                                .size((col_index - start) as f32 * cell_w, cell_h)
+                                .fill(t.selection),
                         );
                         span_start = None;
                     }
@@ -330,10 +327,8 @@ fn on_drag(state: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx) {
                 match &mut state.terminal.selection {
                     Some(selection) => selection.head = cell,
                     None => {
-                        state.terminal.selection = Some(terminal::TermSelection {
-                            anchor,
-                            head: cell,
-                        });
+                        state.terminal.selection =
+                            Some(terminal::TermSelection { anchor, head: cell });
                     }
                 }
             }

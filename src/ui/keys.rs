@@ -79,56 +79,53 @@ pub fn on_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Text(text) if !tx.text_focused() => {
-            let plain = !event.mods.ctrl
-                && !event.mods.alt
-                && !event.mods.cmd
-                && !event.mods.shift;
+            let plain = !event.mods.ctrl && !event.mods.alt && !event.mods.cmd && !event.mods.shift;
             match text.as_str() {
-            "/" => {
-                tx.focus("search", true);
-                true
-            }
-            "j" => {
-                move_selection(state, 1);
-                true
-            }
-            "k" => {
-                move_selection(state, -1);
-                true
-            }
-            "r" => {
-                state.request_reload();
-                true
-            }
-            "v" => {
-                crate::background::start_action(state, Action::Validate);
-                true
-            }
-            "f" => {
-                fit_graph(state);
-                true
-            }
-            "h" if plain => {
-                state.panels.history_overlay_open = !state.panels.history_overlay_open;
-                true
-            }
-            "d" => {
-                state.toggle_diff();
-                true
-            }
-            "c" => {
-                state.toggle_conflict_mode();
-                true
-            }
-            "[" if plain => {
-                state.history_previous_change();
-                true
-            }
-            "]" if plain => {
-                state.history_next_change();
-                true
-            }
-            _ => false,
+                "/" => {
+                    tx.focus("search", true);
+                    true
+                }
+                "j" => {
+                    move_selection(state, 1);
+                    true
+                }
+                "k" => {
+                    move_selection(state, -1);
+                    true
+                }
+                "r" => {
+                    state.request_reload();
+                    true
+                }
+                "v" => {
+                    crate::background::start_action(state, Action::Validate);
+                    true
+                }
+                "f" => {
+                    fit_graph(state);
+                    true
+                }
+                "h" if plain => {
+                    state.panels.history_overlay_open = !state.panels.history_overlay_open;
+                    true
+                }
+                "d" => {
+                    state.toggle_diff();
+                    true
+                }
+                "c" => {
+                    state.toggle_conflict_mode();
+                    true
+                }
+                "[" if plain => {
+                    state.history_previous_change();
+                    true
+                }
+                "]" if plain => {
+                    state.history_next_change();
+                    true
+                }
+                _ => false,
             }
         }
         _ => false,

@@ -265,7 +265,10 @@ fn first_parent_path_terminates_at_root_or_missing_head() {
 #[test]
 fn range_revisions_excludes_base_and_its_ancestors_in_dag_order() {
     let dag = dag();
-    assert_eq!(dag.range_revisions("r", "m"), strings(&["a", "b", "c", "m"]));
+    assert_eq!(
+        dag.range_revisions("r", "m"),
+        strings(&["a", "b", "c", "m"])
+    );
     assert_eq!(dag.range_revisions("a", "m"), strings(&["b", "c", "m"]));
     assert!(dag.range_revisions("m", "m").is_empty());
 }
@@ -646,7 +649,6 @@ fn reveal_respects_cap_for_large_ranges() {
     assert_eq!(exact.revealed, set(&["a", "b", "c", "r"]));
     assert!(!exact.capped);
 }
-
 
 // ---- adversarial cases added by review -----------------------------------
 

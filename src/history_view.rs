@@ -520,9 +520,7 @@ impl HistoryView {
             }
         }
         let value = Rc::new(filtered);
-        self.derived
-            .borrow_mut()
-            .filtered_branches = Some(value.clone());
+        self.derived.borrow_mut().filtered_branches = Some(value.clone());
         value
     }
 
@@ -982,14 +980,7 @@ impl HistoryView {
                 let Some(kind) = layer.fact(&node) else {
                     continue;
                 };
-                paths.insert(
-                    path.clone(),
-                    HistoryPath {
-                        node,
-                        path,
-                        kind,
-                    },
-                );
+                paths.insert(path.clone(), HistoryPath { node, path, kind });
             }
         }
         paths.into_values().collect()
@@ -1084,11 +1075,7 @@ impl HistoryView {
         if let Some(cached) = self.derived.borrow().breadcrumb.clone() {
             return cached;
         }
-        let branch = self
-            .selection
-            .primary()
-            .unwrap_or("")
-            .to_string();
+        let branch = self.selection.primary().unwrap_or("").to_string();
         let change = match self.focus() {
             RevisionId::Commit(id) => id,
             RevisionId::WorkingTree => "working tree".to_string(),
@@ -1187,7 +1174,10 @@ impl HistoryView {
                 .parents(revision)
                 .and_then(|parents| parents.first())
                 .map(|parent| {
-                    vec![EdgeKey::new(RevisionId::commit(parent), cursor.focus().clone())]
+                    vec![EdgeKey::new(
+                        RevisionId::commit(parent),
+                        cursor.focus().clone(),
+                    )]
                 })
                 .unwrap_or_default(),
             RevisionId::WorkingTree => vec![EdgeKey::new(
@@ -1294,11 +1284,7 @@ impl HistoryView {
     }
 
     /// The working-tree layer for `key` and `edge`, if both are current.
-    pub fn working_layer(
-        &self,
-        key: WorkingTreeKey,
-        edge: &EdgeKey,
-    ) -> Option<&ChangeLayer> {
+    pub fn working_layer(&self, key: WorkingTreeKey, edge: &EdgeKey) -> Option<&ChangeLayer> {
         self.cache.working_tree_for(key, edge)
     }
 
@@ -1349,8 +1335,7 @@ impl HistoryView {
     /// its current generation and edge rather than the immutable revision cache.
     pub fn cached_layer(&self, edge: &EdgeKey) -> Option<&ChangeLayer> {
         if edge.child().is_working_tree() {
-            self.cache
-                .working_tree_for(self.cache.working_key(), edge)
+            self.cache.working_tree_for(self.cache.working_key(), edge)
         } else {
             self.cache.layer(edge)
         }
@@ -1513,7 +1498,6 @@ fn result_from_layer(layer: &ChangeLayer) -> DiffResult {
     }
 }
 
-
 /// The first `len` characters of `text`, used for abbreviated revision labels.
 pub(crate) fn short(text: &str, len: usize) -> &str {
     match text.char_indices().nth(len) {
@@ -1576,7 +1560,6 @@ pub(crate) fn history_rows(
     }
     rows
 }
-
 
 /// The pure history revision behind one diff side.
 pub(crate) fn revision_from_side(side: &DiffSide) -> RevisionId {

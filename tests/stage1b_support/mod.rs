@@ -49,10 +49,7 @@ pub fn run_bounded(bin: &str, args: &[&str], timeout: Duration) -> Output {
                     let _ = child.wait();
                     let _ = stdout_thread.join();
                     let _ = stderr_thread.join();
-                    panic!(
-                        "deccy-gui {:?} did not finish within {:?}",
-                        args, timeout
-                    );
+                    panic!("deccy-gui {:?} did not finish within {:?}", args, timeout);
                 }
                 thread::sleep(Duration::from_millis(2));
             }

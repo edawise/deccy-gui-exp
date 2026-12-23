@@ -21,13 +21,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 
 fn tree_of(scratch: &TempDir, name: &str, extra: &[&str]) -> String {
     let path = scratch.file(name);
-    stage1b_support::gui_tree_bounded(
-        &path,
-        Path::new(STORE),
-        VIEWPORT,
-        extra,
-        TIMEOUT,
-    )
+    stage1b_support::gui_tree_bounded(&path, Path::new(STORE), VIEWPORT, extra, TIMEOUT)
 }
 
 fn script_tree(scratch: &TempDir, name: &str, script: &str, extra: &[&str]) -> String {
@@ -51,7 +45,8 @@ fn card_rects(s: &TreeSnapshot) -> BTreeMap<String, Rect> {
         .iter()
         .filter_map(|element| {
             let key = element.key.as_deref()?;
-            key.starts_with("card-").then(|| (key.to_string(), element.rect))
+            key.starts_with("card-")
+                .then(|| (key.to_string(), element.rect))
         })
         .collect()
 }
@@ -84,10 +79,7 @@ fn center(rect: &Rect) -> (f32, f32) {
 }
 
 fn point_in_rect(point: (f32, f32), rect: &Rect) -> bool {
-    point.0 >= rect.x
-        && point.0 <= rect.right()
-        && point.1 >= rect.y
-        && point.1 <= rect.bottom()
+    point.0 >= rect.x && point.0 <= rect.right() && point.1 >= rect.y && point.1 <= rect.bottom()
 }
 
 fn empty_canvas_point(s: &TreeSnapshot) -> (f32, f32) {
@@ -105,7 +97,10 @@ fn empty_canvas_point(s: &TreeSnapshot) -> (f32, f32) {
         .collect();
     for gy in 0..60 {
         for gx in 0..80 {
-            let point = (canvas.x + 6.0 + gx as f32 * 10.0, canvas.y + 6.0 + gy as f32 * 10.0);
+            let point = (
+                canvas.x + 6.0 + gx as f32 * 10.0,
+                canvas.y + 6.0 + gy as f32 * 10.0,
+            );
             if point.0 > canvas.right() - 6.0 || point.1 > canvas.bottom() - 6.0 {
                 continue;
             }
@@ -198,7 +193,8 @@ fn wheel_zoom_in_and_out_then_tap_selects_the_card_at_screen_position() {
     let base = snapshot(&base_tree);
     let base_cards = card_rects(&base);
 
-    let zoom_in = script_json(&[json!({"t": 0.1, "type": "wheel", "key": "graph-canvas", "dy": -120})]);
+    let zoom_in =
+        script_json(&[json!({"t": 0.1, "type": "wheel", "key": "graph-canvas", "dy": -120})]);
     let zoom_in_tree = script_tree(&scratch, "zoom-in", &zoom_in, &[]);
     let zoom_in_snap = snapshot(&zoom_in_tree);
     let zoom_in_cards = card_rects(&zoom_in_snap);
@@ -287,7 +283,12 @@ fn pan_then_tap_selects_the_card_under_the_pointer() {
     let (cx, cy) = center(&card_rect);
     let mut events = pan_events;
     events.push(json!({"t": 0.4, "type": "tap", "x": cx, "y": cy}));
-    let tapped = snapshot(&script_tree(&scratch, "panned-tapped", &script_json(&events), &[]));
+    let tapped = snapshot(&script_tree(
+        &scratch,
+        "panned-tapped",
+        &script_json(&events),
+        &[],
+    ));
     assert_selected(&tapped, &card_key);
 }
 
@@ -312,8 +313,7 @@ fn pan_then_secondary_click_opens_the_context_menu_for_the_right_card() {
     let after = snapshot(&tree);
     let menu = element_by_key(&after, "context-menu").rect;
     assert!(
-        (menu.x - (card_rect.right() + 6.0)).abs() < 15.0
-            && (menu.y - card_rect.y).abs() < 15.0,
+        (menu.x - (card_rect.right() + 6.0)).abs() < 15.0 && (menu.y - card_rect.y).abs() < 15.0,
         "context menu must anchor to {card_key} at screen position {:?} (card {:?}), got menu {:?}",
         (card_rect.right() + 6.0, card_rect.y),
         card_rect,
@@ -348,7 +348,12 @@ fn pan_then_hover_shows_the_hover_card_for_the_right_card() {
 
     let mut events = pan_events;
     events.push(json!({"t": 0.4, "type": "move", "x": cx, "y": cy}));
-    let after = snapshot(&script_tree(&scratch, "panned-hover", &script_json(&events), &[]));
+    let after = snapshot(&script_tree(
+        &scratch,
+        "panned-hover",
+        &script_json(&events),
+        &[],
+    ));
     let hover = element_by_key(&after, "hover-card");
     let hover_texts = texts_under(&after, hover);
     assert!(
@@ -401,7 +406,10 @@ fn expand_chip_click_after_pan_and_zoom_toggles_expansion() {
         events.push(json!({"t": 0.7, "type": "tap", "x": cx, "y": cy}));
         let after = script_tree(
             &scratch,
-            &format!("expanded-{}", chip_key.replace(|c: char| !c.is_ascii_alphanumeric(), "_")),
+            &format!(
+                "expanded-{}",
+                chip_key.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+            ),
             &script_json(&events),
             &[],
         );
@@ -422,12 +430,7 @@ fn card_drag_after_pan_and_zoom_moves_the_card_and_keeps_the_edges_layer() {
     let base_tree = tree_of(&scratch, "base.tree.json", &[]);
     let base = snapshot(&base_tree);
     let prefix = camera_prefix(&base);
-    let camera = snapshot(&script_tree(
-        &scratch,
-        "camera",
-        &script_json(&prefix),
-        &[],
-    ));
+    let camera = snapshot(&script_tree(&scratch, "camera", &script_json(&prefix), &[]));
     let (card_key, card_rect) = first_card_in_canvas(&camera);
     let others: Vec<(String, Rect)> = cards_in_canvas(&camera)
         .into_iter()
@@ -496,12 +499,7 @@ fn fit_after_pan_and_zoom_restores_the_baseline_camera() {
     let base = snapshot(&base_tree);
     let base_cards = card_rects(&base);
     let prefix = camera_prefix(&base);
-    let camera = snapshot(&script_tree(
-        &scratch,
-        "camera",
-        &script_json(&prefix),
-        &[],
-    ));
+    let camera = snapshot(&script_tree(&scratch, "camera", &script_json(&prefix), &[]));
     let camera_cards = card_rects(&camera);
     let moved_or_scaled = base_cards.iter().any(|(key, rect)| {
         camera_cards
@@ -576,7 +574,8 @@ fn hover_overlay_stays_unscaled_and_anchored_after_wheel_zoom() {
 
     let camera_center = center(&camera_card);
     let mut zoomed_events = prefix;
-    zoomed_events.push(json!({"t": 0.7, "type": "move", "x": camera_center.0, "y": camera_center.1}));
+    zoomed_events
+        .push(json!({"t": 0.7, "type": "move", "x": camera_center.0, "y": camera_center.1}));
     let zoomed_tree = script_tree(&scratch, "zoomed-hover", &script_json(&zoomed_events), &[]);
     let zoomed = snapshot(&zoomed_tree);
     let hover = element_by_key(&zoomed, "hover-card");
@@ -630,7 +629,8 @@ fn diff_legend_stays_pinned_and_unscaled_after_wheel_zoom() {
         .clone();
     let base_card = base_cards[&card_key];
 
-    let zoom = script_json(&[json!({"t": 0.2, "type": "wheel", "key": "graph-canvas", "dy": -120})]);
+    let zoom =
+        script_json(&[json!({"t": 0.2, "type": "wheel", "key": "graph-canvas", "dy": -120})]);
     let zoomed_tree = script_tree(&scratch, "compare-zoom", &zoom, &["--scene", "compare"]);
     let zoomed = snapshot(&zoomed_tree);
     let zoomed_legend = *zoomed

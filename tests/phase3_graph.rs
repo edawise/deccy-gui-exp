@@ -84,7 +84,11 @@ fn tree_with(scratch: &Scratch, name: &str, args: &[&str]) -> String {
 }
 
 fn tree_for(scratch: &Scratch, name: &str, store: &Path) -> String {
-    tree_with(scratch, name, &["--size", VIEWPORT, store.to_str().unwrap()])
+    tree_with(
+        scratch,
+        name,
+        &["--size", VIEWPORT, store.to_str().unwrap()],
+    )
 }
 
 /// Write `script` and render the tree after replaying it headlessly.
@@ -219,11 +223,7 @@ fn first_visible_card(rects: &BTreeMap<String, [f32; 4]>) -> String {
 
 /// Discover two cards adjacent in selection order by pressing `j` twice from
 /// an empty selection (the rail is gone in Stage 2).
-fn adjacent_visible_pair(
-    scratch: &Scratch,
-    store: &Path,
-    base_tree: &str,
-) -> (String, String) {
+fn adjacent_visible_pair(scratch: &Scratch, store: &Path, base_tree: &str) -> (String, String) {
     let cards = card_set(base_tree);
     let probe_one = script_tree(
         scratch,
@@ -234,8 +234,8 @@ fn adjacent_visible_pair(
         ),
         store,
     );
-    let first = inspector_id(&probe_one, &cards)
-        .expect("pressing j must select the first visible card");
+    let first =
+        inspector_id(&probe_one, &cards).expect("pressing j must select the first visible card");
     let probe_two = script_tree(
         scratch,
         "adjacent-j2",
@@ -405,7 +405,8 @@ fn shift_wheel_pans_without_zooming() {
         "shift+wheel must pan the graph: card {card} stayed at {before_rect:?}"
     );
     assert!(
-        (after_rect[2] - before_rect[2]).abs() < 0.1 && (after_rect[3] - before_rect[3]).abs() < 0.1,
+        (after_rect[2] - before_rect[2]).abs() < 0.1
+            && (after_rect[3] - before_rect[3]).abs() < 0.1,
         "shift+wheel pans, it must not change the zoom: {before_rect:?} -> {after_rect:?}"
     );
 }
@@ -505,8 +506,8 @@ fn tapping_a_card_selects_it_and_j_walks_to_another() {
         ),
         store,
     );
-    let next = inspector_id(&walked, &cards)
-        .expect("after j the inspector still shows a selected card");
+    let next =
+        inspector_id(&walked, &cards).expect("after j the inspector still shows a selected card");
     assert_ne!(
         next,
         card_id(&card),
@@ -596,7 +597,10 @@ fn platform_drag_on_empty_canvas_marquee_selects_cards() {
     let mut start = None;
     'search: for y in 0..20 {
         for x in 0..20 {
-            let point = (canvas[0] + 5.0 + x as f32 * 10.0, canvas[1] + 5.0 + y as f32 * 10.0);
+            let point = (
+                canvas[0] + 5.0 + x as f32 * 10.0,
+                canvas[1] + 5.0 + y as f32 * 10.0,
+            );
             let inside_card = rects.values().any(|rect| {
                 point.0 >= rect[0]
                     && point.0 <= rect[0] + rect[2]
@@ -632,7 +636,8 @@ fn platform_drag_on_empty_canvas_marquee_selects_cards() {
         !texts(&tree).iter().any(|text| text == "no node selected"),
         "a platform-drag marquee over {target:?} must select the cards it covers"
     );
-    let selected = inspector_id(&tree, &cards).expect("the marquee selection reaches the inspector");
+    let selected =
+        inspector_id(&tree, &cards).expect("the marquee selection reaches the inspector");
     assert!(
         cards.contains(&format!("card-{selected}")),
         "the marquee selected {selected:?}, which is not a visible card"
@@ -731,7 +736,10 @@ fn secondary_click_on_a_card_opens_the_context_menu() {
     let tree = script_tree(
         &scratch,
         "secondary",
-        &with_close(&base, vec![json!({"t": 0.1, "type": "secondary-click", "key": card})]),
+        &with_close(
+            &base,
+            vec![json!({"t": 0.1, "type": "secondary-click", "key": card})],
+        ),
         store,
     );
     assert_key(&tree, "context-menu");
@@ -855,7 +863,10 @@ fn wheel_zoom_keeps_the_world_point_under_the_cursor_fixed() {
     let before = rects[&card];
     let after = card_rects(&zoomed)[&card];
     let ratio = after[2] / before[2];
-    assert!(ratio > 1.0, "scroll-up must zoom in: {before:?} -> {after:?}");
+    assert!(
+        ratio > 1.0,
+        "scroll-up must zoom in: {before:?} -> {after:?}"
+    );
     let (before_x, before_y) = centre_of(&before);
     let (after_x, after_y) = centre_of(&after);
     let expected_x = anchor.0 + (before_x - anchor.0) * ratio;

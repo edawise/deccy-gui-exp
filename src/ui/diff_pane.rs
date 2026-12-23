@@ -405,11 +405,7 @@ fn changelist(state: &AppState, t: &Theme) -> El {
 /// One impact row per category with a delta: `<label> +<introduced> −<resolved>`.
 /// The row is pressable when every delta in the category names the same node
 /// and that node is part of the displayed graph.
-fn impact_rows(
-    state: &AppState,
-    result: &crate::diff_engine::DiffResult,
-    t: &Theme,
-) -> Vec<El> {
+fn impact_rows(state: &AppState, result: &crate::diff_engine::DiffResult, t: &Theme) -> Vec<El> {
     use deccy::diff::Delta;
 
     let impact = &result.graph.impact;
@@ -473,11 +469,17 @@ fn impact_rows(
     );
     add("dangling", ids, i, r);
     let (ids, i, r) = nodes(&mut impact.collisions.iter().map(|delta| {
-        (delta.owners.first().map(String::as_str).unwrap_or(""), delta.change)
+        (
+            delta.owners.first().map(String::as_str).unwrap_or(""),
+            delta.change,
+        )
     }));
     add("collisions", ids, i, r);
     let (ids, i, r) = nodes(&mut impact.cycles.iter().map(|delta| {
-        (delta.ids.first().map(String::as_str).unwrap_or(""), delta.change)
+        (
+            delta.ids.first().map(String::as_str).unwrap_or(""),
+            delta.change,
+        )
     }));
     add("cycles", ids, i, r);
     let (ids, i, r) = nodes(
@@ -491,11 +493,7 @@ fn impact_rows(
 }
 
 /// The `added N` / `removed N` / `changed N` node sections.
-fn node_sections(
-    state: &AppState,
-    result: &crate::diff_engine::DiffResult,
-    t: &Theme,
-) -> Vec<El> {
+fn node_sections(state: &AppState, result: &crate::diff_engine::DiffResult, t: &Theme) -> Vec<El> {
     let mut sections = Vec::new();
     let model = state.active_model();
     let working = state.model.as_ref();
@@ -863,12 +861,7 @@ fn changes(state: &AppState, result: &crate::diff_engine::DiffResult, t: &Theme)
 }
 
 /// One clickable claim row per claim recorded on `snapshot`'s node.
-fn claim_fact_rows(
-    snapshot: &deccy::diff::Snapshot,
-    id: &str,
-    glyph: &str,
-    t: &Theme,
-) -> Vec<El> {
+fn claim_fact_rows(snapshot: &deccy::diff::Snapshot, id: &str, glyph: &str, t: &Theme) -> Vec<El> {
     let Some(entry) = snapshot.node(id) else {
         return Vec::new();
     };
@@ -1089,10 +1082,8 @@ pub fn text_viewer(state: &AppState, t: &Theme) -> Option<El> {
                                 if let Some(view) = s.diff.text.as_mut() {
                                     view.wrap = !view.wrap;
                                 }
-                            } else if let Some(view) = s
-                                .history_lens
-                                .as_mut()
-                                .and_then(|lens| lens.text.as_mut())
+                            } else if let Some(view) =
+                                s.history_lens.as_mut().and_then(|lens| lens.text.as_mut())
                             {
                                 view.wrap = !view.wrap;
                             }

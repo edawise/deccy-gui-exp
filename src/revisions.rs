@@ -279,9 +279,10 @@ fn parse_git(text: &str) -> Vec<HistoryEntry> {
                     )
                 }
             };
-            let working_copy = decorations.split(',').map(str::trim).any(|decoration| {
-                decoration == "HEAD" || decoration.starts_with("HEAD ->")
-            });
+            let working_copy = decorations
+                .split(',')
+                .map(str::trim)
+                .any(|decoration| decoration == "HEAD" || decoration.starts_with("HEAD ->"));
             Some(HistoryEntry {
                 revision: revision.to_string(),
                 description,
@@ -368,7 +369,9 @@ pub fn history_graph(entries: &[HistoryEntry]) -> HistoryGraph {
         let incoming: Vec<usize> = lanes
             .iter()
             .enumerate()
-            .filter_map(|(ix, lane)| (lane.as_deref() == Some(entry.revision.as_str())).then_some(ix))
+            .filter_map(|(ix, lane)| {
+                (lane.as_deref() == Some(entry.revision.as_str())).then_some(ix)
+            })
             .collect();
         let dot = match incoming.first() {
             Some(&first) => first,
@@ -389,9 +392,7 @@ pub fn history_graph(entries: &[HistoryEntry]) -> HistoryGraph {
         let through: Vec<usize> = lanes
             .iter()
             .enumerate()
-            .filter_map(|(ix, lane)| {
-                (lane.is_some() && !incoming.contains(&ix)).then_some(ix)
-            })
+            .filter_map(|(ix, lane)| (lane.is_some() && !incoming.contains(&ix)).then_some(ix))
             .collect();
         let mut outgoing: Vec<usize> = Vec::new();
         if entry.parents.is_empty() {
@@ -491,10 +492,19 @@ pub fn list(
         .current_dir(root)
         .env("PATH", path)
         .output()
-        .map_err(|error| format!("could not run {binary} in {}: cause: {error}", root.display()))?;
+        .map_err(|error| {
+            format!(
+                "could not run {binary} in {}: cause: {error}",
+                root.display()
+            )
+        })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("{binary} {} failed: {}", args.join(" "), stderr.trim_end()));
+        return Err(format!(
+            "{binary} {} failed: {}",
+            args.join(" "),
+            stderr.trim_end()
+        ));
     }
     Ok(parse(backend, &String::from_utf8_lossy(&output.stdout)))
 }
@@ -634,9 +644,13 @@ mod tests {
             .join("\n")
     }
 
-
     /// One expected history row, in the frozen `HistoryEntry` shape (`working_copy: false`).
-    fn entry(revision: &str, description: &str, change_id: Option<&str>, parents: &[&str]) -> HistoryEntry {
+    fn entry(
+        revision: &str,
+        description: &str,
+        change_id: Option<&str>,
+        parents: &[&str],
+    ) -> HistoryEntry {
         HistoryEntry {
             revision: revision.to_string(),
             description: description.to_string(),
@@ -647,8 +661,16 @@ mod tests {
     }
 
     /// One expected jj working-copy history row (`working_copy: true`).
-    fn working_copy_entry(revision: &str, description: &str, change_id: Option<&str>, parents: &[&str]) -> HistoryEntry {
-        HistoryEntry { working_copy: true, ..entry(revision, description, change_id, parents) }
+    fn working_copy_entry(
+        revision: &str,
+        description: &str,
+        change_id: Option<&str>,
+        parents: &[&str],
+    ) -> HistoryEntry {
+        HistoryEntry {
+            working_copy: true,
+            ..entry(revision, description, change_id, parents)
+        }
     }
 
     /// A lane-fixture entry: only revision and parents matter to `history_dot_lanes`.
@@ -661,7 +683,8 @@ mod tests {
     #[test]
     fn the_view_listing_call_carries_no_50_cap() {
         let path = format!("{}/src/background.rs", env!("CARGO_MANIFEST_DIR"));
-        let source = fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+        let source =
+            fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
         let cut = source
             .find("\n#[cfg(test)]\nmod tests {")
             .unwrap_or_else(|| panic!("src/background.rs must have a test-module marker"));
@@ -670,9 +693,9 @@ mod tests {
             .map(|line| line.split("//").next().unwrap_or(""))
             .collect::<Vec<_>>()
             .join("\n");
-        let start = production
-            .find("revisions::list(")
-            .unwrap_or_else(|| panic!("src/background.rs production source must call revisions::list"));
+        let start = production.find("revisions::list(").unwrap_or_else(|| {
+            panic!("src/background.rs production source must call revisions::list")
+        });
         let call = &production[start..(start + 160).min(production.len())];
         assert!(
             !call.contains("50"),
@@ -707,8 +730,15 @@ mod tests {
                 jj[5]
             );
         }
-        assert_eq!(jj[6..], ["--ignore-working-copy"], "no --limit may be emitted: {jj:?}");
-        assert!(!jj.iter().any(|arg| arg == "--limit"), "the jj argv must carry no --limit: {jj:?}");
+        assert_eq!(
+            jj[6..],
+            ["--ignore-working-copy"],
+            "no --limit may be emitted: {jj:?}"
+        );
+        assert!(
+            !jj.iter().any(|arg| arg == "--limit"),
+            "the jj argv must carry no --limit: {jj:?}"
+        );
         assert_eq!(
             argv(Backend::Git, 20),
             Some(vec![
@@ -803,7 +833,12 @@ mod tests {
     fn parse_keeps_a_jj_revision_whose_description_line_is_blank() {
         assert_eq!(
             parse(Backend::Jj, "aaa111\nchg-aaa\n\nbbb222\ntrue\n"),
-            vec![working_copy_entry("aaa111", "", Some("chg-aaa"), &["bbb222"])],
+            vec![working_copy_entry(
+                "aaa111",
+                "",
+                Some("chg-aaa"),
+                &["bbb222"]
+            )],
             "a blank third line is an empty description, not a missing revision"
         );
         assert_eq!(
@@ -816,11 +851,22 @@ mod tests {
     #[test]
     fn parse_trims_jj_ids_and_answers_nothing_for_blank_input() {
         assert_eq!(
-            parse(Backend::Jj, "  aaa111  \n  chg-aaa  \nfirst line\n  bbb222 , ccc333 \nfalse\n"),
-            vec![entry("aaa111", "first line", Some("chg-aaa"), &["bbb222", "ccc333"])],
+            parse(
+                Backend::Jj,
+                "  aaa111  \n  chg-aaa  \nfirst line\n  bbb222 , ccc333 \nfalse\n"
+            ),
+            vec![entry(
+                "aaa111",
+                "first line",
+                Some("chg-aaa"),
+                &["bbb222", "ccc333"]
+            )],
             "ids and each comma-joined parent are trimmed"
         );
-        assert!(parse(Backend::Jj, "").is_empty(), "blank input lists nothing");
+        assert!(
+            parse(Backend::Jj, "").is_empty(),
+            "blank input lists nothing"
+        );
         assert!(parse(Backend::Jj, "\n").is_empty());
         assert!(
             parse(Backend::Jj, "\nchg-aaa\nfirst line\nbbb222\nfalse\n").is_empty(),
@@ -829,9 +875,12 @@ mod tests {
     }
 
     #[test]
-fn parse_splits_each_git_line_into_revision_parents_and_subject() {
+    fn parse_splits_each_git_line_into_revision_parents_and_subject() {
         assert_eq!(
-            parse(Backend::Git, "aaa111\tbbb222 ccc333\tfirst subject\nbbb222\t\tsecond subject\n"),
+            parse(
+                Backend::Git,
+                "aaa111\tbbb222 ccc333\tfirst subject\nbbb222\t\tsecond subject\n"
+            ),
             vec![
                 entry("aaa111", "first subject", None, &["bbb222", "ccc333"]),
                 entry("bbb222", "second subject", None, &[]),
@@ -851,8 +900,16 @@ fn parse_splits_each_git_line_into_revision_parents_and_subject() {
         // Judge round: several tabs in the subject — only the final tab separates
         // the decorations, with and without a HEAD decoration present.
         assert_eq!(
-            parse(Backend::Git, "aaa111\tbbb222\tsub\tject\tmore\tHEAD -> main\n"),
-            vec![working_copy_entry("aaa111", "sub\tject\tmore", None, &["bbb222"])],
+            parse(
+                Backend::Git,
+                "aaa111\tbbb222\tsub\tject\tmore\tHEAD -> main\n"
+            ),
+            vec![working_copy_entry(
+                "aaa111",
+                "sub\tject\tmore",
+                None,
+                &["bbb222"]
+            )],
             "a subject holding several tabs keeps them all; the last field is the decoration"
         );
         assert_eq!(
@@ -867,7 +924,10 @@ fn parse_splits_each_git_line_into_revision_parents_and_subject() {
         // Judge round: `git log --all` lists every ref, so the HEAD decoration —
         // not listing position — names the current entry (`working_copy`).
         assert_eq!(
-            parse(Backend::Git, "aaa111\tbbb222\tfirst subject\tHEAD\nbbb222\t\tsecond subject\tmain\n"),
+            parse(
+                Backend::Git,
+                "aaa111\tbbb222\tfirst subject\tHEAD\nbbb222\t\tsecond subject\tmain\n"
+            ),
             vec![
                 working_copy_entry("aaa111", "first subject", None, &["bbb222"]),
                 entry("bbb222", "second subject", None, &[]),
@@ -883,19 +943,33 @@ fn parse_splits_each_git_line_into_revision_parents_and_subject() {
             "HEAD -> <branch> marks its entry; a plain branch decoration does not"
         );
         assert_eq!(
-            parse(Backend::Git, "aaa111\tbbb222\tfirst subject\tmain, origin/main\n"),
+            parse(
+                Backend::Git,
+                "aaa111\tbbb222\tfirst subject\tmain, origin/main\n"
+            ),
             vec![entry("aaa111", "first subject", None, &["bbb222"])],
             "no HEAD decoration means no current entry, wherever the entry is listed"
         );
     }
 
     #[test]
-fn parse_trims_git_ids_and_answers_nothing_for_blank_input() {
+    fn parse_trims_git_ids_and_answers_nothing_for_blank_input() {
         assert_eq!(
-            parse(Backend::Git, "  aaa111  \t bbb222  ccc333 \tfirst subject\n"),
-            vec![entry("aaa111", "first subject", None, &["bbb222", "ccc333"])]
+            parse(
+                Backend::Git,
+                "  aaa111  \t bbb222  ccc333 \tfirst subject\n"
+            ),
+            vec![entry(
+                "aaa111",
+                "first subject",
+                None,
+                &["bbb222", "ccc333"]
+            )]
         );
-        assert!(parse(Backend::Git, "").is_empty(), "blank input lists nothing");
+        assert!(
+            parse(Backend::Git, "").is_empty(),
+            "blank input lists nothing"
+        );
         assert!(parse(Backend::Git, "\n").is_empty());
         assert!(parse(Backend::Git, "   \n").is_empty());
         assert!(
@@ -937,15 +1011,29 @@ fn parse_trims_git_ids_and_answers_nothing_for_blank_input() {
         assert_eq!(changes[0].description, "second subject");
         assert_eq!(changes[0].change_id, None, "git has no change id");
         assert!(changes[0].working_copy, "the HEAD entry is the current (working_copy) entry, from its HEAD decoration: {changes:?}");
-        assert!(changes[1..].iter().all(|c| !c.working_copy), "only the HEAD entry is the current entry: {changes:?}");
-        assert_eq!(changes[0].parents, vec![changes[1].revision.clone()], "HEAD's parent is the first commit: {changes:?}");
-        assert!(changes[1].parents.is_empty(), "the root commit has no parents: {changes:?}");
+        assert!(
+            changes[1..].iter().all(|c| !c.working_copy),
+            "only the HEAD entry is the current entry: {changes:?}"
+        );
+        assert_eq!(
+            changes[0].parents,
+            vec![changes[1].revision.clone()],
+            "HEAD's parent is the first commit: {changes:?}"
+        );
+        assert!(
+            changes[1].parents.is_empty(),
+            "the root commit has no parents: {changes:?}"
+        );
         assert_eq!(changes[1].description, "first subject");
 
         // Stage A: no cap — a limit argument of 1 must still list the whole graph.
         let limited = list(Backend::Git, temp.path(), &path_var(), 1)
             .unwrap_or_else(|error| panic!("git log must succeed: {error}"));
-        assert_eq!(limited.len(), 2, "the limit param is not emitted, so nothing is capped: {limited:?}");
+        assert_eq!(
+            limited.len(),
+            2,
+            "the limit param is not emitted, so nothing is capped: {limited:?}"
+        );
         assert_eq!(limited[0].revision, head);
         assert_eq!(limited[0].description, "second subject");
     }
@@ -1030,11 +1118,19 @@ fn parse_trims_git_ids_and_answers_nothing_for_blank_input() {
     fn parse_reads_a_jj_record_with_a_blank_change_id_and_drops_a_truncated_tail() {
         assert_eq!(
             parse(Backend::Jj, "aaa111\n\nfirst line\nbbb222\ntrue\n"),
-            vec![working_copy_entry("aaa111", "first line", None, &["bbb222"])],
+            vec![working_copy_entry(
+                "aaa111",
+                "first line",
+                None,
+                &["bbb222"]
+            )],
             "a blank change-id line is no change id, and the revision still counts"
         );
         assert_eq!(
-            parse(Backend::Jj, "aaa111\nchg-aaa\nfirst\tsecond line\n\nfalse\n"),
+            parse(
+                Backend::Jj,
+                "aaa111\nchg-aaa\nfirst\tsecond line\n\nfalse\n"
+            ),
             vec![entry("aaa111", "first\tsecond line", Some("chg-aaa"), &[])],
             "a description may hold its own tabs: five lines are positional"
         );
@@ -1057,7 +1153,7 @@ fn parse_trims_git_ids_and_answers_nothing_for_blank_input() {
     }
 
     #[test]
-fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
+    fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
         assert_eq!(
             parse(Backend::Git, "aaa111\n"),
             vec![entry("aaa111", "", None, &[])],
@@ -1083,10 +1179,25 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
         // Stage A: `argv` may keep its limit parameter, but must not emit it —
         // at 0 just as at any other value, for either backend.
         let jj0 = argv(Backend::Jj, 0).expect("jj has an argv");
-        assert_eq!(jj0, argv(Backend::Jj, 20).expect("jj has an argv"), "the jj argv must not depend on the limit param: {jj0:?}");
-        assert!(!jj0.iter().any(|arg| arg == "--limit" || arg == "0"), "no --limit may be emitted: {jj0:?}");
-        assert!(jj0[5].contains("parents.map(|c| c.commit_id()).join(\",\")"), "the template still asks for parents: {:?}", jj0[5]);
-        assert!(jj0[5].contains("current_working_copy"), "the template still asks for the working-copy flag: {:?}", jj0[5]);
+        assert_eq!(
+            jj0,
+            argv(Backend::Jj, 20).expect("jj has an argv"),
+            "the jj argv must not depend on the limit param: {jj0:?}"
+        );
+        assert!(
+            !jj0.iter().any(|arg| arg == "--limit" || arg == "0"),
+            "no --limit may be emitted: {jj0:?}"
+        );
+        assert!(
+            jj0[5].contains("parents.map(|c| c.commit_id()).join(\",\")"),
+            "the template still asks for parents: {:?}",
+            jj0[5]
+        );
+        assert!(
+            jj0[5].contains("current_working_copy"),
+            "the template still asks for the working-copy flag: {:?}",
+            jj0[5]
+        );
         assert_eq!(
             argv(Backend::Git, 0),
             Some(vec![
@@ -1110,7 +1221,11 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
 
         let zero = list(Backend::Git, temp.path(), &path_var(), 0)
             .unwrap_or_else(|error| panic!("git log must succeed: {error}"));
-        assert_eq!(zero.len(), 1, "a limit param of zero is ignored, not honoured: {zero:?}");
+        assert_eq!(
+            zero.len(),
+            1,
+            "a limit param of zero is ignored, not honoured: {zero:?}"
+        );
         assert_eq!(zero[0].description, "first subject");
     }
 
@@ -1211,8 +1326,14 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
             changes[1].description, "first\tsubject",
             "a description keeps its own tab"
         );
-        assert!(changes[0].working_copy, "the newest jj entry is the working copy (@): {changes:?}");
-        assert!(changes[1..].iter().all(|change| !change.working_copy), "only @ is the working copy: {changes:?}");
+        assert!(
+            changes[0].working_copy,
+            "the newest jj entry is the working copy (@): {changes:?}"
+        );
+        assert!(
+            changes[1..].iter().all(|change| !change.working_copy),
+            "only @ is the working copy: {changes:?}"
+        );
         for change in &changes {
             assert!(
                 !change.revision.is_empty(),
@@ -1754,7 +1875,10 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
         let lanes = history_dot_lanes(&entries);
         assert_eq!(lanes[0], 0, "the merge takes lane 0");
         assert_eq!(lanes[1], 0, "the first parent inherits the merge's lane");
-        assert_ne!(lanes[2], lanes[1], "the second parent arrived in its own lane: {lanes:?}");
+        assert_ne!(
+            lanes[2], lanes[1],
+            "the second parent arrived in its own lane: {lanes:?}"
+        );
         assert_eq!(lanes[2], 1, "the lowest free lane for the second parent");
         // Invariant: a parent's dot lane equals the lane a child assigned it.
         assert_eq!(lanes[3], lanes[1], "A is B's (inherited) parent lane");
@@ -1771,7 +1895,10 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
         ];
         let lanes = history_dot_lanes(&entries);
         assert_eq!(lanes[0], 0);
-        assert_eq!(lanes[2], 0, "P takes the lowest lane expecting it, collapsing the extra");
+        assert_eq!(
+            lanes[2], 0,
+            "P takes the lowest lane expecting it, collapsing the extra"
+        );
         assert_eq!(lanes[3], lanes[2], "P's parent inherits P's lane");
     }
 
@@ -1817,7 +1944,10 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
         // The branch lane awaiting C runs straight through B's and X's rows
         // (this is the segment the old per-row gutter never painted).
         let c_lane = graph.rows[3].dot_lane;
-        assert_ne!(c_lane, graph.rows[1].dot_lane, "C is on its own branch lane: {graph:?}");
+        assert_ne!(
+            c_lane, graph.rows[1].dot_lane,
+            "C is on its own branch lane: {graph:?}"
+        );
         assert!(
             graph.rows[1].through_lanes.contains(&c_lane),
             "C's lane must pass through B's row: {:?}",
@@ -1842,18 +1972,59 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
             lane_entry("A", &[]),
         ];
         let graph = history_graph(&entries);
-        let (m, b, c, a) = (&graph.rows[0], &graph.rows[1], &graph.rows[2], &graph.rows[3]);
-        assert_eq!(m.incoming_lanes, Vec::<usize>::new(), "a tip has nothing above it: {m:?}");
-        assert_eq!(m.outgoing_lanes, vec![0, 1], "the merge branches into two lanes: {m:?}");
-        assert_eq!(b.incoming_lanes, vec![b.dot_lane], "B is expected from M: {b:?}");
-        assert_eq!(b.outgoing_lanes, vec![0], "B's parent inherits B's lane: {b:?}");
-        assert_eq!(b.through_lanes, vec![1], "C's lane passes through B's row: {b:?}");
+        let (m, b, c, a) = (
+            &graph.rows[0],
+            &graph.rows[1],
+            &graph.rows[2],
+            &graph.rows[3],
+        );
+        assert_eq!(
+            m.incoming_lanes,
+            Vec::<usize>::new(),
+            "a tip has nothing above it: {m:?}"
+        );
+        assert_eq!(
+            m.outgoing_lanes,
+            vec![0, 1],
+            "the merge branches into two lanes: {m:?}"
+        );
+        assert_eq!(
+            b.incoming_lanes,
+            vec![b.dot_lane],
+            "B is expected from M: {b:?}"
+        );
+        assert_eq!(
+            b.outgoing_lanes,
+            vec![0],
+            "B's parent inherits B's lane: {b:?}"
+        );
+        assert_eq!(
+            b.through_lanes,
+            vec![1],
+            "C's lane passes through B's row: {b:?}"
+        );
         assert_eq!(c.dot_lane, 1);
         assert_eq!(c.incoming_lanes, vec![1], "C is expected from M: {c:?}");
-        assert_eq!(c.outgoing_lanes, vec![0], "C curves back to the lane already expecting A: {c:?}");
-        assert_eq!(c.through_lanes, vec![0], "A's lane passes through C's row: {c:?}");
-        assert_eq!(a.incoming_lanes, vec![0], "A is expected from B (and C, merged): {a:?}");
-        assert_eq!(a.outgoing_lanes, Vec::<usize>::new(), "a root branches nowhere: {a:?}");
+        assert_eq!(
+            c.outgoing_lanes,
+            vec![0],
+            "C curves back to the lane already expecting A: {c:?}"
+        );
+        assert_eq!(
+            c.through_lanes,
+            vec![0],
+            "A's lane passes through C's row: {c:?}"
+        );
+        assert_eq!(
+            a.incoming_lanes,
+            vec![0],
+            "A is expected from B (and C, merged): {a:?}"
+        );
+        assert_eq!(
+            a.outgoing_lanes,
+            Vec::<usize>::new(),
+            "a root branches nowhere: {a:?}"
+        );
         assert_eq!(graph.lane_count, 2);
     }
 
@@ -1865,10 +2036,18 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
         assert_eq!(roots.rows[0].dot_lane, 0);
         assert_eq!(roots.rows[0].incoming_lanes, Vec::<usize>::new());
         assert_eq!(roots.rows[0].outgoing_lanes, Vec::<usize>::new());
-        assert_eq!(roots.rows[0].bottom_lanes(), Vec::<usize>::new(), "nothing crosses below a root");
+        assert_eq!(
+            roots.rows[0].bottom_lanes(),
+            Vec::<usize>::new(),
+            "nothing crosses below a root"
+        );
 
         let open = history_graph(&[lane_entry("C", &["B"]), lane_entry("B", &["gone"])]);
-        assert_eq!(open.rows[1].outgoing_lanes, vec![0], "the unlisted parent still owns its lane: {open:?}");
+        assert_eq!(
+            open.rows[1].outgoing_lanes,
+            vec![0],
+            "the unlisted parent still owns its lane: {open:?}"
+        );
         assert_eq!(open.rows[1].bottom_lanes(), vec![0]);
         assert_eq!(history_graph(&[]).lane_count, 0);
         assert!(history_graph(&[]).rows.is_empty());
@@ -1880,8 +2059,16 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
         // parent lane travelling down. The controls sit under the start and
         // over the end, so the bezier is a real S-curve, not the chord.
         let (c1, c2) = branch_curve_controls((6., 9.), (16., 18.));
-        assert_eq!(c1, (6., 18.), "first control: below the start, in the start lane");
-        assert_eq!(c2, (16., 9.), "second control: above the end, in the end lane");
+        assert_eq!(
+            c1,
+            (6., 18.),
+            "first control: below the start, in the start lane"
+        );
+        assert_eq!(
+            c2,
+            (16., 9.),
+            "second control: above the end, in the end lane"
+        );
         assert_ne!(c1, c2);
         // Upward convergence is the same curve read backwards.
         let (c1, c2) = branch_curve_controls((16., 0.), (6., 9.));
@@ -1907,10 +2094,22 @@ fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
             lane_entry("A", &[]),
         ];
         let lanes = history_dot_lanes(&entries);
-        assert_eq!(lanes, vec![0, 0, 1, 0], "M=0, B inherits 0, C=lowest free 1, A collapses to B's lane 0");
-        let lane_of = |rev: &str| entries.iter().position(|e| e.revision == rev).map(|i| lanes[i]);
-        assert_eq!(lane_of("A"), lane_of("B"), "A's dot lane == lane B assigned its first parent");
+        assert_eq!(
+            lanes,
+            vec![0, 0, 1, 0],
+            "M=0, B inherits 0, C=lowest free 1, A collapses to B's lane 0"
+        );
+        let lane_of = |rev: &str| {
+            entries
+                .iter()
+                .position(|e| e.revision == rev)
+                .map(|i| lanes[i])
+        };
+        assert_eq!(
+            lane_of("A"),
+            lane_of("B"),
+            "A's dot lane == lane B assigned its first parent"
+        );
         assert_eq!(lane_of("C"), Some(1));
     }
-
 }

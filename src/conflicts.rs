@@ -509,7 +509,11 @@ impl ConflictStack {
                         label: version.label.clone(),
                         detail: format!(
                             "{role} · {}",
-                            if version.is_absent() { "absent" } else { "present" }
+                            if version.is_absent() {
+                                "absent"
+                            } else {
+                                "present"
+                            }
                         ),
                         digest: version.identity.clone(),
                         absent: version.is_absent(),

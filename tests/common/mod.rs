@@ -34,7 +34,13 @@ impl TempDir {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let safe: String = label
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
             .collect();
         let path = std::env::temp_dir().join(format!(
             "deccy-gui-test-{}-{}-{}",
@@ -76,13 +82,7 @@ pub fn run_gui(args: &[&str]) -> Output {
 
 /// Run `deccy-gui --tree <scratch/name> [extra...] --size <size> <store>` and
 /// return the element-tree JSON text.
-pub fn gui_tree(
-    scratch: &TempDir,
-    name: &str,
-    store: &Path,
-    size: &str,
-    extra: &[&str],
-) -> String {
+pub fn gui_tree(scratch: &TempDir, name: &str, store: &Path, size: &str, extra: &[&str]) -> String {
     let tree = scratch.file(name);
     let tree_str = tree.to_str().expect("utf-8 tree path");
     let store_str = store.to_str().expect("utf-8 store path");
@@ -117,8 +117,7 @@ pub fn write_script(scratch: &TempDir, name: &str, script: &str) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 const BLAKE3_IV: [u32; 8] = [
-    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB,
-    0x5BE0CD19,
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
 ];
 const BLAKE3_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 const CHUNK_START: u32 = 1;
@@ -168,8 +167,22 @@ fn blake3_compress(
     flags: u32,
 ) -> [u32; 16] {
     let mut state = [
-        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7], BLAKE3_IV[0], BLAKE3_IV[1],
-        BLAKE3_IV[2], BLAKE3_IV[3], counter as u32, (counter >> 32) as u32, block_len, flags,
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        BLAKE3_IV[0],
+        BLAKE3_IV[1],
+        BLAKE3_IV[2],
+        BLAKE3_IV[3],
+        counter as u32,
+        (counter >> 32) as u32,
+        block_len,
+        flags,
     ];
     let mut m = *block;
     for round in 0..7 {
@@ -217,7 +230,9 @@ impl Blake3Output {
             self.block_len,
             self.flags,
         );
-        [out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]]
+        [
+            out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
+        ]
     }
 
     fn root_bytes(&self) -> [u8; 32] {
@@ -263,7 +278,9 @@ fn blake3_chunk_output(chunk: &[u8], counter: u64) -> Blake3Output {
             };
         }
         let out = blake3_compress(&cv, &block, counter, block_bytes.len() as u32, flags);
-        cv = [out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]];
+        cv = [
+            out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
+        ];
     }
     unreachable!("chunk has at least one block")
 }
@@ -776,7 +793,11 @@ impl SyntheticStore {
     pub fn new(node_count: usize) -> Self {
         assert!(node_count >= 1, "synthetic store needs at least one node");
         let dir = TempDir::new(&format!("synthetic-{node_count}"));
-        let connector_count = if node_count >= 8 { node_count * 2 / 5 } else { 0 };
+        let connector_count = if node_count >= 8 {
+            node_count * 2 / 5
+        } else {
+            0
+        };
         let decision_count = node_count - connector_count;
         let ids = make_ids(0x5359_4e54_4845_5449, node_count);
         let decision_ids: Vec<String> = ids[..decision_count].to_vec();
@@ -1051,7 +1072,12 @@ impl GitFixture {
         base.decision(&a, "storage", "storage: graph snapshots", "// A base\n")
             .decision(&b, "model", "model: node snapshot", "// B base\n")
             .decision(&c, "schema", "schema: canonical json", "// C base\n")
-            .decision(&d, "architecture", "architecture: revision oracle", "// D base\n")
+            .decision(
+                &d,
+                "architecture",
+                "architecture: revision oracle",
+                "// D base\n",
+            )
             .connector(
                 &e1,
                 "non-contradiction",
@@ -1081,12 +1107,7 @@ impl GitFixture {
                 "schema: canonical json v2",
                 "// C feature 1\n",
             )
-            .decision(
-                &h,
-                "model",
-                "model: branch tracks",
-                "// H feature 1\n",
-            )
+            .decision(&h, "model", "model: branch tracks", "// H feature 1\n")
             .connector(
                 &e4,
                 "review-criteria",
@@ -1174,12 +1195,7 @@ impl GitFixture {
                 "storage: graph snapshots v2",
                 "// A main 2\n",
             )
-            .decision(
-                &f,
-                "framework",
-                "framework: layout lanes",
-                "// F main 2\n",
-            )
+            .decision(&f, "framework", "framework: layout lanes", "// F main 2\n")
             .decision(&g, "intent", "intent: replay focus", "// G main 2\n")
             .connector(
                 &e3,
@@ -1189,7 +1205,11 @@ impl GitFixture {
                 &[&g],
                 "// E3 main 2\n",
             );
-        let main_commit = commit_state(root, &main2, "main: delete B and E1, change A, add F, G and E3");
+        let main_commit = commit_state(
+            root,
+            &main2,
+            "main: delete B and E1, change A, add F, G and E3",
+        );
 
         // Working tree on main: change A, add K + E7, then drift F's claim file.
         let (k, e7) = (id("K"), id("E7"));
@@ -1201,12 +1221,7 @@ impl GitFixture {
                 "storage: graph snapshots (working)",
                 "// A working\n",
             )
-            .decision(
-                &k,
-                "model",
-                "model: working focus",
-                "// K working\n",
-            )
+            .decision(&k, "model", "model: working focus", "// K working\n")
             .connector(
                 &e7,
                 "check",
@@ -1235,7 +1250,14 @@ impl GitFixture {
             feature_commit,
             other_commit,
             branches: vec!["main".into(), "feature".into(), "other".into()],
-            base_nodes: vec![a.clone(), b.clone(), c.clone(), d.clone(), e1.clone(), e2.clone()],
+            base_nodes: vec![
+                a.clone(),
+                b.clone(),
+                c.clone(),
+                d.clone(),
+                e1.clone(),
+                e2.clone(),
+            ],
             main_added: vec![f.clone(), g.clone(), e3.clone()],
             main_changed: vec![a.clone()],
             main_deleted: vec![b.clone(), e1.clone()],
@@ -1369,10 +1391,7 @@ impl TreeSnapshot {
                 };
                 elements.push(TreeElement {
                     path: path.to_string(),
-                    key: item
-                        .get("key")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
+                    key: item.get("key").and_then(Value::as_str).map(str::to_string),
                     role: item
                         .get("role")
                         .and_then(Value::as_str)
@@ -1385,10 +1404,7 @@ impl TreeSnapshot {
                         h: number(3),
                     },
                     clips: item.get("clips").and_then(Value::as_bool).unwrap_or(false),
-                    text: item
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
+                    text: item.get("text").and_then(Value::as_str).map(str::to_string),
                 });
             }
         }
@@ -1396,7 +1412,9 @@ impl TreeSnapshot {
     }
 
     pub fn element_by_key(&self, key: &str) -> Option<&TreeElement> {
-        self.elements.iter().find(|element| element.key.as_deref() == Some(key))
+        self.elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
     }
 
     pub fn element_by_path(&self, path: &str) -> Option<&TreeElement> {
@@ -1422,8 +1440,7 @@ impl TreeSnapshot {
         self.elements
             .iter()
             .filter(|element| {
-                element.path.starts_with(&prefix)
-                    && !element.path[prefix.len()..].contains('/')
+                element.path.starts_with(&prefix) && !element.path[prefix.len()..].contains('/')
             })
             .collect()
     }
@@ -1535,7 +1552,10 @@ impl TreeSnapshot {
                     }
                 }
             }
-            if policy.require_nonzero_keys.iter().any(|wanted| wanted == key)
+            if policy
+                .require_nonzero_keys
+                .iter()
+                .any(|wanted| wanted == key)
                 && (element.rect.w <= 0.0 || element.rect.h <= 0.0)
             {
                 violations.push(LayoutViolation {
@@ -1551,8 +1571,10 @@ impl TreeSnapshot {
             if self.key_is_skipped(element, policy) {
                 continue;
             }
-            let clipped = policy.skip_clipped_descendants && self.has_clipping_ancestor(&element.path);
-            if policy.check_window && !clipped && !window.contains(&element.rect, policy.tolerance) {
+            let clipped =
+                policy.skip_clipped_descendants && self.has_clipping_ancestor(&element.path);
+            if policy.check_window && !clipped && !window.contains(&element.rect, policy.tolerance)
+            {
                 violations.push(LayoutViolation {
                     kind: ViolationKind::OutsideWindow,
                     path: element.path.clone(),
@@ -1656,10 +1678,10 @@ impl TreeSnapshot {
             };
             let rect = element.rect;
             for (other_key, other) in &seen {
-                let x_overlap = rect.x < other.right() - tolerance
-                    && other.x < rect.right() - tolerance;
-                let y_overlap = rect.y < other.bottom() - tolerance
-                    && other.y < rect.bottom() - tolerance;
+                let x_overlap =
+                    rect.x < other.right() - tolerance && other.x < rect.right() - tolerance;
+                let y_overlap =
+                    rect.y < other.bottom() - tolerance && other.y < rect.bottom() - tolerance;
                 assert!(
                     !(x_overlap && y_overlap),
                     "keys {other_key:?} {other:?} and {key:?} {rect:?} overlap"

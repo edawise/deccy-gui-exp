@@ -109,7 +109,10 @@ fn measure(node_count: usize) -> Metrics {
     );
     let png_bytes = fs::read(&png).expect("read snapshot PNG");
     assert!(png_bytes.len() > 100, "snapshot PNG is empty");
-    assert_eq!(&png_bytes[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    assert_eq!(
+        &png_bytes[..8],
+        &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+    );
 
     // 3. ~100 wheel pan/zoom events.
     let wheel_path = write_script(

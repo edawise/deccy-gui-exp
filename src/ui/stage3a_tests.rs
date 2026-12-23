@@ -79,7 +79,10 @@ fn function_body<'a>(source: &'a str, fn_name: &str) -> &'a str {
             let after = &source[fn_idx + 2..];
             let trimmed = after.trim_start();
             if let Some(rest) = trimmed.strip_prefix(fn_name) {
-                let name_boundary = rest.chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                let name_boundary = rest
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
                 if name_boundary {
                     let signature_rest = &after[after.len() - rest.len()..];
                     let open_rel = signature_rest
@@ -462,12 +465,7 @@ fn theme_source_declares_the_new_token_surface() {
             "theme.rs must expose the {token} token"
         );
     }
-    for method in [
-        "text_title",
-        "text_section",
-        "text_body",
-        "text_caption",
-    ] {
+    for method in ["text_title", "text_section", "text_body", "text_caption"] {
         assert!(
             THEME_SRC.contains(method),
             "theme.rs must expose Theme::{method}"
@@ -653,9 +651,7 @@ fn headings_and_notes_sources_use_theme_styles_and_colours() {
         "section_heading must render a text label; body:\n{section}"
     );
     assert!(
-        section.contains("font")
-            || section.contains("text_section")
-            || section.contains("SECTION"),
+        section.contains("font") || section.contains("text_section") || section.contains("SECTION"),
         "section_heading must use the section type style; body:\n{section}"
     );
 
@@ -750,7 +746,11 @@ fn badge_widget_is_removed_and_has_no_call_sites() {
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs_files(&src_dir, &mut files);
-    assert!(!files.is_empty(), "expected Rust sources under {}", src_dir.display());
+    assert!(
+        !files.is_empty(),
+        "expected Rust sources under {}",
+        src_dir.display()
+    );
 
     for path in files {
         let source = fs::read_to_string(&path)
@@ -972,11 +972,7 @@ fn tooltip_helpers_attach_real_rune_help_and_preserve_empty_input() {
     );
     assert_eq!(with_shortcut.cold.help_side, Some(rune::Side::Top));
 
-    let plain = widgets::tooltip(
-        widgets::button("Plain", ButtonVariant::Ghost, &t),
-        "",
-        &t,
-    );
+    let plain = widgets::tooltip(widgets::button("Plain", ButtonVariant::Ghost, &t), "", &t);
     assert!(
         plain.cold.help.is_none(),
         "an empty tooltip must leave the element without help text"

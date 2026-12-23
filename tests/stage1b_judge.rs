@@ -20,12 +20,7 @@ const STORE: &str = "/deccy-new";
 const VIEWPORT: &str = "1440x900";
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-fn tree_at(
-    scratch: &TempDir,
-    name: &str,
-    size: &str,
-    extra: &[&str],
-) -> String {
+fn tree_at(scratch: &TempDir, name: &str, size: &str, extra: &[&str]) -> String {
     let path = scratch.file(name);
     stage1b_support::gui_tree_bounded(&path, Path::new(STORE), size, extra, TIMEOUT)
 }
@@ -74,7 +69,8 @@ fn card_rects(s: &TreeSnapshot) -> BTreeMap<String, Rect> {
         .iter()
         .filter_map(|element| {
             let key = element.key.as_deref()?;
-            key.starts_with("card-").then(|| (key.to_string(), element.rect))
+            key.starts_with("card-")
+                .then(|| (key.to_string(), element.rect))
         })
         .collect()
 }
@@ -92,10 +88,7 @@ fn center(rect: &Rect) -> (f32, f32) {
 }
 
 fn point_in_rect(point: (f32, f32), rect: &Rect) -> bool {
-    point.0 >= rect.x
-        && point.0 <= rect.right()
-        && point.1 >= rect.y
-        && point.1 <= rect.bottom()
+    point.0 >= rect.x && point.0 <= rect.right() && point.1 >= rect.y && point.1 <= rect.bottom()
 }
 
 fn rects_overlap(a: &Rect, b: &Rect) -> bool {
@@ -107,7 +100,10 @@ fn empty_canvas_point(s: &TreeSnapshot) -> (f32, f32) {
     let obstacles: Vec<Rect> = card_rects(s).into_values().collect();
     for gy in 0..70 {
         for gx in 0..90 {
-            let point = (canvas.x + 6.0 + gx as f32 * 8.0, canvas.y + 6.0 + gy as f32 * 8.0);
+            let point = (
+                canvas.x + 6.0 + gx as f32 * 8.0,
+                canvas.y + 6.0 + gy as f32 * 8.0,
+            );
             if point.0 > canvas.right() - 6.0 || point.1 > canvas.bottom() - 6.0 {
                 continue;
             }
@@ -216,8 +212,7 @@ fn wheel_anchor_and_pan_projection_are_exact_on_the_first_gesture() {
     let expected_x = cx + (base_rect.x - cx) * zoom;
     let expected_y = cy + (base_rect.y - cy) * zoom;
     assert!(
-        (zoomed_rect.x - expected_x).abs() < 0.15
-            && (zoomed_rect.y - expected_y).abs() < 0.15,
+        (zoomed_rect.x - expected_x).abs() < 0.15 && (zoomed_rect.y - expected_y).abs() < 0.15,
         "wheel zoom at ({cx}, {cy}) must keep that world point fixed: expected \
          top-left ({expected_x}, {expected_y}), got {:?}",
         zoomed_rect
@@ -254,7 +249,12 @@ fn wheel_anchor_and_pan_projection_are_exact_on_the_first_gesture() {
         "dy": 20,
         "shift": true
     })]);
-    let shifted = snapshot(&script_tree(&scratch, "shift-vertical", &shift_vertical, &[]));
+    let shifted = snapshot(&script_tree(
+        &scratch,
+        "shift-vertical",
+        &shift_vertical,
+        &[],
+    ));
     let shifted_rect = card_rects(&shifted)[&card_key];
     assert!(
         (shifted_rect.x - base_rect.x).abs() < 0.1
@@ -296,7 +296,10 @@ fn marquee_selects_only_the_target_card_after_pan_and_zoom() {
         {
             continue;
         }
-        if all.values().any(|other_rect| point_in_rect((box_rect.x, box_rect.y), other_rect)) {
+        if all
+            .values()
+            .any(|other_rect| point_in_rect((box_rect.x, box_rect.y), other_rect))
+        {
             continue;
         }
         chosen = Some((card_key, box_rect));
@@ -546,12 +549,7 @@ fn hover_card_appears_when_the_pointer_moves_to_a_card_right_after_a_wheel_step(
         json!({"t": 0.1, "type": "drag", "x": sx, "y": sy, "dx": 50, "dy": 30, "dur": 0.1}),
         json!({"t": 0.4, "type": "wheel", "key": "graph-canvas", "dy": -120}),
     ];
-    let camera = snapshot(&script_tree(
-        &scratch,
-        "camera",
-        &script_json(&prefix),
-        &[],
-    ));
+    let camera = snapshot(&script_tree(&scratch, "camera", &script_json(&prefix), &[]));
     let (card_key, card_rect) = first_card_with_hover_room(&camera);
     let expected_title = card_title(&camera, &card_key);
     let (cx, cy) = center(&card_rect);
@@ -610,7 +608,8 @@ fn horizontal_wheel_pan_clears_a_stale_hover_card() {
             break;
         }
     }
-    let (card_key, card_rect) = chosen.expect("fixture must have a card over empty space after pan");
+    let (card_key, card_rect) =
+        chosen.expect("fixture must have a card over empty space after pan");
     let (cx, cy) = center(&card_rect);
     let expected_title = card_title(&base, &card_key);
 
@@ -678,8 +677,7 @@ fn assert_hover_shows(s: &TreeSnapshot, card_key: &str) {
         .get(card_key)
         .unwrap_or_else(|| panic!("{card_key} must be rendered"));
     assert!(
-        (hover.rect.x - (card.right() + 8.0)).abs() < 15.0
-            && (hover.rect.y - card.y).abs() < 15.0,
+        (hover.rect.x - (card.right() + 8.0)).abs() < 15.0 && (hover.rect.y - card.y).abs() < 15.0,
         "hover-card must stay anchored to {card_key}: expected near {:?}, got {:?} (card {:?})",
         (card.right() + 8.0, card.y),
         hover.rect,
@@ -754,7 +752,12 @@ fn hover_tracks_wheel_zoom_and_clears_when_camera_moves_the_card_away() {
             "shift": true
         }),
     ]);
-    let shifted_v = snapshot(&script_tree(&scratch, "shift-vertical", &shift_vertical, &[]));
+    let shifted_v = snapshot(&script_tree(
+        &scratch,
+        "shift-vertical",
+        &shift_vertical,
+        &[],
+    ));
     assert_hover_under_point(&shifted_v, (cx, cy));
 
     // Shift+horizontal pan moves the card right away from the pointer.
@@ -770,7 +773,12 @@ fn hover_tracks_wheel_zoom_and_clears_when_camera_moves_the_card_away() {
             "shift": true
         }),
     ]);
-    let shifted_h = snapshot(&script_tree(&scratch, "shift-horizontal", &shift_horizontal, &[]));
+    let shifted_h = snapshot(&script_tree(
+        &scratch,
+        "shift-horizontal",
+        &shift_horizontal,
+        &[],
+    ));
     assert_hover_under_point(&shifted_h, (cx, cy));
 
     // Plain horizontal wheel pan likewise clears the stale overlay.
@@ -861,8 +869,7 @@ fn hover_overlay_stays_unscaled_and_anchored_to_zoomed_and_panned_card() {
         .expect("hover card after zoom+pan")
         .rect;
     assert!(
-        (hover.w - baseline_hover.w).abs() < 1.0
-            && (hover.h - baseline_hover.h).abs() < 1.0,
+        (hover.w - baseline_hover.w).abs() < 1.0 && (hover.h - baseline_hover.h).abs() < 1.0,
         "hover overlay must keep its unscaled screen size after zoom+pan: \
          baseline {:?}, final {:?}",
         baseline_hover,
@@ -992,7 +999,12 @@ fn hover_clears_and_reenters_across_drag_pan_and_card_drag() {
         }),
         json!({"t": 0.7, "type": "move", "x": ex, "y": ey}),
     ]);
-    let left = snapshot(&script_tree(&scratch, "card-drag-leave", &drag_then_leave, &[]));
+    let left = snapshot(&script_tree(
+        &scratch,
+        "card-drag-leave",
+        &drag_then_leave,
+        &[],
+    ));
     assert_hover_under_point(&left, (ex, ey));
 }
 
@@ -1006,10 +1018,9 @@ fn hover_clears_or_updates_across_expand_search_and_filter() {
         .elements
         .iter()
         .find(|element| {
-            element
-                .key
-                .as_deref()
-                .is_some_and(|key| key.starts_with("expand-") && canvas_rect(&base).contains(&element.rect, 0.0))
+            element.key.as_deref().is_some_and(|key| {
+                key.starts_with("expand-") && canvas_rect(&base).contains(&element.rect, 0.0)
+            })
         })
         .expect("fixture must have an expand chip inside the canvas");
     let (chx, chy) = center(&chip.rect);
@@ -1044,7 +1055,9 @@ fn hover_clears_or_updates_across_expand_search_and_filter() {
             .map(|key| card_title(&expanded, key))
             .collect();
         assert!(
-            expanded_hover.iter().any(|text| visible_titles.contains(text)),
+            expanded_hover
+                .iter()
+                .any(|text| visible_titles.contains(text)),
             "hover-card after expansion must describe a visible card, got {expanded_hover:?}"
         );
     }
@@ -1131,7 +1144,12 @@ fn hover_clears_or_updates_across_expand_search_and_filter() {
         json!({"t": 0.1, "type": "move", "x": cx, "y": cy}),
         json!({"t": 0.3, "type": "tap", "key": "filters-button"}),
     ]);
-    let filters_open = snapshot(&script_tree(&scratch, "hover-filters-open", &tap_filters, &[]));
+    let filters_open = snapshot(&script_tree(
+        &scratch,
+        "hover-filters-open",
+        &tap_filters,
+        &[],
+    ));
     assert!(
         filters_open.element_by_key("hover-card").is_none(),
         "hover-card for {card_key} must clear when the pointer moves to the toolbar; \

@@ -1231,10 +1231,7 @@ fn layout_by_type_filtered(
                 by_rank.entry(ranks[member]).or_default().push(member);
             }
             for (_, row) in &by_rank {
-                let span: f32 = row
-                    .iter()
-                    .map(|id| size_of(id.as_str()).0)
-                    .sum::<f32>()
+                let span: f32 = row.iter().map(|id| size_of(id.as_str()).0).sum::<f32>()
                     + ROW_DY * row.len().saturating_sub(1) as f32;
                 inner = inner.max(span);
             }
@@ -1496,9 +1493,7 @@ impl<'a> GridRouter<'a> {
                             .partition_point(|x| *x <= rect.x)
                             .saturating_sub(1)
                             .min(nx - 1);
-                        let end_ix = xs
-                            .partition_point(|x| *x < rect.right())
-                            .min(nx - 1);
+                        let end_ix = xs.partition_point(|x| *x < rect.right()).min(nx - 1);
                         if start_ix < end_ix {
                             diff[start_ix] += 1;
                             diff[end_ix] -= 1;
@@ -1524,9 +1519,7 @@ impl<'a> GridRouter<'a> {
                             .partition_point(|y| *y <= rect.y)
                             .saturating_sub(1)
                             .min(ny - 1);
-                        let end_iy = ys
-                            .partition_point(|y| *y < rect.bottom())
-                            .min(ny - 1);
+                        let end_iy = ys.partition_point(|y| *y < rect.bottom()).min(ny - 1);
                         if start_iy < end_iy {
                             diff[start_iy] += 1;
                             diff[end_iy] -= 1;
@@ -1559,11 +1552,7 @@ impl<'a> GridRouter<'a> {
     /// BFS from `start` to every node in `targets` (sorted, deduplicated).
     /// Returns one grid-index path per target, matching the old per-edge BFS
     /// discovery order (left, right, up, down).
-    fn bfs_paths(
-        &mut self,
-        start: usize,
-        targets: &[usize],
-    ) -> Vec<Option<Vec<(f32, f32)>>> {
+    fn bfs_paths(&mut self, start: usize, targets: &[usize]) -> Vec<Option<Vec<(f32, f32)>>> {
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
             self.seen.fill(0);
@@ -1668,11 +1657,7 @@ fn route_cluster_requests(
         let Some(request) = request else {
             continue;
         };
-        let target = if request.back {
-            waypoint
-        } else {
-            request.end
-        };
+        let target = if request.back { waypoint } else { request.end };
         groups
             .entry(request.start)
             .or_default()
@@ -1693,10 +1678,7 @@ fn route_cluster_requests(
         }
     }
     if !back_requests.is_empty() {
-        let mut targets: Vec<usize> = back_requests
-            .iter()
-            .map(|(_, target)| *target)
-            .collect();
+        let mut targets: Vec<usize> = back_requests.iter().map(|(_, target)| *target).collect();
         targets.sort_unstable();
         targets.dedup();
         let found = router.bfs_paths(waypoint, &targets);
@@ -1762,8 +1744,10 @@ fn route_cluster_edges(
             request,
         }));
     }
-    let requests: Vec<Option<GridRouteRequest>> =
-        pending.iter().map(|item| item.as_ref().and_then(|item| item.request)).collect();
+    let requests: Vec<Option<GridRouteRequest>> = pending
+        .iter()
+        .map(|item| item.as_ref().and_then(|item| item.request))
+        .collect();
     let mut router = GridRouter::new(xs, ys, obstacles);
     let paths = route_cluster_requests(&mut router, &requests, waypoint.unwrap_or(0));
     let mut edges = Vec::new();

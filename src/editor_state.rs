@@ -115,8 +115,8 @@ fn resolve_components(start: PathBuf, path: &Path) -> PathBuf {
             Component::CurDir => {}
             Component::ParentDir => {
                 let parent = current.join("..");
-                current = std::fs::canonicalize(&parent)
-                    .unwrap_or_else(|_| normalize_lexically(&parent));
+                current =
+                    std::fs::canonicalize(&parent).unwrap_or_else(|_| normalize_lexically(&parent));
             }
             Component::Normal(name) => {
                 let next = current.join(name);

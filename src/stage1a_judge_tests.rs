@@ -34,12 +34,7 @@ fn decision_card(id: &str, kind_type: &str) -> VisNode {
     }
 }
 
-fn decision_with(
-    id: &str,
-    kind_type: &str,
-    title: &str,
-    claim_path: Option<&str>,
-) -> VisNode {
+fn decision_with(id: &str, kind_type: &str, title: &str, claim_path: Option<&str>) -> VisNode {
     let mut node = decision_card(id, kind_type);
     node.title = title.to_string();
     if let Some(path) = claim_path {
@@ -197,7 +192,11 @@ fn history_previous_change_invalidates_derived_cache() {
         "previous_change left stale range_marks: {marks:?}"
     );
     let paths = view.range_paths(&dag);
-    assert_eq!(paths.len(), 1, "range_paths stayed stale after previous_change: {paths:?}");
+    assert_eq!(
+        paths.len(),
+        1,
+        "range_paths stayed stale after previous_change: {paths:?}"
+    );
     assert_eq!(paths[0].node, "node-a");
     assert_eq!(
         view.range_progress(&dag).total,
@@ -206,7 +205,10 @@ fn history_previous_change_invalidates_derived_cache() {
     );
     assert_eq!(view.range_state(&dag).len(), 1);
     let breadcrumb = view.breadcrumb(&dag);
-    assert!(breadcrumb.contains("c2"), "breadcrumb stayed stale: {breadcrumb:?}");
+    assert!(
+        breadcrumb.contains("c2"),
+        "breadcrumb stayed stale: {breadcrumb:?}"
+    );
 }
 
 #[test]
@@ -299,12 +301,18 @@ fn history_other_mutations_invalidate_derived_caches() {
     // Branch selection / primary change.
     assert!(view.select_branch("feature", "f1"));
     assert_eq!(
-        view.branches().iter().map(String::as_str).collect::<Vec<_>>(),
+        view.branches()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
         vec!["main", "feature"]
     );
     assert!(view.set_primary("feature"));
     assert_eq!(
-        view.branches().iter().map(String::as_str).collect::<Vec<_>>(),
+        view.branches()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
         vec!["feature", "main"],
         "set_primary must invalidate cached branches"
     );
@@ -320,12 +328,18 @@ fn history_other_mutations_invalidate_derived_caches() {
     // Branch filter.
     view.set_branch_filter("FEAT");
     assert_eq!(
-        view.filtered_branches().iter().map(String::as_str).collect::<Vec<_>>(),
+        view.filtered_branches()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
         vec!["main", "feature"]
     );
     view.set_branch_filter("zzz");
     assert_eq!(
-        view.filtered_branches().iter().map(String::as_str).collect::<Vec<_>>(),
+        view.filtered_branches()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
         vec!["main"],
         "the primary branch stays pinned while the filter narrows the rest"
     );
@@ -417,7 +431,12 @@ fn history_failure_and_coverage_invalidate_derived_cache() {
 // ---------------------------------------------------------------------------
 
 fn cache_model() -> Model {
-    let a = decision_with("node-aaaa", "storage", "Alpha Storage", Some("src/alpha.rs"));
+    let a = decision_with(
+        "node-aaaa",
+        "storage",
+        "Alpha Storage",
+        Some("src/alpha.rs"),
+    );
     let mut b = decision_with("node-bbbb", "model", "Beta Model", Some("docs/beta.md"));
     b.bad.drift = 1;
     let mut c = decision_with("node-cccc", "schema", "Gamma", Some("src/secret.rs"));
@@ -426,7 +445,11 @@ fn cache_model() -> Model {
     e.bad.stale = 1;
     let mut built = model(
         vec![a, b, c, e],
-        vec![edge("node-aaaa", "node-eeee"), edge("node-eeee", "node-bbbb"), edge("node-bbbb", "node-cccc")],
+        vec![
+            edge("node-aaaa", "node-eeee"),
+            edge("node-eeee", "node-bbbb"),
+            edge("node-bbbb", "node-cccc"),
+        ],
     );
     built.findings = vec![Finding {
         code: "problem".to_string(),
@@ -546,7 +569,10 @@ fn graph_cache_tracks_expansion_history_auto_settings_selection_search_and_filte
         );
         assert_eq!(
             (*state.cached_store_order()).clone(),
-            reference_store_order(state.active_model().expect("model"), state.settings.hide_evaluation),
+            reference_store_order(
+                state.active_model().expect("model"),
+                state.settings.hide_evaluation
+            ),
             "{label}: store_order diverged"
         );
         let expected_selectable: Vec<String> = reference_store_order(
@@ -587,8 +613,12 @@ fn graph_cache_tracks_expansion_history_auto_settings_selection_search_and_filte
     // orders and graph visibility once the settings key changes.
     state.settings.hide_evaluation = true;
     assert_consistent(&state, "hide connectors");
-    assert!(!state.cached_store_order().contains(&"node-eeee".to_string()));
-    assert!(!state.cached_visible_ids().contains(&"node-eeee".to_string()));
+    assert!(!state
+        .cached_store_order()
+        .contains(&"node-eeee".to_string()));
+    assert!(!state
+        .cached_visible_ids()
+        .contains(&"node-eeee".to_string()));
     state.settings.hide_evaluation = false;
 
     // Search matches id, short, title, kind_type and claim paths, case-folded.
@@ -605,18 +635,27 @@ fn graph_cache_tracks_expansion_history_auto_settings_selection_search_and_filte
         assert_consistent(&state, &format!("search={query:?}"));
     }
     state.panels.search = "ALPHA".to_string();
-    assert_eq!((*state.cached_visible_ids()).clone(), vec!["node-aaaa".to_string()]);
+    assert_eq!(
+        (*state.cached_visible_ids()).clone(),
+        vec!["node-aaaa".to_string()]
+    );
     state.panels.search.clear();
 
     // Filters narrow visible ids by the same predicates as before.
     state.panels.filters = Default::default();
     state.panels.filters.stale = true;
     assert_consistent(&state, "filter stale");
-    assert_eq!((*state.cached_visible_ids()).clone(), vec!["node-eeee".to_string()]);
+    assert_eq!(
+        (*state.cached_visible_ids()).clone(),
+        vec!["node-eeee".to_string()]
+    );
     state.panels.filters = Default::default();
     state.panels.filters.drift = true;
     assert_consistent(&state, "filter drift");
-    assert_eq!((*state.cached_visible_ids()).clone(), vec!["node-bbbb".to_string()]);
+    assert_eq!(
+        (*state.cached_visible_ids()).clone(),
+        vec!["node-bbbb".to_string()]
+    );
     state.panels.filters.problems = true;
     assert_consistent(&state, "filter drift+problems");
     assert_eq!(
@@ -700,19 +739,13 @@ fn app_state_caches_follow_apply_reload_model_change() {
     state.selection.select_only("A", &order);
     assert!(state.cached_selected_neighbourhood().is_some());
     state.panels.search = "storage".to_string();
-    assert_eq!(
-        (*state.cached_visible_ids()).clone(),
-        vec!["A".to_string()]
-    );
+    assert_eq!((*state.cached_visible_ids()).clone(), vec!["A".to_string()]);
     assert!(state.search_matches("A", "storage"));
     assert!(!state.search_matches("B", "storage"));
     state.panels.search.clear();
 
     let next_model = model(
-        vec![
-            decision_card("X", "network"),
-            decision_card("Y", "network"),
-        ],
+        vec![decision_card("X", "network"), decision_card("Y", "network")],
         vec![edge("X", "Y")],
     );
     state.apply_reload(ReloadResult {
@@ -737,18 +770,13 @@ fn app_state_caches_follow_apply_reload_model_change() {
     assert!(state.cached_selected_neighbourhood().is_none());
     assert!(!state.search_matches("A", "storage"));
     state.panels.search = "network".to_string();
-    assert_eq!(
-        (*state.cached_visible_ids()).clone(),
-        vec!["X".to_string()]
-    );
+    assert_eq!((*state.cached_visible_ids()).clone(), vec!["X".to_string()]);
 }
 
 #[test]
 fn app_state_new_does_not_run_history_listing_but_bootstrap_does() {
-    let root = std::env::temp_dir().join(format!(
-        "deccy-gui-stage1a-no-sync-{}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("deccy-gui-stage1a-no-sync-{}", std::process::id()));
     let mut state = AppState::new(root, None);
     assert!(
         matches!(state.history().listing(), HistoryListing::Idle),
@@ -757,7 +785,10 @@ fn app_state_new_does_not_run_history_listing_but_bootstrap_does() {
     );
     state.bootstrap_history();
     assert!(
-        matches!(state.history().listing(), HistoryListing::Ready(_) | HistoryListing::Failed(_)),
+        matches!(
+            state.history().listing(),
+            HistoryListing::Ready(_) | HistoryListing::Failed(_)
+        ),
         "the synchronous bootstrap helper must complete a waker-less listing"
     );
 }
@@ -783,7 +814,12 @@ fn reference_expand_forward(
         let flags = acc | flags_of(edge);
         if is_connector(&edge.to) {
             if visited.insert(edge.to.clone()) {
-                ends.extend(reference_expand_forward(model, &edge.to, visited.clone(), flags));
+                ends.extend(reference_expand_forward(
+                    model,
+                    &edge.to,
+                    visited.clone(),
+                    flags,
+                ));
             }
         } else {
             ends.push((edge.to.clone(), flags));
@@ -948,7 +984,8 @@ fn condensed_plans_match_reference_on_random_cyclic_multigraphs() {
             })
             .cloned()
             .collect();
-        let actual_ids: BTreeSet<String> = result.cards.iter().map(|card| card.id.clone()).collect();
+        let actual_ids: BTreeSet<String> =
+            result.cards.iter().map(|card| card.id.clone()).collect();
         assert_eq!(actual_ids, expected_ids, "case {case}: cards");
     }
 }
@@ -963,13 +1000,9 @@ fn segment_crosses_rect_strict(start: (f32, f32), end: (f32, f32), rect: &layout
     let min_y = start.1.min(end.1);
     let max_y = start.1.max(end.1);
     if (start.1 - end.1).abs() <= f32::EPSILON {
-        start.1 > rect.y
-            && start.1 < rect.bottom()
-            && min_x.max(rect.x) < max_x.min(rect.right())
+        start.1 > rect.y && start.1 < rect.bottom() && min_x.max(rect.x) < max_x.min(rect.right())
     } else if (start.0 - end.0).abs() <= f32::EPSILON {
-        start.0 > rect.x
-            && start.0 < rect.right()
-            && min_y.max(rect.y) < max_y.min(rect.bottom())
+        start.0 > rect.x && start.0 < rect.right() && min_y.max(rect.y) < max_y.min(rect.bottom())
     } else {
         // Layout routes must remain orthogonal.
         true
@@ -1041,9 +1074,14 @@ fn clustered_paths_avoid_card_interiors_and_stay_deterministic() {
             .chain(input.ghosts.keys())
             .cloned()
             .collect();
-        let actual_ids: BTreeSet<String> = result.cards.iter().map(|card| card.id.clone()).collect();
+        let actual_ids: BTreeSet<String> =
+            result.cards.iter().map(|card| card.id.clone()).collect();
         assert_eq!(actual_ids, expected_ids, "case {case}: cluster cards");
-        assert_eq!(result.cards.len(), expected_ids.len(), "case {case}: duplicate cards");
+        assert_eq!(
+            result.cards.len(),
+            expected_ids.len(),
+            "case {case}: duplicate cards"
+        );
 
         for card in &result.cards {
             assert!(
@@ -1159,7 +1197,10 @@ fn incremental_card_move_updates_incident_edge_geometry() {
         .find(|edge| edge.from == "A")
         .expect("edge out of A")
         .clone();
-    let new_centre = (old_card.rect.x + old_card.rect.w * 0.5 + 120.0, old_card.rect.y + old_card.rect.h * 0.5 + 12.0);
+    let new_centre = (
+        old_card.rect.x + old_card.rect.w * 0.5 + 120.0,
+        old_card.rect.y + old_card.rect.h * 0.5 + 12.0,
+    );
 
     assert!(layout::move_card_incremental(
         &mut laid_out,
@@ -1225,7 +1266,10 @@ fn released_drag_layout_matches_layout_with() {
         .iter()
         .find(|card| card.id == "B")
         .expect("card B");
-    let centre = (card.rect.x + card.rect.w * 0.5 + 60.0, card.rect.y + card.rect.h * 0.5 + 40.0);
+    let centre = (
+        card.rect.x + card.rect.w * 0.5 + 60.0,
+        card.rect.y + card.rect.h * 0.5 + 40.0,
+    );
     let positions = BTreeMap::from([("B".to_string(), centre)]);
     let all_visible: BTreeSet<String> = input
         .nodes
@@ -1274,11 +1318,17 @@ fn layout_matches_after_move(model: &Model, id: &str, centre: (f32, f32), hide: 
     eprintln!("incremental != expected for moved {id} hide={hide}");
     for (a, b) in incremental.edges.iter().zip(expected.edges.iter()) {
         if a != b {
-            eprintln!("  edge {}->{} incremental {:?}\n              expected    {:?}", a.from, a.to, a, b);
+            eprintln!(
+                "  edge {}->{} incremental {:?}\n              expected    {:?}",
+                a.from, a.to, a, b
+            );
         }
     }
     if incremental.bounds != expected.bounds {
-        eprintln!("  bounds incremental {:?} expected {:?}", incremental.bounds, expected.bounds);
+        eprintln!(
+            "  bounds incremental {:?} expected {:?}",
+            incremental.bounds, expected.bounds
+        );
     }
     false
 }
@@ -1301,7 +1351,12 @@ fn incremental_move_multiple_incident_edges_incoming_and_outgoing_matches_full()
         ],
     );
     let base = layout::layout_visible(&input, &BTreeMap::new(), false);
-    let b = base.cards.iter().find(|card| card.id == "B").expect("B").rect;
+    let b = base
+        .cards
+        .iter()
+        .find(|card| card.id == "B")
+        .expect("B")
+        .rect;
     let centre = (b.x + b.w * 0.5 + 77.0, b.y + b.h * 0.5 + 33.0);
     assert!(
         layout_matches_after_move(&input, "B", centre, false),
@@ -1322,7 +1377,12 @@ fn incremental_move_back_edge_and_cycle_matches_full() {
         vec![edge("A", "B"), edge("B", "C"), back],
     );
     let base = layout::layout_visible(&input, &BTreeMap::new(), false);
-    let b = base.cards.iter().find(|card| card.id == "B").expect("B").rect;
+    let b = base
+        .cards
+        .iter()
+        .find(|card| card.id == "B")
+        .expect("B")
+        .rect;
     let centre = (b.x + b.w * 0.5 - 55.0, b.y + b.h * 0.5 + 22.0);
     assert!(
         layout_matches_after_move(&input, "B", centre, false),
@@ -1340,7 +1400,12 @@ fn incremental_move_back_edge_and_cycle_matches_full() {
         vec![edge("A", "B"), edge("B", "C"), cycle],
     );
     let base = layout::layout_visible(&input, &BTreeMap::new(), false);
-    let a = base.cards.iter().find(|card| card.id == "A").expect("A").rect;
+    let a = base
+        .cards
+        .iter()
+        .find(|card| card.id == "A")
+        .expect("A")
+        .rect;
     let centre = (a.x + a.w * 0.5 + 90.0, a.y + a.h * 0.5 + 15.0);
     assert!(
         layout_matches_after_move(&input, "A", centre, false),
@@ -1374,7 +1439,12 @@ fn incremental_move_condensed_hide_connectors_matches_full() {
         detoured.c1.0 != detoured.c2.0 || detoured.c1.0 != detoured.start.0,
         "fixture must produce a detoured condensed forward edge: {detoured:?}"
     );
-    let a = base.cards.iter().find(|card| card.id == "A").expect("A").rect;
+    let a = base
+        .cards
+        .iter()
+        .find(|card| card.id == "A")
+        .expect("A")
+        .rect;
     // Move A far to the right so the straight midpoint route clears B: a full
     // rebuild un-detours A->C, so the incremental move must un-detour too.
     let centre = (a.x + a.w * 0.5 + 500.0, a.y + a.h * 0.5 + 10.0);
@@ -1390,11 +1460,22 @@ fn incremental_move_grouped_layout_is_untouched() {
     let mut grouped = layout::layout_by_type(&input, false);
     let before_edges = grouped.edges.clone();
     let before_lanes = grouped.lanes.clone();
-    let b = grouped.cards.iter().find(|card| card.id == "B").expect("B").rect;
+    let b = grouped
+        .cards
+        .iter()
+        .find(|card| card.id == "B")
+        .expect("B")
+        .rect;
     let centre = (b.x + b.w * 0.5 + 40.0, b.y + b.h * 0.5 + 25.0);
     assert!(layout::move_card_incremental(&mut grouped, "B", centre));
-    assert_eq!(grouped.edges, before_edges, "grouped edge routing must stay untouched");
-    assert_eq!(grouped.lanes, before_lanes, "grouped lanes must stay untouched");
+    assert_eq!(
+        grouped.edges, before_edges,
+        "grouped edge routing must stay untouched"
+    );
+    assert_eq!(
+        grouped.lanes, before_lanes,
+        "grouped lanes must stay untouched"
+    );
     let moved = grouped.cards.iter().find(|card| card.id == "B").expect("B");
     assert!((moved.rect.x + moved.rect.w * 0.5 - centre.0).abs() < 0.01);
     assert!((moved.rect.y + moved.rect.h * 0.5 - centre.1).abs() < 0.01);
@@ -1423,8 +1504,8 @@ fn stale_result(
 
 #[test]
 fn diff_loading_state_clears_stale_artifacts_and_keeps_basis_consistent() {
-    use crate::diff_engine::DiffSide;
     use crate::app_state::{TextDiffStatus, TextDiffView};
+    use crate::diff_engine::DiffSide;
 
     let mut state = AppState::default();
     state.root = std::path::PathBuf::from("/nonexistent-deccy-gui-stage1a-loading-root");
@@ -1464,21 +1545,45 @@ fn diff_loading_state_clears_stale_artifacts_and_keeps_basis_consistent() {
     crate::background::start_diff_compute(&mut state);
 
     assert!(state.diff.loading, "new comparison must be marked loading");
-    assert!(state.diff.result.is_none(), "stale result survived recompute");
-    assert!(state.diff.display_model.is_none(), "stale display model survived recompute");
-    assert!(state.diff.selected.is_none(), "stale selected node survived recompute");
-    assert!(state.diff.text.is_none(), "stale text viewer survived recompute");
+    assert!(
+        state.diff.result.is_none(),
+        "stale result survived recompute"
+    );
+    assert!(
+        state.diff.display_model.is_none(),
+        "stale display model survived recompute"
+    );
+    assert!(
+        state.diff.selected.is_none(),
+        "stale selected node survived recompute"
+    );
+    assert!(
+        state.diff.text.is_none(),
+        "stale text viewer survived recompute"
+    );
     assert!(state.diff.error.is_none(), "stale error survived recompute");
-    assert!(state.active_result().is_none(), "stale marks still paint while loading");
-    assert!(state.active_text().is_none(), "stale text still paints while loading");
+    assert!(
+        state.active_result().is_none(),
+        "stale marks still paint while loading"
+    );
+    assert!(
+        state.active_text().is_none(),
+        "stale text still paints while loading"
+    );
     assert!(
         state.active_model().is_none(),
         "revision basis while loading must not fall back to the working tree or the stale display model"
     );
-    assert_eq!(state.basis(), crate::app_state::Basis::Revision("r-old".to_string()));
+    assert_eq!(
+        state.basis(),
+        crate::app_state::Basis::Revision("r-old".to_string())
+    );
     assert!(!state.shows_working_tree());
     assert!(state.on_revision_basis());
-    assert!(!state.can_mutate(), "revision-basis actions must stay withheld while loading");
+    assert!(
+        !state.can_mutate(),
+        "revision-basis actions must stay withheld while loading"
+    );
 
     // 2. Switching to the working tree side while loading: no stale display model
     // or marks remain, and the basis/can_mutate predicates agree with the new side.
@@ -1531,9 +1636,15 @@ fn diff_loading_state_clears_stale_artifacts_and_keeps_basis_consistent() {
     assert!(state.diff.text.is_none());
     assert!(state.active_result().is_none());
     assert!(state.active_model().is_none());
-    assert_eq!(state.basis(), crate::app_state::Basis::Revision("r-new".to_string()));
+    assert_eq!(
+        state.basis(),
+        crate::app_state::Basis::Revision("r-new".to_string())
+    );
     assert!(state.on_revision_basis());
-    assert!(!state.can_mutate(), "revision-basis actions must be withheld while loading");
+    assert!(
+        !state.can_mutate(),
+        "revision-basis actions must be withheld while loading"
+    );
 }
 
 #[test]
@@ -1554,9 +1665,24 @@ fn incremental_move_clears_condensed_detour_when_obstacle_moves_away_and_restore
         ],
     );
     let base = layout::layout_visible(&input, &BTreeMap::new(), true);
-    let b_rect = base.cards.iter().find(|card| card.id == "B").expect("B").rect;
-    let a_rect = base.cards.iter().find(|card| card.id == "A").expect("A").rect;
-    let c_rect = base.cards.iter().find(|card| card.id == "C").expect("C").rect;
+    let b_rect = base
+        .cards
+        .iter()
+        .find(|card| card.id == "B")
+        .expect("B")
+        .rect;
+    let a_rect = base
+        .cards
+        .iter()
+        .find(|card| card.id == "A")
+        .expect("A")
+        .rect;
+    let c_rect = base
+        .cards
+        .iter()
+        .find(|card| card.id == "C")
+        .expect("C")
+        .rect;
 
     let condensed_is_detoured = |layout: &layout::Layout| {
         let line = layout
@@ -1575,11 +1701,17 @@ fn incremental_move_clears_condensed_detour_when_obstacle_moves_away_and_restore
     // Move the middle obstacle far away: incremental must un-detour exactly like
     // the full rebuild, and the edge must become straight.
     let mut incremental = base.clone();
-    let far = (b_rect.x + b_rect.w * 0.5 + 6000.0, b_rect.y + b_rect.h * 0.5);
+    let far = (
+        b_rect.x + b_rect.w * 0.5 + 6000.0,
+        b_rect.y + b_rect.h * 0.5,
+    );
     assert!(layout::move_card_incremental(&mut incremental, "B", far));
     let mut positions = BTreeMap::from([("B".to_string(), far)]);
     let expected = layout::layout_visible(&input, &positions, true);
-    assert_eq!(incremental, expected, "moving obstacle away must match full layout");
+    assert_eq!(
+        incremental, expected,
+        "moving obstacle away must match full layout"
+    );
     assert!(
         !condensed_is_detoured(&incremental),
         "moving the obstacle away must clear the condensed detour: {:?}",
@@ -1593,7 +1725,10 @@ fn incremental_move_clears_condensed_detour_when_obstacle_moves_away_and_restore
     assert!(layout::move_card_incremental(&mut back, "B", back_centre));
     positions.insert("B".to_string(), back_centre);
     let expected_back = layout::layout_visible(&input, &positions, true);
-    assert_eq!(back, expected_back, "moving obstacle back must match full layout");
+    assert_eq!(
+        back, expected_back,
+        "moving obstacle back must match full layout"
+    );
     assert!(
         condensed_is_detoured(&back),
         "moving the obstacle back into the route must re-detour: {:?}",
@@ -1603,13 +1738,13 @@ fn incremental_move_clears_condensed_detour_when_obstacle_moves_away_and_restore
     // Moving the endpoint C far left/right also matches full routing.
     for dx in [-700.0_f32, 700.0] {
         let mut moved = base.clone();
-        let centre = (c_rect.x + c_rect.w * 0.5 + dx, c_rect.y + c_rect.h * 0.5 + 14.0);
-        assert!(layout::move_card_incremental(&mut moved, "C", centre));
-        let expected = layout::layout_visible(
-            &input,
-            &BTreeMap::from([("C".to_string(), centre)]),
-            true,
+        let centre = (
+            c_rect.x + c_rect.w * 0.5 + dx,
+            c_rect.y + c_rect.h * 0.5 + 14.0,
         );
+        assert!(layout::move_card_incremental(&mut moved, "C", centre));
+        let expected =
+            layout::layout_visible(&input, &BTreeMap::from([("C".to_string(), centre)]), true);
         assert_eq!(moved, expected, "moving C by {dx} must match full layout");
     }
     let _ = a_rect;
@@ -1636,8 +1771,18 @@ fn incremental_move_condensed_far_right_and_left_obstacle_channels_match_full() 
         ],
     );
     let base = layout::layout_visible(&input, &BTreeMap::new(), true);
-    let b_rect = base.cards.iter().find(|card| card.id == "B").expect("B").rect;
-    let a_rect = base.cards.iter().find(|card| card.id == "A").expect("A").rect;
+    let b_rect = base
+        .cards
+        .iter()
+        .find(|card| card.id == "B")
+        .expect("B")
+        .rect;
+    let a_rect = base
+        .cards
+        .iter()
+        .find(|card| card.id == "A")
+        .expect("A")
+        .rect;
 
     for name in ["B", "A"] {
         let rect = if name == "B" { b_rect } else { a_rect };
@@ -1645,11 +1790,8 @@ fn incremental_move_condensed_far_right_and_left_obstacle_channels_match_full() 
             let mut moved = base.clone();
             let centre = (rect.x + rect.w * 0.5 + dx, rect.y + rect.h * 0.5 + 11.0);
             assert!(layout::move_card_incremental(&mut moved, name, centre));
-            let expected = layout::layout_visible(
-                &input,
-                &BTreeMap::from([(name.to_string(), centre)]),
-                true,
-            );
+            let expected =
+                layout::layout_visible(&input, &BTreeMap::from([(name.to_string(), centre)]), true);
             assert_eq!(
                 moved, expected,
                 "moving {name} by dx={dx} must match full condensed routing"
@@ -1662,8 +1804,7 @@ fn incremental_move_condensed_far_right_and_left_obstacle_channels_match_full() 
                 .find(|edge| edge.from == "A" && edge.to == "D")
                 .expect("condensed A->D edge");
             assert!(
-                line.c1 == line.c2
-                    || (line.c1.0 == line.start.0 && line.c2.0 == line.end.0),
+                line.c1 == line.c2 || (line.c1.0 == line.start.0 && line.c2.0 == line.end.0),
                 "unexpected condensed control points: {line:?}"
             );
         }
@@ -1698,9 +1839,24 @@ fn incremental_move_self_and_back_edge_sibling_offsets_match_full() {
         ],
     );
     let base = layout::layout_visible(&input, &BTreeMap::new(), false);
-    let c_rect = base.cards.iter().find(|card| card.id == "C").expect("C").rect;
-    let b_rect = base.cards.iter().find(|card| card.id == "B").expect("B").rect;
-    let a_rect = base.cards.iter().find(|card| card.id == "A").expect("A").rect;
+    let c_rect = base
+        .cards
+        .iter()
+        .find(|card| card.id == "C")
+        .expect("C")
+        .rect;
+    let b_rect = base
+        .cards
+        .iter()
+        .find(|card| card.id == "B")
+        .expect("B")
+        .rect;
+    let a_rect = base
+        .cards
+        .iter()
+        .find(|card| card.id == "A")
+        .expect("A")
+        .rect;
 
     // Move C far left and far right of B so the back-edge sign flips while two
     // same-(rank,rank) siblings share the (2,1) slot; move A to reposition the
@@ -1708,8 +1864,20 @@ fn incremental_move_self_and_back_edge_sibling_offsets_match_full() {
     let moves = [
         ("C", (c_rect.x - 500.0, c_rect.y + c_rect.h * 0.5 + 17.0)),
         ("C", (c_rect.x + 900.0, c_rect.y + c_rect.h * 0.5 + 23.0)),
-        ("A", (a_rect.x + a_rect.w * 0.5 + 130.0, a_rect.y + a_rect.h * 0.5 + 45.0)),
-        ("B", (b_rect.x + b_rect.w * 0.5 - 320.0, b_rect.y + b_rect.h * 0.5 + 9.0)),
+        (
+            "A",
+            (
+                a_rect.x + a_rect.w * 0.5 + 130.0,
+                a_rect.y + a_rect.h * 0.5 + 45.0,
+            ),
+        ),
+        (
+            "B",
+            (
+                b_rect.x + b_rect.w * 0.5 - 320.0,
+                b_rect.y + b_rect.h * 0.5 + 9.0,
+            ),
+        ),
     ];
     let mut incremental = base.clone();
     let mut positions = BTreeMap::new();
@@ -1817,7 +1985,10 @@ fn incremental_move_matches_full_on_random_graphs() {
                         eprintln!("  incremental {:?}\n  expected    {:?}", a, b);
                     }
                 }
-                assert_eq!(incremental, expected, "case {case} step {step}: incremental diverged from full layout");
+                assert_eq!(
+                    incremental, expected,
+                    "case {case} step {step}: incremental diverged from full layout"
+                );
             }
         }
     }
@@ -1834,24 +2005,37 @@ fn filter_layout_preserves_the_condensed_flag() {
         vec![edge("A", "X"), edge("X", "B")],
     );
     let condensed = layout::layout_visible(&input, &BTreeMap::new(), true);
-    assert!(condensed.condensed, "hide=true layout must record condensed");
+    assert!(
+        condensed.condensed,
+        "hide=true layout must record condensed"
+    );
     let filtered = layout::filter_layout(
         &condensed,
         &BTreeSet::from(["A".to_string(), "B".to_string()]),
     );
-    assert!(filtered.condensed, "filter_layout must preserve condensed=true");
+    assert!(
+        filtered.condensed,
+        "filter_layout must preserve condensed=true"
+    );
     assert_eq!(filtered.edges.len(), 1, "condensed edge A->B must survive");
 
     let plain = layout::layout_visible(&input, &BTreeMap::new(), false);
-    assert!(!plain.condensed, "hide=false layout must record condensed=false");
-    let plain_filtered = layout::filter_layout(
-        &plain,
-        &BTreeSet::from(["A".to_string(), "B".to_string()]),
+    assert!(
+        !plain.condensed,
+        "hide=false layout must record condensed=false"
     );
-    assert!(!plain_filtered.condensed, "filter_layout must preserve condensed=false");
+    let plain_filtered =
+        layout::filter_layout(&plain, &BTreeSet::from(["A".to_string(), "B".to_string()]));
+    assert!(
+        !plain_filtered.condensed,
+        "filter_layout must preserve condensed=false"
+    );
     // With connectors visible A->X->B has no direct A->B edge to survive filtering.
     assert!(
-        plain_filtered.edges.iter().all(|edge| edge.from != "A" || edge.to != "B"),
+        plain_filtered
+            .edges
+            .iter()
+            .all(|edge| edge.from != "A" || edge.to != "B"),
         "uncondensed layout must not invent a direct A->B edge after filtering"
     );
 }

@@ -95,7 +95,10 @@ fn fixture_store_with_settings(scratch: &Scratch, settings: &str) -> PathBuf {
         } else if from.is_dir() {
             let to = deccy.join(name);
             fs::create_dir_all(&to).expect("create scratch store subdirectory");
-            for entry in fs::read_dir(&from).expect("read fixture directory").flatten() {
+            for entry in fs::read_dir(&from)
+                .expect("read fixture directory")
+                .flatten()
+            {
                 let path = entry.path();
                 if path.is_file() {
                     let name = path.file_name().expect("fixture entry has a name");
@@ -447,7 +450,12 @@ fn menus_have_no_duplicate_controls() {
     );
 
     let filters = scene_tree(&scratch, "filters", store);
-    for key in ["filters-menu", "filter-stale", "filter-drift", "filter-problems"] {
+    for key in [
+        "filters-menu",
+        "filter-stale",
+        "filter-drift",
+        "filter-problems",
+    ] {
         assert_key(&filters, key);
     }
     assert!(
@@ -601,18 +609,19 @@ fn hidden_connectors_are_not_drawn_as_cards() {
     // Build the store ourselves: the mounted fixture is read-only and its
     // settings can change under us.
     let store = fixture_store_with_settings(&scratch, r#"{"hideEvaluation": true}"#);
-    let node_kinds: std::collections::BTreeMap<String, String> = fs::read_dir(store.join(".deccy/nodes"))
-        .expect("read fixture nodes")
-        .flatten()
-        .filter_map(|entry| {
-            let text = fs::read_to_string(entry.path()).ok()?;
-            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-            Some((
-                value.get("id")?.as_str()?.to_string(),
-                value.get("kind")?.as_str()?.to_string(),
-            ))
-        })
-        .collect();
+    let node_kinds: std::collections::BTreeMap<String, String> =
+        fs::read_dir(store.join(".deccy/nodes"))
+            .expect("read fixture nodes")
+            .flatten()
+            .filter_map(|entry| {
+                let text = fs::read_to_string(entry.path()).ok()?;
+                let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+                Some((
+                    value.get("id")?.as_str()?.to_string(),
+                    value.get("kind")?.as_str()?.to_string(),
+                ))
+            })
+            .collect();
 
     let expand_all = r#"[{"t": 0.10, "type": "tap", "key": "actions-button"}, {"t": 0.20, "type": "tap", "key": "action-expand-all"}]"#;
     let card_ids = |tree: &str| -> Vec<String> {
@@ -633,7 +642,10 @@ fn hidden_connectors_are_not_drawn_as_cards() {
 
     let hidden = script_tree(&scratch, "hidden", expand_all, &store);
     let hidden_cards = card_ids(&hidden);
-    assert!(!hidden_cards.is_empty(), "the copied fixture must draw decision cards");
+    assert!(
+        !hidden_cards.is_empty(),
+        "the copied fixture must draw decision cards"
+    );
     assert!(
         hidden_cards
             .iter()

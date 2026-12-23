@@ -1068,11 +1068,7 @@ impl HistoryCache {
     }
 
     /// The working-tree content for `key` and `edge`, if both are current.
-    pub fn working_tree_for(
-        &self,
-        key: WorkingTreeKey,
-        edge: &EdgeKey,
-    ) -> Option<&ChangeLayer> {
+    pub fn working_tree_for(&self, key: WorkingTreeKey, edge: &EdgeKey) -> Option<&ChangeLayer> {
         if key != self.working_key {
             return None;
         }

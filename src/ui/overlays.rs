@@ -157,13 +157,11 @@ fn filters_menu(state: &AppState, t: &Theme) -> Option<El> {
                     }),
             )
             .child(divider(t))
-            .child(
-                menu_row("clear filters", t)
-                    .key("filter-clear")
-                    .on_press(|s: &mut AppState| {
-                        s.panels.filters = Default::default();
-                    }),
-            ),
+            .child(menu_row("clear filters", t).key("filter-clear").on_press(
+                |s: &mut AppState| {
+                    s.panels.filters = Default::default();
+                },
+            )),
     )
 }
 
@@ -318,8 +316,8 @@ fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
 
     let is_expanded = state.expansion.is_expanded(&id);
     let expand_id = id.clone();
-    let expand_row = menu_row(if is_expanded { "collapse" } else { "expand" }, t)
-        .key("card-menu-expand");
+    let expand_row =
+        menu_row(if is_expanded { "collapse" } else { "expand" }, t).key("card-menu-expand");
     menu = menu.child(if state.diff.open {
         // Expansion is frozen while a diff overlay is displayed.
         expand_row.disabled(true)
@@ -712,8 +710,7 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                                         return;
                                     }
                                     if let Err(error) = super::agent_view::start(s) {
-                                        s.agent.composer_context =
-                                            Some(s.agent_composer_context());
+                                        s.agent.composer_context = Some(s.agent_composer_context());
                                         s.agent.spawn_error = Some(error);
                                     }
                                 },

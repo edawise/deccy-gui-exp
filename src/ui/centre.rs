@@ -20,7 +20,7 @@ use rune::{
 
 use crate::app_state::AppState;
 use crate::diff_engine::Mark;
-use crate::graph::{self, WorldGeometry, Viewport};
+use crate::graph::{self, Viewport, WorldGeometry};
 use crate::layout::{Card, EdgeFlags, Layout, Rect};
 use crate::model::Model;
 
@@ -286,18 +286,8 @@ fn graph_canvas(
         let rect = Rect { x, y, w, h };
         let mshape = Shape::new()
             .rect([x, y, w, h], t.accent.alpha(0.12))
-            .stroke_styled(
-                rect_points(&rect),
-                true,
-                1.0,
-                StrokeStyle::new(),
-                t.accent,
-            );
-        canvas = canvas.child(
-            el().absolute(0.0, 0.0)
-                .size(pane.0, pane.1)
-                .shape(mshape),
-        );
+            .stroke_styled(rect_points(&rect), true, 1.0, StrokeStyle::new(), t.accent);
+        canvas = canvas.child(el().absolute(0.0, 0.0).size(pane.0, pane.1).shape(mshape));
     }
 
     if let Some(result) = result {
@@ -432,19 +422,18 @@ fn world_shape(
     for edge in &geom.edges {
         let dim =
             highlighted.is_some_and(|set| !set.contains(&edge.from) && !set.contains(&edge.to));
-        let marked = if removed_ids.contains(edge.from.as_str())
-            || removed_ids.contains(edge.to.as_str())
-        {
-            Some(Mark::Removed)
-        } else {
-            let mut mark = pin_marks
-                .get(&(edge.from.as_str(), edge.to.as_str()))
-                .copied();
-            if added_ids.contains(edge.from.as_str()) || added_ids.contains(edge.to.as_str()) {
-                mark = Some(stronger(mark, Mark::Added));
-            }
-            mark
-        };
+        let marked =
+            if removed_ids.contains(edge.from.as_str()) || removed_ids.contains(edge.to.as_str()) {
+                Some(Mark::Removed)
+            } else {
+                let mut mark = pin_marks
+                    .get(&(edge.from.as_str(), edge.to.as_str()))
+                    .copied();
+                if added_ids.contains(edge.from.as_str()) || added_ids.contains(edge.to.as_str()) {
+                    mark = Some(stronger(mark, Mark::Added));
+                }
+                mark
+            };
         // In diff view amber means exclusively "changed": the stale edge tint
         // is suppressed under an answered overlay.
         let mut color = edge_color(
@@ -475,8 +464,8 @@ fn world_shape(
         } else if let Some(result) = result {
             let from_marked = marks.contains_key(edge.from.as_str());
             let to_marked = marks.contains_key(edge.to.as_str());
-            let removed_endpoint = removed_ids.contains(edge.from.as_str())
-                || removed_ids.contains(edge.to.as_str());
+            let removed_endpoint =
+                removed_ids.contains(edge.from.as_str()) || removed_ids.contains(edge.to.as_str());
             let alpha = if removed_endpoint || (from_marked && to_marked) {
                 1.0
             } else if from_marked || to_marked {
@@ -757,7 +746,11 @@ fn card_head(
                     s.toggle_expansion(&expand_id);
                     s.panels.toast = Some(format!(
                         "{} {}",
-                        if was_expanded { "collapsed" } else { "expanded" },
+                        if was_expanded {
+                            "collapsed"
+                        } else {
+                            "expanded"
+                        },
                         expand_id.chars().take(8).collect::<String>()
                     ));
                 })

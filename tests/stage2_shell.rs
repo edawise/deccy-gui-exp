@@ -271,7 +271,9 @@ fn baseline_has_no_left_rail_or_node_panel() {
         all_text
     );
     assert!(
-        all_text.iter().any(|text| text.contains("graph") || text.contains("storage")),
+        all_text
+            .iter()
+            .any(|text| text.contains("graph") || text.contains("storage")),
         "the graph still renders store cards\ntexts: {:?}",
         all_text
     );
@@ -693,7 +695,8 @@ fn reset_button_only_appears_when_manual_card_positions_exist() {
             let rect = element.rect;
             let cx = rect.x + rect.w / 2.0;
             let cy = rect.y + rect.h / 2.0;
-            let in_canvas = cx >= canvas.x && cx <= canvas.right() && cy >= canvas.y && cy <= canvas.bottom();
+            let in_canvas =
+                cx >= canvas.x && cx <= canvas.right() && cy >= canvas.y && cy <= canvas.bottom();
             let uncovered = overlay.is_none_or(|ov| cx > ov.x + ov.w + 4.0);
             (in_canvas && uncovered).then(|| key.to_string())
         })
@@ -745,11 +748,9 @@ fn actions_menu_has_no_diff_or_conflicts_duplicates() {
     assert_key(&tree, "action-expand-all");
     assert_key(&tree, "action-collapse-all");
     assert!(
-        keys(&tree)
-            .iter()
-            .any(|key| key.starts_with("action-")
-                && key != "action-expand-all"
-                && key != "action-collapse-all"),
+        keys(&tree).iter().any(|key| key.starts_with("action-")
+            && key != "action-expand-all"
+            && key != "action-collapse-all"),
         "the actions menu must keep the deccy action rows\ntree (truncated):\n{}",
         truncate(&tree, 4000)
     );
@@ -873,7 +874,10 @@ fn graph_header_is_gone() {
             .strip_suffix('%')
             .and_then(|number| number.trim().parse::<f32>().ok())
             .is_some();
-        assert!(!is_percent, "zoom percentage header text must be removed, found {text:?}");
+        assert!(
+            !is_percent,
+            "zoom percentage header text must be removed, found {text:?}"
+        );
     }
     assert!(
         !texts_all.iter().any(|text| text == "graph"),
@@ -1077,11 +1081,7 @@ fn script_tree_with_env(
     let path = write_script(scratch, &format!("{name}.script.json"), &script);
     let tree = scratch.file(&format!("{name}.tree.json"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_deccy-gui"));
-    command
-        .arg("--tree")
-        .arg(&tree)
-        .arg("--script")
-        .arg(&path);
+    command.arg("--tree").arg(&tree).arg("--script").arg(&path);
     for arg in extra {
         command.arg(arg);
     }
@@ -1173,12 +1173,17 @@ fn overlay_and_canvas_geometry_hold_across_viewports_and_right_rail_resize() {
         );
         let snap = snapshot(&tree);
         let canvas = snap.rect_by_key("graph-canvas").expect("graph-canvas");
-        let overlay = snap.rect_by_key("history-overlay").expect("history-overlay");
+        let overlay = snap
+            .rect_by_key("history-overlay")
+            .expect("history-overlay");
         let slot = snap.rect_by_key("overlay-slot").expect("overlay-slot");
         let grip = snap.rect_by_key("right-grip").expect("right-grip");
         let close = snap.rect_by_key("history-close").expect("history-close");
 
-        assert!((canvas.x - 0.0).abs() < 0.5, "{size}: canvas starts at the left edge");
+        assert!(
+            (canvas.x - 0.0).abs() < 0.5,
+            "{size}: canvas starts at the left edge"
+        );
         assert!(
             (canvas.right() - grip.x).abs() < 0.5,
             "{size}: canvas ends at the right grip: {canvas:?} vs {grip:?}"
@@ -1211,7 +1216,9 @@ fn overlay_and_canvas_geometry_hold_across_viewports_and_right_rail_resize() {
             &[],
         );
         let closed_snap = snapshot(&closed);
-        let closed_canvas = closed_snap.rect_by_key("graph-canvas").expect("graph-canvas");
+        let closed_canvas = closed_snap
+            .rect_by_key("graph-canvas")
+            .expect("graph-canvas");
         assert!(
             (closed_canvas.x - canvas.x).abs() < 0.5
                 && (closed_canvas.y - canvas.y).abs() < 0.5
@@ -1229,7 +1236,10 @@ fn overlay_and_canvas_geometry_hold_across_viewports_and_right_rail_resize() {
     // Right rail resize: narrowing the rail widens the canvas by exactly the
     // drag delta, keeps the fit camera in sync, and leaves the overlay docked
     // at the canvas origin with its close control inside the canvas.
-    for (size, dx, base_width) in [("1100x720", 120.0_f32, 715.0_f32), ("900x600", 60.0_f32, 515.0_f32)] {
+    for (size, dx, base_width) in [
+        ("1100x720", 120.0_f32, 715.0_f32),
+        ("900x600", 60.0_f32, 515.0_f32),
+    ] {
         let base = tree_at(
             &scratch,
             &format!("rail-base-{size}.json"),
@@ -1255,10 +1265,16 @@ fn overlay_and_canvas_geometry_hold_across_viewports_and_right_rail_resize() {
         let base_snap = snapshot(&base);
         let resized_snap = snapshot(&resized);
         let base_canvas = base_snap.rect_by_key("graph-canvas").expect("base canvas");
-        let canvas = resized_snap.rect_by_key("graph-canvas").expect("resized canvas");
+        let canvas = resized_snap
+            .rect_by_key("graph-canvas")
+            .expect("resized canvas");
         let grip = resized_snap.rect_by_key("right-grip").expect("right-grip");
-        let overlay = resized_snap.rect_by_key("history-overlay").expect("history-overlay");
-        let close = resized_snap.rect_by_key("history-close").expect("history-close");
+        let overlay = resized_snap
+            .rect_by_key("history-overlay")
+            .expect("history-overlay");
+        let close = resized_snap
+            .rect_by_key("history-close")
+            .expect("history-close");
         assert!(
             (base_canvas.w - base_width).abs() < 0.5,
             "{size}: baseline canvas width should match the viewport math: {base_canvas:?}"
@@ -1296,13 +1312,7 @@ fn overlay_and_canvas_geometry_hold_across_viewports_and_right_rail_resize() {
 #[test]
 fn compare_and_conflict_overlays_align_at_the_smallest_viewport() {
     let scratch = TempDir::new("stage2-small-overlays");
-    let base = tree_at(
-        &scratch,
-        "base-900.json",
-        Path::new(STORE),
-        "900x600",
-        &[],
-    );
+    let base = tree_at(&scratch, "base-900.json", Path::new(STORE), "900x600", &[]);
     let base_snap = snapshot(&base);
     let canvas = base_snap.rect_by_key("graph-canvas").expect("graph-canvas");
 
@@ -1310,7 +1320,12 @@ fn compare_and_conflict_overlays_align_at_the_smallest_viewport() {
         (
             "compare",
             "diff-mode",
-            vec!["diff-side-from", "diff-side-to", "diff-history", "diff-changelist"],
+            vec![
+                "diff-side-from",
+                "diff-side-to",
+                "diff-history",
+                "diff-changelist",
+            ],
         ),
         (
             "conflict",
@@ -1340,7 +1355,9 @@ fn compare_and_conflict_overlays_align_at_the_smallest_viewport() {
         );
         assert!(overlay.right() <= canvas.right() + 0.5);
         if scene == "conflict" {
-            let workspace = snap.rect_by_key("conflict-document").expect("conflict-document");
+            let workspace = snap
+                .rect_by_key("conflict-document")
+                .expect("conflict-document");
             assert!(
                 (workspace.x - overlay.right()).abs() < 0.5,
                 "conflict workspace must start at the overlay edge: overlay {overlay:?}, workspace {workspace:?}"

@@ -544,11 +544,7 @@ fn pin_section(
             .items_center()
             .child(text(short).font(type_::MONO_CAPTION).color(t.accent));
         for (label, color) in flags {
-            pin_row = pin_row.child(
-                text(label)
-                    .font(type_::MONO_CAPTION)
-                    .color(color),
-            );
+            pin_row = pin_row.child(text(label).font(type_::MONO_CAPTION).color(color));
         }
         section = section.child(pin_row);
     }
@@ -658,9 +654,7 @@ pub fn status_bar(state: &AppState, t: &Theme) -> El {
                 .grow(1.0),
         )
         .child(if state.on_revision_basis() {
-            text("read-only")
-                .font(type_::MONO_CAPTION)
-                .color(t.warn)
+            text("read-only").font(type_::MONO_CAPTION).color(t.warn)
         } else {
             el().w(0.0)
         })

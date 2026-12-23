@@ -49,7 +49,9 @@ fn layout_guard_detects_overflow_in_a_synthetic_tree() {
     // The clipped child (inside the clips:true container) is exempt from
     // parent/window checks under the strict policy's clipping rule.
     assert!(
-        !violations.iter().any(|violation| violation.path == "#0/#2/#0"),
+        !violations
+            .iter()
+            .any(|violation| violation.path == "#0/#2/#0"),
         "clipped content should be exempt: {violations:?}"
     );
 
@@ -66,15 +68,13 @@ fn current_build_keeps_key_elements_contained_at_three_viewports() {
     let scratch = TempDir::new("layout-guard");
     let store = Path::new("/deccy-new");
     for size in ["1440x900", "1100x720", "900x600"] {
-        let tree = gui_tree(
-            &scratch,
-            &format!("layout-{size}.json"),
-            store,
-            size,
-            &[],
-        );
+        let tree = gui_tree(&scratch, &format!("layout-{size}.json"), store, size, &[]);
         let snapshot = TreeSnapshot::parse(&tree);
-        assert_eq!(snapshot.viewport, parse_size(size), "viewport mismatch for {size}");
+        assert_eq!(
+            snapshot.viewport,
+            parse_size(size),
+            "viewport mismatch for {size}"
+        );
 
         for key in [
             "search",

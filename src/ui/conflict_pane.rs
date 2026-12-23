@@ -359,11 +359,7 @@ fn present(state: &SideState) -> String {
 
 /// The conflict's versions as one stack: base first, then every VCS side,
 /// with `take this version` only in conflict context for side versions.
-fn conflict_versions(
-    state: &AppState,
-    stack: &crate::conflicts::ConflictStack,
-    t: &Theme,
-) -> El {
+fn conflict_versions(state: &AppState, stack: &crate::conflicts::ConflictStack, t: &Theme) -> El {
     let busy = resolution_busy(state);
     let mut section = col()
         .key("conflict-stack")
@@ -375,7 +371,11 @@ fn conflict_versions(
             text(format!(
                 "{} · {}",
                 version.label,
-                if version.is_absent() { "absent" } else { "present" }
+                if version.is_absent() {
+                    "absent"
+                } else {
+                    "present"
+                }
             ))
             .key(format!("conflict-version-{index}"))
             .font(type_::MONO_CAPTION)

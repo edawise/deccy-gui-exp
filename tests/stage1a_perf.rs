@@ -34,7 +34,9 @@ fn slow_history_git_wrapper(scratch: &TempDir, sleep_seconds: f64) -> PathBuf {
         "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    log|for-each-ref) sleep {sleep_seconds} ;;\n  esac\ndone\nexec \"{real_git}\" \"$@\"\n"
     );
     fs::write(&wrapper, script).expect("write fake git wrapper");
-    let mut permissions = fs::metadata(&wrapper).expect("wrapper metadata").permissions();
+    let mut permissions = fs::metadata(&wrapper)
+        .expect("wrapper metadata")
+        .permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(&wrapper, permissions).expect("make wrapper executable");
     bin
@@ -79,10 +81,10 @@ fn startup_does_not_block_on_history_listing() {
         "startup tree must still contain the graph canvas"
     );
     assert!(
-        snapshot
-            .elements
-            .iter()
-            .any(|element| element.key.as_deref().is_some_and(|key| key.starts_with("card-"))),
+        snapshot.elements.iter().any(|element| element
+            .key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("card-"))),
         "startup tree must still contain rendered decision cards"
     );
 

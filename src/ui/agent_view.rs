@@ -23,8 +23,7 @@ use super::widgets::{heading, toolbar_button};
 pub(crate) fn start(state: &mut AppState) -> Result<(), String> {
     if !state.can_mutate() {
         return Err(
-            "the history lens is showing a revision — return to the working tree first"
-                .to_string(),
+            "the history lens is showing a revision — return to the working tree first".to_string(),
         );
     }
     let order = super::selectable_order(state);
@@ -60,12 +59,12 @@ pub(crate) fn start(state: &mut AppState) -> Result<(), String> {
         let root = state.root.clone();
         let argv = invocation.argv.clone();
         let stdin = invocation.stdin.clone();
-        state.agent_start_latest.request((), move |()| {
-            crate::background::AgentStartResult {
+        state
+            .agent_start_latest
+            .request((), move |()| crate::background::AgentStartResult {
                 command,
                 session: AgentSession::spawn(&root, &argv, stdin),
-            }
-        });
+            });
         return Ok(());
     }
 
@@ -104,20 +103,17 @@ pub(crate) fn agent_tab(state: &AppState, t: &Theme) -> El {
         .unwrap_or_else(|| "idle".to_string());
     let mono = type_::BODY.mono();
 
-    let running = state
-        .agent
-        .status
-        .is_some_and(|status| status.is_running());
+    let running = state.agent.status.is_some_and(|status| status.is_running());
     let mut header = row()
         .w_full()
         .items_center()
         .gap(8.0)
         .child(heading("agent", t))
-        .child(
-            text(status)
-                .font(type_::MONO_CAPTION)
-                .color(if running { t.warn } else { t.base.text_secondary }),
-        )
+        .child(text(status).font(type_::MONO_CAPTION).color(if running {
+            t.warn
+        } else {
+            t.base.text_secondary
+        }))
         .child(el_grow());
     if state.agent.status.is_some() {
         // Kept after the exit too (muted by the status badge) so the control

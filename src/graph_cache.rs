@@ -121,8 +121,7 @@ pub(crate) struct GraphCache {
     pub(crate) search_index: CacheSlot<u64, Rc<BTreeMap<String, SearchHaystack>>>,
     pub(crate) visible_ids: CacheSlot<VisibleIdsKey, Rc<Vec<String>>>,
     pub(crate) adjacency: CacheSlot<u64, Rc<BTreeMap<String, BTreeSet<String>>>>,
-    pub(crate) neighbourhood:
-        CacheSlot<NeighbourhoodKey, Option<Rc<BTreeSet<String>>>>,
+    pub(crate) neighbourhood: CacheSlot<NeighbourhoodKey, Option<Rc<BTreeSet<String>>>>,
 }
 
 impl GraphCache {

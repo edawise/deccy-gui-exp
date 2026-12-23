@@ -68,12 +68,7 @@ fn run_env(args: &[String], envs: &[(&str, &str)]) -> Output {
 }
 
 /// Run the binary with `--tree` plus `args` and return the element tree JSON.
-fn tree_with(
-    scratch: &Scratch,
-    name: &str,
-    args: &[String],
-    envs: &[(&str, &str)],
-) -> String {
+fn tree_with(scratch: &Scratch, name: &str, args: &[String], envs: &[(&str, &str)]) -> String {
     let tree = scratch.file(name);
     let mut argv = vec!["--tree".to_string(), tree.to_string_lossy().into_owned()];
     argv.extend(args.iter().cloned());
@@ -236,7 +231,10 @@ fn fixture_store_with_settings(scratch: &Scratch, settings: Option<&str>) -> Pat
         } else if from.is_dir() {
             let to = deccy.join(name);
             fs::create_dir_all(&to).expect("create scratch store subdirectory");
-            for entry in fs::read_dir(&from).expect("read fixture directory").flatten() {
+            for entry in fs::read_dir(&from)
+                .expect("read fixture directory")
+                .flatten()
+            {
                 let path = entry.path();
                 if path.is_file() {
                     let name = path.file_name().expect("fixture entry has a name");
@@ -275,7 +273,9 @@ fn fake_deccy(scratch: &Scratch) -> PathBuf {
         "#!/bin/sh\nprintf 'FAKE_STDOUT\\n'\nprintf 'FAKE_STDERR\\n' >&2\nexit 3\n",
     )
     .expect("write fake deccy");
-    let mut permissions = fs::metadata(&path).expect("fake deccy metadata").permissions();
+    let mut permissions = fs::metadata(&path)
+        .expect("fake deccy metadata")
+        .permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(&path, permissions).expect("make fake deccy executable");
     path
@@ -537,11 +537,7 @@ fn ctrl_backtick_opens_the_terminal() {
 #[test]
 fn terminal_spawn_failure_is_reported() {
     let scratch = Scratch::new("terminal-spawn-failure");
-    let script = json!([
-        tap_key(0.1, "drawer-tab-Terminal"),
-        mark(0.5),
-    ])
-    .to_string();
+    let script = json!([tap_key(0.1, "drawer-tab-Terminal"), mark(0.5),]).to_string();
     let tree = script_tree(
         &scratch,
         "terminal-spawn-failure",
