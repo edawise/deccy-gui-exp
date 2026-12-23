@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
-use common::{blob_digest_hex, gui_tree, GitFixture, SyntheticStore, TempDir};
-use serde_json::Value;
+use common::{blob_digest_hex, gui_tree, write_script, GitFixture, SyntheticStore, TempDir};
+use serde_json::{json, Value};
 
 fn deccy_status_json(root: &Path) -> Value {
     let out = Command::new("deccy")
@@ -78,9 +78,15 @@ fn synthetic_store_is_clean_and_loads_in_gui() {
 
     let scratch = TempDir::new("synthetic-check");
     let tree = gui_tree(&scratch, "tree.json", store.root(), "1440x900", &[]);
-    assert!(tree.contains("100 nodes"), "tree should show model counts");
-    assert!(tree.contains("40 connectors"), "tree should show connector count");
+    assert!(
+        !tree.contains("100 nodes"),
+        "Stage 2 removes the status-bar numeric count dump"
+    );
     assert!(tree.contains("graph-canvas"), "graph canvas should render");
+    assert!(
+        tree.contains("\"key\": \"card-"),
+        "the synthetic store should render at least one graph card"
+    );
 }
 
 #[test]
@@ -152,11 +158,38 @@ fn git_fixture_has_branches_commits_and_working_tree_changes() {
     assert_eq!(status_json["broken"], 0, "{status_json}");
 
     let scratch = TempDir::new("git-fixture-check");
-    let tree = gui_tree(&scratch, "tree.json", fixture.root(), "1440x900", &[]);
-    assert!(tree.contains("9 nodes"), "gui should load the working tree model");
-    assert!(tree.contains("model: working focus"), "gui should show working-tree K");
+    let base_tree = gui_tree(&scratch, "tree.json", fixture.root(), "1440x900", &[]);
     assert!(
-        tree.contains("history-panel"),
-        "git fixture should mount the history panel"
+        !base_tree.contains("9 nodes"),
+        "Stage 2 removes the status-bar numeric count dump"
+    );
+    assert!(
+        base_tree.contains("\"key\": \"history-overlay"),
+        "git fixture should mount the history overlay"
+    );
+    assert!(
+        base_tree.contains("\"key\": \"card-"),
+        "git fixture should render graph cards"
+    );
+    // Search-Enter selects the working-tree-only K node and shows its title
+    // in the inspector without relying on any hidden/rail row.
+    let script = json!([
+        {"t": 0.1, "type": "key", "name": "/"},
+        {"t": 0.2, "type": "type", "text": "working focus", "every": 0.01},
+        {"t": 0.4, "type": "key", "name": "Enter"},
+        {"t": 0.5, "type": "mark", "name": "selected"}
+    ])
+    .to_string();
+    let script_path = write_script(&scratch, "select-k.json", &script);
+    let tree = gui_tree(
+        &scratch,
+        "selected.json",
+        fixture.root(),
+        "1440x900",
+        &["--script", script_path.to_str().expect("utf-8 script path")],
+    );
+    assert!(
+        tree.contains("model: working focus"),
+        "gui should load the working-tree model and show K"
     );
 }

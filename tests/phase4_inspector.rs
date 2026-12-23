@@ -103,6 +103,24 @@ fn script_tree(scratch: &Scratch, name: &str, script: &str, store: &Path) -> Str
     )
 }
 
+/// On the git-backed fixture the history overlay starts open over the left of
+/// the canvas; interaction scripts close it with `h` first (without moving the
+/// canvas/cards) so card presses reach the graph. Temp copies without `.git`
+/// do not open the overlay, so inspect the baseline tree to decide.
+fn close_overlay(base_tree: &str) -> Vec<Value> {
+    if has_key(base_tree, "history-overlay") {
+        vec![json!({"t": 0.05, "type": "key", "name": "h"})]
+    } else {
+        Vec::new()
+    }
+}
+
+fn with_close(base_tree: &str, events: Vec<Value>) -> String {
+    let mut all = close_overlay(base_tree);
+    all.extend(events);
+    script(all)
+}
+
 // ---------------------------------------------------------------------------
 // Tree helpers
 // ---------------------------------------------------------------------------
@@ -194,14 +212,16 @@ fn assert_text_absent(tree: &str, needle: &str, why: &str) {
     );
 }
 
-/// The ids on the left rail, in tree order.
-fn rail_ids(tree: &str) -> Vec<String> {
+/// The ids of graph cards rendered in the tree, in tree order.
+fn card_ids(tree: &str) -> Vec<String> {
     elements(tree)
         .iter()
         .filter_map(|element| {
-            element_key(element)?
-                .strip_prefix("rail-")
-                .map(str::to_string)
+            let key = element_key(element)?;
+            if !key.starts_with("card-") || key.contains(':') {
+                return None;
+            }
+            Some(key.trim_start_matches("card-").to_string())
         })
         .collect()
 }
@@ -236,18 +256,19 @@ fn short(graph: &deccy::graph::Graph, id: &str) -> String {
     deccy::ids::abbreviate(&known, id)
 }
 
-/// A node on the initial left rail that satisfies `predicate`.
+/// A node rendered as a graph card in the baseline tree that satisfies
+/// `predicate`.
 fn pick_visible(
     graph: &deccy::graph::Graph,
     base: &str,
     what: &str,
     predicate: impl Fn(&deccy::graph::NodeInfo) -> bool,
 ) -> String {
-    let rail: BTreeSet<String> = rail_ids(base).into_iter().collect();
+    let cards: BTreeSet<String> = card_ids(base).into_iter().collect();
     graph
         .nodes
         .iter()
-        .find(|(id, node)| rail.contains(*id) && predicate(node))
+        .find(|(id, node)| cards.contains(*id) && predicate(node))
         .map(|(id, _)| id.clone())
         .unwrap_or_else(|| panic!("the fixture must have a visible node that is {what}"))
 }
@@ -352,7 +373,7 @@ fn details_inspector_shows_the_selected_nodes_real_facts() {
     let tree = script_tree(
         &scratch,
         "selected",
-        &script(vec![tap(&format!("rail-{id}"))]),
+        &with_close(&base, vec![tap(&format!("card-{id}"))]),
         store,
     );
 
@@ -410,15 +431,15 @@ fn details_inspector_lists_connector_pins() {
     let graph = fixture_graph();
     let base = tree_for(&scratch, "base.json", &store);
 
-    // Expand a visible decision until a connector row appears on the rail, then
-    // select that connector.
+    // Expand a visible decision until a connector card appears in the graph,
+    // then select that connector card.
     let expand_keys: Vec<String> = elements(&base)
         .iter()
         .filter_map(|element| {
             let key = element_key(element)?;
             key.starts_with("expand-").then(|| key.to_string())
         })
-        .take(6)
+        .take(8)
         .collect();
     assert!(
         !expand_keys.is_empty(),
@@ -430,13 +451,14 @@ fn details_inspector_lists_connector_pins() {
         let tree = script_tree(
             &scratch,
             &format!("expand-{index}"),
-            &script(vec![tap(expand)]),
+            &with_close(&base, vec![tap(expand)]),
             &store,
         );
-        if let Some(connector) = elements(&tree).iter().find_map(|element| {
-            let id = element_key(element)?.strip_prefix("rail-")?;
-            (graph.nodes.get(id)?.record.kind == deccy::record::Kind::Connector)
-                .then(|| id.to_string())
+        if let Some(connector) = card_ids(&tree).into_iter().find(|id| {
+            graph
+                .nodes
+                .get(id)
+                .is_some_and(|node| node.record.kind == deccy::record::Kind::Connector)
         }) {
             opened = Some((expand.clone(), connector));
             break;
@@ -444,20 +466,15 @@ fn details_inspector_lists_connector_pins() {
     }
     let (expand, connector) = opened.unwrap_or_else(|| {
         panic!(
-            "expanding a visible decision must reveal a connector on the rail; tried {expand_keys:?}"
+            "expanding a visible decision must reveal a connector card; tried {expand_keys:?}"
         )
     });
     let node = &graph.nodes[&connector];
 
-    let tree = script_tree(
-        &scratch,
-        "connector-selected",
-        &script(vec![
-            tap_at(0.1, &expand),
-            tap_at(0.5, &format!("rail-{connector}")),
-        ]),
-        &store,
-    );
+    let mut events = close_overlay(&base);
+    events.push(tap_at(0.1, &expand));
+    events.push(tap_at(0.5, &format!("card-{connector}")));
+    let tree = script_tree(&scratch, "connector-selected", &script(events), &store);
 
     assert_key(&tree, "inspector-details", "the Details tab body");
     assert_key(&tree, "inspector-head", "the connector Head section");
@@ -518,10 +535,13 @@ fn rationale_tab_shows_the_rationale_prose() {
     let tree = script_tree(
         &scratch,
         "rationale-tab",
-        &script(vec![
-            tap_at(0.1, &format!("rail-{id}")),
-            tap_at(0.3, "inspector-tab-rationale"),
-        ]),
+        &with_close(
+            &base,
+            vec![
+                tap_at(0.1, &format!("card-{id}")),
+                tap_at(0.3, "inspector-tab-rationale"),
+            ],
+        ),
         store,
     );
 
@@ -557,10 +577,13 @@ fn rationale_tab_says_no_rationale_for_a_node_without_one() {
     let tree = script_tree(
         &scratch,
         "no-rationale-tab",
-        &script(vec![
-            tap_at(0.1, &format!("rail-{id}")),
-            tap_at(0.3, "inspector-tab-rationale"),
-        ]),
+        &with_close(
+            &base,
+            vec![
+                tap_at(0.1, &format!("card-{id}")),
+                tap_at(0.3, "inspector-tab-rationale"),
+            ],
+        ),
         store,
     );
 
@@ -603,10 +626,13 @@ fn plain_text_rationale_renders_its_exact_content() {
     let tree = script_tree(
         &scratch,
         "plain-rationale-tab",
-        &script(vec![
-            tap_at(0.1, &format!("rail-{id}")),
-            tap_at(0.3, "inspector-tab-rationale"),
-        ]),
+        &with_close(
+            &base,
+            vec![
+                tap_at(0.1, &format!("card-{id}")),
+                tap_at(0.3, "inspector-tab-rationale"),
+            ],
+        ),
         &store,
     );
 
@@ -643,10 +669,13 @@ fn rationale_tab_shows_a_read_error_for_a_missing_file() {
     let tree = script_tree(
         &scratch,
         "missing-rationale-tab",
-        &script(vec![
-            tap_at(0.1, &format!("rail-{id}")),
-            tap_at(0.3, "inspector-tab-rationale"),
-        ]),
+        &with_close(
+            &base,
+            vec![
+                tap_at(0.1, &format!("card-{id}")),
+                tap_at(0.3, "inspector-tab-rationale"),
+            ],
+        ),
         &store,
     );
 
@@ -674,10 +703,13 @@ fn copying_the_id_shows_the_copied_toast() {
     let tree = script_tree(
         &scratch,
         "copied",
-        &script(vec![
-            tap_at(0.1, &format!("rail-{id}")),
-            tap_at(0.3, "copy-id"),
-        ]),
+        &with_close(
+            &base,
+            vec![
+                tap_at(0.1, &format!("card-{id}")),
+                tap_at(0.3, "copy-id"),
+            ],
+        ),
         store,
     );
 
@@ -692,8 +724,9 @@ fn copying_the_id_shows_the_copied_toast() {
 // 4. Built-in editor
 // ---------------------------------------------------------------------------
 
-/// A visible decision with a claimed file, plus the temp store containing it.
-fn claim_setup(scratch: &Scratch) -> (deccy::graph::Graph, PathBuf, String, String) {
+/// A visible decision with a claimed file, plus the temp store containing it
+/// and the baseline tree (to decide whether the history overlay is open).
+fn claim_setup(scratch: &Scratch) -> (deccy::graph::Graph, PathBuf, String, String, String) {
     let store = temp_store(scratch);
     let graph = fixture_graph();
     let base = tree_for(scratch, "base.json", &store);
@@ -707,20 +740,20 @@ fn claim_setup(scratch: &Scratch) -> (deccy::graph::Graph, PathBuf, String, Stri
         .cloned()
         .expect("picked node has a claim");
     copy_claim(&store, &claim);
-    (graph, store, id, claim)
+    (graph, store, id, claim, base)
 }
 
-fn open_claim_events(id: &str, claim: &str) -> Vec<Value> {
-    vec![
-        tap_at(0.1, &format!("rail-{id}")),
-        tap_at(0.3, &format!("claim-{claim}")),
-    ]
+fn open_claim_events(base_tree: &str, id: &str, claim: &str) -> Vec<Value> {
+    let mut events = close_overlay(base_tree);
+    events.push(tap_at(0.1, &format!("card-{id}")));
+    events.push(tap_at(0.3, &format!("claim-{claim}")));
+    events
 }
 
 #[test]
 fn editor_opens_a_claimed_file_with_header_and_content() {
     let scratch = Scratch::new("editor-open");
-    let (graph, store, id, claim) = claim_setup(&scratch);
+    let (graph, store, id, claim, base) = claim_setup(&scratch);
     let target = store.join(&claim);
     let original = fs::read_to_string(&target).expect("read the temp claimed file");
     let word = longest_word(&original);
@@ -728,7 +761,7 @@ fn editor_opens_a_claimed_file_with_header_and_content() {
     let tree = script_tree(
         &scratch,
         "opened",
-        &script(open_claim_events(&id, &claim)),
+        &script(open_claim_events(&base, &id, &claim)),
         &store,
     );
 
@@ -761,9 +794,9 @@ fn editor_opens_a_claimed_file_with_header_and_content() {
 #[test]
 fn wrap_toggle_reports_on_then_off() {
     let scratch = Scratch::new("editor-wrap");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
 
-    let mut events = open_claim_events(&id, &claim);
+    let mut events = open_claim_events(&base, &id, &claim);
     events.push(tap_at(0.5, "editor-wrap"));
     let wrapped = script_tree(&scratch, "wrapped", &script(events), &store);
     assert_text_contains(
@@ -772,7 +805,7 @@ fn wrap_toggle_reports_on_then_off() {
         "toggling wrap must confirm `wrap on` (button label or feedback bar)",
     );
 
-    let mut events = open_claim_events(&id, &claim);
+    let mut events = open_claim_events(&base, &id, &claim);
     events.push(tap_at(0.5, "editor-wrap"));
     events.push(tap_at(0.7, "editor-wrap"));
     let unwrapped = script_tree(&scratch, "unwrapped", &script(events), &store);
@@ -786,9 +819,9 @@ fn wrap_toggle_reports_on_then_off() {
 #[test]
 fn closing_a_clean_editor_returns_to_the_graph() {
     let scratch = Scratch::new("editor-close");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
 
-    let mut events = open_claim_events(&id, &claim);
+    let mut events = open_claim_events(&base, &id, &claim);
     events.push(tap_at(0.5, "editor-close"));
     let tree = script_tree(&scratch, "closed", &script(events), &store);
 
@@ -803,12 +836,12 @@ fn closing_a_clean_editor_returns_to_the_graph() {
 #[test]
 fn dirty_editor_warns_before_discarding() {
     let scratch = Scratch::new("editor-dirty");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
     let target = store.join(&claim);
     let original = fs::read_to_string(&target).expect("read the temp claimed file");
     let marker = "PHASE4-DIRTY-MARKER";
 
-    let mut events = open_claim_events(&id, &claim);
+    let mut events = open_claim_events(&base, &id, &claim);
     events.push(json!({"t": 0.4, "type": "type", "text": marker, "every": 0.01}));
     events.push(json!({"t": 0.6, "type": "key", "name": "Escape"}));
     let warned = script_tree(&scratch, "warned", &script(events), &store);
@@ -834,7 +867,7 @@ fn dirty_editor_warns_before_discarding() {
         "the warning says a second Escape discards",
     );
 
-    let mut events = open_claim_events(&id, &claim);
+    let mut events = open_claim_events(&base, &id, &claim);
     events.push(json!({"t": 0.4, "type": "type", "text": marker, "every": 0.01}));
     events.push(json!({"t": 0.6, "type": "key", "name": "Escape"}));
     events.push(json!({"t": 0.8, "type": "key", "name": "Escape"}));
@@ -855,11 +888,11 @@ fn dirty_editor_warns_before_discarding() {
 #[test]
 fn saving_writes_the_buffer_and_clears_dirty() {
     let scratch = Scratch::new("editor-save");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
     let target = store.join(&claim);
     let marker = "PHASE4-SAVED-MARKER";
 
-    let mut events = open_claim_events(&id, &claim);
+    let mut events = open_claim_events(&base, &id, &claim);
     events.push(json!({"t": 0.4, "type": "type", "text": marker, "every": 0.01}));
     events.push(json!({"t": 0.6, "type": "key", "name": "s", "cmd": true}));
     let saved = script_tree(&scratch, "saved", &script(events), &store);
@@ -884,10 +917,10 @@ fn saving_writes_the_buffer_and_clears_dirty() {
 #[test]
 fn quit_with_a_dirty_editor_warns_before_quitting() {
     let scratch = Scratch::new("editor-quit");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
     let marker = "PHASE4-QUIT-MARKER";
 
-    let mut events = open_claim_events(&id, &claim);
+    let mut events = open_claim_events(&base, &id, &claim);
     events.push(json!({"t": 0.4, "type": "type", "text": marker, "every": 0.01}));
     events.push(json!({"t": 0.6, "quit_request": true}));
     let tree = script_tree(&scratch, "quit-warned", &script(events), &store);
@@ -914,11 +947,11 @@ fn quit_with_a_dirty_editor_warns_before_quitting() {
 #[test]
 fn opening_another_file_while_dirty_is_refused() {
     let scratch = Scratch::new("editor-dirty-open");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
     let target = store.join(&claim);
     let original = fs::read_to_string(&target).expect("read the temp claimed file");
 
-    let mut events = open_claim_events(&id, &claim);
+    let mut events = open_claim_events(&base, &id, &claim);
     events.push(json!({"t": 0.4, "type": "type", "text": "PHASE4-REFUSE-MARKER", "every": 0.01}));
     events.push(tap_at(0.6, &format!("claim-{claim}")));
     let tree = script_tree(&scratch, "dirty-open", &script(events), &store);
@@ -944,9 +977,9 @@ fn opening_another_file_while_dirty_is_refused() {
 #[test]
 fn undo_returns_the_buffer_to_saved_and_clears_dirty() {
     let scratch = Scratch::new("editor-undo");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
 
-    let mut events = open_claim_events(&id, &claim);
+    let mut events = open_claim_events(&base, &id, &claim);
     events.push(json!({"t": 0.4, "type": "type", "text": "PHASE4-UNDO-MARKER", "every": 0.01}));
     events.push(json!({"t": 0.6, "type": "key", "name": "z", "cmd": true}));
     let tree = script_tree(&scratch, "undone", &script(events), &store);
@@ -962,12 +995,12 @@ fn undo_returns_the_buffer_to_saved_and_clears_dirty() {
 #[test]
 fn saving_writes_the_exact_buffer_bytes() {
     let scratch = Scratch::new("editor-exact");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
     let target = store.join(&claim);
     let original = fs::read_to_string(&target).expect("read the temp claimed file");
     let marker = "PHASE4-EXACT-MARKER";
 
-    let mut events = open_claim_events(&id, &claim);
+    let mut events = open_claim_events(&base, &id, &claim);
     events.push(json!({"t": 0.4, "type": "type", "text": marker, "every": 0.01}));
     events.push(json!({"t": 0.6, "type": "key", "name": "s", "cmd": true}));
     let tree = script_tree(&scratch, "exact", &script(events), &store);
@@ -989,9 +1022,9 @@ fn saving_writes_the_exact_buffer_bytes() {
 #[test]
 fn saving_a_claimed_file_reloads_the_store_and_shows_drift() {
     let scratch = Scratch::new("editor-save-reload");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
 
-    let mut events = open_claim_events(&id, &claim);
+    let mut events = open_claim_events(&base, &id, &claim);
     events.push(json!({"t": 0.4, "type": "type", "text": "PHASE4-DRIFT-MARKER", "every": 0.01}));
     events.push(json!({"t": 0.6, "type": "key", "name": "s", "cmd": true}));
     let tree = script_tree(&scratch, "save-reload", &script(events), &store);
@@ -1006,9 +1039,9 @@ fn saving_a_claimed_file_reloads_the_store_and_shows_drift() {
 #[test]
 fn escape_closes_a_clean_editor() {
     let scratch = Scratch::new("editor-escape");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
 
-    let mut events = open_claim_events(&id, &claim);
+    let mut events = open_claim_events(&base, &id, &claim);
     events.push(json!({"t": 0.5, "type": "key", "name": "Escape"}));
     let tree = script_tree(&scratch, "escaped", &script(events), &store);
 
@@ -1039,11 +1072,14 @@ fn rationale_edit_opens_the_rationale_file() {
     let tree = script_tree(
         &scratch,
         "rationale-editor",
-        &script(vec![
-            tap_at(0.1, &format!("rail-{id}")),
-            tap_at(0.3, "inspector-tab-rationale"),
-            tap_at(0.5, "edit-rationale"),
-        ]),
+        &with_close(
+            &base,
+            vec![
+                tap_at(0.1, &format!("card-{id}")),
+                tap_at(0.3, "inspector-tab-rationale"),
+                tap_at(0.5, "edit-rationale"),
+            ],
+        ),
         &store,
     );
 
@@ -1062,12 +1098,12 @@ fn rationale_edit_opens_the_rationale_file() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Left rail consistency
+// 5. Search selection consistency (no rail)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn search_filters_the_left_rail_and_enter_selects_a_match() {
-    let scratch = Scratch::new("search-rail");
+fn search_filters_the_graph_and_enter_selects_a_match() {
+    let scratch = Scratch::new("search-graph");
     let store = Path::new(FIXTURE_STORE);
     let graph = fixture_graph();
 
@@ -1078,39 +1114,33 @@ fn search_filters_the_left_rail_and_enter_selects_a_match() {
     ];
     let tree = script_tree(&scratch, "searched", &script(events), store);
 
-    let ids = rail_ids(&tree);
+    assert_key(&tree, "inspector-details", "Enter selects a matching card");
+    let details = texts_under_key(&tree, "inspector-details").join("\n");
+    let selected = graph
+        .nodes
+        .keys()
+        .find(|id| details.contains(id.as_str()))
+        .unwrap_or_else(|| {
+            panic!("Enter must select a matching card and show its id in the inspector
+{details}")
+        });
+    let node = &graph.nodes[selected];
+    let query = "objective";
+    let matches = selected.to_lowercase().contains(query)
+        || node.record.title.to_lowercase().contains(query)
+        || node.record.kind_type.to_lowercase().contains(query)
+        || node
+            .claims
+            .keys()
+            .any(|path| path.to_lowercase().contains(query));
     assert!(
-        !ids.is_empty(),
-        "searching for `objective` must leave matching nodes on the rail\n{}",
-        truncate(&tree, 4000)
+        matches,
+        "Enter selected {selected:?} ({:?}), which does not match the search query",
+        node.record.title
     );
-    for id in &ids {
-        let node = graph
-            .nodes
-            .get(id)
-            .unwrap_or_else(|| panic!("rail id {id:?} is a real store node"));
-        let query = "objective";
-        let matches = id.to_lowercase().contains(query)
-            || node.record.title.to_lowercase().contains(query)
-            || node.record.kind_type.to_lowercase().contains(query)
-            || node
-                .claims
-                .keys()
-                .any(|path| path.to_lowercase().contains(query));
-        assert!(
-            matches,
-            "the rail lists {id:?} ({:?}) but it does not match the search query",
-            node.record.title
-        );
-    }
-
-    let selected = ids
-        .iter()
-        .find(|id| joined_text(&tree).contains(id.as_str()))
-        .unwrap_or_else(|| panic!("Enter must select one of the matching rail ids {ids:?}"));
     assert!(
-        graph.nodes.contains_key(selected),
-        "the selected id {selected:?} is a real node"
+        card_ids(&tree).contains(selected),
+        "the selected match {selected:?} must be a rendered graph card"
     );
 }
 
@@ -1139,17 +1169,20 @@ fn rename_claim(store: &Path, id: &str, from: &str, to: &str) {
 #[test]
 fn an_escaping_claim_path_is_refused_instead_of_opened() {
     let scratch = Scratch::new("claim-escape");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
     let escape = "../phase4-escape.md";
     rename_claim(&store, &id, &claim, escape);
 
     let tree = script_tree(
         &scratch,
         "claim-escape",
-        &script(vec![
-            tap_at(0.1, &format!("rail-{id}")),
-            tap_at(0.3, &format!("claim-{escape}")),
-        ]),
+        &with_close(
+            &base,
+            vec![
+                tap_at(0.1, &format!("card-{id}")),
+                tap_at(0.3, &format!("claim-{escape}")),
+            ],
+        ),
         &store,
     );
 
@@ -1165,16 +1198,19 @@ fn an_escaping_claim_path_is_refused_instead_of_opened() {
 #[test]
 fn card_context_menu_opens_the_claimed_file() {
     let scratch = Scratch::new("card-menu-claim");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
 
     let tree = script_tree(
         &scratch,
         "card-menu-claim",
-        &script(vec![
-            tap_at(0.1, &format!("rail-{id}")),
-            json!({"t": 0.2, "type": "secondary-click", "key": format!("card-{id}")}),
-            tap_at(0.3, "card-menu-open-claims"),
-        ]),
+        &with_close(
+            &base,
+            vec![
+                tap_at(0.1, &format!("card-{id}")),
+                json!({"t": 0.2, "type": "secondary-click", "key": format!("card-{id}")}),
+                tap_at(0.3, "card-menu-open-claims"),
+            ],
+        ),
         &store,
     );
 
@@ -1189,16 +1225,19 @@ fn card_context_menu_opens_the_claimed_file() {
 #[test]
 fn claim_context_menu_opens_the_same_claimed_file() {
     let scratch = Scratch::new("claim-menu");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
 
     let tree = script_tree(
         &scratch,
         "claim-menu",
-        &script(vec![
-            tap_at(0.1, &format!("rail-{id}")),
-            json!({"t": 0.2, "type": "secondary-click", "key": format!("claim-{claim}")}),
-            tap_at(0.3, "claim-menu-open"),
-        ]),
+        &with_close(
+            &base,
+            vec![
+                tap_at(0.1, &format!("card-{id}")),
+                json!({"t": 0.2, "type": "secondary-click", "key": format!("claim-{claim}")}),
+                tap_at(0.3, "claim-menu-open"),
+            ],
+        ),
         &store,
     );
 
@@ -1252,11 +1291,14 @@ fn card_context_menu_opens_the_rationale_file() {
     let tree = script_tree(
         &scratch,
         "card-menu-rationale",
-        &script(vec![
-            tap_at(0.1, &format!("rail-{id}")),
-            json!({"t": 0.2, "type": "secondary-click", "key": format!("card-{id}")}),
-            tap_at(0.3, "card-menu-open-rationale"),
-        ]),
+        &with_close(
+            &base,
+            vec![
+                tap_at(0.1, &format!("card-{id}")),
+                json!({"t": 0.2, "type": "secondary-click", "key": format!("card-{id}")}),
+                tap_at(0.3, "card-menu-open-rationale"),
+            ],
+        ),
         store,
     );
 
@@ -1275,7 +1317,7 @@ fn a_claim_symlink_cannot_escape_the_store_root() {
     use std::os::unix::fs::symlink;
 
     let scratch = Scratch::new("claim-symlink");
-    let (_graph, store, id, claim) = claim_setup(&scratch);
+    let (_graph, store, id, claim, base) = claim_setup(&scratch);
     let outside = scratch.file("outside");
     fs::create_dir_all(&outside).expect("create the outside directory");
     fs::write(outside.join("secret.md"), "PHASE4-SYMLINK-SECRET\n").expect("write the outside file");
@@ -1285,10 +1327,13 @@ fn a_claim_symlink_cannot_escape_the_store_root() {
     let tree = script_tree(
         &scratch,
         "claim-symlink",
-        &script(vec![
-            tap_at(0.1, &format!("rail-{id}")),
-            tap_at(0.3, "claim-linkdir/secret.md"),
-        ]),
+        &with_close(
+            &base,
+            vec![
+                tap_at(0.1, &format!("card-{id}")),
+                tap_at(0.3, "claim-linkdir/secret.md"),
+            ],
+        ),
         &store,
     );
 

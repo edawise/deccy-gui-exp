@@ -44,8 +44,7 @@ use crate::watch::{ReloadState, Watcher};
 use rune as ru;
 use ru::{Live, LiveText};
 
-/// Default rail widths and drawer height, in points.
-pub(crate) const DEFAULT_LEFT_W: f32 = 300.0;
+/// Default right rail width and drawer height, in points.
 pub(crate) const DEFAULT_RIGHT_W: f32 = 380.0;
 pub(crate) const DEFAULT_DRAWER_H: f32 = 240.0;
 
@@ -314,7 +313,6 @@ pub(crate) struct PanelState {
     pub(crate) drawer_open: bool,
     pub(crate) drawer_tab: DrawerTab,
     pub(crate) drawer_height: f32,
-    pub(crate) left_width: f32,
     pub(crate) right_width: f32,
     pub(crate) toast: Option<String>,
     pub(crate) inspector: Option<String>,
@@ -331,6 +329,8 @@ pub(crate) struct PanelState {
     /// Height/width before the current resize drag started.
     pub(crate) drag_start: Option<f32>,
     pub(crate) conflict_mode: bool,
+    /// Whether the left history overlay shell is open (non-modal).
+    pub(crate) history_overlay_open: bool,
     pub(crate) settings_dirty: bool,
 }
 
@@ -340,7 +340,6 @@ impl Default for PanelState {
             drawer_open: false,
             drawer_tab: DrawerTab::Terminal,
             drawer_height: DEFAULT_DRAWER_H,
-            left_width: DEFAULT_LEFT_W,
             right_width: DEFAULT_RIGHT_W,
             toast: None,
             inspector: None,
@@ -355,6 +354,7 @@ impl Default for PanelState {
             hover_card: None,
             drag_start: None,
             conflict_mode: false,
+            history_overlay_open: true,
             settings_dirty: false,
         }
     }

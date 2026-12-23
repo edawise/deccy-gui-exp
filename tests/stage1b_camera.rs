@@ -126,7 +126,11 @@ fn camera_prefix(base: &TreeSnapshot) -> Vec<Value> {
 }
 
 fn script_json(events: &[Value]) -> String {
-    Value::Array(events.to_vec()).to_string()
+    // Stage 2: on the git-backed fixture the history overlay starts open on
+    // the left; close it first so coordinate interactions reach the graph.
+    let mut all = vec![json!({"t": 0.01, "type": "key", "name": "h"})];
+    all.extend_from_slice(events);
+    Value::Array(all).to_string()
 }
 
 fn texts(s: &TreeSnapshot) -> Vec<&str> {

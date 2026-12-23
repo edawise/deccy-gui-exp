@@ -1746,11 +1746,11 @@ impl LayoutPolicy {
         }
     }
 
-    /// Lenient Stage 0 policy documenting the current build's known layout
-    /// issues: the status-bar drawer toggle is taller than the 26px bar, the
-    /// left rail's history panel can grow past its parent at small heights,
-    /// and the legacy graph header controls overflow at 900px width. Stage 3B
-    /// removes these exemptions and uses [`LayoutPolicy::strict`].
+    /// Lenient Stage 2 policy documenting the one remaining known layout
+    /// issue: the status-bar drawer toggle is taller than the 26px bar. The
+    /// removed left rail, history panel and graph header exemptions are gone so
+    /// the full-width shell is guarded at every viewport. Stage 3B removes the
+    /// drawer-toggle exemption and uses [`LayoutPolicy::strict`].
     pub fn lenient_current() -> Self {
         Self {
             tolerance: 0.5,
@@ -1759,6 +1759,7 @@ impl LayoutPolicy {
             skip_clipped_descendants: true,
             required_keys: vec![
                 "search".into(),
+                "history-button".into(),
                 "actions-button".into(),
                 "filters-button".into(),
                 "settings-button".into(),
@@ -1771,22 +1772,8 @@ impl LayoutPolicy {
                 "graph-canvas".into(),
                 "drawer-toggle".into(),
             ],
-            skip_key_prefixes: vec![
-                "drawer-toggle".into(),
-                "history-panel".into(),
-                "hidden-".into(),
-                "history-path:".into(),
-                "history-row:".into(),
-                "history-branch:".into(),
-            ],
-            skip_path_contains: vec![
-                // Legacy left rail/history panel and its internal scrollers.
-                "history-panel".into(),
-                // Legacy node list below the history panel in the left rail.
-                "#0/#2/#0/#0/#0".into(),
-                // Legacy graph header cluster (removed in Stage 2/3B).
-                "#0/#2/#0/#2/#0/#0".into(),
-            ],
+            skip_key_prefixes: vec!["drawer-toggle".into()],
+            skip_path_contains: Vec::new(),
             skip_roles: Vec::new(),
         }
     }

@@ -205,23 +205,15 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 /// Read a node title from the fixture store so the expected label comes from
-/// the data rather than being invented by the test. Falls back to the known
-/// distinctive substring if the fixture is unavailable.
-fn fixture_title_containing(substring: &str) -> String {
-    let dir = Path::new(FIXTURE_STORE).join(".deccy/nodes");
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let Ok(text) = fs::read_to_string(entry.path()) else {
-                continue;
-            };
-            if let Some(title) = json_string_field(&text, "title") {
-                if title.contains(substring) {
-                    return title;
-                }
-            }
-        }
-    }
-    substring.to_string()
+/// the data rather than being invented by the test.
+fn fixture_node_title(id: &str) -> String {
+    let path = Path::new(FIXTURE_STORE)
+        .join(".deccy/nodes")
+        .join(format!("{id}.json"));
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read fixture node {}: {error}", path.display()));
+    json_string_field(&text, "title")
+        .unwrap_or_else(|| panic!("fixture node {id} has no title field"))
 }
 
 /// Tiny extractor for one top-level `"field": "value"` pair in a JSON document.
@@ -258,10 +250,12 @@ fn chrome_renders_for_loaded_store() {
     assert_mentions(&tree, "deccy-gui");
     assert_mentions(&tree, "deccy-new");
 
-    // Counts from the loaded fixture store (status bar may show these).
-    assert_mentions(&tree, "97 nodes");
-    assert_mentions(&tree, "37 decisions");
-    assert_mentions(&tree, "60 connectors");
+    // Stage 2 removes the numeric count dump from the status bar; the store
+    // identity and graph cards still show it loaded.
+    assert!(
+        !tree.contains("97 nodes"),
+        "numeric node counts must not appear in the Stage 2 shell"
+    );
 
     // Toolbar affordances: search, actions and filters.
     assert_mentions(&tree, "search");
@@ -273,11 +267,24 @@ fn chrome_renders_for_loaded_store() {
     assert_mentions(&tree, "Outputs");
     assert_mentions(&tree, "Agent");
 
-    // A real node title from the fixture store is visible in the graph/shell.
-    let title = fixture_title_containing("storage: graph snapshots");
+    // Stage 2 removes the left rail (including its collapsed-nodes list) and
+    // the graph defaults to collapsed expansion, so arbitrary hidden fixture
+    // nodes are no longer visible. Assert a real card that the graph actually
+    // renders instead: its key and the fixture node's own title.
+    let value: serde_json::Value = serde_json::from_str(&tree).expect("tree is JSON");
+    let visible_id = value["elements"]
+        .as_array()
+        .expect("tree has an elements array")
+        .iter()
+        .filter_map(|element| element.get("key").and_then(|key| key.as_str()))
+        .filter_map(|key| key.strip_prefix("card-"))
+        .find(|id| !id.contains(':'))
+        .expect("the loaded fixture store must render at least one real graph card");
+    assert_key(&tree, &format!("card-{visible_id}"));
+    let title = fixture_node_title(visible_id);
     assert!(
-        title.contains("storage: graph snapshots"),
-        "fixture no longer has the expected node title, found {title:?}"
+        !title.is_empty(),
+        "visible fixture card {visible_id} has an empty title"
     );
     assert_mentions(&tree, &title);
 }
@@ -334,8 +341,8 @@ fn snapshot_writes_a_valid_png() {
 // Added by the Phase 2 review: criteria the contract above did not encode.
 // ---------------------------------------------------------------------------
 
-/// Toolbar controls, drawer tabs, and the four resize grips are real keyed
-/// elements, and the status bar reports the loaded counts as one line.
+/// Toolbar controls, drawer tabs and the remaining pads are real keyed
+/// elements; the left rail/grip and the status-bar count dump are gone.
 #[test]
 fn toolbar_drawer_and_status_bar_expose_the_planned_chrome() {
     let scratch = Scratch::new("chrome-keys");
@@ -343,26 +350,38 @@ fn toolbar_drawer_and_status_bar_expose_the_planned_chrome() {
 
     for key in [
         "search",
+        "history-button",
+        "diff-button",
         "actions-button",
         "filters-button",
         "settings-button",
         "reload-button",
-        "reset-button",
         "drawer-tab-Terminal",
         "drawer-tab-Outputs",
         "drawer-tab-Agent",
         "drawer-toggle",
-        "left-grip",
         "right-grip",
         "drawer-grip",
+        "history-overlay",
     ] {
         assert_key(&tree, key);
     }
+    assert!(
+        !has_key(&tree, "left-grip"),
+        "the left rail and its grip must be removed"
+    );
+    assert!(
+        !has_key(&tree, "reset-button"),
+        "reset is only shown after manual card positions exist"
+    );
 
     assert!(
-        tree.contains("97 nodes · 37 decisions · 60 connectors"),
-        "status bar should report the loaded model's counts in one line\ntree (truncated):\n{}",
-        truncate(&tree, 4000)
+        !tree.contains("97 nodes · 37 decisions · 60 connectors"),
+        "status bar should not report the loaded model's counts"
+    );
+    assert!(
+        !tree.contains("97 nodes"),
+        "status bar should not report numeric counts"
     );
 }
 
@@ -373,6 +392,7 @@ fn each_scene_renders_its_real_overlay() {
     let scratch = Scratch::new("scenes");
     let store = Path::new(FIXTURE_STORE);
     let cases: &[(&str, &str, &[&str])] = &[
+        ("history", "history-overlay", &["History"]),
         (
             "settings",
             "settings-dialog",
@@ -404,6 +424,49 @@ fn each_scene_renders_its_real_overlay() {
             assert_mentions(&tree, label);
         }
     }
+}
+
+/// Stage 2 canonical menus: Compare and Conflicts only live in the toolbar;
+/// hide connectors/group by type only live in the settings modal.
+#[test]
+fn menus_have_no_duplicate_controls() {
+    let scratch = Scratch::new("menus-canonical");
+    let store = Path::new(FIXTURE_STORE);
+
+    let actions = scene_tree(&scratch, "actions", store);
+    for key in ["actions-menu", "action-expand-all", "action-collapse-all"] {
+        assert_key(&actions, key);
+    }
+    assert!(
+        !has_key(&actions, "action-diff"),
+        "Compare/diff must not be duplicated in the actions menu"
+    );
+    assert!(
+        !has_key(&actions, "action-conflicts"),
+        "Conflicts must not be duplicated in the actions menu"
+    );
+
+    let filters = scene_tree(&scratch, "filters", store);
+    for key in ["filters-menu", "filter-stale", "filter-drift", "filter-problems"] {
+        assert_key(&filters, key);
+    }
+    assert!(
+        !has_key(&filters, "filter-hide-connectors"),
+        "hide connectors belongs only to the settings modal"
+    );
+    assert!(
+        !has_key(&filters, "filter-group-by-type"),
+        "group by type belongs only to the settings modal"
+    );
+    assert_mentions(&filters, "clear filters");
+
+    let settings = scene_tree(&scratch, "settings", store);
+    assert_key(&settings, "settings-dialog");
+    assert_key(&settings, "open-settings-json");
+    assert_mentions(&settings, "hide connectors");
+    assert_mentions(&settings, "group by type");
+    assert_mentions(&settings, "group layout");
+    assert_mentions(&settings, "agent command");
 }
 
 const OPEN_ACTIONS: &str = r#"[{"t": 0.10, "type": "tap", "key": "actions-button"}]"#;
@@ -475,27 +538,54 @@ fn typing_in_search_never_runs_shortcuts() {
     );
 }
 
-/// PLAN §1: `Esc` clears the search (one press), restoring the full node list.
+/// PLAN §1: `Esc` clears the search (one press), restoring the graph
+/// spotlight (dimmed/hidden non-matches return to full opacity).
 #[test]
-fn escape_clears_search_and_restores_the_node_list() {
+fn escape_clears_search_and_restores_the_graph() {
     let scratch = Scratch::new("escape-search");
     let store = Path::new(FIXTURE_STORE);
 
-    let baseline = count_keys(&tree_for(&scratch, VIEWPORT, store), "rail-");
-    let filtered = count_keys(
-        &script_tree(&scratch, "filtered", SEARCH_STORAGE, store),
-        "rail-",
-    );
+    let dimmed_cards = |tree: &str| -> usize {
+        let value: serde_json::Value = serde_json::from_str(tree).expect("tree JSON");
+        value["elements"]
+            .as_array()
+            .expect("elements")
+            .iter()
+            .filter(|element| {
+                element
+                    .get("key")
+                    .and_then(|key| key.as_str())
+                    .is_some_and(|key| key.starts_with("card-") && !key.contains(':'))
+            })
+            .filter(|element| {
+                element
+                    .get("opacity")
+                    .and_then(|opacity| opacity.as_f64())
+                    .is_some_and(|opacity| opacity < 1.0)
+            })
+            .count()
+    };
+    let base_tree = tree_for(&scratch, VIEWPORT, store);
+    let base_cards = count_keys(&base_tree, "card-");
+    assert_eq!(count_keys(&base_tree, "rail-"), 0, "no rail rows remain");
+
+    let filtered = script_tree(&scratch, "filtered", SEARCH_STORAGE, store);
+    let after_filtered = count_keys(&filtered, "card-");
     assert!(
-        filtered < baseline,
-        "searching should narrow the rail ({filtered} of {baseline} rows)"
+        dimmed_cards(&filtered) > 0 || after_filtered < base_cards,
+        "searching should dim or hide non-matching graph cards"
     );
 
     let escaped = script_tree(&scratch, "escaped", SEARCH_STORAGE_THEN_ESCAPE, store);
     assert_eq!(
-        count_keys(&escaped, "rail-"),
-        baseline,
-        "one Escape should clear the search and restore every rail row"
+        dimmed_cards(&escaped),
+        0,
+        "one Escape should clear the search spotlight on every card"
+    );
+    assert_eq!(
+        count_keys(&escaped, "card-"),
+        base_cards,
+        "one Escape should restore the full visible card set"
     );
     assert!(
         !escaped.contains("\"text\": \"storage\""),
@@ -503,23 +593,96 @@ fn escape_clears_search_and_restores_the_node_list() {
     );
 }
 
-/// With `hideEvaluation` on, connectors are hidden in the rail; the graph
-/// canvas must not keep drawing them as cards.
+/// With `hideEvaluation` on, connectors are hidden from the graph cards; with
+/// it off, expanding the graph draws connector cards.
 #[test]
 fn hidden_connectors_are_not_drawn_as_cards() {
     let scratch = Scratch::new("hidden");
     // Build the store ourselves: the mounted fixture is read-only and its
     // settings can change under us.
     let store = fixture_store_with_settings(&scratch, r#"{"hideEvaluation": true}"#);
+    let node_kinds: std::collections::BTreeMap<String, String> = fs::read_dir(store.join(".deccy/nodes"))
+        .expect("read fixture nodes")
+        .flatten()
+        .filter_map(|entry| {
+            let text = fs::read_to_string(entry.path()).ok()?;
+            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            Some((
+                value.get("id")?.as_str()?.to_string(),
+                value.get("kind")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
 
-    let tree = tree_for(&scratch, VIEWPORT, &store);
-    let rail = count_keys(&tree, "rail-");
-    let cards = count_keys(&tree, "card-");
-    assert!(rail > 0, "the copied fixture store must still list nodes");
-    assert_eq!(
-        cards, rail,
-        "hideEvaluation hides connectors in the rail ({rail} rows) but the graph still draws {cards} cards"
+    let expand_all = r#"[{"t": 0.10, "type": "tap", "key": "actions-button"}, {"t": 0.20, "type": "tap", "key": "action-expand-all"}]"#;
+    let card_ids = |tree: &str| -> Vec<String> {
+        let value: serde_json::Value = serde_json::from_str(tree).expect("tree JSON");
+        value["elements"]
+            .as_array()
+            .expect("elements")
+            .iter()
+            .filter_map(|element| {
+                let key = element.get("key").and_then(|key| key.as_str())?;
+                if !key.starts_with("card-") || key.contains(':') {
+                    return None;
+                }
+                Some(key.trim_start_matches("card-").to_string())
+            })
+            .collect()
+    };
+
+    let hidden = script_tree(&scratch, "hidden", expand_all, &store);
+    let hidden_cards = card_ids(&hidden);
+    assert!(!hidden_cards.is_empty(), "the copied fixture must draw decision cards");
+    assert!(
+        hidden_cards
+            .iter()
+            .all(|id| node_kinds.get(id).map(String::as_str) != Some("connector")),
+        "hideEvaluation must not draw connector cards: {:?}",
+        hidden_cards
+            .iter()
+            .filter(|id| node_kinds.get(*id).map(String::as_str) == Some("connector"))
+            .collect::<Vec<_>>()
     );
+
+    let shown_store = fixture_store_with_settings(&scratch, r#"{"hideEvaluation": false}"#);
+    // Reuse the same helper path: fixture_store_with_settings writes to the
+    // same scratch path, so check the hidden run is enough and also build a
+    // distinct store directory for the visible half.
+    let _ = shown_store;
+    let visible_store = scratch.file("visible-store");
+    copy_store(&store, &visible_store);
+    fs::write(
+        visible_store.join(".deccy/settings.json"),
+        r#"{"hideEvaluation": false}"#,
+    )
+    .expect("write visible settings");
+    let visible = script_tree(&scratch, "visible", expand_all, &visible_store);
+    let visible_cards = card_ids(&visible);
+    assert!(
+        visible_cards
+            .iter()
+            .any(|id| node_kinds.get(id).map(String::as_str) == Some("connector")),
+        "the fixture has connectors; with hideEvaluation off expand-all should draw some"
+    );
+}
+
+fn copy_store(from: &Path, to: &Path) {
+    fs::create_dir_all(to.join(".deccy")).expect("create store copy");
+    for name in ["format", "settings.json"] {
+        let source = from.join(".deccy").join(name);
+        if source.is_file() {
+            fs::copy(&source, to.join(".deccy").join(name)).expect("copy store file");
+        }
+    }
+    for name in ["nodes", "rationale"] {
+        let source = from.join(".deccy").join(name);
+        let target = to.join(".deccy").join(name);
+        fs::create_dir_all(&target).expect("create store subdir");
+        for entry in fs::read_dir(&source).expect("read store subdir").flatten() {
+            fs::copy(entry.path(), target.join(entry.file_name())).expect("copy store entry");
+        }
+    }
 }
 
 /// Every scene must survive a missing store (and missing settings file) and

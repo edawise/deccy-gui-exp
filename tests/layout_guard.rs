@@ -9,7 +9,8 @@ mod common;
 
 use std::path::Path;
 
-use common::{gui_tree, LayoutPolicy, TempDir, TreeSnapshot, ViolationKind};
+use common::{gui_tree, write_script, LayoutPolicy, TempDir, TreeSnapshot, ViolationKind};
+use serde_json::json;
 
 fn parse_size(size: &str) -> (f32, f32) {
     let (width, height) = size.split_once('x').expect("WIDTHxHEIGHT");
@@ -81,7 +82,6 @@ fn current_build_keeps_key_elements_contained_at_three_viewports() {
             "filters-button",
             "settings-button",
             "reload-button",
-            "reset-button",
             "graph-canvas",
         ] {
             snapshot.assert_key_in_window(key, 0.5);
@@ -94,7 +94,6 @@ fn current_build_keeps_key_elements_contained_at_three_viewports() {
                 "filters-button",
                 "settings-button",
                 "reload-button",
-                "reset-button",
             ],
             0.5,
         );
@@ -104,4 +103,51 @@ fn current_build_keeps_key_elements_contained_at_three_viewports() {
         // all other non-clipped elements for parent/window containment.
         snapshot.assert_policy(&LayoutPolicy::lenient_current());
     }
+}
+
+/// Stage 2: reset is a conditional toolbar control shown only after manual
+/// card positions exist. Dragging a card in the flow layout creates one.
+#[test]
+fn reset_button_appears_after_a_flow_mode_card_drag() {
+    let scratch = TempDir::new("layout-guard-reset");
+    let store = Path::new("/deccy-new");
+    let base_tree = gui_tree(&scratch, "base.json", store, "1440x900", &[]);
+    let base = TreeSnapshot::parse(&base_tree);
+    assert!(
+        base.element_by_key("reset-button").is_none(),
+        "reset-button must be absent before any manual card positions exist"
+    );
+
+    let card = base
+        .elements
+        .iter()
+        .filter_map(|element| {
+            let key = element.key.as_deref()?;
+            if !key.starts_with("card-") || key.contains(':') {
+                return None;
+            }
+            Some(key.to_string())
+        })
+        .next()
+        .expect("the fixture must render a card");
+
+    let events = json!([
+        {"t": 0.05, "type": "key", "name": "h"},
+        {"t": 0.10, "type": "drag", "key": card, "dx": 40, "dy": 30, "dur": 0.1}
+    ]);
+    let script = write_script(&scratch, "drag.json", &events.to_string());
+    let dragged_tree = gui_tree(
+        &scratch,
+        "dragged.json",
+        store,
+        "1440x900",
+        &["--script", script.to_str().expect("utf-8 script path")],
+    );
+    let dragged = TreeSnapshot::parse(&dragged_tree);
+    assert!(
+        dragged.element_by_key("reset-button").is_some(),
+        "reset-button must appear once a card has a manual drag position"
+    );
+    dragged.assert_key_in_window("reset-button", 0.5);
+    dragged.assert_key_inside_parent("reset-button", 0.5);
 }

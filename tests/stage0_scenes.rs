@@ -106,8 +106,8 @@ fn every_scene_renders_a_png_and_trees_at_three_viewports() {
 
 fn check_scene_key(scene: &str, snapshot: &TreeSnapshot) {
     let expected = match scene {
-        "history" => Some("history-panel"),
-        "accumulated-diff" => Some("history-panel"),
+        "history" => Some("history-overlay"),
+        "accumulated-diff" => Some("history-overlay"),
         "compare" => Some("diff-mode"),
         "conflict" => Some("conflict-mode"),
         "settings" => Some("settings-dialog"),

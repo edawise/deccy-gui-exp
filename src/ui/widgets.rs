@@ -61,16 +61,6 @@ pub fn heading(label: &str, t: &Theme) -> El {
         .color(t.base.text_secondary)
 }
 
-/// A small rounded badge.
-pub fn badge(label: &str, color: rune::Color, t: &Theme) -> El {
-    el().h(18.0)
-        .px(6.0)
-        .radius(9.0)
-        .center()
-        .fill(t.raised)
-        .child(text(label).font(type_::MONO_CAPTION).color(color))
-}
-
 /// A one-point divider.
 pub fn divider(t: &Theme) -> El {
     el().w_full().h(1.0).fill(t.border)

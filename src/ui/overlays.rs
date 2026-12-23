@@ -14,7 +14,7 @@ use crate::app_state::AppState;
 use crate::settings::GroupLayout;
 
 use super::theme::Theme;
-use super::widgets::{badge, check_row, divider, heading, menu_row, toolbar_button};
+use super::widgets::{check_row, divider, heading, menu_row, toolbar_button};
 
 /// All open overlays, back to front (modals last).
 pub fn overlays(state: &AppState, t: &Theme) -> Vec<El> {
@@ -106,7 +106,6 @@ fn actions_menu(state: &AppState, t: &Theme) -> Option<El> {
             );
         }
     }
-    let conflicts = state.conflict_count();
     let diff_open = state.diff.open;
     let mut expand_all = menu_row("expand all", t).key("action-expand-all");
     let mut collapse_all = menu_row("collapse all", t).key("action-collapse-all");
@@ -126,25 +125,6 @@ fn actions_menu(state: &AppState, t: &Theme) -> Option<El> {
     menu.child(divider(t))
         .child(expand_all)
         .child(collapse_all)
-        .child(
-            menu_row(&format!("conflicts ({conflicts})"), t)
-                .key("action-conflicts")
-                .on_press(|s: &mut AppState| {
-                    s.panels.actions_open = false;
-                    s.toggle_conflict_mode();
-                }),
-        )
-        .child(
-            menu_row(
-                if diff_open { "diff (on)" } else { "diff" },
-                t,
-            )
-            .key("action-diff")
-            .on_press(|s: &mut AppState| {
-                s.panels.actions_open = false;
-                s.toggle_diff();
-            }),
-        )
         .into()
 }
 
@@ -153,7 +133,6 @@ fn filters_menu(state: &AppState, t: &Theme) -> Option<El> {
         return None;
     }
     let filters = state.panels.filters;
-    let hide = state.settings.hide_evaluation;
     Some(
         popover("filters-menu", "filters-button", t, 220.0)
             .child(
@@ -179,26 +158,12 @@ fn filters_menu(state: &AppState, t: &Theme) -> Option<El> {
             )
             .child(divider(t))
             .child(
-                check_row("hide connectors", hide, t)
-                    .key("filter-hide-connectors")
+                menu_row("clear filters", t)
+                    .key("filter-clear")
                     .on_press(|s: &mut AppState| {
-                        s.settings.hide_evaluation = !s.settings.hide_evaluation;
-                        s.panels.settings_dirty = true;
-                        s.rebuild_layout();
+                        s.panels.filters = Default::default();
                     }),
-            )
-            .child(
-                check_row("group by type", state.settings.group_by_type, t)
-                    .key("filter-group-by-type")
-                    .on_press(|s: &mut AppState| {
-                        s.settings.group_by_type = !s.settings.group_by_type;
-                        s.panels.settings_dirty = true;
-                        s.rebuild_layout();
-                    }),
-            )
-            .child(menu_row("clear filters", t).on_press(|s: &mut AppState| {
-                s.panels.filters = Default::default();
-            })),
+            ),
     )
 }
 
@@ -496,26 +461,32 @@ fn settings_modal(state: &AppState, t: &Theme) -> Option<El> {
                                     }),
                             ),
                     )
-                    .child(toggle_row(
-                        "hide connectors",
-                        settings.hide_evaluation,
-                        t,
-                        |s: &mut AppState| {
-                            s.settings.hide_evaluation = !s.settings.hide_evaluation;
-                            s.panels.settings_dirty = true;
-                            s.rebuild_layout();
-                        },
-                    ))
-                    .child(toggle_row(
-                        "group by type",
-                        settings.group_by_type,
-                        t,
-                        |s: &mut AppState| {
-                            s.settings.group_by_type = !s.settings.group_by_type;
-                            s.panels.settings_dirty = true;
-                            s.rebuild_layout();
-                        },
-                    ))
+                    .child(
+                        toggle_row(
+                            "hide connectors",
+                            settings.hide_evaluation,
+                            t,
+                            |s: &mut AppState| {
+                                s.settings.hide_evaluation = !s.settings.hide_evaluation;
+                                s.panels.settings_dirty = true;
+                                s.rebuild_layout();
+                            },
+                        )
+                        .key("settings-hide-connectors"),
+                    )
+                    .child(
+                        toggle_row(
+                            "group by type",
+                            settings.group_by_type,
+                            t,
+                            |s: &mut AppState| {
+                                s.settings.group_by_type = !s.settings.group_by_type;
+                                s.panels.settings_dirty = true;
+                                s.rebuild_layout();
+                            },
+                        )
+                        .key("settings-group-by-type"),
+                    )
                     .child(
                         text("group layout")
                             .font(type_::LABEL)
@@ -524,16 +495,24 @@ fn settings_modal(state: &AppState, t: &Theme) -> Option<El> {
                     .child(
                         row()
                             .gap(4.0)
-                            .child(toolbar_button("lanes", t).on_press(|s: &mut AppState| {
-                                s.settings.group_layout = GroupLayout::Lanes;
-                                s.panels.settings_dirty = true;
-                                s.rebuild_layout();
-                            }))
-                            .child(toolbar_button("clusters", t).on_press(|s: &mut AppState| {
-                                s.settings.group_layout = GroupLayout::Clusters;
-                                s.panels.settings_dirty = true;
-                                s.rebuild_layout();
-                            })),
+                            .child(
+                                toolbar_button("lanes", t)
+                                    .key("settings-group-lanes")
+                                    .on_press(|s: &mut AppState| {
+                                        s.settings.group_layout = GroupLayout::Lanes;
+                                        s.panels.settings_dirty = true;
+                                        s.rebuild_layout();
+                                    }),
+                            )
+                            .child(
+                                toolbar_button("clusters", t)
+                                    .key("settings-group-clusters")
+                                    .on_press(|s: &mut AppState| {
+                                        s.settings.group_layout = GroupLayout::Clusters;
+                                        s.panels.settings_dirty = true;
+                                        s.rebuild_layout();
+                                    }),
+                            ),
                     )
                     .child(divider(t))
                     .child(
@@ -670,7 +649,11 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                             .w_full()
                             .items_center()
                             .child(heading("ask agent", t).grow(1.0))
-                            .child(badge(&format!("{} nodes", rows.len()), t.accent, t)),
+                            .child(
+                                text(format!("{} nodes", rows.len()))
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.accent),
+                            ),
                     )
                     .child(divider(t))
                     .child(heading("selection", t))

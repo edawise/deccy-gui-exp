@@ -114,11 +114,6 @@ fn outputs_tab(state: &AppState, t: &Theme) -> El {
                 text("no output yet")
                     .font(type_::BODY)
                     .color(t.base.text_secondary),
-            )
-            .child(
-                text("run an action from the actions menu or press v")
-                    .font(type_::MONO_CAPTION)
-                    .color(t.base.text_secondary),
             );
     }
     let mut log = col()

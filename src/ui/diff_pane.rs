@@ -13,7 +13,7 @@ use crate::app_state::{AppState, DiffTarget, TextDiffStatus};
 use crate::diff_engine::{DiffSide, LineKind, Mark, MAX_TEXT_BYTES};
 
 use super::theme::Theme;
-use super::widgets::{badge, divider, heading, toolbar_button};
+use super::widgets::{divider, heading, toolbar_button};
 
 fn mark_slug(mark: Mark) -> &'static str {
     match mark {
@@ -369,10 +369,22 @@ fn changelist(state: &AppState, t: &Theme) -> El {
             .key("diff-counts")
             .w_full()
             .items_center()
-            .gap(4.0)
-            .child(badge(&format!("+{added} added"), t.ok, t))
-            .child(badge(&format!("−{removed} removed"), t.danger, t))
-            .child(badge(&format!("~{changed} changed"), t.warn, t)),
+            .gap(8.0)
+            .child(
+                text(format!("+{added} added"))
+                    .font(type_::MONO_CAPTION)
+                    .color(t.ok),
+            )
+            .child(
+                text(format!("−{removed} removed"))
+                    .font(type_::MONO_CAPTION)
+                    .color(t.danger),
+            )
+            .child(
+                text(format!("~{changed} changed"))
+                    .font(type_::MONO_CAPTION)
+                    .color(t.warn),
+            ),
     );
 
     // Impact rows: one per derived category with a delta, in deccy's order.
@@ -692,7 +704,7 @@ fn changes(state: &AppState, result: &crate::diff_engine::DiffResult, t: &Theme)
         .or_else(|| state.selection.primary().map(str::to_string))
     else {
         return col().key("diff-changes").child(
-            text("select a node to see its changes")
+            text("no node selected")
                 .key("diff-changes-note")
                 .font(type_::MONO_CAPTION)
                 .color(t.base.text_secondary)

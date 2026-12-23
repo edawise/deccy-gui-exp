@@ -44,13 +44,15 @@ fn wheel_script() -> String {
     Value::Array(events).to_string()
 }
 
-fn selection_search_script(card_key: &str) -> String {
-    json!([
-        {"t": 0.10, "type": "tap", "key": card_key},
-        {"t": 0.20, "type": "key", "name": "/"},
-        {"t": 0.30, "type": "type", "text": "storage", "every": 0.01}
-    ])
-    .to_string()
+fn selection_search_script(card_key: &str, close_overlay: bool) -> String {
+    let mut events = Vec::new();
+    if close_overlay {
+        events.push(json!({"t": 0.02, "type": "key", "name": "h"}));
+    }
+    events.push(json!({"t": 0.10, "type": "tap", "key": card_key}));
+    events.push(json!({"t": 0.20, "type": "key", "name": "/"}));
+    events.push(json!({"t": 0.30, "type": "type", "text": "storage", "every": 0.01}));
+    Value::Array(events).to_string()
 }
 
 fn measure_nodes(node_count: usize) -> (f64, f64) {
@@ -154,7 +156,10 @@ fn selection_and_search_on_300_nodes_stays_bounded() {
     let script_path = write_script(
         &scratch,
         "selection-search.script.json",
-        &selection_search_script(&card_key),
+        &selection_search_script(
+            &card_key,
+            base_snapshot.element_by_key("history-overlay").is_some(),
+        ),
     );
     let tree_path = scratch.file("selection-search.tree.json");
     let (tree, elapsed) = gui_tree_timed(
@@ -245,10 +250,15 @@ fn card_typography_stays_world_fixed_when_zooming() {
     let base_width = base_rect[2].as_f64().expect("base card width");
     let (base_size, base_line_height) = direct_text_style(&base_value, &card_key);
 
+    let mut zoom_events = Vec::new();
+    if base_tree.contains("\"key\": \"history-overlay\"") {
+        zoom_events.push(json!({"t": 0.02, "type": "key", "name": "h"}));
+    }
+    zoom_events.push(json!({"t": 0.1, "type": "wheel", "key": "graph-canvas", "dy": -120}));
     let script_path = write_script(
         &scratch,
         "zoom.script.json",
-        &json!([{"t": 0.1, "type": "wheel", "key": "graph-canvas", "dy": -120}]).to_string(),
+        &Value::Array(zoom_events).to_string(),
     );
     let zoom_path = scratch.file("zoom.tree.json");
     let (zoom_tree, _) = gui_tree_timed(

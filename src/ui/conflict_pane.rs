@@ -15,7 +15,7 @@ use crate::conflicts::{
 };
 
 use super::theme::Theme;
-use super::widgets::{badge, divider, heading, toolbar_button};
+use super::widgets::{divider, heading, toolbar_button};
 
 fn backend_label(state: &AppState) -> &'static str {
     state.conflict_backend().as_str()
@@ -203,8 +203,12 @@ pub fn workspace(state: &AppState, t: &Theme) -> El {
                     .truncate()
                     .grow(1.0),
             )
-            .child(badge(&role, t.accent, t))
-            .child(badge(backend_label(state), t.base.text_secondary, t))
+            .child(text(role).font(type_::MONO_CAPTION).color(t.accent))
+            .child(
+                text(backend_label(state))
+                    .font(type_::MONO_CAPTION)
+                    .color(t.base.text_secondary),
+            )
             .child(
                 toolbar_button("open in editor", t)
                     .key("conflict-open-editor")

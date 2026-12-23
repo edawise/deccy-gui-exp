@@ -56,7 +56,12 @@ fn snapshot(tree: &str) -> TreeSnapshot {
 }
 
 fn script_json(events: &[Value]) -> String {
-    Value::Array(events.to_vec()).to_string()
+    // Stage 2: the history overlay starts open over the left of the canvas on
+    // the git-backed fixture; close it first (without changing canvas/cards)
+    // so pointer events target the graph.
+    let mut all = vec![json!({"t": 0.01, "type": "key", "name": "h"})];
+    all.extend_from_slice(events);
+    Value::Array(all).to_string()
 }
 
 fn canvas_rect(s: &TreeSnapshot) -> Rect {
@@ -167,14 +172,12 @@ fn first_card_with_hover_room(s: &TreeSnapshot) -> (String, Rect) {
         .expect("graph must show a card with room for the hover card")
 }
 
-fn zoom_percent(s: &TreeSnapshot) -> f32 {
-    texts(s)
-        .into_iter()
-        .find_map(|text| {
-            text.strip_suffix('%')
-                .and_then(|number| number.trim().parse::<f32>().ok())
-        })
-        .expect("graph header must show a zoom percentage")
+fn text_rect(s: &TreeSnapshot, label: &str) -> Rect {
+    s.elements
+        .iter()
+        .find(|element| element.text.as_deref() == Some(label))
+        .map(|element| element.rect)
+        .unwrap_or_else(|| panic!("tree must show text {label:?}"))
 }
 
 fn rects_close(a: &Rect, b: &Rect, tolerance: f32) -> bool {
@@ -342,7 +345,6 @@ fn enter_centres_the_selected_card_at_the_current_zoom() {
     ];
     let before = snapshot(&script_tree(&scratch, "zoomed", &script_json(&events), &[]));
     let before_rect = card_rects(&before)[&card_key];
-    let before_zoom = zoom_percent(&before);
 
     let mut with_enter = events;
     with_enter.push(json!({"t": 0.6, "type": "key", "name": "Enter"}));
@@ -366,11 +368,6 @@ fn enter_centres_the_selected_card_at_the_current_zoom() {
         "Enter must keep the current zoom: {:?} -> {:?}",
         before_rect,
         after_rect
-    );
-    assert!(
-        (zoom_percent(&after) - before_zoom).abs() < 0.01,
-        "Enter must not change the displayed zoom: {before_zoom}% -> {}%",
-        zoom_percent(&after)
     );
 }
 
@@ -469,10 +466,26 @@ fn group_by_type_layout_rebuild_keeps_live_camera_and_hit_testing() {
         &[],
     ));
 
+    // Stage 2: group by type lives only in the settings modal.
+    let probe = snapshot(&script_tree(
+        &scratch,
+        "settings-open",
+        &script_json(&[
+            zoom_event.clone(),
+            json!({"t": 0.3, "type": "tap", "key": "settings-button"}),
+        ]),
+        &[],
+    ));
+    assert!(
+        probe.element_by_key("settings-dialog").is_some(),
+        "settings-button must open the settings modal"
+    );
+    let (gx, gy) = center(&text_rect(&probe, "group by type"));
     let toggle_events = vec![
         zoom_event,
-        json!({"t": 0.3, "type": "tap", "key": "filters-button"}),
-        json!({"t": 0.4, "type": "tap", "key": "filter-group-by-type"}),
+        json!({"t": 0.3, "type": "tap", "key": "settings-button"}),
+        json!({"t": 0.45, "type": "tap", "x": gx, "y": gy}),
+        json!({"t": 0.6, "type": "key", "name": "Escape"}),
     ];
     let toggled = snapshot(&script_tree(
         &scratch,
@@ -493,11 +506,16 @@ fn group_by_type_layout_rebuild_keeps_live_camera_and_hit_testing() {
         "group by type must actually rebuild the layout"
     );
 
-    let before_zoom = zoom_percent(&zoomed);
+    let zoom_key = card_rects(&zoomed)
+        .keys()
+        .next()
+        .expect("zoomed tree has a card")
+        .clone();
+    let before_width = card_rects(&zoomed)[&zoom_key].w;
+    let after_width = toggled_cards[&zoom_key].w;
     assert!(
-        (zoom_percent(&toggled) - before_zoom).abs() < 0.01,
-        "layout rebuild must keep the pinned camera zoom: {before_zoom}% -> {}%",
-        zoom_percent(&toggled)
+        (after_width / before_width - 1.0).abs() < 0.01,
+        "layout rebuild must keep the pinned camera zoom: {zoom_key} width {before_width} -> {after_width}"
     );
 
     // Tap the rebuilt card where it is drawn now; hit testing must follow the
@@ -505,8 +523,6 @@ fn group_by_type_layout_rebuild_keeps_live_camera_and_hit_testing() {
     let (target_key, target_rect) = first_card_in_canvas(&toggled);
     let (tx, ty) = center(&target_rect);
     let mut events = toggle_events;
-    // Close the filters menu before tapping the rebuilt card.
-    events.push(json!({"t": 0.5, "type": "tap", "key": "filters-button"}));
     events.push(json!({"t": 0.7, "type": "tap", "x": tx, "y": ty}));
     let tapped = snapshot(&script_tree(
         &scratch,

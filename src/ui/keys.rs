@@ -108,29 +108,16 @@ pub fn on_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
                 fit_graph(state);
                 true
             }
+            "h" if plain => {
+                state.panels.history_overlay_open = !state.panels.history_overlay_open;
+                true
+            }
             "d" => {
                 state.toggle_diff();
                 true
             }
             "c" => {
                 state.toggle_conflict_mode();
-                true
-            }
-            "l" if plain => {
-                state.toggle_history_layers();
-                true
-            }
-            "o" if plain => {
-                state.toggle_history_origins();
-                true
-            }
-            "b" if plain => {
-                state.toggle_history_branch_picker();
-                if state.history.branch_picker_open() {
-                    tx.focus("history-branch-filter", true);
-                } else if tx.text_focused() {
-                    tx.blur();
-                }
                 true
             }
             "[" if plain => {

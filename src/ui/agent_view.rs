@@ -13,7 +13,7 @@ use crate::agent_ui::{self, AgentStatus};
 use crate::app_state::{AppState, DrawerTab};
 
 use super::theme::Theme;
-use super::widgets::{badge, heading, toolbar_button};
+use super::widgets::{heading, toolbar_button};
 
 /// Validate the composer and start the agent process.
 ///
@@ -113,11 +113,11 @@ pub(crate) fn agent_tab(state: &AppState, t: &Theme) -> El {
         .items_center()
         .gap(8.0)
         .child(heading("agent", t))
-        .child(badge(
-            &status,
-            if running { t.warn } else { t.base.text_secondary },
-            t,
-        ))
+        .child(
+            text(status)
+                .font(type_::MONO_CAPTION)
+                .color(if running { t.warn } else { t.base.text_secondary }),
+        )
         .child(el_grow());
     if state.agent.status.is_some() {
         // Kept after the exit too (muted by the status badge) so the control

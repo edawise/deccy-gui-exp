@@ -44,21 +44,15 @@ fn wheel_script() -> String {
     serde_json::Value::Array(events).to_string()
 }
 
-fn selection_search_script(card_key: &str) -> String {
-    json!([
-        {"t": 0.10, "type": "tap", "key": card_key},
-        {"t": 0.20, "type": "key", "name": "/"},
-        {"t": 0.30, "type": "type", "text": "storage", "every": 0.01}
-    ])
-    .to_string()
-}
-
-fn layout_toggle_script() -> String {
-    json!([
-        {"t": 0.10, "type": "tap", "key": "filters-button"},
-        {"t": 0.20, "type": "tap", "key": "filter-group-by-type"}
-    ])
-    .to_string()
+fn selection_search_script(card_key: &str, close_overlay: bool) -> String {
+    let mut events = Vec::new();
+    if close_overlay {
+        events.push(json!({"t": 0.02, "type": "key", "name": "h"}));
+    }
+    events.push(json!({"t": 0.10, "type": "tap", "key": card_key}));
+    events.push(json!({"t": 0.20, "type": "key", "name": "/"}));
+    events.push(json!({"t": 0.30, "type": "type", "text": "storage", "every": 0.01}));
+    serde_json::Value::Array(events).to_string()
 }
 
 fn measure(node_count: usize) -> Metrics {
@@ -81,9 +75,10 @@ fn measure(node_count: usize) -> Metrics {
         "synthetic store must render the graph canvas"
     );
     assert!(
-        base_tree.contains(&format!("{node_count} nodes")),
-        "tree must load {node_count} synthetic nodes"
+        !base_tree.contains(&format!("{node_count} nodes")),
+        "Stage 2 removes the status-bar numeric count dump"
     );
+    let overlay_open = base_snapshot.element_by_key("history-overlay").is_some();
     let card_key = base_snapshot
         .elements
         .iter()
@@ -141,7 +136,7 @@ fn measure(node_count: usize) -> Metrics {
     let selection_path = write_script(
         &scratch,
         &format!("selection-{node_count}.json"),
-        &selection_search_script(&card_key),
+        &selection_search_script(&card_key, overlay_open),
     );
     let start = Instant::now();
     let selection_tree = gui_tree(
@@ -158,11 +153,42 @@ fn measure(node_count: usize) -> Metrics {
         "selection/search tree must keep the search field"
     );
 
-    // 5. Layout rebuild through the binary: filters menu -> group by type.
+    // 5. Layout rebuild through the binary: settings modal -> group by type
+    // (Stage 2 removes the duplicate from the filters menu).
+    let mut probe_events = Vec::new();
+    if overlay_open {
+        probe_events.push(json!({"t": 0.02, "type": "key", "name": "h"}));
+    }
+    probe_events.push(json!({"t": 0.10, "type": "tap", "key": "settings-button"}));
+    let probe_path = write_script(
+        &scratch,
+        &format!("layout-probe-{node_count}.json"),
+        &serde_json::Value::Array(probe_events.clone()).to_string(),
+    );
+    let probe_tree = gui_tree(
+        &scratch,
+        &format!("layout-probe-{node_count}.tree.json"),
+        store.root(),
+        "1440x900",
+        &["--script", probe_path.to_str().unwrap()],
+    );
+    let probe_snapshot = TreeSnapshot::parse(&probe_tree);
+    let group_row = probe_snapshot
+        .elements
+        .iter()
+        .find(|element| element.text.as_deref() == Some("group by type"))
+        .map(|element| element.rect)
+        .expect("settings modal must offer group by type");
+    let (gx, gy) = (
+        group_row.x + group_row.w / 2.0,
+        group_row.y + group_row.h / 2.0,
+    );
+    probe_events.push(json!({"t": 0.25, "type": "tap", "x": gx, "y": gy}));
+    probe_events.push(json!({"t": 0.40, "type": "key", "name": "Escape"}));
     let layout_path = write_script(
         &scratch,
         &format!("layout-{node_count}.json"),
-        &layout_toggle_script(),
+        &serde_json::Value::Array(probe_events).to_string(),
     );
     let start = Instant::now();
     let layout_tree = gui_tree(

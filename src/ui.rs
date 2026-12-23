@@ -1,9 +1,10 @@
 //! The Rune shell view for [`AppState`].
 //!
-//! Layout: toolbar, a three-pane body (left rail · centre graph · right rail)
-//! with draggable dividers, an always-present drawer strip, and a status bar.
-//! Overlays (menus, modals, context/hover cards) are appended after the shell
-//! as anchored or full-window layers.
+//! Layout: toolbar, a full-width centre graph with a left overlay slot (history ·
+//! Compare · conflicts) and right inspector rail with draggable dividers, an
+//! always-present drawer strip, and a status bar. Overlays (menus, modals,
+//! context/hover cards) are appended after the shell as anchored or full-window
+//! layers.
 //!
 //! Phase 3 extends the centre canvas, Phase 4 the inspector/editor, Phase 5
 //! diff/conflicts, and Phase 6 the terminal and agent tabs; the shell and the
@@ -16,7 +17,7 @@ mod conflict_pane;
 mod diff_pane;
 mod drawer;
 mod editor_pane;
-mod history_pane;
+mod history_overlay;
 mod keys;
 mod overlays;
 pub(crate) mod terminal_view;
@@ -30,27 +31,11 @@ use rune::{col, el, row, Cx, El, KeyEvent, QuitResponse, Tx};
 use crate::app_state::AppState;
 use crate::model::Model;
 
-use theme::{Theme, MIN_RAIL_W};
+use theme::Theme;
 
 /// `AppSpec::view`: assemble the whole shell.
 pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let t = Theme::dark();
-
-    let left_grip = el()
-        .key("left-grip")
-        .w(5.0)
-        .h_full()
-        .cursor(rune::Cursor::ResizeEw)
-        .fill(t.border)
-        .on_drag(|s: &mut AppState, drag, _| match drag.phase {
-            rune::Phase::Down => s.panels.drag_start = Some(s.panels.left_width),
-            rune::Phase::Move => {
-                if let Some(start) = s.panels.drag_start {
-                    s.panels.left_width = (start + drag.dx).clamp(MIN_RAIL_W, 560.0);
-                }
-            }
-            rune::Phase::Up => s.panels.drag_start = None,
-        });
 
     let right_grip = el()
         .key("right-grip")
@@ -62,30 +47,30 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             rune::Phase::Down => s.panels.drag_start = Some(s.panels.right_width),
             rune::Phase::Move => {
                 if let Some(start) = s.panels.drag_start {
-                    s.panels.right_width = (start - drag.dx).clamp(MIN_RAIL_W, 620.0);
+                    s.panels.right_width = (start - drag.dx).clamp(theme::MIN_RAIL_W, 620.0);
                 }
             }
             rune::Phase::Up => s.panels.drag_start = None,
         });
 
-    let three_pane = row()
+    // The centre wrapper owns the left overlay slot so the graph canvas keeps
+    // its full width (and never re-fits) when the overlay toggles. The wrapper
+    // clips the overlay to the graph pane.
+    let mut centre_pane = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .clip_rounded(0.0)
+        .child(centre::centre(state, cx, &t));
+    if let Some(overlay) = chrome::overlay_slot(state, &t) {
+        centre_pane = centre_pane.child(overlay);
+    }
+
+    let body = row()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(
-            col()
-                .w(state.panels.left_width)
-                .h_full()
-                .child(chrome::left_rail(state, &t)),
-        )
-        .child(left_grip)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .child(centre::centre(state, cx, &t)),
-        )
+        .child(centre_pane)
         .child(right_grip)
         .child(
             col()
@@ -112,7 +97,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(three_pane)
+                .child(body)
                 .child(drawer::drawer(state, &t)),
         )
         .child(el().w_full().h(1.0).fill(t.border))

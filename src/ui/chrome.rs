@@ -6,7 +6,10 @@ use rune::{col, el, row, text, text_input, El, ScrollSpec};
 use crate::app_state::{AppState, DrawerTab};
 
 use super::theme::{Theme, STATUS_H};
-use super::widgets::{badge, heading, icon_button, toolbar_button};
+
+/// Width of the shared left overlay slot over the graph pane.
+pub(crate) const OVERLAY_W: f32 = 300.0;
+use super::widgets::{heading, icon_button, toolbar_button};
 
 /// The store's display name (the last path component).
 pub fn store_name(state: &AppState) -> String {
@@ -18,7 +21,8 @@ pub fn store_name(state: &AppState) -> String {
         .unwrap_or_else(|| state.root.display().to_string())
 }
 
-/// Top toolbar: title/store, search, actions, filters, settings, reload, reset.
+/// Top toolbar: title/store, search, history/diff toggles, actions, filters,
+/// settings, reload, and (only with manual card positions) reset.
 pub fn toolbar(state: &AppState, t: &Theme) -> El {
     let mut search = text_input(&state.panels.search_edit.edit, type_::BODY)
         .key("search")
@@ -106,6 +110,13 @@ pub fn toolbar(state: &AppState, t: &Theme) -> El {
             }
         })
         .child(
+            toolbar_button("history", t)
+                .key("history-button")
+                .on_press(|s: &mut AppState| {
+                    s.panels.history_overlay_open = !s.panels.history_overlay_open;
+                }),
+        )
+        .child(
             toolbar_button("diff", t)
                 .key("diff-button")
                 .on_press(|s: &mut AppState| s.toggle_diff()),
@@ -140,262 +151,35 @@ pub fn toolbar(state: &AppState, t: &Theme) -> El {
                 .key("reload-button")
                 .on_press(|s: &mut AppState, _tx: &mut rune::Tx| s.request_reload()),
         )
-        .child(
+        .child(if state.graph.positions.is_empty() {
+            el().w(0.0)
+        } else {
             toolbar_button("reset", t)
                 .key("reset-button")
-                .on_press(|s: &mut AppState| super::keys::reset_view(s)),
-        )
+                .on_press(|s: &mut AppState| super::keys::reset_view(s))
+        })
 }
 
-/// Left rail: the visible node list in store order.
-pub fn left_rail(state: &AppState, t: &Theme) -> El {
-    if state.diff.open {
-        return super::diff_pane::diff_pane(state, t);
-    }
-    if state.panels.conflict_mode {
-        return super::conflict_pane::conflict_pane(state, t);
-    }
-    let ids = super::visible_ids(state);
-    let shown: std::collections::BTreeSet<String> = ids.iter().cloned().collect();
-    let query = state.panels.search.trim().to_lowercase();
-    // Nodes present in the store but hidden by collapsed decisions: listed
-    // quietly below the rail so a collapsed graph still says what it holds.
-    let hidden: Vec<String> = super::store_order(state)
-        .iter()
-        .cloned()
-        .filter(|id| !shown.contains(id))
-        .filter(|id| {
-            state
-                .model
-                .as_ref()
-                .is_none_or(|model| state.panels.filters.matches(model, id))
-        })
-        .filter(|id| {
-            query.is_empty()
-                || state
-                    .model
-                    .as_ref()
-                    .is_some_and(|model| super::node_matches(model, id, &query))
-        })
-        .collect();
-    let selected = state.selection.primary().map(str::to_string);
-    let mut list = col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(1.0)
-        .scroll(ScrollSpec::default());
-    if ids.is_empty() {
-        list = list.child(
-            text(if state.model.is_some() {
-                "no matching nodes"
-            } else {
-                "no nodes loaded"
-            })
-            .font(type_::BODY)
-            .color(t.base.text_secondary)
-            .padding(10.0),
-        );
-    }
-    for id in ids.iter() {
-        let Some(model) = &state.model else { continue };
-        let Some(node) = model.nodes.get(id) else {
-            continue;
-        };
-        let is_selected = selected.as_deref() == Some(id.as_str());
-        let kind = match node.kind {
-            deccy::record::Kind::Decision => "decision",
-            deccy::record::Kind::Connector => "connector",
-        };
-        // Memoize each rail row so unrelated shell rebuilds (search typing,
-        // canvas hover) do not recreate every row's text tree. Handlers only
-        // capture the node id and read selection order from state.
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        use std::hash::{Hash, Hasher};
-        is_selected.hash(&mut hasher);
-        kind.hash(&mut hasher);
-        node.short.hash(&mut hasher);
-        node.title.hash(&mut hasher);
-        node.bad.stale.hash(&mut hasher);
-        node.bad.drift.hash(&mut hasher);
-        let version = hasher.finish();
-        list = list.child(rune::memo(format!("rail-{}", id), version, || {
-            let press_id = id.clone();
-            let mut flags = Vec::new();
-            if node.bad.stale > 0 {
-                flags.push(format!("stale {}", node.bad.stale));
-            }
-            if node.bad.drift > 0 {
-                flags.push(format!("drift {}", node.bad.drift));
-            }
-            row()
-                .w_full()
-                .min_h(38.0)
-                .px(8.0)
-                .py(5.0)
-                .gap(8.0)
-                .items_center()
-                .radius(5.0)
-                .fill(if is_selected { t.selection } else { t.base.bg })
-                .on_press(move |s: &mut AppState| {
-                    let order = super::selectable_order(s);
-                    s.selection.select_only(&press_id, &order);
-                    s.graph.focused = Some(press_id.clone());
-                    s.refresh_rationale_cache();
-                })
-                .child(
-                    col()
-                        .gap(1.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .items_center()
-                                .child(
-                                    text(node.short.clone())
-                                        .font(type_::MONO_CAPTION)
-                                        .color(t.accent),
-                                )
-                                .child(
-                                    text(kind)
-                                        .font(type_::MONO_CAPTION)
-                                        .color(t.base.text_secondary),
-                                ),
-                        )
-                        .child(
-                            text(if node.title.is_empty() {
-                                "(untitled)".to_string()
-                            } else {
-                                node.title.clone()
-                            })
-                            .font(type_::BODY)
-                            .color(t.base.text)
-                            .truncate(),
-                        ),
-                )
-                .child(if flags.is_empty() {
-                    el().w(0.0)
-                } else {
-                    badge(&flags.join(" · "), t.warn, t)
-                })
-        }));
-    }
-    if !hidden.is_empty() {
-        list = list.child(
-            row()
-                .w_full()
-                .pt(6.0)
-                .items_center()
-                .gap(6.0)
-                .child(heading("collapsed", t))
-                .child(
-                    text(format!("{}", hidden.len()))
-                        .font(type_::MONO_CAPTION)
-                        .color(t.base.text_secondary),
-                ),
-        );
-        let expandable = state
-            .model
-            .as_ref()
-            .map(crate::expansion::expandable_decisions)
-            .unwrap_or_default();
-        for id in hidden {
-            let Some(model) = &state.model else {
-                break;
-            };
-            let Some(node) = model.nodes.get(&id) else {
-                continue;
-            };
-            let can_expand = expandable.contains(&id);
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            use std::hash::{Hash, Hasher};
-            can_expand.hash(&mut hasher);
-            node.short.hash(&mut hasher);
-            node.title.hash(&mut hasher);
-            let version = hasher.finish();
-            list = list.child(rune::memo(format!("hidden-{id}"), version, || {
-                let reveal_id = id.clone();
-                let mut row = row()
-                    .w_full()
-                    .min_h(26.0)
-                    .px(8.0)
-                    .gap(6.0)
-                    .items_center()
-                    .radius(5.0)
-                    .opacity(0.65)
-                    .child(
-                        text(node.short.clone())
-                            .font(type_::MONO_CAPTION)
-                            .color(t.base.text_secondary),
-                    )
-                    .child(
-                        text(if node.title.is_empty() {
-                            "(untitled)".to_string()
-                        } else {
-                            node.title.clone()
-                        })
-                        .font(type_::BODY)
-                        .color(t.base.text_secondary)
-                        .truncate(),
-                    );
-                if can_expand {
-                    row = row.child(
-                        el().key(format!("expand-{id}"))
-                            .size(18.0, 18.0)
-                            .radius(9.0)
-                            .center()
-                            .fill(t.raised)
-                            .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
-                                let next = s.model.as_ref().map(|model| {
-                                    let mut targets = std::collections::BTreeSet::new();
-                                    targets.insert(reveal_id.clone());
-                                    crate::expansion::reveal_for_search(model, &s.expansion, &targets)
-                                });
-                                if let Some(next) = next {
-                                    s.expansion = next;
-                                    s.rebuild_layout();
-                                }
-                            })
-                            .child(text("+").font(type_::MONO_CAPTION).color(t.base.text)),
-                    );
-                }
-                row
-            }));
-        }
-    }
-
-    col()
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .fill(t.base.card)
-        .child(super::history_pane::history_panel(state, t))
-        .child(el().w_full().h(1.0).fill(t.border))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(6.0)
-                .padding(8.0)
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .gap(8.0)
-                        .child(heading("nodes", t))
-                        .child(
-                            text(format!(
-                                "{}",
-                                state.model.as_ref().map_or(0, |m| m.order.len())
-                            ))
-                            .font(type_::MONO_CAPTION)
-                            .color(t.base.text_secondary),
-                        ),
-                )
-                .child(list),
-        )
+/// The shared left overlay slot: exactly one of the history overlay shell,
+/// Compare, or the conflict list. It floats over the graph without shifting it.
+pub fn overlay_slot(state: &AppState, t: &Theme) -> Option<El> {
+    let content = if state.diff.open {
+        super::diff_pane::diff_pane(state, t)
+    } else if state.panels.conflict_mode {
+        super::conflict_pane::conflict_pane(state, t)
+    } else if state.panels.history_overlay_open {
+        super::history_overlay::history_overlay(state, t)
+    } else {
+        return None;
+    };
+    Some(
+        el().key("overlay-slot")
+            .absolute(0.0, 0.0)
+            .w(OVERLAY_W)
+            .h_full()
+            .min_h(0.0)
+            .child(content),
+    )
 }
 
 /// Right rail: Details/Rationale inspector for the selected node.
@@ -446,7 +230,9 @@ pub fn right_rail(state: &AppState, t: &Theme) -> El {
             .active_result()
             .and_then(|result| result.marks.get(&node.id))
             .copied();
-        rail = rail.child(warning_strip(node, mark, t));
+        if let Some(strip) = warning_strip(node, mark, t) {
+            rail = rail.child(strip);
+        }
     }
     rail.child(el().w_full().h(1.0).fill(t.border)).child(body)
 }
@@ -473,7 +259,11 @@ fn diff_rationale(
 /// The status strip under the inspector tabs: the selected node's warnings as
 /// plain coloured text joined by `·` (amber for work items, red for problems,
 /// muted for an absent rationale).
-fn warning_strip(node: &crate::model::VisNode, mark: Option<crate::diff_engine::Mark>, t: &Theme) -> El {
+fn warning_strip(
+    node: &crate::model::VisNode,
+    mark: Option<crate::diff_engine::Mark>,
+    t: &Theme,
+) -> Option<El> {
     let mut parts: Vec<(String, rune::Color)> = Vec::new();
     if let Some(mark) = mark {
         use crate::diff_engine::Mark;
@@ -505,18 +295,14 @@ fn warning_strip(node: &crate::model::VisNode, mark: Option<crate::diff_engine::
         parts.push(("no rationale".to_string(), t.base.text_secondary));
     }
 
+    if parts.is_empty() {
+        return None;
+    }
     let mut strip = row()
         .key("inspector-status")
         .w_full()
         .items_center()
         .gap(4.0);
-    if parts.is_empty() {
-        return strip.child(
-            text("no warnings")
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text_secondary),
-        );
-    }
     let last = parts.len() - 1;
     for (index, (label, color)) in parts.into_iter().enumerate() {
         strip = strip.child(text(label).font(type_::MONO_CAPTION).color(color));
@@ -528,7 +314,7 @@ fn warning_strip(node: &crate::model::VisNode, mark: Option<crate::diff_engine::
             );
         }
     }
-    strip
+    Some(strip)
 }
 
 fn tab_button(label: &str, active: bool, t: &Theme) -> El {
@@ -545,20 +331,11 @@ fn tab_button(label: &str, active: bool, t: &Theme) -> El {
 }
 
 fn empty_inspector(t: &Theme) -> El {
-    col()
-        .grow(1.0)
-        .gap(4.0)
-        .padding(4.0)
-        .child(
-            text("no node selected")
-                .font(type_::BODY)
-                .color(t.base.text_secondary),
-        )
-        .child(
-            text("j / k to walk the store")
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text_secondary),
-        )
+    col().grow(1.0).gap(4.0).padding(4.0).child(
+        text("no node selected")
+            .font(type_::BODY)
+            .color(t.base.text_secondary),
+    )
 }
 
 fn details_body(
@@ -694,7 +471,9 @@ fn details_body(
                 .child(if flags.is_empty() {
                     el().w(0.0)
                 } else {
-                    badge(&flags.join(" · "), t.danger, t)
+                    text(flags.join(" · "))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.danger)
                 }),
         );
     }
@@ -765,7 +544,11 @@ fn pin_section(
             .items_center()
             .child(text(short).font(type_::MONO_CAPTION).color(t.accent));
         for (label, color) in flags {
-            pin_row = pin_row.child(badge(label, color, t));
+            pin_row = pin_row.child(
+                text(label)
+                    .font(type_::MONO_CAPTION)
+                    .color(color),
+            );
         }
         section = section.child(pin_row);
     }
@@ -849,34 +632,16 @@ fn meta_row(label: &str, value: usize, t: &Theme) -> El {
         )
 }
 
-/// Bottom status bar with the loaded counts, the toast slot and drawer toggle.
+/// Bottom status bar: store identity (or load error), read-only scope warning,
+/// transient notices and the drawer toggle.
 pub fn status_bar(state: &AppState, t: &Theme) -> El {
-    let mut status = String::new();
-    if let Some(model) = &state.model {
-        let counts = &model.counts;
-        status.push_str(&format!(
-            "{} nodes · {} decisions · {} connectors",
-            counts.nodes, counts.decisions, counts.connectors
-        ));
-        if counts.stale > 0 {
-            status.push_str(&format!(" · {} stale", counts.stale));
-        }
-        if counts.drift > 0 {
-            status.push_str(&format!(" · {} drift", counts.drift));
-        }
-        let problems = model
-            .findings
-            .iter()
-            .filter(|finding| finding.level == crate::model::Level::Problem)
-            .count();
-        if problems > 0 {
-            status.push_str(&format!(" · {problems} problems"));
-        }
+    let identity = if state.model.is_some() {
+        store_name(state)
     } else if let Some(error) = &state.load_error {
-        status.push_str(error);
+        error.clone()
     } else {
-        status.push_str("no store loaded");
-    }
+        "no store loaded".to_string()
+    };
 
     row()
         .w_full()
@@ -885,14 +650,20 @@ pub fn status_bar(state: &AppState, t: &Theme) -> El {
         .items_center()
         .gap(12.0)
         .fill(t.base.bg)
-        .child(super::history_pane::history_strip(state, t))
         .child(
-            text(status)
+            text(identity)
                 .font(type_::MONO_CAPTION)
                 .color(t.base.text_secondary)
                 .truncate()
                 .grow(1.0),
         )
+        .child(if state.on_revision_basis() {
+            text("read-only")
+                .font(type_::MONO_CAPTION)
+                .color(t.warn)
+        } else {
+            el().w(0.0)
+        })
         .child(if state.agent.running || state.agent.starting {
             text("running agent")
                 .font(type_::MONO_CAPTION)

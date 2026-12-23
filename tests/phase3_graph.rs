@@ -104,6 +104,23 @@ fn script_tree(scratch: &Scratch, name: &str, script: &str, store: &Path) -> Str
     )
 }
 
+/// On the git-backed fixture the history overlay starts open over the left of
+/// the canvas. Interaction scripts close it with `h` first (which must not
+/// move the canvas or cards) so pointer events land on the graph.
+fn close_overlay(base_tree: &str) -> Vec<Value> {
+    if has_key(base_tree, "history-overlay") {
+        vec![json!({"t": 0.05, "type": "key", "name": "h"})]
+    } else {
+        Vec::new()
+    }
+}
+
+fn with_close(base_tree: &str, mut events: Vec<Value>) -> String {
+    let mut all = close_overlay(base_tree);
+    all.append(&mut events);
+    Value::Array(all).to_string()
+}
+
 // ---------------------------------------------------------------------------
 // Tree helpers
 // ---------------------------------------------------------------------------
@@ -143,13 +160,6 @@ fn assert_key(tree: &str, key: &str) {
          (Phase 3 must render it with `el().key({key:?})`)\ntree (truncated):\n{}",
         truncate(tree, 4000)
     );
-}
-
-fn count_keys(tree: &str, prefix: &str) -> usize {
-    elements(tree)
-        .iter()
-        .filter(|element| element_key(element).is_some_and(|key| key.starts_with(prefix)))
-        .count()
 }
 
 fn text_of_key(tree: &str, key: &str) -> Option<String> {
@@ -207,46 +217,48 @@ fn first_visible_card(rects: &BTreeMap<String, [f32; 4]>) -> String {
         .expect("the fixture graph must show at least one card on screen")
 }
 
-/// Two on-screen cards that are adjacent in selection order (the rail order),
-/// so shift-extension between them selects exactly those two.
+/// Discover two cards adjacent in selection order by pressing `j` twice from
+/// an empty selection (the rail is gone in Stage 2).
 fn adjacent_visible_pair(
-    tree: &str,
-    rects: &BTreeMap<String, [f32; 4]>,
+    scratch: &Scratch,
+    store: &Path,
+    base_tree: &str,
 ) -> (String, String) {
-    let visible: std::collections::BTreeSet<String> = rects
-        .iter()
-        .filter(|(_, rect)| on_screen(rect))
-        .map(|(key, _)| card_id(key).to_string())
-        .collect();
-    let order: Vec<String> = elements(tree)
-        .iter()
-        .filter_map(|element| {
-            element_key(element)?
-                .strip_prefix("rail-")
-                .map(str::to_string)
-        })
-        .collect();
-    for pair in order.windows(2) {
-        if visible.contains(&pair[0]) && visible.contains(&pair[1]) {
-            return (format!("card-{}", pair[0]), format!("card-{}", pair[1]));
-        }
-    }
-    panic!("the fixture must have two adjacent on-screen cards in selection order");
-}
-
-fn zoom_percent(tree: &str) -> f32 {
-    texts(tree)
-        .iter()
-        .find_map(|text| {
-            text.strip_suffix('%')
-                .and_then(|number| number.trim().parse::<f32>().ok())
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "the graph header must show a zoom percentage (like \"100%\")\ntree (truncated):\n{}",
-                truncate(tree, 4000)
-            )
-        })
+    let cards = card_set(base_tree);
+    let probe_one = script_tree(
+        scratch,
+        "adjacent-j1",
+        &with_close(
+            base_tree,
+            vec![json!({"t": 0.10, "type": "key", "name": "j"})],
+        ),
+        store,
+    );
+    let first = inspector_id(&probe_one, &cards)
+        .expect("pressing j must select the first visible card");
+    let probe_two = script_tree(
+        scratch,
+        "adjacent-j2",
+        &with_close(
+            base_tree,
+            vec![
+                json!({"t": 0.10, "type": "key", "name": "j"}),
+                json!({"t": 0.25, "type": "key", "name": "j"}),
+            ],
+        ),
+        store,
+    );
+    let second = inspector_id(&probe_two, &cards)
+        .expect("pressing j twice must select a second visible card");
+    assert_ne!(first, second, "j must move between distinct visible cards");
+    let rects = card_rects(base_tree);
+    let a = format!("card-{first}");
+    let b = format!("card-{second}");
+    assert!(
+        rects.contains_key(&a) && rects.contains_key(&b),
+        "the j-adjacent pair ({a:?}, {b:?}) must be on-screen cards"
+    );
+    (a, b)
 }
 
 /// The full node id the inspector shows for the current primary selection.
@@ -345,22 +357,24 @@ fn wheel_over_the_canvas_zooms_in() {
     let scratch = Scratch::new("wheel-zoom");
     let store = Path::new(FIXTURE_STORE);
     let base = tree_for(&scratch, "base.json", store);
-    let base_zoom = zoom_percent(&base);
+    let base_rects = card_rects(&base);
+    let card = first_visible_card(&base_rects);
+    let base_width = base_rects[&card][2];
 
-    let script = json!([
-        {"t": 0.1, "type": "wheel", "key": CANVAS_KEY, "dy": -120}
-    ])
-    .to_string();
-    let zoomed = script_tree(&scratch, "zoomed", &script, store);
-    let zoom = zoom_percent(&zoomed);
-
-    assert_ne!(
-        zoom, base_zoom,
-        "a plain wheel over {CANVAS_KEY:?} must zoom the graph (was {base_zoom}%, still {zoom}%)"
+    let zoomed = script_tree(
+        &scratch,
+        "zoomed",
+        &with_close(
+            &base,
+            vec![json!({"t": 0.1, "type": "wheel", "key": CANVAS_KEY, "dy": -120})],
+        ),
+        store,
     );
+    let zoom_width = card_rects(&zoomed)[&card][2];
+
     assert!(
-        zoom > base_zoom,
-        "scroll-up (dy < 0) must zoom in: baseline {base_zoom}%, after {zoom}%"
+        zoom_width > base_width * 1.05,
+        "scroll-up (dy < 0) must zoom in: card {card} width {base_width} -> {zoom_width}"
     );
 }
 
@@ -372,11 +386,15 @@ fn shift_wheel_pans_without_zooming() {
     let rects = card_rects(&base);
     let card = first_visible_card(&rects);
 
-    let script = json!([
-        {"t": 0.1, "type": "wheel", "key": CANVAS_KEY, "dy": -120, "shift": true}
-    ])
-    .to_string();
-    let panned = script_tree(&scratch, "panned", &script, store);
+    let panned = script_tree(
+        &scratch,
+        "panned",
+        &with_close(
+            &base,
+            vec![json!({"t": 0.1, "type": "wheel", "key": CANVAS_KEY, "dy": -120, "shift": true})],
+        ),
+        store,
+    );
     let after = card_rects(&panned);
     let before_rect = rects[&card];
     let after_rect = after[&card];
@@ -386,10 +404,9 @@ fn shift_wheel_pans_without_zooming() {
             || (after_rect[1] - before_rect[1]).abs() > 0.5,
         "shift+wheel must pan the graph: card {card} stayed at {before_rect:?}"
     );
-    assert_eq!(
-        zoom_percent(&panned),
-        zoom_percent(&base),
-        "shift+wheel pans, it must not change the zoom percentage"
+    assert!(
+        (after_rect[2] - before_rect[2]).abs() < 0.1 && (after_rect[3] - before_rect[3]).abs() < 0.1,
+        "shift+wheel pans, it must not change the zoom: {before_rect:?} -> {after_rect:?}"
     );
 }
 
@@ -415,11 +432,15 @@ fn dragging_a_card_moves_only_that_card() {
     let dragged = visible.remove(0);
     let other = visible.remove(0);
 
-    let script = json!([
-        {"t": 0.1, "type": "drag", "key": dragged, "dx": 40, "dy": 30, "dur": 0.1}
-    ])
-    .to_string();
-    let tree = script_tree(&scratch, "dragged", &script, store);
+    let tree = script_tree(
+        &scratch,
+        "dragged",
+        &with_close(
+            &base,
+            vec![json!({"t": 0.1, "type": "drag", "key": dragged, "dx": 40, "dy": 30, "dur": 0.1})],
+        ),
+        store,
+    );
     let after = card_rects(&tree);
 
     let before_rect = rects[&dragged];
@@ -455,7 +476,7 @@ fn tapping_a_card_selects_it_and_j_walks_to_another() {
     let tapped = script_tree(
         &scratch,
         "tapped",
-        &json!([{"t": 0.1, "type": "tap", "key": card}]).to_string(),
+        &with_close(&base, vec![json!({"t": 0.1, "type": "tap", "key": card})]),
         store,
     );
     assert!(
@@ -475,11 +496,13 @@ fn tapping_a_card_selects_it_and_j_walks_to_another() {
     let walked = script_tree(
         &scratch,
         "walked",
-        &json!([
-            {"t": 0.1, "type": "tap", "key": card},
-            {"t": 0.3, "type": "key", "name": "j"}
-        ])
-        .to_string(),
+        &with_close(
+            &base,
+            vec![
+                json!({"t": 0.1, "type": "tap", "key": card}),
+                json!({"t": 0.3, "type": "key", "name": "j"}),
+            ],
+        ),
         store,
     );
     let next = inspector_id(&walked, &cards)
@@ -497,21 +520,27 @@ fn shift_extends_and_cmd_toggles_multi_selection() {
     let store = Path::new(FIXTURE_STORE);
     let base = tree_for(&scratch, "base.json", store);
     let cards = card_set(&base);
-    let (a, b) = adjacent_visible_pair(&base, &card_rects(&base));
+    let (a, b) = adjacent_visible_pair(&scratch, store, &base);
 
     // shift extends A..B (primary B, extra A); cmd-clicking the extra A removes
     // it and must leave B primary.
-    let script = json!([
-        {"t": 0.1, "type": "tap", "key": a},
-        {"t": 0.2, "hold": "shift"},
-        {"t": 0.3, "type": "tap", "key": b},
-        {"t": 0.4, "hold": ""},
-        {"t": 0.5, "hold": "cmd"},
-        {"t": 0.6, "type": "tap", "key": a},
-        {"t": 0.7, "hold": ""}
-    ])
-    .to_string();
-    let tree = script_tree(&scratch, "toggle-extra", &script, store);
+    let tree = script_tree(
+        &scratch,
+        "toggle-extra",
+        &with_close(
+            &base,
+            vec![
+                json!({"t": 0.1, "type": "tap", "key": a}),
+                json!({"t": 0.2, "hold": "shift"}),
+                json!({"t": 0.3, "type": "tap", "key": b}),
+                json!({"t": 0.4, "hold": ""}),
+                json!({"t": 0.5, "hold": "cmd"}),
+                json!({"t": 0.6, "type": "tap", "key": a}),
+                json!({"t": 0.7, "hold": ""}),
+            ],
+        ),
+        store,
+    );
     assert_eq!(
         inspector_id(&tree, &cards).as_deref(),
         Some(card_id(&b)),
@@ -520,17 +549,23 @@ fn shift_extends_and_cmd_toggles_multi_selection() {
 
     // shift extends A..B; cmd-clicking the primary B promotes the remaining
     // selected extra A.
-    let script = json!([
-        {"t": 0.1, "type": "tap", "key": a},
-        {"t": 0.2, "hold": "shift"},
-        {"t": 0.3, "type": "tap", "key": b},
-        {"t": 0.4, "hold": ""},
-        {"t": 0.5, "hold": "cmd"},
-        {"t": 0.6, "type": "tap", "key": b},
-        {"t": 0.7, "hold": ""}
-    ])
-    .to_string();
-    let tree = script_tree(&scratch, "toggle-primary", &script, store);
+    let tree = script_tree(
+        &scratch,
+        "toggle-primary",
+        &with_close(
+            &base,
+            vec![
+                json!({"t": 0.1, "type": "tap", "key": a}),
+                json!({"t": 0.2, "hold": "shift"}),
+                json!({"t": 0.3, "type": "tap", "key": b}),
+                json!({"t": 0.4, "hold": ""}),
+                json!({"t": 0.5, "hold": "cmd"}),
+                json!({"t": 0.6, "type": "tap", "key": b}),
+                json!({"t": 0.7, "hold": ""}),
+            ],
+        ),
+        store,
+    );
     assert_eq!(
         inspector_id(&tree, &cards).as_deref(),
         Some(card_id(&a)),
@@ -580,13 +615,19 @@ fn platform_drag_on_empty_canvas_marquee_selects_cards() {
 
     // On macOS the platform modifier is cmd; the legacy pane starts a marquee
     // on a platform-modified primary drag.
-    let script = json!([
-        {"t": 0.1, "hold": "cmd"},
-        {"t": 0.2, "type": "drag", "x": start_x, "y": start_y, "dx": dx, "dy": dy, "dur": 0.1},
-        {"t": 0.4, "hold": ""}
-    ])
-    .to_string();
-    let tree = script_tree(&scratch, "marquee", &script, store);
+    let tree = script_tree(
+        &scratch,
+        "marquee",
+        &with_close(
+            &base,
+            vec![
+                json!({"t": 0.1, "hold": "cmd"}),
+                json!({"t": 0.2, "type": "drag", "x": start_x, "y": start_y, "dx": dx, "dy": dy, "dur": 0.1}),
+                json!({"t": 0.4, "hold": ""}),
+            ],
+        ),
+        store,
+    );
     assert!(
         !texts(&tree).iter().any(|text| text == "no node selected"),
         "a platform-drag marquee over {target:?} must select the cards it covers"
@@ -623,7 +664,7 @@ fn tapping_an_expand_control_changes_the_visible_cards() {
         let tree = script_tree(
             &scratch,
             &format!("expand-{index}"),
-            &json!([{"t": 0.1, "type": "tap", "key": key}]).to_string(),
+            &with_close(&base, vec![json!({"t": 0.1, "type": "tap", "key": key})]),
             store,
         );
         if card_set(&tree) != before {
@@ -649,10 +690,10 @@ fn fit_restores_the_baseline_view() {
     let panned = script_tree(
         &scratch,
         "panned",
-        &json!([
-            {"t": 0.1, "type": "wheel", "key": CANVAS_KEY, "dy": -120, "shift": true}
-        ])
-        .to_string(),
+        &with_close(
+            &base,
+            vec![json!({"t": 0.1, "type": "wheel", "key": CANVAS_KEY, "dy": -120, "shift": true})],
+        ),
         store,
     );
     assert!(
@@ -663,11 +704,13 @@ fn fit_restores_the_baseline_view() {
     let fitted = script_tree(
         &scratch,
         "fitted",
-        &json!([
-            {"t": 0.1, "type": "wheel", "key": CANVAS_KEY, "dy": -120, "shift": true},
-            {"t": 0.3, "type": "key", "name": "f"}
-        ])
-        .to_string(),
+        &with_close(
+            &base,
+            vec![
+                json!({"t": 0.1, "type": "wheel", "key": CANVAS_KEY, "dy": -120, "shift": true}),
+                json!({"t": 0.3, "type": "key", "name": "f"}),
+            ],
+        ),
         store,
     );
     assert!(
@@ -676,11 +719,6 @@ fn fit_restores_the_baseline_view() {
          {:?}, got {:?}",
         rects[&card],
         card_rects(&fitted)[&card]
-    );
-    assert_eq!(
-        zoom_percent(&fitted),
-        zoom_percent(&base),
-        "f must restore the fitted zoom percentage"
     );
 }
 
@@ -693,7 +731,7 @@ fn secondary_click_on_a_card_opens_the_context_menu() {
     let tree = script_tree(
         &scratch,
         "secondary",
-        &json!([{"t": 0.1, "type": "secondary-click", "key": card}]).to_string(),
+        &with_close(&base, vec![json!({"t": 0.1, "type": "secondary-click", "key": card})]),
         store,
     );
     assert_key(&tree, "context-menu");
@@ -808,8 +846,10 @@ fn wheel_zoom_keeps_the_world_point_under_the_cursor_fixed() {
     let zoomed = script_tree(
         &scratch,
         "zoomed",
-        &json!([{"t": 0.1, "type": "wheel", "x": anchor.0, "y": anchor.1, "dy": -120}])
-            .to_string(),
+        &with_close(
+            &base,
+            vec![json!({"t": 0.1, "type": "wheel", "x": anchor.0, "y": anchor.1, "dy": -120})],
+        ),
         store,
     );
     let before = rects[&card];
@@ -840,8 +880,10 @@ fn card_drag_respects_the_four_point_threshold() {
     let small = script_tree(
         &scratch,
         "small",
-        &json!([{"t": 0.1, "type": "drag", "key": card, "dx": 2, "dy": 2, "dur": 0.1}])
-            .to_string(),
+        &with_close(
+            &base,
+            vec![json!({"t": 0.1, "type": "drag", "key": card, "dx": 2, "dy": 2, "dur": 0.1})],
+        ),
         store,
     );
     assert!(
@@ -855,8 +897,10 @@ fn card_drag_respects_the_four_point_threshold() {
     let big = script_tree(
         &scratch,
         "big",
-        &json!([{"t": 0.1, "type": "drag", "key": card, "dx": 40, "dy": 30, "dur": 0.1}])
-            .to_string(),
+        &with_close(
+            &base,
+            vec![json!({"t": 0.1, "type": "drag", "key": card, "dx": 40, "dy": 30, "dur": 0.1})],
+        ),
         store,
     );
     let moved = card_rects(&big)[&card];
@@ -923,7 +967,7 @@ fn a_graph_card_expand_control_toggles_expansion() {
     let tree = script_tree(
         &scratch,
         "toggled",
-        &json!([{"t": 0.1, "type": "tap", "key": chip}]).to_string(),
+        &with_close(&base, vec![json!({"t": 0.1, "type": "tap", "key": chip})]),
         store,
     );
     assert_ne!(
@@ -945,12 +989,14 @@ fn clicking_empty_canvas_clears_the_selection() {
     let tree = script_tree(
         &scratch,
         "cleared",
-        &json!([
-            {"t": 0.1, "type": "tap", "key": card},
-            {"t": 0.3, "type": "drag", "x": canvas[0] + 10.0, "y": canvas[1] + 10.0,
-             "dx": 2, "dy": 2, "dur": 0.05}
-        ])
-        .to_string(),
+        &with_close(
+            &base,
+            vec![
+                json!({"t": 0.1, "type": "tap", "key": card}),
+                json!({"t": 0.3, "type": "drag", "x": canvas[0] + 10.0, "y": canvas[1] + 10.0,
+                 "dx": 2, "dy": 2, "dur": 0.05}),
+            ],
+        ),
         store,
     );
     assert_no_selection(&tree);
@@ -967,11 +1013,13 @@ fn reset_restores_the_automatic_layout_after_a_card_drag() {
     let tree = script_tree(
         &scratch,
         "reset",
-        &json!([
-            {"t": 0.1, "type": "drag", "key": card, "dx": 40, "dy": 30, "dur": 0.1},
-            {"t": 0.4, "type": "tap", "key": "reset-button"}
-        ])
-        .to_string(),
+        &with_close(
+            &base,
+            vec![
+                json!({"t": 0.1, "type": "drag", "key": card, "dx": 40, "dy": 30, "dur": 0.1}),
+                json!({"t": 0.4, "type": "tap", "key": "reset-button"}),
+            ],
+        ),
         store,
     );
     assert!(
@@ -982,35 +1030,47 @@ fn reset_restores_the_automatic_layout_after_a_card_drag() {
     );
 }
 
-/// One press of the header "+" steps from the view actually on screen. In the
-/// fitted baseline `graph.zoom` is not yet the fitted value, so a button that
-/// reads it raw jumps to 100% instead of stepping from the fit.
+/// Stage 2 removes the graph header's `−`, zoom %, `+` and `fit` controls;
+/// wheel zoom and the `f` key remain the zoom/fit affordances.
 #[test]
-fn the_zoom_button_steps_from_the_displayed_zoom() {
-    let scratch = Scratch::new("zoom-button");
+fn graph_header_zoom_buttons_are_removed_and_wheel_zoom_remains() {
+    let scratch = Scratch::new("zoom-controls");
     let store = Path::new(FIXTURE_STORE);
     let base = tree_for(&scratch, "base.json", store);
-    let base_zoom = zoom_percent(&base);
-    let plus = elements(&base)
-        .iter()
-        .filter_map(|element| {
-            let rect = rect_of(element)?;
-            (element.get("text").and_then(Value::as_str) == Some("+") && rect[1] < 100.0)
-                .then_some(rect)
-        })
-        .next()
-        .expect("the graph header draws a + zoom button");
-    let (x, y) = centre_of(&plus);
-    let stepped = script_tree(
+    let canvas = rect_by_key(&base, CANVAS_KEY).expect("canvas rect");
+    for element in elements(&base) {
+        let Some(text) = element.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let rect = rect_of(&element).unwrap_or([0.0; 4]);
+        if rect[1] >= canvas[1] {
+            continue;
+        }
+        assert!(
+            !matches!(text, "+" | "−" | "fit"),
+            "old header zoom button {text:?} must be gone"
+        );
+        assert!(
+            !text.ends_with('%'),
+            "old zoom percentage text {text:?} must be gone"
+        );
+    }
+
+    let card = first_visible_card(&card_rects(&base));
+    let before = card_rects(&base)[&card][2];
+    let zoomed = script_tree(
         &scratch,
-        "stepped",
-        &json!([{"t": 0.1, "type": "tap", "x": x, "y": y}]).to_string(),
+        "wheel-zoomed",
+        &with_close(
+            &base,
+            vec![json!({"t": 0.1, "type": "wheel", "key": CANVAS_KEY, "dy": -120})],
+        ),
         store,
     );
-    let zoom = zoom_percent(&stepped);
+    let after = card_rects(&zoomed)[&card][2];
     assert!(
-        zoom > base_zoom && zoom <= base_zoom * 1.2 + 1.0,
-        "one + press must step from the displayed {base_zoom}% (about 10%), not jump: got {zoom}%"
+        after > before * 1.05,
+        "wheel over the canvas must still zoom in: {before} -> {after}"
     );
 }
 
@@ -1031,12 +1091,12 @@ fn every_selected_card_is_highlighted_in_the_graph() {
     let scratch = Scratch::new("multi-highlight");
     let store = Path::new(FIXTURE_STORE);
     let base = tree_for(&scratch, "base.json", store);
-    let (a, b) = adjacent_visible_pair(&base, &card_rects(&base));
+    let (a, b) = adjacent_visible_pair(&scratch, store, &base);
 
     let single = script_tree(
         &scratch,
         "single",
-        &json!([{"t": 0.1, "type": "tap", "key": a}]).to_string(),
+        &with_close(&base, vec![json!({"t": 0.1, "type": "tap", "key": a})]),
         store,
     );
     let selected_fill = card_fill(&single, &a).expect("the tapped card has a fill");
@@ -1049,13 +1109,15 @@ fn every_selected_card_is_highlighted_in_the_graph() {
     let multi = script_tree(
         &scratch,
         "multi",
-        &json!([
-            {"t": 0.1, "type": "tap", "key": a},
-            {"t": 0.2, "hold": "shift"},
-            {"t": 0.3, "type": "tap", "key": b},
-            {"t": 0.4, "hold": ""}
-        ])
-        .to_string(),
+        &with_close(
+            &base,
+            vec![
+                json!({"t": 0.1, "type": "tap", "key": a}),
+                json!({"t": 0.2, "hold": "shift"}),
+                json!({"t": 0.3, "type": "tap", "key": b}),
+                json!({"t": 0.4, "hold": ""}),
+            ],
+        ),
         store,
     );
     let highlighted: Vec<String> = card_rects(&multi)

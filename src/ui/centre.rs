@@ -1,4 +1,4 @@
-//! Centre pane: the graph canvas, its header, edges and cards.
+//! Centre pane: the graph canvas, edges and cards.
 //!
 //! The graph is built once in fixed world coordinates inside a single world
 //! container. Pan/zoom is a live transform (`live_offset` + `live_scale`) on
@@ -25,9 +25,7 @@ use crate::layout::{Card, EdgeFlags, Layout, Rect};
 use crate::model::Model;
 
 use super::theme::{Theme, DRAWER_HEADER_H, STATUS_H, TOOLBAR_H};
-use super::widgets::badge;
 
-const GRAPH_HEADER_H: f32 = 30.0;
 const EDGE_WIDTH: f32 = 1.4;
 const ARROW_SIZE: f32 = 9.0;
 
@@ -42,8 +40,7 @@ const CHIP: f32 = 16.0;
 const CARD_BORDER: f32 = 1.0;
 const SELECTED_BORDER: f32 = 1.5;
 
-/// The centre column: a small graph header plus the card canvas or the
-/// empty/error state.
+/// The centre column: the card canvas or the empty/error state.
 pub fn centre(state: &AppState, cx: &mut rune::Cx<AppState>, t: &Theme) -> El {
     // The built-in editor replaces the centre graph while a buffer is open.
     if state.editor.open {
@@ -55,82 +52,37 @@ pub fn centre(state: &AppState, cx: &mut rune::Cx<AppState>, t: &Theme) -> El {
         return viewer;
     }
     if state.panels.conflict_mode {
-        return super::conflict_pane::workspace(state, t);
+        // The conflict list floats in the left overlay slot; keep the centre
+        // workspace controls clear of it so both stay reachable.
+        return row()
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(el().w(super::chrome::OVERLAY_W).h_full())
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .min_h(0.0)
+                    .child(super::conflict_pane::workspace(state, t)),
+            );
     }
     let Some(layout) = &state.layout else {
         return empty_state(state, t);
     };
     let model = state.active_model();
-    let visible = super::visible_ids(state);
     let pane = pane_size(state, cx);
     let viewport = state.camera_viewport(pane);
     // Keep the live camera bindings in sync on every view build (fit after a
     // pane resize/layout rebuild, reset, follow-focus, …).
     state.sync_camera_live(viewport);
-    let header = row()
-        .w_full()
-        .h(GRAPH_HEADER_H)
-        .px(10.0)
-        .items_center()
-        .gap(8.0)
-        .fill(t.base.bg)
-        .child(
-            text("graph")
-                .font(type_::SECTION)
-                .color(t.base.text_secondary),
-        )
-        .child(badge(
-            &format!("{} cards", layout.cards.len()),
-            t.base.text_secondary,
-            t,
-        ))
-        .child(badge(&format!("{} visible", visible.len()), t.accent, t))
-        .child(el().grow(1.0))
-        .child(
-            el().h(24.0)
-                .px(8.0)
-                .radius(5.0)
-                .center()
-                .fill(t.raised)
-                .on_press(move |s: &mut AppState| {
-                    step_zoom(s, pane, 1.0 / 1.1);
-                })
-                .child(text("−").font(type_::LABEL).color(t.base.text)),
-        )
-        .child(
-            text(format!("{:.0}%", viewport.zoom * 100.0))
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text_secondary)
-                .live_text(&state.graph.zoom_text),
-        )
-        .child(
-            el().h(24.0)
-                .px(8.0)
-                .radius(5.0)
-                .center()
-                .fill(t.raised)
-                .on_press(move |s: &mut AppState| {
-                    step_zoom(s, pane, 1.1);
-                })
-                .child(text("+").font(type_::LABEL).color(t.base.text)),
-        )
-        .child(
-            el().h(24.0)
-                .px(8.0)
-                .radius(5.0)
-                .center()
-                .fill(t.raised)
-                .on_press(super::keys::fit_graph)
-                .child(text("fit").font(type_::LABEL).color(t.base.text)),
-        );
 
     col()
         .w_full()
         .h_full()
         .min_h(0.0)
         .fill(t.canvas)
-        .child(header)
-        .child(el().w_full().h(1.0).fill(t.border))
         .child(graph_canvas(state, layout, model, pane, t))
 }
 
@@ -142,7 +94,7 @@ fn pane_size(state: &AppState, cx: &rune::Cx<AppState>) -> (f32, f32) {
         return (size.0.max(1.0), size.1.max(1.0));
     }
     let (window_w, window_h) = cx.window_size();
-    let width = (window_w - state.panels.left_width - state.panels.right_width - 10.0).max(1.0);
+    let width = (window_w - state.panels.right_width - 5.0).max(1.0);
     let drawer = 5.0
         + DRAWER_HEADER_H
         + if state.panels.drawer_open {
@@ -150,7 +102,7 @@ fn pane_size(state: &AppState, cx: &rune::Cx<AppState>) -> (f32, f32) {
         } else {
             0.0
         };
-    let height = (window_h - TOOLBAR_H - STATUS_H - 2.0 - drawer - GRAPH_HEADER_H - 1.0).max(1.0);
+    let height = (window_h - TOOLBAR_H - STATUS_H - 2.0 - drawer).max(1.0);
     (width, height)
 }
 
@@ -162,24 +114,6 @@ fn handler_pane(state: &AppState, fallback: (f32, f32)) -> (f32, f32) {
         .pane_size
         .map(|size| (size.0.max(1.0), size.1.max(1.0)))
         .unwrap_or_else(|| (fallback.0.max(1.0), fallback.1.max(1.0)))
-}
-
-/// Header +/-: step from the zoom actually displayed (the fitted view on the
-/// first press), anchored at the pane centre, then pin the camera.
-fn step_zoom(state: &mut AppState, pane: (f32, f32), factor: f32) {
-    let pane = handler_pane(state, pane);
-    let base = state.camera_viewport(pane);
-    let floor = state
-        .layout
-        .as_ref()
-        .map(|layout| Viewport::zoom_out_floor(&layout.bounds, pane))
-        .unwrap_or(0.0);
-    let mut viewport = base;
-    viewport.zoom_at((pane.0 * 0.5, pane.1 * 0.5), factor, floor);
-    if viewport == base {
-        return;
-    }
-    state.set_camera(viewport);
 }
 
 fn graph_canvas(
@@ -1149,11 +1083,6 @@ fn empty_state(state: &AppState, t: &Theme) -> El {
         .child(text(detail).font(type_::BODY).color(t.base.text_secondary))
         .child(
             text(super::chrome::store_name(state))
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text_secondary),
-        )
-        .child(
-            text("r reloads · / searches · j/k walks nodes")
                 .font(type_::MONO_CAPTION)
                 .color(t.base.text_secondary),
         )
