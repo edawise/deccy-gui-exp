@@ -12,6 +12,7 @@
 //! reveal paths are composed over the user's base expansion, never written
 //! into it.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
@@ -235,6 +236,36 @@ impl HistoryVersions {
     }
 }
 
+/// Lazily computed DAG-dependent derived values, valid for one derived revision
+/// and the content fingerprint of any DAG passed from outside the view.
+#[derive(Clone, Debug, Default)]
+struct DagMemo {
+    rev: Option<u64>,
+    foreign_fingerprint: Option<u64>,
+    range_edges: Option<Rc<Vec<EdgeKey>>>,
+    range_progress: Option<RangeProgress>,
+    range_coverage: Option<RangeCoverage>,
+    range_state: Option<Rc<VersionState>>,
+    range_marks: Option<Rc<BTreeMap<String, ChangeKind>>>,
+    range_paths: Option<Rc<Vec<HistoryPath>>>,
+    contributed: Option<Rc<VersionState>>,
+    stack_infos: BTreeMap<String, Option<StackInfo>>,
+    stack_counts: Option<Rc<BTreeMap<String, usize>>>,
+    lens_marks: Option<Rc<BTreeMap<String, ChangeKind>>>,
+}
+
+/// Lazily computed derived values keyed by an internal revision bumped on every
+/// mutation that can affect history reads (listing, layers, cursors, filter,
+/// working-tree key).
+#[derive(Clone, Debug, Default)]
+struct DerivedMemo {
+    rev: Option<u64>,
+    dag: DagMemo,
+    breadcrumb: Option<String>,
+    branches: Option<Rc<Vec<String>>>,
+    filtered_branches: Option<Rc<Vec<String>>>,
+}
+
 /// The persistent history panel's state and the lens state derived from it.
 #[derive(Clone, Debug)]
 pub(crate) struct HistoryView {
@@ -245,7 +276,10 @@ pub(crate) struct HistoryView {
     shows_layers: bool,
     shows_origins: bool,
     listing: HistoryListing,
-    dag: HistoryDag,
+    dag: Rc<HistoryDag>,
+    /// Bumped whenever anything affecting a derived read changes.
+    derived_rev: u64,
+    derived: RefCell<DerivedMemo>,
     selection: HistorySelection,
     cache: HistoryCache,
     pending: Option<RequestId>,
@@ -291,7 +325,9 @@ impl HistoryView {
             shows_layers: true,
             shows_origins: true,
             listing: HistoryListing::Idle,
-            dag: HistoryDag::new(),
+            dag: Rc::new(HistoryDag::new()),
+            derived_rev: 0,
+            derived: RefCell::new(DerivedMemo::default()),
             selection: HistorySelection::new(),
             cache: HistoryCache::new(),
             pending: None,
@@ -340,9 +376,51 @@ impl HistoryView {
                 let parents: Vec<&str> = row.parents.iter().map(String::as_str).collect();
                 dag.insert(&row.revision, &parents);
             }
-            self.dag = dag;
+            self.dag = Rc::new(dag);
         }
         self.listing = listing;
+        self.bump_derived();
+    }
+
+    fn bump_derived(&mut self) {
+        self.derived_rev = self.derived_rev.wrapping_add(1);
+    }
+
+    fn sync_memo(&self) {
+        let rev = self.derived_rev;
+        let mut memo = self.derived.borrow_mut();
+        if memo.rev != Some(rev) {
+            *memo = DerivedMemo {
+                rev: Some(rev),
+                ..DerivedMemo::default()
+            };
+        }
+    }
+
+    fn sync_dag_memo(&self, dag: &HistoryDag) {
+        let rev = self.derived_rev;
+        // The view's own DAG is immutable between derived-revision bumps. A DAG
+        // passed from outside may be mutated in place at the same address, so
+        // key it by its content fingerprint instead of its pointer.
+        let foreign_fingerprint = if std::ptr::eq(dag, self.dag.as_ref()) {
+            None
+        } else {
+            Some(dag.fingerprint())
+        };
+        let mut memo = self.derived.borrow_mut();
+        if memo.rev != Some(rev) {
+            *memo = DerivedMemo {
+                rev: Some(rev),
+                ..DerivedMemo::default()
+            };
+        }
+        if memo.dag.rev != Some(rev) || memo.dag.foreign_fingerprint != foreign_fingerprint {
+            memo.dag = DagMemo {
+                rev: Some(rev),
+                foreign_fingerprint,
+                ..DagMemo::default()
+            };
+        }
     }
 
     /// Select `branch` at `head`; the first selected branch is primary.
@@ -351,6 +429,9 @@ impl HistoryView {
         let selected = self.selection.select(branch, head);
         if selected && self.selection.primary() != primary.as_deref() {
             self.clear_range_errors();
+        }
+        if selected {
+            self.bump_derived();
         }
         selected
     }
@@ -362,12 +443,19 @@ impl HistoryView {
         if set && self.selection.primary() != primary.as_deref() {
             self.clear_range_errors();
         }
+        if set {
+            self.bump_derived();
+        }
         set
     }
 
     /// Every branch the panel knows about, the primary/current branch first and
     /// the rest sorted by name.
-    pub fn branches(&self) -> Vec<String> {
+    pub fn branches(&self) -> Rc<Vec<String>> {
+        self.sync_memo();
+        if let Some(cached) = self.derived.borrow().branches.clone() {
+            return cached;
+        }
         let mut names: BTreeSet<String> = BTreeSet::new();
         if let HistoryListing::Ready(rows) = &self.listing {
             for row in rows {
@@ -389,7 +477,9 @@ impl HistoryView {
                 branches.push(name);
             }
         }
-        branches
+        let value = Rc::new(branches);
+        self.derived.borrow_mut().branches = Some(value.clone());
+        value
     }
 
     /// The branch filter text.
@@ -399,12 +489,19 @@ impl HistoryView {
 
     /// Set the branch filter. Matching is case-insensitive substring.
     pub fn set_branch_filter(&mut self, filter: &str) {
-        self.branch_filter = filter.to_string();
+        if self.branch_filter != filter {
+            self.branch_filter = filter.to_string();
+            self.bump_derived();
+        }
     }
 
     /// The branches the panel should show: the primary branch is always pinned
     /// first and visible, the rest match the case-insensitive filter.
-    pub fn filtered_branches(&self) -> Vec<String> {
+    pub fn filtered_branches(&self) -> Rc<Vec<String>> {
+        self.sync_memo();
+        if let Some(cached) = self.derived.borrow().filtered_branches.clone() {
+            return cached;
+        }
         let all = self.branches();
         let filter = self.branch_filter.to_lowercase();
         let primary = self.selection.primary().map(str::to_string);
@@ -414,15 +511,19 @@ impl HistoryView {
                 filtered.push(primary.clone());
             }
         }
-        for branch in all {
-            if Some(&branch) == primary.as_ref() {
+        for branch in all.iter() {
+            if Some(branch) == primary.as_ref() {
                 continue;
             }
             if filter.is_empty() || branch.to_lowercase().contains(&filter) {
-                filtered.push(branch);
+                filtered.push(branch.clone());
             }
         }
-        filtered
+        let value = Rc::new(filtered);
+        self.derived
+            .borrow_mut()
+            .filtered_branches = Some(value.clone());
+        value
     }
 
     /// Whether the branch picker is open.
@@ -532,12 +633,13 @@ impl HistoryView {
         self.range_errors.clear();
         self.range_errors_owner = None;
         self.range_edges.clear();
+        self.bump_derived();
     }
 
     /// Focus `revision` on `branch`'s cursor; false when the branch is not selected.
     pub fn focus_revision(&mut self, branch: &str, revision: &str) -> bool {
         let primary = self.selection.primary() == Some(branch);
-        match self.selection.cursor_mut(branch) {
+        let changed = match self.selection.cursor_mut(branch) {
             Some(cursor) => {
                 cursor.focus_commit(revision);
                 if primary {
@@ -546,13 +648,17 @@ impl HistoryView {
                 true
             }
             None => false,
+        };
+        if changed {
+            self.bump_derived();
         }
+        changed
     }
 
     /// Return `branch`'s cursor to the working tree; false when it is not selected.
     pub fn focus_working_tree(&mut self, branch: &str) -> bool {
         let primary = self.selection.primary() == Some(branch);
-        match self.selection.cursor_mut(branch) {
+        let changed = match self.selection.cursor_mut(branch) {
             Some(cursor) => {
                 cursor.focus_working_tree();
                 if primary {
@@ -561,13 +667,17 @@ impl HistoryView {
                 true
             }
             None => false,
+        };
+        if changed {
+            self.bump_derived();
         }
+        changed
     }
 
     /// Anchor `branch`'s range at `anchor`.
     pub fn set_anchor(&mut self, branch: &str, anchor: RevisionId) -> bool {
         let primary = self.selection.primary() == Some(branch);
-        match self.selection.cursor_mut(branch) {
+        let changed = match self.selection.cursor_mut(branch) {
             Some(cursor) => {
                 cursor.set_anchor(anchor);
                 if primary {
@@ -576,13 +686,17 @@ impl HistoryView {
                 true
             }
             None => false,
+        };
+        if changed {
+            self.bump_derived();
         }
+        changed
     }
 
     /// Drop `branch`'s range anchor.
     pub fn clear_anchor(&mut self, branch: &str) -> bool {
         let primary = self.selection.primary() == Some(branch);
-        match self.selection.cursor_mut(branch) {
+        let changed = match self.selection.cursor_mut(branch) {
             Some(cursor) => {
                 cursor.clear_anchor();
                 if primary {
@@ -591,11 +705,15 @@ impl HistoryView {
                 true
             }
             None => false,
+        };
+        if changed {
+            self.bump_derived();
         }
+        changed
     }
 
     /// The timeline DAG of the last successful listing.
-    pub fn dag(&self) -> HistoryDag {
+    pub fn dag(&self) -> Rc<HistoryDag> {
         self.dag.clone()
     }
 
@@ -636,17 +754,31 @@ impl HistoryView {
     pub fn request_for_focus(&mut self, dag: &HistoryDag) -> Option<RequestId> {
         let pending = self.pending_edges(dag);
         if pending.is_empty() {
+            // `pending` only tracks in-flight work; it is not an input to any
+            // DAG-derived memo, so clearing it need not invalidate them.
             self.pending = None;
             return None;
         }
         let request = self.cache.request();
-        self.pending = Some(request);
+        if self.pending != Some(request) {
+            self.pending = Some(request);
+        }
         Some(request)
     }
 
     /// The `(anchor, focus]` edges, nearest focus first. Without an anchor this
     /// is the focus' own single edge (parent -> focus, or head -> working tree).
-    pub fn range_edges(&self, dag: &HistoryDag) -> Vec<EdgeKey> {
+    pub fn range_edges(&self, dag: &HistoryDag) -> Rc<Vec<EdgeKey>> {
+        self.sync_dag_memo(dag);
+        if let Some(cached) = self.derived.borrow().dag.range_edges.clone() {
+            return cached;
+        }
+        let value = Rc::new(self.range_edges_uncached(dag));
+        self.derived.borrow_mut().dag.range_edges = Some(value.clone());
+        value
+    }
+
+    fn range_edges_uncached(&self, dag: &HistoryDag) -> Vec<EdgeKey> {
         let Some(cursor) = self.primary_cursor() else {
             return Vec::new();
         };
@@ -664,26 +796,38 @@ impl HistoryView {
 
     /// How many range edges are cached out of how many the range needs.
     pub fn range_progress(&self, dag: &HistoryDag) -> RangeProgress {
+        self.sync_dag_memo(dag);
+        if let Some(cached) = self.derived.borrow().dag.range_progress {
+            return cached;
+        }
         let edges = self.range_edges(dag);
-        RangeProgress {
+        let value = RangeProgress {
             answered: edges
                 .iter()
                 .filter(|edge| self.cached_layer(edge).is_some())
                 .count(),
             total: edges.len(),
-        }
+        };
+        self.derived.borrow_mut().dag.range_progress = Some(value);
+        value
     }
 
     /// Whether the range is fully cached. A partial range stays provisional,
     /// and so does a range with a failed layer: its counts are not final.
     pub fn range_coverage(&self, dag: &HistoryDag) -> RangeCoverage {
-        if !self.range_errors_visible() {
-            return self.range_progress(dag).coverage();
+        self.sync_dag_memo(dag);
+        if let Some(cached) = self.derived.borrow().dag.range_coverage {
+            return cached;
         }
-        if !self.range_errors.is_empty() {
-            return RangeCoverage::Provisional;
-        }
-        self.range_progress(dag).coverage()
+        let value = if !self.range_errors_visible() {
+            self.range_progress(dag).coverage()
+        } else if !self.range_errors.is_empty() {
+            RangeCoverage::Provisional
+        } else {
+            self.range_progress(dag).coverage()
+        };
+        self.derived.borrow_mut().dag.range_coverage = Some(value);
+        value
     }
 
     /// Record a failed edge of the current range generation. False when the
@@ -706,6 +850,7 @@ impl HistoryView {
         }
         self.range_errors_owner = Some((request, anchor, focus));
         self.range_errors.insert(edge, message.to_string());
+        self.bump_derived();
         true
     }
 
@@ -728,7 +873,17 @@ impl HistoryView {
 
     /// Compose the current range from cached layers in DAG order, independent of
     /// the order in which the answers arrived.
-    pub fn range_state(&self, dag: &HistoryDag) -> VersionState {
+    pub fn range_state(&self, dag: &HistoryDag) -> Rc<VersionState> {
+        self.sync_dag_memo(dag);
+        if let Some(cached) = self.derived.borrow().dag.range_state.clone() {
+            return cached;
+        }
+        let value = Rc::new(self.range_state_uncached(dag));
+        self.derived.borrow_mut().dag.range_state = Some(value.clone());
+        value
+    }
+
+    fn range_state_uncached(&self, dag: &HistoryDag) -> VersionState {
         let edges = self.range_edges(dag);
         if edges.is_empty() {
             return VersionState::new();
@@ -736,7 +891,7 @@ impl HistoryView {
         match self.range_bounds(dag) {
             Some((RevisionId::Commit(base), RevisionId::Commit(tip))) => {
                 let mut layers = LayerCache::new();
-                for edge in &edges {
+                for edge in edges.iter() {
                     if let Some(layer) = self.cached_layer(edge) {
                         layers.insert(layer.clone());
                     }
@@ -764,7 +919,17 @@ impl HistoryView {
     /// paints last. That mirrors [`compose_range`]'s first-parent preference and
     /// makes the marks depend only on the DAG, never on the order answers
     /// happened to arrive in.
-    pub fn range_marks(&self, dag: &HistoryDag) -> BTreeMap<String, ChangeKind> {
+    pub fn range_marks(&self, dag: &HistoryDag) -> Rc<BTreeMap<String, ChangeKind>> {
+        self.sync_dag_memo(dag);
+        if let Some(cached) = self.derived.borrow().dag.range_marks.clone() {
+            return cached;
+        }
+        let value = Rc::new(self.range_marks_uncached(dag));
+        self.derived.borrow_mut().dag.range_marks = Some(value.clone());
+        value
+    }
+
+    fn range_marks_uncached(&self, dag: &HistoryDag) -> BTreeMap<String, ChangeKind> {
         let mut marks = BTreeMap::new();
         // Prefetched answers outside the range's parent path are the least
         // authoritative, so paint them first, in edge order (never arrival order).
@@ -797,7 +962,17 @@ impl HistoryView {
 
     /// Every affected path in the range as metadata (node, path, kind). Text
     /// bytes are never read or stored here.
-    pub fn range_paths(&self, dag: &HistoryDag) -> Vec<HistoryPath> {
+    pub fn range_paths(&self, dag: &HistoryDag) -> Rc<Vec<HistoryPath>> {
+        self.sync_dag_memo(dag);
+        if let Some(cached) = self.derived.borrow().dag.range_paths.clone() {
+            return cached;
+        }
+        let value = Rc::new(self.range_paths_uncached(dag));
+        self.derived.borrow_mut().dag.range_paths = Some(value.clone());
+        value
+    }
+
+    fn range_paths_uncached(&self, dag: &HistoryDag) -> Vec<HistoryPath> {
         let mut paths: BTreeMap<String, HistoryPath> = BTreeMap::new();
         for edge in self.range_edges(dag).iter().rev() {
             let Some(layer) = self.cached_layer(edge) else {
@@ -822,7 +997,17 @@ impl HistoryView {
 
     /// The primary range plus every secondary cursor's own versions. Secondary
     /// cursors are applied first so the primary focus version is the current one.
-    pub fn contributed_state(&self, dag: &HistoryDag) -> VersionState {
+    pub fn contributed_state(&self, dag: &HistoryDag) -> Rc<VersionState> {
+        self.sync_dag_memo(dag);
+        if let Some(cached) = self.derived.borrow().dag.contributed.clone() {
+            return cached;
+        }
+        let value = Rc::new(self.contributed_state_uncached(dag));
+        self.derived.borrow_mut().dag.contributed = Some(value.clone());
+        value
+    }
+
+    fn contributed_state_uncached(&self, dag: &HistoryDag) -> VersionState {
         let mut state = VersionState::new();
         let mut branches: Vec<String> = self
             .selection
@@ -845,23 +1030,60 @@ impl HistoryView {
 
     /// One node's distinct versions, fronted by the primary focus version.
     pub fn stack_info(&self, dag: &HistoryDag, node: &str) -> Option<StackInfo> {
+        self.sync_dag_memo(dag);
+        if let Some(cached) = self.derived.borrow().dag.stack_infos.get(node) {
+            return cached.clone();
+        }
+        let value = {
+            let state = self.contributed_state(dag);
+            match state.stack(node) {
+                Some(stack) => {
+                    let versions = stack.versions().to_vec();
+                    let current = state
+                        .latest(node)
+                        .and_then(|latest| versions.iter().position(|version| version == latest))
+                        .unwrap_or(0);
+                    Some(StackInfo {
+                        node: node.to_string(),
+                        count: versions.len(),
+                        versions,
+                        current,
+                    })
+                }
+                None => None,
+            }
+        };
+        self.derived
+            .borrow_mut()
+            .dag
+            .stack_infos
+            .insert(node.to_string(), value.clone());
+        value
+    }
+
+    /// Stack counts for every present node in the contributed state.
+    pub fn stack_counts(&self, dag: &HistoryDag) -> Rc<BTreeMap<String, usize>> {
+        self.sync_dag_memo(dag);
+        if let Some(cached) = self.derived.borrow().dag.stack_counts.clone() {
+            return cached;
+        }
         let state = self.contributed_state(dag);
-        let stack = state.stack(node)?;
-        let versions = stack.versions().to_vec();
-        let current = state
-            .latest(node)
-            .and_then(|latest| versions.iter().position(|version| version == latest))
-            .unwrap_or(0);
-        Some(StackInfo {
-            node: node.to_string(),
-            count: versions.len(),
-            versions,
-            current,
-        })
+        let value: Rc<BTreeMap<String, usize>> = Rc::new(
+            state
+                .stacks()
+                .map(|stack| (stack.node().to_string(), stack.len()))
+                .collect(),
+        );
+        self.derived.borrow_mut().dag.stack_counts = Some(value.clone());
+        value
     }
 
     /// `<branch> · <change> · <position>/<total>` in listed order.
     pub fn breadcrumb(&self, _dag: &HistoryDag) -> String {
+        self.sync_memo();
+        if let Some(cached) = self.derived.borrow().breadcrumb.clone() {
+            return cached;
+        }
         let branch = self
             .selection
             .primary()
@@ -880,16 +1102,16 @@ impl HistoryView {
             .iter()
             .position(|revision| revision == &change)
             .map_or(0, |index| index + 1);
-        format!(
-            "{branch} · {} · {position}/{total}",
-            short(&change, 8)
-        )
+        let value = format!("{branch} · {} · {position}/{total}", short(&change, 8));
+        self.derived.borrow_mut().breadcrumb = Some(value.clone());
+        value
     }
 
     /// One generation for every missing edge of the current range. A repeated
     /// seek within the same range reuses the pending generation; a focus change
     /// asks for a new one, so an older answer is stale.
     pub fn request_for_range(&mut self, dag: &HistoryDag) -> Option<RequestId> {
+        self.bump_derived();
         let edges = self.range_edges(dag);
         let bounds = self.range_bounds(dag);
         // A new range generation owns new errors: a failure from the previous
@@ -897,7 +1119,7 @@ impl HistoryView {
         if bounds != self.range_answers_bounds {
             self.range_errors.clear();
             self.range_errors_owner = None;
-            self.range_edges = edges.clone();
+            self.range_edges = (*edges).clone();
         }
         if self.cache.missing(&edges).is_empty() {
             self.range_pending = None;
@@ -914,7 +1136,7 @@ impl HistoryView {
         let request = self.cache.request();
         self.range_answers.clear();
         self.range_answers_bounds = bounds.clone();
-        self.range_edges = edges;
+        self.range_edges = (*edges).clone();
         if let Some((base, tip)) = bounds {
             self.range_pending = Some((request, base, tip));
         } else {
@@ -1019,6 +1241,7 @@ impl HistoryView {
             self.lens_results
                 .entry(edge)
                 .or_insert_with(|| Rc::new(result_from_layer(&layer)));
+            self.bump_derived();
         }
         status
     }
@@ -1034,9 +1257,17 @@ impl HistoryView {
     }
 
     /// Keep one full answered lens result under its edge. The compact layer cache is
-    /// unchanged; this is the model/marks half a cache hit restores.
+    /// unchanged; this is the model/marks half a cache hit restores. Derived
+    /// memos read the layer cache, never `lens_results`, so storing this result
+    /// does not invalidate them.
     pub fn store_lens_result(&mut self, edge: EdgeKey, result: Rc<DiffResult>) {
-        self.lens_results.insert(edge, result);
+        let unchanged = self
+            .lens_results
+            .get(&edge)
+            .is_some_and(|existing| Rc::ptr_eq(existing, &result));
+        if !unchanged {
+            self.lens_results.insert(edge, result);
+        }
     }
 
     /// The current working-tree generation key.
@@ -1047,13 +1278,19 @@ impl HistoryView {
     /// Invalidate working-tree content and return the next generation key.
     pub fn bump_working(&mut self) -> WorkingTreeKey {
         self.working_results.clear();
-        self.cache.bump_working()
+        let key = self.cache.bump_working();
+        self.bump_derived();
+        key
     }
 
     /// Cache a working-tree layer for `key`; an old generation is refused. The
     /// layer is stored under its own edge, so another head cannot read it.
     pub fn set_working_layer(&mut self, key: WorkingTreeKey, layer: ChangeLayer) -> bool {
-        self.cache.set_working_tree(key, layer)
+        let accepted = self.cache.set_working_tree(key, layer);
+        if accepted {
+            self.bump_derived();
+        }
+        accepted
     }
 
     /// The working-tree layer for `key` and `edge`, if both are current.
@@ -1067,6 +1304,7 @@ impl HistoryView {
 
     /// Cache a full working-tree lens result for `key` and `edge`; an old
     /// generation is refused and another head's result is never overwritten.
+    /// Derived memos read the working-tree layer cache, not this result map.
     pub fn set_working_result(
         &mut self,
         key: WorkingTreeKey,
@@ -1076,7 +1314,13 @@ impl HistoryView {
         if key != self.cache.working_key() {
             return false;
         }
-        self.working_results.insert(edge, (key, result));
+        let unchanged = self
+            .working_results
+            .get(&edge)
+            .is_some_and(|(stored, existing)| *stored == key && Rc::ptr_eq(existing, &result));
+        if !unchanged {
+            self.working_results.insert(edge, (key, result));
+        }
         true
     }
 
@@ -1113,7 +1357,11 @@ impl HistoryView {
     }
 
     /// Change marks for the current focus, by node id.
-    pub fn lens_marks(&self, dag: &HistoryDag) -> BTreeMap<String, ChangeKind> {
+    pub fn lens_marks(&self, dag: &HistoryDag) -> Rc<BTreeMap<String, ChangeKind>> {
+        self.sync_dag_memo(dag);
+        if let Some(cached) = self.derived.borrow().dag.lens_marks.clone() {
+            return cached;
+        }
         let mut marks = BTreeMap::new();
         for edge in self.lens_edges(dag) {
             let Some(layer) = self.cached_layer(&edge) else {
@@ -1125,7 +1373,9 @@ impl HistoryView {
                 }
             }
         }
-        marks
+        let value = Rc::new(marks);
+        self.derived.borrow_mut().dag.lens_marks = Some(value.clone());
+        value
     }
 
     /// Step the focus to the previous revision in `revisions` (oldest first).
@@ -1139,6 +1389,9 @@ impl HistoryView {
                 .and_then(|index| revisions.get(index).cloned()),
         }?;
         self.primary_cursor_mut()?.focus_commit(&next);
+        // Stepping is a primary focus change: drop the old range generation's
+        // failures and invalidate every DAG-derived cache.
+        self.clear_range_errors();
         Some(RevisionId::commit(&next))
     }
 
@@ -1152,6 +1405,7 @@ impl HistoryView {
                 .and_then(|index| revisions.get(index + 1).cloned()),
         }?;
         self.primary_cursor_mut()?.focus_commit(&next);
+        self.clear_range_errors();
         Some(RevisionId::commit(&next))
     }
 
@@ -1163,7 +1417,7 @@ impl HistoryView {
         config: RevealConfig,
     ) -> RevealResult {
         let mut changed = BTreeSet::new();
-        for edge in self.range_edges(dag) {
+        for edge in self.range_edges(dag).iter() {
             let Some(layer) = self.cached_layer(&edge) else {
                 continue;
             };

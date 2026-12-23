@@ -276,7 +276,7 @@ pub fn history_panel(state: &AppState, t: &Theme) -> El {
                     .on_press(|s: &mut AppState| s.focus_history_working_tree()),
             );
         }
-        for branch in &branches {
+        for branch in branches.iter() {
             let head = heads.get(branch).cloned().unwrap_or_default();
             let selected = selected_branches.iter().any(|name| name == branch);
             let label = if head.is_empty() {
@@ -307,7 +307,7 @@ pub fn history_panel(state: &AppState, t: &Theme) -> El {
                     .font(type_::MONO_CAPTION)
                     .color(t.base.text_secondary),
             );
-            for entry in &affected_paths {
+            for entry in affected_paths.iter() {
                 let path = entry.path.clone();
                 let label = format!(
                     "{} · {} · {}",
@@ -440,6 +440,21 @@ pub fn history_panel(state: &AppState, t: &Theme) -> El {
     }
 
     let body_cap = if compact_empty { 120.0 } else { 560.0 };
+    let listing_pending = matches!(listing, HistoryListing::Loading)
+        && state
+            .model
+            .as_ref()
+            .is_some_and(|model| model.vcs != deccy::vcs::Backend::None);
+    let mut body_pane = col()
+        .w_full()
+        .max_h(body_cap)
+        .scroll(ScrollSpec::default())
+        .child(body);
+    if listing_pending {
+        // Keep the panel height stable while the async listing is in flight so
+        // the rail below does not jump when a fast repository answers.
+        body_pane = body_pane.min_h(body_cap);
+    }
     col()
         .key("history-panel")
         .w_full()
@@ -447,13 +462,7 @@ pub fn history_panel(state: &AppState, t: &Theme) -> El {
         .padding(8.0)
         .fill(t.base.card)
         .child(header)
-        .child(
-            col()
-                .w_full()
-                .max_h(body_cap)
-                .scroll(ScrollSpec::default())
-                .child(body),
-        )
+        .child(body_pane)
 }
 
 /// The always-visible history summary in the status bar.

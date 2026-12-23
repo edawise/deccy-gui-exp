@@ -179,7 +179,7 @@ fn graph_canvas(
     t: &Theme,
 ) -> El {
     let selected = state.selection.primary().map(str::to_string);
-    let highlighted = selected_neighbourhood(state, model);
+    let highlighted = state.cached_selected_neighbourhood();
     let query = state.panels.search.trim().to_lowercase();
     let result = state.active_result();
     let marks: BTreeMap<&str, Mark> = result
@@ -195,7 +195,7 @@ fn graph_canvas(
         layout,
         &viewport,
         t,
-        highlighted.as_ref(),
+        highlighted.as_deref(),
         &marks,
         result,
         state.graph.marquee,
@@ -209,7 +209,10 @@ fn graph_canvas(
         .clip_rounded(0.0)
         .on_drawn_layout(|s: &mut AppState, rect: [f32; 4]| {
             if rect[2] > 0.0 && rect[3] > 0.0 {
-                s.graph.pane_size = Some((rect[2], rect[3]));
+                let next = (rect[2], rect[3]);
+                if s.graph.pane_size != Some(next) {
+                    s.graph.pane_size = Some(next);
+                }
             }
         })
         .on_wheel({
@@ -274,19 +277,18 @@ fn graph_canvas(
 
     let history_stacks: BTreeMap<String, usize> = {
         let dag = state.history.dag();
-        let versions = state.history.contributed_state(&dag);
-        versions
-            .stacks()
-            .filter_map(|stack| {
-                let count = stack.len();
-                (count >= 2).then(|| (stack.node().to_string(), count))
-            })
+        state
+            .history
+            .stack_counts(&dag)
+            .iter()
+            .filter(|(_, count)| **count >= 2)
+            .map(|(node, count)| (node.clone(), *count))
             .collect()
     };
     let effective_expansion = state.effective_expansion();
     for card in &layout.cards {
         let matches = query.is_empty()
-            || model.is_some_and(|model| super::node_matches(model, &card.id, &query));
+            || state.search_matches(&card.id, &query);
         let filter_match = model.is_none_or(|model| state.panels.filters.matches(model, &card.id));
         let marked = marks.contains_key(card.id.as_str());
         let overlay_on = result.is_some();
@@ -736,9 +738,17 @@ fn card_drag(
             let centre =
                 graph::drag_centre((start[0], start[1]), (0.0, 0.0), (drag.dx, drag.dy), zoom);
             state.graph.positions.insert(id.to_string(), centre);
-            state.rebuild_layout();
+            // Move just the dragged card while the pointer is down; the full
+            // layout (including incident edges) is rebuilt once on release.
+            if let Some(layout) = state.layout.as_mut() {
+                crate::layout::move_card_incremental(layout, id, centre);
+            }
         }
-        Phase::Up => {}
+        Phase::Up => {
+            if state.graph.positions.contains_key(id) {
+                state.rebuild_layout();
+            }
+        }
     }
 }
 
@@ -862,50 +872,6 @@ fn wheel(state: &mut AppState, event: WheelEvent, base: Viewport, pane: (f32, f3
         }
     }
     true
-}
-
-/// Union of the visible neighbourhoods of every selected id. With connectors
-/// hidden the drawn graph skips them, so a selected decision also keeps its
-/// two-hop neighbours (premises/conclusions) bright.
-fn selected_neighbourhood(state: &AppState, model: Option<&Model>) -> Option<BTreeSet<String>> {
-    let model = model?;
-    if state.selection.is_empty() {
-        return None;
-    }
-    let hide = state.settings.hide_evaluation;
-    let mut adjacency: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for edge in &model.edges {
-        adjacency
-            .entry(edge.from.as_str())
-            .or_default()
-            .insert(edge.to.as_str());
-        adjacency
-            .entry(edge.to.as_str())
-            .or_default()
-            .insert(edge.from.as_str());
-    }
-    let is_connector = |id: &str| {
-        model
-            .nodes
-            .get(id)
-            .is_some_and(|node| node.kind == deccy::record::Kind::Connector)
-    };
-    let mut union = BTreeSet::new();
-    for id in state.selection.ids_in_order(&model.order) {
-        union.insert(id.clone());
-        let Some(direct) = adjacency.get(id.as_str()) else {
-            continue;
-        };
-        for neighbour in direct {
-            union.insert((*neighbour).to_string());
-            if hide && is_connector(neighbour) {
-                if let Some(second) = adjacency.get(neighbour) {
-                    union.extend(second.iter().map(|id| (*id).to_string()));
-                }
-            }
-        }
-    }
-    Some(union)
 }
 
 fn edge_color(t: &Theme, flags: EdgeFlags) -> Color {

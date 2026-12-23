@@ -153,6 +153,9 @@ pub struct Layout {
     pub zoom_to_fit: ZoomToFit,
     /// Type lanes for the grouped layout; empty for the flow layout.
     pub lanes: Vec<Lane>,
+    /// Whether hidden connector chains were condensed into direct edges when
+    /// this flow layout routed its edges. Grouped layouts ignore it.
+    pub condensed: bool,
 }
 
 fn card_size(model: &Model, id: &str) -> (f32, f32) {
@@ -317,85 +320,198 @@ fn plain_plans(model: &Model) -> Vec<Plan> {
         .collect()
 }
 
-fn is_connector(model: &Model, id: &str) -> bool {
-    model
-        .nodes
-        .get(id)
-        .is_some_and(|node| node.kind == deccy::record::Kind::Connector)
-}
-
-/// Walk forward through connector-only hops. Each branch keeps its own copy of `visited`, so
-/// a diamond shares a connector without losing either route.
-fn expand_forward(
+/// Walk the connector-only graph once for every connector: forward reachable
+/// non-connector endpoints and backward reachable starts, with the flags of
+/// every hop OR'd across all paths. The acyclic case is a reverse/forward
+/// topological dynamic program (linear in the connector DAG); a cyclic
+/// connector graph uses a monotone fixed point so it is always cycle-safe.
+fn connector_reachability<'a>(
     model: &Model,
-    connector: &str,
-    mut visited: BTreeSet<String>,
-    acc: EdgeFlags,
-) -> Vec<(String, EdgeFlags)> {
-    let mut ends = Vec::new();
-    for edge in model.edges.iter().filter(|edge| edge.from == connector) {
-        let flags = acc | flags_of(edge);
-        if is_connector(model, &edge.to) {
-            if visited.insert(edge.to.clone()) {
-                ends.extend(expand_forward(model, &edge.to, visited.clone(), flags));
-            }
-        } else {
-            ends.push((edge.to.clone(), flags));
+    edges: &[&'a crate::model::VisEdge],
+) -> (
+    BTreeMap<&'a str, BTreeMap<&'a str, EdgeFlags>>,
+    BTreeMap<&'a str, BTreeMap<&'a str, EdgeFlags>>,
+) {
+    let is_connector = |id: &str| {
+        model
+            .nodes
+            .get(id)
+            .is_some_and(|node| node.kind == deccy::record::Kind::Connector)
+    };
+    let mut connectors: BTreeSet<&'a str> = BTreeSet::new();
+    let mut out: BTreeMap<&'a str, Vec<(&'a str, EdgeFlags)>> = BTreeMap::new();
+    let mut inc: BTreeMap<&'a str, Vec<(&'a str, EdgeFlags)>> = BTreeMap::new();
+    let mut cadj: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+    let mut indegree: BTreeMap<&'a str, usize> = BTreeMap::new();
+    for edge in edges {
+        let from_conn = is_connector(&edge.from);
+        let to_conn = is_connector(&edge.to);
+        let flags = flags_of(edge);
+        if from_conn {
+            connectors.insert(edge.from.as_str());
+            out.entry(edge.from.as_str())
+                .or_default()
+                .push((edge.to.as_str(), flags));
+        }
+        if to_conn {
+            connectors.insert(edge.to.as_str());
+            inc.entry(edge.to.as_str())
+                .or_default()
+                .push((edge.from.as_str(), flags));
+        }
+        if from_conn && to_conn {
+            cadj.entry(edge.from.as_str())
+                .or_default()
+                .push(edge.to.as_str());
+            *indegree.entry(edge.to.as_str()).or_insert(0) += 1;
         }
     }
-    ends
-}
-
-/// Mirror of `expand_forward` over the connector's premises.
-fn expand_backward(
-    model: &Model,
-    connector: &str,
-    mut visited: BTreeSet<String>,
-    acc: EdgeFlags,
-) -> Vec<(String, EdgeFlags)> {
-    let mut starts = Vec::new();
-    for edge in model.edges.iter().filter(|edge| edge.to == connector) {
-        let flags = acc | flags_of(edge);
-        if is_connector(model, &edge.from) {
-            if visited.insert(edge.from.clone()) {
-                starts.extend(expand_backward(model, &edge.from, visited.clone(), flags));
+    for connector in &connectors {
+        indegree.entry(connector).or_insert(0);
+    }
+    let mut ready: BTreeSet<&'a str> = indegree
+        .iter()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(id, _)| *id)
+        .collect();
+    let mut topo: Vec<&'a str> = Vec::with_capacity(connectors.len());
+    while let Some(current) = ready.iter().next().copied() {
+        ready.remove(current);
+        topo.push(current);
+        if let Some(nexts) = cadj.get(current) {
+            for next in nexts {
+                if let Some(degree) = indegree.get_mut(next) {
+                    *degree = degree.saturating_sub(1);
+                    if *degree == 0 {
+                        ready.insert(next);
+                    }
+                }
             }
-        } else {
-            starts.push((edge.from.clone(), flags));
         }
     }
-    starts
+    let mut forward: BTreeMap<&'a str, BTreeMap<&'a str, EdgeFlags>> = connectors
+        .iter()
+        .map(|connector| (*connector, BTreeMap::new()))
+        .collect();
+    let mut backward: BTreeMap<&'a str, BTreeMap<&'a str, EdgeFlags>> = connectors
+        .iter()
+        .map(|connector| (*connector, BTreeMap::new()))
+        .collect();
+    if topo.len() == connectors.len() {
+        for &connector in topo.iter().rev() {
+            let mut map: BTreeMap<&'a str, EdgeFlags> = BTreeMap::new();
+            if let Some(list) = out.get(connector) {
+                for &(to, edge_flags) in list {
+                    if is_connector(to) {
+                        if let Some(sub) = forward.get(to) {
+                            for (&target, &sub_flags) in sub {
+                                *map.entry(target).or_default() |= edge_flags | sub_flags;
+                            }
+                        }
+                    } else {
+                        *map.entry(to).or_default() |= edge_flags;
+                    }
+                }
+            }
+            forward.insert(connector, map);
+        }
+        for &connector in &topo {
+            let mut map: BTreeMap<&'a str, EdgeFlags> = BTreeMap::new();
+            if let Some(list) = inc.get(connector) {
+                for &(from, edge_flags) in list {
+                    if is_connector(from) {
+                        if let Some(sub) = backward.get(from) {
+                            for (&start, &sub_flags) in sub {
+                                *map.entry(start).or_default() |= edge_flags | sub_flags;
+                            }
+                        }
+                    } else {
+                        *map.entry(from).or_default() |= edge_flags;
+                    }
+                }
+            }
+            backward.insert(connector, map);
+        }
+    } else {
+        // Cyclic connector graph: monotone fixed point over all connectors.
+        loop {
+            let previous_forward = forward.clone();
+            let previous_backward = backward.clone();
+            for &connector in &connectors {
+                let mut map: BTreeMap<&'a str, EdgeFlags> = BTreeMap::new();
+                if let Some(list) = out.get(connector) {
+                    for &(to, edge_flags) in list {
+                        if is_connector(to) {
+                            if let Some(sub) = previous_forward.get(to) {
+                                for (&target, &sub_flags) in sub {
+                                    *map.entry(target).or_default() |= edge_flags | sub_flags;
+                                }
+                            }
+                        } else {
+                            *map.entry(to).or_default() |= edge_flags;
+                        }
+                    }
+                }
+                forward.insert(connector, map);
+                let mut map: BTreeMap<&'a str, EdgeFlags> = BTreeMap::new();
+                if let Some(list) = inc.get(connector) {
+                    for &(from, edge_flags) in list {
+                        if is_connector(from) {
+                            if let Some(sub) = previous_backward.get(from) {
+                                for (&start, &sub_flags) in sub {
+                                    *map.entry(start).or_default() |= edge_flags | sub_flags;
+                                }
+                            }
+                        } else {
+                            *map.entry(from).or_default() |= edge_flags;
+                        }
+                    }
+                }
+                backward.insert(connector, map);
+            }
+            if forward == previous_forward && backward == previous_backward {
+                break;
+            }
+        }
+    }
+    (forward, backward)
 }
 
 /// Replace each connector chain with one premise-to-conclusion arrow, OR'ing flags across hops.
-fn condensed_plans(model: &Model) -> Vec<Plan> {
+fn condensed_plans_impl(model: &Model, edges: &[&crate::model::VisEdge]) -> Vec<Plan> {
+    let is_connector = |id: &str| {
+        model
+            .nodes
+            .get(id)
+            .is_some_and(|node| node.kind == deccy::record::Kind::Connector)
+    };
+    let (forward, backward) = connector_reachability(model, edges);
     let mut merged: BTreeMap<(String, String), EdgeFlags> = BTreeMap::new();
-    for edge in &model.edges {
-        let starts = if is_connector(model, &edge.from) {
-            expand_backward(
-                model,
-                &edge.from,
-                BTreeSet::from([edge.from.clone()]),
-                EdgeFlags::default(),
-            )
+    for edge in edges {
+        let flags = flags_of(edge);
+        let starts: Vec<(&str, EdgeFlags)> = if is_connector(&edge.from) {
+            backward
+                .get(edge.from.as_str())
+                .map(|map| map.iter().map(|(start, flags)| (*start, *flags)).collect())
+                .unwrap_or_default()
         } else {
-            vec![(edge.from.clone(), EdgeFlags::default())]
+            vec![(edge.from.as_str(), EdgeFlags::default())]
         };
-        let ends = if is_connector(model, &edge.to) {
-            expand_forward(
-                model,
-                &edge.to,
-                BTreeSet::from([edge.to.clone()]),
-                EdgeFlags::default(),
-            )
+        let ends: Vec<(&str, EdgeFlags)> = if is_connector(&edge.to) {
+            forward
+                .get(edge.to.as_str())
+                .map(|map| map.iter().map(|(end, flags)| (*end, *flags)).collect())
+                .unwrap_or_default()
         } else {
-            vec![(edge.to.clone(), EdgeFlags::default())]
+            vec![(edge.to.as_str(), EdgeFlags::default())]
         };
-        for (from, start_flags) in starts {
-            for (to, end_flags) in &ends {
-                if from != *to {
-                    let flags = start_flags | *end_flags | flags_of(edge);
-                    *merged.entry((from.clone(), to.clone())).or_default() |= flags;
+        for &(from, start_flags) in &starts {
+            for &(to, end_flags) in &ends {
+                if from != to {
+                    let combined = start_flags | end_flags | flags;
+                    *merged
+                        .entry((from.to_string(), to.to_string()))
+                        .or_default() |= combined;
                 }
             }
         }
@@ -404,6 +520,60 @@ fn condensed_plans(model: &Model) -> Vec<Plan> {
         .into_iter()
         .map(|((from, to), flags)| Plan { from, to, flags })
         .collect()
+}
+
+/// Replace each connector chain with one premise-to-conclusion arrow, OR'ing flags across hops.
+fn condensed_plans(model: &Model) -> Vec<Plan> {
+    let edges: Vec<&crate::model::VisEdge> = model.edges.iter().collect();
+    condensed_plans_impl(model, &edges)
+}
+
+/// Visible ids and edge plans for a grouped layout. With `visible` set, filter
+/// edges to the same kept endpoints the old full-model filtered clone kept,
+/// without cloning the model.
+fn grouped_ids_and_plans(
+    model: &Model,
+    hide: bool,
+    visible: Option<&BTreeSet<String>>,
+) -> (BTreeSet<String>, Vec<Plan>) {
+    let ids = match visible {
+        Some(visible) => visible_ids(model, hide, visible),
+        None => all_visible_ids(model, hide),
+    };
+    if visible.is_none() {
+        let plans = if hide {
+            condensed_plans(model)
+        } else {
+            plain_plans(model)
+        };
+        return (ids, plans);
+    }
+    let keep = |id: &str| {
+        ids.contains(id)
+            || (hide
+                && model
+                    .nodes
+                    .get(id)
+                    .is_some_and(|node| node.kind == deccy::record::Kind::Connector))
+    };
+    let edges: Vec<&crate::model::VisEdge> = model
+        .edges
+        .iter()
+        .filter(|edge| keep(&edge.from) && keep(&edge.to))
+        .collect();
+    let plans = if hide {
+        condensed_plans_impl(model, &edges)
+    } else {
+        edges
+            .into_iter()
+            .map(|edge| Plan {
+                from: edge.from.clone(),
+                to: edge.to.clone(),
+                flags: flags_of(edge),
+            })
+            .collect()
+    };
+    (ids, plans)
 }
 
 fn route_edges(
@@ -583,25 +753,6 @@ fn visible_ids(model: &Model, hide: bool, visible: &BTreeSet<String>) -> BTreeSe
         .collect()
 }
 
-/// A clone of `model` carrying only the drawable `visible` nodes/ghosts and
-/// the edges between kept endpoints. When connectors are hidden every
-/// connector node is kept (edges to hidden decisions/ghosts still drop) so
-/// condensation through them still generates the visible condensed arrows.
-fn filtered_visible_model(model: &Model, hide: bool, visible: &BTreeSet<String>) -> Model {
-    let ids = visible_ids(model, hide, visible);
-    let mut filtered = model.clone();
-    filtered.nodes.retain(|id, node| {
-        ids.contains(id) || (hide && node.kind == deccy::record::Kind::Connector)
-    });
-    filtered.ghosts.retain(|id, _| ids.contains(id));
-    filtered.edges.retain(|edge| {
-        (filtered.nodes.contains_key(&edge.from) || filtered.ghosts.contains_key(&edge.from))
-            && (filtered.nodes.contains_key(&edge.to) || filtered.ghosts.contains_key(&edge.to))
-    });
-    filtered.order.retain(|id| filtered.nodes.contains_key(id));
-    filtered
-}
-
 /// Plain projection without overrides; kept as part of the pure layout contract.
 #[allow(dead_code)]
 pub fn layout(model: &Model) -> Layout {
@@ -620,6 +771,11 @@ fn build_with_visible(
     visible: &BTreeSet<String>,
 ) -> Layout {
     let ids = visible_ids(model, hide, visible);
+    let sizes: BTreeMap<&str, (f32, f32)> = ids
+        .iter()
+        .map(|id| (id.as_str(), card_size(model, id)))
+        .collect();
+    let size_of = |id: &str| sizes[id];
     let plans = if hide {
         condensed_plans(model)
     } else {
@@ -679,20 +835,20 @@ fn build_with_visible(
         }
     }
 
-    fn layer_width(model: &Model, layer: &[String]) -> f32 {
+    fn layer_width(layer: &[String], size_of: &impl Fn(&str) -> (f32, f32)) -> f32 {
         let mut width = 0.;
         for (index, id) in layer.iter().enumerate() {
             if index > 0 {
                 width += ROW_DY;
             }
-            width += card_size(model, id).0;
+            width += size_of(id.as_str()).0;
         }
         width
     }
     // Top-to-bottom flow: one row per rank, siblings side by side and centred in the widest row.
     let widest = layers
         .values()
-        .map(|layer| layer_width(model, layer))
+        .map(|layer| layer_width(layer, &size_of))
         .fold(0.0_f32, f32::max);
     let mut cards = Vec::new();
     let mut rects: BTreeMap<String, Rect> = BTreeMap::new();
@@ -700,12 +856,12 @@ fn build_with_visible(
     for (rank, layer) in &layers {
         let height = layer
             .iter()
-            .map(|id| card_size(model, id).1)
+            .map(|id| size_of(id.as_str()).1)
             .fold(0.0_f32, f32::max);
-        let left = MARGIN + (widest - layer_width(model, layer)) * 0.5;
+        let left = MARGIN + (widest - layer_width(layer, &size_of)) * 0.5;
         let mut x = left;
         for id in layer {
-            let (w, h) = card_size(model, id);
+            let (w, h) = size_of(id.as_str());
             let rect = Rect {
                 x,
                 y: layer_y + (height - h) * 0.5,
@@ -733,6 +889,7 @@ fn build_with_visible(
         bounds,
         zoom_to_fit: ZoomToFit { centre: (cx, cy) },
         lanes: Vec::new(),
+        condensed: hide,
     };
     if !positions.is_empty() {
         for card in &mut result.cards {
@@ -763,6 +920,54 @@ fn build_with_visible(
 #[allow(dead_code)] // part of the pure layout contract, exercised by tests
 pub fn layout_with(model: &Model, positions: &BTreeMap<String, (f32, f32)>) -> Layout {
     build_with_visible(model, positions, false, &all_visible_ids(model, false))
+}
+
+/// Move one already-laid-out card to `centre` without recomputing ranks or
+/// routes; the full layout is rebuilt on drag release. In the flow layout the
+/// incident edges follow the moved card immediately (matching the geometry a
+/// full `layout_with` rebuild would place at that centre); grouped layouts keep
+/// their structural routing untouched. Returns false when the card is not in
+/// the layout.
+pub fn move_card_incremental(layout: &mut Layout, id: &str, centre: (f32, f32)) -> bool {
+    let Some(card) = layout.cards.iter_mut().find(|card| card.id == id) else {
+        return false;
+    };
+    card.rect.x = centre.0 - card.rect.w * 0.5;
+    card.rect.y = centre.1 - card.rect.h * 0.5;
+
+    // Grouped layouts route through lanes/gutters and are rebuilt on release;
+    // only flow layouts (no lanes, no routed polylines) reroute incrementally.
+    let flow = layout.lanes.is_empty() && layout.edges.iter().all(|edge| edge.path.is_empty());
+    if flow && !layout.edges.is_empty() {
+        let rects: BTreeMap<String, Rect> = layout
+            .cards
+            .iter()
+            .map(|card| (card.id.clone(), card.rect))
+            .collect();
+        let ranks: BTreeMap<String, usize> = layout
+            .cards
+            .iter()
+            .map(|card| (card.id.clone(), card.rank))
+            .collect();
+        // Reuse the exact full-layout router so a moved card can un-detour or
+        // find a new channel for a condensed forward edge just like a rebuild.
+        // The existing edges are in plan order, so sibling slots stay aligned.
+        let plans: Vec<Plan> = layout
+            .edges
+            .iter()
+            .map(|edge| Plan {
+                from: edge.from.clone(),
+                to: edge.to.clone(),
+                flags: edge.flags,
+            })
+            .collect();
+        let condensed = layout.condensed;
+        layout.edges = route_edges(&plans, &rects, &ranks, condensed);
+    }
+
+    layout.bounds = bounds_of(&layout.cards);
+    layout.zoom_to_fit.centre = layout.bounds.centre();
+    true
 }
 
 /// Like `layout_with`, but optionally condenses connector chains away.
@@ -826,6 +1031,7 @@ pub fn filter_layout(full: &Layout, visible: &BTreeSet<String>) -> Layout {
         bounds,
         zoom_to_fit: ZoomToFit { centre },
         lanes,
+        condensed: full.condensed,
     }
 }
 
@@ -845,8 +1051,7 @@ pub fn layout_by_type_with_visible(
     hide: bool,
     visible: &BTreeSet<String>,
 ) -> Layout {
-    let filtered = filtered_visible_model(model, hide, visible);
-    layout_by_type(&filtered, hide)
+    layout_by_type_filtered(model, hide, Some(visible))
 }
 
 /// Grouped layout: cards sit in disjoint lanes by exact `kind_type` (named types
@@ -855,14 +1060,17 @@ pub fn layout_by_type_with_visible(
 /// Edges carry a full orthogonal `path` routed through inter-rank gaps and
 /// inter-lane gutters (forward) or around the outside of all lanes (back/cycle).
 pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
+    layout_by_type_filtered(model, hide, None)
+}
+
+fn layout_by_type_filtered(
+    model: &Model,
+    hide: bool,
+    visible: Option<&BTreeSet<String>>,
+) -> Layout {
     // Visible ids and edge plans exactly as in the flow layout (hide_connectors
     // condensation happens before grouping, so hidden types leave no lane).
-    let ids = all_visible_ids(model, hide);
-    let plans = if hide {
-        condensed_plans(model)
-    } else {
-        plain_plans(model)
-    };
+    let (ids, plans) = grouped_ids_and_plans(model, hide, visible);
 
     let mut predecessors: BTreeMap<String, BTreeSet<String>> =
         ids.iter().map(|id| (id.clone(), BTreeSet::new())).collect();
@@ -894,28 +1102,45 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
             bounds,
             zoom_to_fit: ZoomToFit { centre: (cx, cy) },
             lanes: Vec::new(),
+            condensed: hide,
         };
     }
 
-    // Lane key per card: ghosts and empty/whitespace-only types are untyped.
-    let key_of = |id: &str| -> Option<String> {
-        if model.ghosts.contains_key(id) {
-            None
-        } else {
-            let kind_type = &model.nodes[id].kind_type;
-            if kind_type.trim().is_empty() {
+    // Card sizes and grouping keys are fixed for this visible set; precompute
+    // them once instead of recomputing per row/edge.
+    let sizes: BTreeMap<&str, (f32, f32)> = ids
+        .iter()
+        .map(|id| (id.as_str(), card_size(model, id)))
+        .collect();
+    let size_of = |id: &str| sizes[id];
+    let is_ghost: BTreeMap<&str, bool> = ids
+        .iter()
+        .map(|id| (id.as_str(), model.ghosts.contains_key(id)))
+        .collect();
+    let lane_key_of: BTreeMap<&str, Option<String>> = ids
+        .iter()
+        .map(|id| {
+            let key = if model.ghosts.contains_key(id) {
                 None
             } else {
-                Some(kind_type.clone())
-            }
-        }
-    };
+                let kind_type = &model.nodes[id].kind_type;
+                if kind_type.trim().is_empty() {
+                    None
+                } else {
+                    Some(kind_type.clone())
+                }
+            };
+            (id.as_str(), key)
+        })
+        .collect();
+
+    // Lane key per card: ghosts and empty/whitespace-only types are untyped.
     let mut named: BTreeSet<String> = BTreeSet::new();
     let mut has_untyped = false;
     for id in &ids {
-        match key_of(id) {
+        match &lane_key_of[id.as_str()] {
             Some(kind_type) => {
-                named.insert(kind_type);
+                named.insert(kind_type.clone());
             }
             None => has_untyped = true,
         }
@@ -924,15 +1149,17 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
     if has_untyped {
         lane_keys.push(None);
     }
+    let lane_index_by_key: BTreeMap<Option<String>, usize> = lane_keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (key.clone(), index))
+        .collect();
     // Members per lane, in id order (ids is a BTreeSet).
     let mut lane_members: Vec<Vec<String>> = vec![Vec::new(); lane_keys.len()];
     let mut lane_index_of: BTreeMap<String, usize> = BTreeMap::new();
     for id in &ids {
-        let key = key_of(id);
-        let index = lane_keys
-            .iter()
-            .position(|candidate| candidate == &key)
-            .expect("lane key was collected from the visible ids");
+        let key = lane_key_of[id.as_str()].clone();
+        let index = lane_index_by_key[&key];
         lane_members[index].push(id.clone());
         lane_index_of.insert(id.clone(), index);
     }
@@ -949,16 +1176,23 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
         }
         present.into_iter().collect()
     };
+    let rank_index: BTreeMap<usize, usize> = present_ranks
+        .iter()
+        .enumerate()
+        .map(|(index, rank_value)| (*rank_value, index))
+        .collect();
+    let mut band_heights: BTreeMap<usize, f32> = BTreeMap::new();
+    for id in &ids {
+        let height = size_of(id.as_str()).1;
+        let entry = band_heights.entry(ranks[id]).or_insert(0.0);
+        *entry = entry.max(height);
+    }
     let mut band_top: BTreeMap<usize, f32> = BTreeMap::new();
     let mut band_bottom: BTreeMap<usize, f32> = BTreeMap::new();
     {
         let mut cursor = first_band_top;
         for rank_value in &present_ranks {
-            let height = ids
-                .iter()
-                .filter(|id| ranks[*id] == *rank_value)
-                .map(|id| card_size(model, id).1)
-                .fold(0.0_f32, f32::max);
+            let height = band_heights[rank_value];
             band_top.insert(*rank_value, cursor);
             band_bottom.insert(*rank_value, cursor + height);
             cursor += height + LAYER_DX;
@@ -971,13 +1205,13 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
     let lane_bottom = last_band_bottom + LANE_BOTTOM_PAD;
     let lane_height = lane_bottom - lane_y;
     let gap_above = |rank_value: usize| -> f32 {
-        match present_ranks.iter().position(|value| *value == rank_value) {
+        match rank_index.get(&rank_value).copied() {
             Some(0) | None => (header_bottom + band_top[&rank_value]) * 0.5,
             Some(index) => (band_bottom[&present_ranks[index - 1]] + band_top[&rank_value]) * 0.5,
         }
     };
     let gap_below = |rank_value: usize| -> f32 {
-        match present_ranks.iter().position(|value| *value == rank_value) {
+        match rank_index.get(&rank_value).copied() {
             Some(index) if index + 1 < present_ranks.len() => {
                 (band_bottom[&rank_value] + band_top[&present_ranks[index + 1]]) * 0.5
             }
@@ -997,7 +1231,10 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
                 by_rank.entry(ranks[member]).or_default().push(member);
             }
             for (_, row) in &by_rank {
-                let span: f32 = row.iter().map(|id| card_size(model, id).0).sum::<f32>()
+                let span: f32 = row
+                    .iter()
+                    .map(|id| size_of(id.as_str()).0)
+                    .sum::<f32>()
                     + ROW_DY * row.len().saturating_sub(1) as f32;
                 inner = inner.max(span);
             }
@@ -1030,7 +1267,7 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
         for (rank_value, row) in &by_rank {
             let mut x = lane_rects[lane_index].x + LANE_PAD_X;
             for id in row {
-                let (w, h) = card_size(model, id);
+                let (w, h) = size_of(id.as_str());
                 let top = band_top[rank_value];
                 let band_h = band_bottom[rank_value] - top;
                 let rect = Rect {
@@ -1050,7 +1287,7 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
             id: id.clone(),
             rect: rects[id],
             rank: ranks[id],
-            ghost: model.ghosts.contains_key(id),
+            ghost: is_ghost[id.as_str()],
         })
         .collect();
     cards.sort_by(|left, right| {
@@ -1183,6 +1420,7 @@ pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
         bounds,
         zoom_to_fit: ZoomToFit { centre: (cx, cy) },
         lanes,
+        condensed: hide,
     }
 }
 
@@ -1194,102 +1432,376 @@ fn route_coordinates(mut values: Vec<f32>) -> Vec<f32> {
     values
 }
 
-fn point_inside_any(point: (f32, f32), obstacles: &[Rect]) -> bool {
-    obstacles.iter().any(|rect| {
-        point.0 > rect.x && point.0 < rect.right() && point.1 > rect.y && point.1 < rect.bottom()
-    })
-}
-
-/// True when an axis-aligned segment passes through a rect's strict interior.
-fn segment_crosses_any(start: (f32, f32), end: (f32, f32), obstacles: &[Rect]) -> bool {
-    let min_x = start.0.min(end.0);
-    let max_x = start.0.max(end.0);
-    let min_y = start.1.min(end.1);
-    let max_y = start.1.max(end.1);
-    obstacles.iter().any(|rect| {
-        if (start.1 - end.1).abs() <= f32::EPSILON {
-            start.1 > rect.y
-                && start.1 < rect.bottom()
-                && min_x.max(rect.x) < max_x.min(rect.right())
-        } else {
-            start.0 > rect.x
-                && start.0 < rect.right()
-                && min_y.max(rect.y) < max_y.min(rect.bottom())
+fn coord_index(values: &[f32], value: f32) -> Option<usize> {
+    let mut index = values.partition_point(|candidate| *candidate < value - 0.01);
+    while index < values.len() && *values.get(index).unwrap_or(&f32::INFINITY) <= value + 0.01 {
+        if (*values.get(index).unwrap_or(&f32::INFINITY) - value).abs() <= 0.01 {
+            return Some(index);
         }
-    })
+        index += 1;
+    }
+    None
 }
 
-/// Shortest orthogonal path on the candidate-coordinate grid, avoiding card interiors.
-fn route_on_grid(
+#[derive(Clone, Copy)]
+struct GridRouteRequest {
+    start: usize,
+    end: usize,
+    back: bool,
+}
+
+/// Orthogonal coordinate-grid router with precomputed obstacle-blocked nodes and
+/// edges and one BFS per unique request source (plus one from the outside
+/// waypoint for back edges), replacing a full-grid BFS per edge.
+struct GridRouter<'a> {
+    nx: usize,
+    ny: usize,
+    xs: &'a [f32],
+    ys: &'a [f32],
+    blocked_node: Vec<bool>,
+    blocked_h: Vec<bool>,
+    blocked_v: Vec<bool>,
+    seen: Vec<u32>,
+    parent: Vec<u32>,
+    stamp: u32,
+    queue: VecDeque<usize>,
+}
+
+impl<'a> GridRouter<'a> {
+    fn new(xs: &'a [f32], ys: &'a [f32], obstacles: &[Rect]) -> Self {
+        let nx = xs.len();
+        let ny = ys.len();
+        let mut blocked_node = vec![false; nx.saturating_mul(ny)];
+        for iy in 0..ny {
+            let y = ys[iy];
+            let row = iy * nx;
+            for rect in obstacles {
+                if rect.y < y && y < rect.bottom() {
+                    let start = xs.partition_point(|x| *x <= rect.x);
+                    let end = xs.partition_point(|x| *x < rect.right());
+                    for ix in start..end.min(nx) {
+                        blocked_node[row + ix] = true;
+                    }
+                }
+            }
+        }
+        let mut blocked_h = vec![false; ny.saturating_mul(nx.saturating_sub(1))];
+        if nx >= 2 {
+            for iy in 0..ny {
+                let y = ys[iy];
+                let mut diff = vec![0i32; nx];
+                for rect in obstacles {
+                    if rect.y < y && y < rect.bottom() {
+                        let start_ix = xs
+                            .partition_point(|x| *x <= rect.x)
+                            .saturating_sub(1)
+                            .min(nx - 1);
+                        let end_ix = xs
+                            .partition_point(|x| *x < rect.right())
+                            .min(nx - 1);
+                        if start_ix < end_ix {
+                            diff[start_ix] += 1;
+                            diff[end_ix] -= 1;
+                        }
+                    }
+                }
+                let row = iy * (nx - 1);
+                let mut active = 0i32;
+                for ix in 0..(nx - 1) {
+                    active += diff[ix];
+                    blocked_h[row + ix] = active > 0;
+                }
+            }
+        }
+        let mut blocked_v = vec![false; ny.saturating_sub(1).saturating_mul(nx)];
+        if ny >= 2 {
+            for ix in 0..nx {
+                let x = xs[ix];
+                let mut diff = vec![0i32; ny];
+                for rect in obstacles {
+                    if rect.x < x && x < rect.right() {
+                        let start_iy = ys
+                            .partition_point(|y| *y <= rect.y)
+                            .saturating_sub(1)
+                            .min(ny - 1);
+                        let end_iy = ys
+                            .partition_point(|y| *y < rect.bottom())
+                            .min(ny - 1);
+                        if start_iy < end_iy {
+                            diff[start_iy] += 1;
+                            diff[end_iy] -= 1;
+                        }
+                    }
+                }
+                let mut active = 0i32;
+                for iy in 0..(ny - 1) {
+                    active += diff[iy];
+                    blocked_v[iy * nx + ix] = active > 0;
+                }
+            }
+        }
+        let nodes = nx.saturating_mul(ny);
+        Self {
+            nx,
+            ny,
+            xs,
+            ys,
+            blocked_node,
+            blocked_h,
+            blocked_v,
+            seen: vec![0; nodes],
+            parent: vec![u32::MAX; nodes],
+            stamp: 0,
+            queue: VecDeque::new(),
+        }
+    }
+
+    /// BFS from `start` to every node in `targets` (sorted, deduplicated).
+    /// Returns one grid-index path per target, matching the old per-edge BFS
+    /// discovery order (left, right, up, down).
+    fn bfs_paths(
+        &mut self,
+        start: usize,
+        targets: &[usize],
+    ) -> Vec<Option<Vec<(f32, f32)>>> {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.seen.fill(0);
+            self.stamp = 1;
+        }
+        let stamp = self.stamp;
+        self.seen[start] = stamp;
+        self.parent[start] = u32::MAX;
+        self.queue.clear();
+        let mut remaining = targets.iter().filter(|&&target| target != start).count();
+        if remaining > 0 {
+            self.queue.push_back(start);
+            let nx = self.nx;
+            let ny = self.ny;
+            while let Some(current) = self.queue.pop_front() {
+                let x = current % nx;
+                let y = current / nx;
+                macro_rules! visit {
+                    ($next:expr) => {{
+                        let next: usize = $next;
+                        if self.seen[next] != stamp && !self.blocked_node[next] {
+                            self.seen[next] = stamp;
+                            self.parent[next] = current as u32;
+                            self.queue.push_back(next);
+                            if targets.binary_search(&next).is_ok() {
+                                remaining = remaining.saturating_sub(1);
+                            }
+                        }
+                    }};
+                }
+                if x > 0 && !self.blocked_h[y * (nx - 1) + (x - 1)] {
+                    visit!(current - 1);
+                }
+                if remaining == 0 {
+                    break;
+                }
+                if x + 1 < nx && !self.blocked_h[y * (nx - 1) + x] {
+                    visit!(current + 1);
+                }
+                if remaining == 0 {
+                    break;
+                }
+                if y > 0 && !self.blocked_v[(y - 1) * nx + x] {
+                    visit!(current - nx);
+                }
+                if remaining == 0 {
+                    break;
+                }
+                if y + 1 < ny && !self.blocked_v[y * nx + x] {
+                    visit!(current + nx);
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        targets
+            .iter()
+            .map(|&target| {
+                if self.seen[target] != stamp {
+                    return None;
+                }
+                let mut path = Vec::new();
+                let mut cursor = target;
+                loop {
+                    path.push((self.xs[cursor % self.nx], self.ys[cursor / self.nx]));
+                    if cursor == start {
+                        break;
+                    }
+                    let parent = self.parent[cursor] as usize;
+                    if parent == cursor || parent == u32::MAX as usize {
+                        return None;
+                    }
+                    cursor = parent;
+                }
+                path.reverse();
+                Some(path)
+            })
+            .collect()
+    }
+}
+
+struct PendingClusterEdge {
+    from: String,
+    to: String,
+    flags: EdgeFlags,
     start: (f32, f32),
     end: (f32, f32),
+    back: bool,
+    request: Option<GridRouteRequest>,
+}
+
+fn route_cluster_requests(
+    router: &mut GridRouter<'_>,
+    requests: &[Option<GridRouteRequest>],
+    waypoint: usize,
+) -> Vec<Option<Vec<(f32, f32)>>> {
+    let mut paths: Vec<Option<Vec<(f32, f32)>>> = vec![None; requests.len()];
+    let mut groups: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut back_requests: Vec<(usize, usize)> = Vec::new();
+    for (index, request) in requests.iter().enumerate() {
+        let Some(request) = request else {
+            continue;
+        };
+        let target = if request.back {
+            waypoint
+        } else {
+            request.end
+        };
+        groups
+            .entry(request.start)
+            .or_default()
+            .push((index, target));
+        if request.back {
+            back_requests.push((index, request.end));
+        }
+    }
+    for (start, items) in groups {
+        let mut targets: Vec<usize> = items.iter().map(|(_, target)| *target).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let found = router.bfs_paths(start, &targets);
+        let by_target: BTreeMap<usize, Option<Vec<(f32, f32)>>> =
+            targets.into_iter().zip(found).collect();
+        for (index, target) in items {
+            paths[index] = by_target.get(&target).cloned().flatten();
+        }
+    }
+    if !back_requests.is_empty() {
+        let mut targets: Vec<usize> = back_requests
+            .iter()
+            .map(|(_, target)| *target)
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let found = router.bfs_paths(waypoint, &targets);
+        let by_target: BTreeMap<usize, Option<Vec<(f32, f32)>>> =
+            targets.into_iter().zip(found).collect();
+        for (index, target) in back_requests {
+            let first = paths[index].take();
+            let second = by_target.get(&target).cloned().flatten();
+            if let (Some(mut first), Some(second)) = (first, second) {
+                first.extend(second.into_iter().skip(1));
+                paths[index] = Some(first);
+            }
+        }
+    }
+    paths
+}
+
+fn route_cluster_edges(
+    plans: &[Plan],
+    rects: &BTreeMap<String, Rect>,
+    ranks: &BTreeMap<String, usize>,
     xs: &[f32],
     ys: &[f32],
     obstacles: &[Rect],
-) -> Option<Vec<(f32, f32)>> {
+    outside: (f32, f32),
+) -> Vec<EdgeGeom> {
     let nx = xs.len();
-    let ny = ys.len();
-    let index_of = |values: &[f32], value: f32| {
-        values
-            .iter()
-            .position(|candidate| (*candidate - value).abs() <= 0.01)
-    };
-    let start_x = index_of(xs, start.0)?;
-    let start_y = index_of(ys, start.1)?;
-    let end_x = index_of(xs, end.0)?;
-    let end_y = index_of(ys, end.1)?;
-    let start_index = start_y * nx + start_x;
-    let end_index = end_y * nx + end_x;
-    let mut previous = vec![usize::MAX; nx * ny];
-    let mut seen = vec![false; nx * ny];
-    seen[start_index] = true;
-    let mut queue = VecDeque::from([start_index]);
-    while let Some(index) = queue.pop_front() {
-        if index == end_index {
-            let mut path = Vec::new();
-            let mut cursor = end_index;
-            loop {
-                path.push((xs[cursor % nx], ys[cursor / nx]));
-                if cursor == start_index {
-                    break;
-                }
-                cursor = previous[cursor];
+    let waypoint = coord_index(xs, outside.0)
+        .zip(coord_index(ys, outside.1))
+        .map(|(x, y)| y * nx + x);
+    let mut pending: Vec<Option<PendingClusterEdge>> = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let (Some(from), Some(to)) = (rects.get(&plan.from), rects.get(&plan.to)) else {
+            pending.push(None);
+            continue;
+        };
+        let start = (from.x + from.w * 0.5, from.bottom());
+        let end = (to.x + to.w * 0.5, to.y);
+        let from_rank = ranks[&plan.from];
+        let to_rank = ranks[&plan.to];
+        let back =
+            plan.flags.cycle || to_rank <= from_rank || to.y < from.bottom() + BACK_THRESHOLD;
+        let start_idx = coord_index(xs, start.0)
+            .zip(coord_index(ys, start.1))
+            .map(|(x, y)| y * nx + x);
+        let end_idx = coord_index(xs, end.0)
+            .zip(coord_index(ys, end.1))
+            .map(|(x, y)| y * nx + x);
+        let request = match (start_idx, end_idx, waypoint) {
+            (Some(start), Some(end), Some(waypoint)) => {
+                let _ = waypoint;
+                Some(GridRouteRequest { start, end, back })
             }
-            path.reverse();
-            return Some(path);
-        }
-        let x = index % nx;
-        let y = index / nx;
-        let mut neighbours = Vec::with_capacity(4);
-        if x > 0 {
-            neighbours.push((x - 1, y));
-        }
-        if x + 1 < nx {
-            neighbours.push((x + 1, y));
-        }
-        if y > 0 {
-            neighbours.push((x, y - 1));
-        }
-        if y + 1 < ny {
-            neighbours.push((x, y + 1));
-        }
-        for (next_x, next_y) in neighbours {
-            let next_index = next_y * nx + next_x;
-            if seen[next_index] {
-                continue;
-            }
-            let point = (xs[next_x], ys[next_y]);
-            if point_inside_any(point, obstacles)
-                || segment_crosses_any((xs[x], ys[y]), point, obstacles)
-            {
-                continue;
-            }
-            seen[next_index] = true;
-            previous[next_index] = index;
-            queue.push_back(next_index);
-        }
+            _ => None,
+        };
+        pending.push(Some(PendingClusterEdge {
+            from: plan.from.clone(),
+            to: plan.to.clone(),
+            flags: plan.flags,
+            start,
+            end,
+            back,
+            request,
+        }));
     }
-    None
+    let requests: Vec<Option<GridRouteRequest>> =
+        pending.iter().map(|item| item.as_ref().and_then(|item| item.request)).collect();
+    let mut router = GridRouter::new(xs, ys, obstacles);
+    let paths = route_cluster_requests(&mut router, &requests, waypoint.unwrap_or(0));
+    let mut edges = Vec::new();
+    for (item, path) in pending.into_iter().zip(paths) {
+        let Some(item) = item else {
+            continue;
+        };
+        let path = path.unwrap_or_else(|| {
+            if item.back {
+                vec![
+                    item.start,
+                    (item.start.0, outside.1),
+                    outside,
+                    (item.end.0, outside.1),
+                    item.end,
+                ]
+            } else {
+                vec![item.start, (item.start.0, item.end.1), item.end]
+            }
+        });
+        let c1 = path.get(1).copied().unwrap_or(item.start);
+        let c2 = path
+            .get(path.len().saturating_sub(2))
+            .copied()
+            .unwrap_or(item.end);
+        edges.push(EdgeGeom {
+            from: item.from,
+            to: item.to,
+            start: item.start,
+            c1,
+            c2,
+            end: item.end,
+            path,
+            back: item.back,
+            flags: item.flags,
+        });
+    }
+    edges
 }
 
 /// Grouped layout as compact per-type clusters tiled in a balanced 2D grid. The
@@ -1303,18 +1815,30 @@ pub fn layout_by_type_clusters_with_visible(
     hide: bool,
     visible: &BTreeSet<String>,
 ) -> Layout {
-    let filtered = filtered_visible_model(model, hide, visible);
-    layout_by_type_clusters(&filtered, hide)
+    layout_by_type_clusters_filtered(model, hide, Some(visible))
 }
 
 pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
+    let layout = layout_by_type_clusters_filtered(model, hide, None);
+    // The projection is built from Lane records (each with its kind_type and
+    // member rank) and routed EdgeGeom arrows, all in the same grouped inputs.
+    let lanes: &[Lane] = &layout.lanes;
+    let edges: &[EdgeGeom] = &layout.edges;
+    debug_assert!(lanes
+        .iter()
+        .all(|lane| lane.kind_type.as_deref() != Some("")));
+    debug_assert!(edges.len() <= layout.cards.len() * layout.cards.len().max(1));
+    debug_assert!(layout.cards.iter().all(|card| card.rank < usize::MAX));
+    layout
+}
+
+fn layout_by_type_clusters_filtered(
+    model: &Model,
+    hide: bool,
+    visible: Option<&BTreeSet<String>>,
+) -> Layout {
     // Visible ids and edge plans exactly as in the flow/lane layouts.
-    let ids = all_visible_ids(model, hide);
-    let plans = if hide {
-        condensed_plans(model)
-    } else {
-        plain_plans(model)
-    };
+    let (ids, plans) = grouped_ids_and_plans(model, hide, visible);
 
     let mut predecessors: BTreeMap<String, BTreeSet<String>> =
         ids.iter().map(|id| (id.clone(), BTreeSet::new())).collect();
@@ -1346,29 +1870,43 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
             bounds,
             zoom_to_fit: ZoomToFit { centre: (cx, cy) },
             lanes: Vec::new(),
+            condensed: hide,
         };
     }
 
+    let sizes: BTreeMap<&str, (f32, f32)> = ids
+        .iter()
+        .map(|id| (id.as_str(), card_size(model, id)))
+        .collect();
+    let size_of = |id: &str| sizes[id];
+    let is_ghost: BTreeMap<&str, bool> = ids
+        .iter()
+        .map(|id| (id.as_str(), model.ghosts.contains_key(id)))
+        .collect();
     // The same grouping key rule as the lane projection: ghosts and
     // empty/whitespace-only kind_type values are untyped.
-    let key_of = |id: &str| -> Option<String> {
-        if model.ghosts.contains_key(id) {
-            None
-        } else {
-            let kind_type = &model.nodes[id].kind_type;
-            if kind_type.trim().is_empty() {
+    let lane_key_of: BTreeMap<&str, Option<String>> = ids
+        .iter()
+        .map(|id| {
+            let key = if model.ghosts.contains_key(id) {
                 None
             } else {
-                Some(kind_type.clone())
-            }
-        }
-    };
+                let kind_type = &model.nodes[id].kind_type;
+                if kind_type.trim().is_empty() {
+                    None
+                } else {
+                    Some(kind_type.clone())
+                }
+            };
+            (id.as_str(), key)
+        })
+        .collect();
     let mut named: BTreeSet<String> = BTreeSet::new();
     let mut has_untyped = false;
     for id in &ids {
-        match key_of(id) {
+        match &lane_key_of[id.as_str()] {
             Some(kind_type) => {
-                named.insert(kind_type);
+                named.insert(kind_type.clone());
             }
             None => has_untyped = true,
         }
@@ -1377,13 +1915,15 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
     if has_untyped {
         lane_keys.push(None);
     }
+    let lane_index_by_key: BTreeMap<Option<String>, usize> = lane_keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (key.clone(), index))
+        .collect();
     let mut lane_members: Vec<Vec<String>> = vec![Vec::new(); lane_keys.len()];
     for id in &ids {
-        let key = key_of(id);
-        let index = lane_keys
-            .iter()
-            .position(|candidate| candidate == &key)
-            .expect("lane key was collected from the visible ids");
+        let key = lane_key_of[id.as_str()].clone();
+        let index = lane_index_by_key[&key];
         lane_members[index].push(id.clone());
     }
 
@@ -1408,12 +1948,12 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
         })
         .collect();
     let row_width = |row: &[String]| -> f32 {
-        row.iter().map(|id| card_size(model, id).0).sum::<f32>()
+        row.iter().map(|id| size_of(id.as_str()).0).sum::<f32>()
             + CLUSTER_CARD_GAP * row.len().saturating_sub(1) as f32
     };
     let row_height = |row: &[String]| -> f32 {
         row.iter()
-            .map(|id| card_size(model, id).1)
+            .map(|id| size_of(id.as_str()).1)
             .fold(0.0_f32, f32::max)
     };
 
@@ -1483,7 +2023,7 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
             let height = row_height(row);
             let mut member_x = rect.x + CLUSTER_PAD;
             for id in row {
-                let (w, h) = card_size(model, id);
+                let (w, h) = size_of(id.as_str());
                 let card_rect = Rect {
                     x: member_x,
                     y: member_y,
@@ -1495,7 +2035,7 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
                     id: id.clone(),
                     rect: card_rect,
                     rank: ranks[id],
-                    ghost: model.ghosts.contains_key(id),
+                    ghost: is_ghost[id.as_str()],
                 });
                 member_x += w + CLUSTER_CARD_GAP;
             }
@@ -1565,56 +2105,15 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
     let ys = route_coordinates(ys);
     let obstacles: Vec<Rect> = cards.iter().map(|card| card.rect).collect();
 
-    let mut edges: Vec<EdgeGeom> = Vec::new();
-    for plan in &plans {
-        let (Some(from), Some(to)) = (rects.get(&plan.from), rects.get(&plan.to)) else {
-            continue;
-        };
-        let start = (from.x + from.w * 0.5, from.bottom());
-        let end = (to.x + to.w * 0.5, to.y);
-        let from_rank = ranks[&plan.from];
-        let to_rank = ranks[&plan.to];
-        let back =
-            plan.flags.cycle || to_rank <= from_rank || to.y < from.bottom() + BACK_THRESHOLD;
-        let path = if back {
-            let waypoint = (outside_x, outside_y);
-            match (
-                route_on_grid(start, waypoint, &xs, &ys, &obstacles),
-                route_on_grid(waypoint, end, &xs, &ys, &obstacles),
-            ) {
-                (Some(mut first), Some(second)) => {
-                    first.extend(second.into_iter().skip(1));
-                    first
-                }
-                _ => vec![
-                    start,
-                    (start.0, outside_y),
-                    waypoint,
-                    (end.0, outside_y),
-                    end,
-                ],
-            }
-        } else {
-            route_on_grid(start, end, &xs, &ys, &obstacles)
-                .unwrap_or_else(|| vec![start, (start.0, end.1), end])
-        };
-        let c1 = path.get(1).copied().unwrap_or(start);
-        let c2 = path
-            .get(path.len().saturating_sub(2))
-            .copied()
-            .unwrap_or(end);
-        edges.push(EdgeGeom {
-            from: plan.from.clone(),
-            to: plan.to.clone(),
-            start,
-            c1,
-            c2,
-            end,
-            path,
-            back,
-            flags: plan.flags,
-        });
-    }
+    let edges: Vec<EdgeGeom> = route_cluster_edges(
+        &plans,
+        &rects,
+        &ranks,
+        &xs,
+        &ys,
+        &obstacles,
+        (outside_x, outside_y),
+    );
 
     // Bounds cover cards, clusters, headers and every routed path, plus a margin.
     let mut min_x = f32::MAX;
@@ -1655,6 +2154,7 @@ pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
         bounds,
         zoom_to_fit: ZoomToFit { centre: (cx, cy) },
         lanes,
+        condensed: hide,
     }
 }
 
@@ -5094,6 +5594,7 @@ mod tests {
             zoom_to_fit: ZoomToFit {
                 centre: (1000., 1000.),
             },
+            condensed: false,
             lanes: vec![
                 Lane {
                     kind_type: Some("alpha".to_string()),

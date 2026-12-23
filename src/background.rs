@@ -278,7 +278,7 @@ fn apply_history_listing(state: &mut AppState, answer: HistoryListResult) {
                     })
                     .unwrap_or_default();
                 if !head.is_empty() {
-                    state.select_history_branch(&branch, &head);
+                    state.select_history_branch_initial(&branch, &head);
                 }
             }
         }
@@ -322,12 +322,13 @@ pub(crate) fn start_history_range(state: &mut AppState) {
     let missing: Vec<EdgeKey> = state
         .history
         .range_edges(&dag)
-        .into_iter()
+        .iter()
         .filter(|edge| {
             !edge.parent().is_working_tree()
                 && !edge.child().is_working_tree()
                 && state.history.cached_layer(edge).is_none()
         })
+        .cloned()
         .collect();
     if missing.is_empty() {
         state.history_range_request = None;
@@ -409,10 +410,11 @@ fn apply_history_range(state: &mut AppState, answer: HistoryRangeAnswer) {
             }
             let dag = state.history.dag();
             let base = state.expansion.expanded().clone();
-            state.history_auto = state
+            let revealed = state
                 .history
                 .reveal(&dag, &base, crate::history::RevealConfig::new(64))
                 .revealed;
+            state.set_history_auto(revealed);
             state.refresh_history_display();
             state.rebuild_layout();
             state.follow_history_focus();
@@ -520,8 +522,19 @@ pub(crate) fn start_diff_compute(state: &mut AppState) {
         from: state.diff.from.clone(),
         to: state.diff.to.clone(),
     };
+    // A new comparison owns the whole loading state: the previous result,
+    // display model, pinned change and text viewer all describe the old sides
+    // and must not paint stale marks while the new answer is in flight.
     state.diff.loading = true;
     state.diff.error = None;
+    state.diff.result = None;
+    state.diff.display_model = None;
+    state.diff.selected = None;
+    state.diff.text = None;
+    state.diff.text_generation += 1;
+    state.diff_text_latest.cancel();
+    state.touch_active_model();
+    state.rebuild_layout();
     let root = state.root.clone();
     let path = path_var();
     let asked = request.clone();
@@ -566,12 +579,14 @@ fn apply_diff_compute(state: &mut AppState, answer: DiffComputeResult) {
             state.diff.display_model =
                 base.map(|model| crate::model::with_removed(&model, &result.from_snapshot));
             state.diff.result = Some(result);
+            state.touch_active_model();
             state.rebuild_layout();
         }
         Err(error) => {
             state.diff.error = Some(error.clone());
             state.diff.result = None;
             state.diff.display_model = None;
+            state.touch_active_model();
             // The refusal is visible three ways: the changelist's own red
             // line, the bottom feedback notice, and a `diff` entry in the
             // drawer's Outputs (no argv, no exit code, the refusal as stderr).

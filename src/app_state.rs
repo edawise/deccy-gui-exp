@@ -5,9 +5,11 @@
 //! in this module (`src/ui` does that), and background plumbing lives behind
 //! the type aliases in `src/background.rs`.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender};
 
 use crate::actions::Run;
@@ -23,6 +25,10 @@ use crate::diff_engine::{DiffLine, DiffRequest, DiffResult, DiffSide};
 use crate::editor_state::EditorState;
 use crate::expansion::ExpansionState;
 use crate::field::Field;
+use crate::graph_cache::{
+    read_cache, write_cache, GraphCache, NeighbourhoodKey, SettingsKey, VisibleIdsKey,
+    VisibleKey,
+};
 use crate::history::{RevealConfig, RevisionId};
 use crate::history_view::{
     side_from_revision, HistoryListing, HistoryVersionEntry, HistoryVersions, HistoryView,
@@ -125,6 +131,9 @@ pub(crate) struct HistoryLens {
     pub(crate) display_model: Option<Model>,
     pub(crate) text: Option<TextDiffView>,
     pub(crate) text_generation: u64,
+    /// Whether the lens' async answer should recentre the graph (initial
+    /// startup listing never pans the first frame).
+    pub(crate) follow: bool,
 }
 
 /// Diff pane state: the requested sides, the history list and the last answered
@@ -398,6 +407,12 @@ pub(crate) struct AppState {
     pub(crate) history: HistoryView,
     pub(crate) history_lens: Option<HistoryLens>,
     pub(crate) history_auto: BTreeSet<String>,
+    /// Bumped whenever `history_auto` changes.
+    pub(crate) history_auto_rev: u64,
+    /// Bumped whenever the active/displayed model can have changed.
+    pub(crate) active_model_rev: u64,
+    /// Derived graph visibility/order/adjacency/search caches.
+    pub(crate) graph_cache: RefCell<GraphCache>,
     pub(crate) history_versions: Option<HistoryVersions>,
     pub(crate) history_lens_serial: u64,
     pub(crate) history_request: Option<crate::history::RequestId>,
@@ -471,6 +486,9 @@ impl Default for AppState {
             history: HistoryView::new(),
             history_lens: None,
             history_auto: BTreeSet::new(),
+            history_auto_rev: 0,
+            active_model_rev: 0,
+            graph_cache: RefCell::new(GraphCache::default()),
             history_versions: None,
             history_lens_serial: 0,
             history_request: None,
@@ -539,8 +557,33 @@ impl AppState {
         };
         state.load_settings();
         state.reload();
-        crate::background::start_history_listing(&mut state);
         state
+    }
+
+    /// Synchronous history bootstrap for waker-less unit tests; the real app
+    /// starts the same work asynchronously from `background::setup`.
+    pub(crate) fn bootstrap_history(&mut self) {
+        if matches!(self.history.listing(), HistoryListing::Idle) {
+            crate::background::start_history_listing(self);
+        }
+    }
+
+    pub(crate) fn touch_active_model(&mut self) {
+        self.active_model_rev = self.active_model_rev.wrapping_add(1);
+    }
+
+    pub(crate) fn set_history_auto(&mut self, revealed: BTreeSet<String>) {
+        if self.history_auto != revealed {
+            self.history_auto = revealed;
+            self.history_auto_rev = self.history_auto_rev.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn clear_history_auto(&mut self) {
+        if !self.history_auto.is_empty() {
+            self.history_auto.clear();
+            self.history_auto_rev = self.history_auto_rev.wrapping_add(1);
+        }
     }
 
     fn load_settings(&mut self) {
@@ -613,12 +656,24 @@ impl AppState {
             if let Some(display) = &self.diff.display_model {
                 return Some(display);
             }
-        } else if let Some(lens) = &self.history_lens {
+            // A revision side while loading or after a refusal has no answered
+            // model: never fall back to the working tree behind it.
+            return if matches!(self.basis(), Basis::WorkingTree) {
+                self.model.as_ref()
+            } else {
+                None
+            };
+        }
+        if let Some(lens) = &self.history_lens {
             if let Some(display) = &lens.display_model {
                 return Some(display);
             }
         }
-        self.model.as_ref()
+        if matches!(self.basis(), Basis::WorkingTree) {
+            self.model.as_ref()
+        } else {
+            None
+        }
     }
 
     /// The comparison the canvas paints: Compare when open, otherwise the history lens.
@@ -639,25 +694,24 @@ impl AppState {
         }
     }
 
-    /// Which side the canvas is showing: Compare answers from its landed result;
-    /// the history lens names its focused revision immediately.
+    /// Which side the canvas is showing: Compare names its requested `to` side
+    /// immediately (the landed result describes that same side once it arrives),
+    /// and the history lens names its focused revision immediately.
     pub(crate) fn basis(&self) -> Basis {
-        if let Some(result) = self.diff.result.as_ref() {
-            if matches!(result.to, DiffSide::Revision(_)) {
-                return Basis::Revision(result.to.label());
-            }
-            return Basis::WorkingTree;
+        if self.diff.open {
+            return match &self.diff.to {
+                DiffSide::Revision(_) => Basis::Revision(self.diff.to.label()),
+                DiffSide::WorkingTree => Basis::WorkingTree,
+            };
         }
-        if !self.diff.open {
-            if let Some(lens) = self.history_lens.as_ref() {
-                if let DiffSide::Revision(revision) = &lens.request.to {
-                    return Basis::Revision(revision.clone());
-                }
+        if let Some(lens) = self.history_lens.as_ref() {
+            if let DiffSide::Revision(revision) = &lens.request.to {
+                return Basis::Revision(revision.clone());
             }
-            if !self.history.allows_mutation() {
-                if let RevisionId::Commit(revision) = self.history.focus() {
-                    return Basis::Revision(revision);
-                }
+        }
+        if !self.history.allows_mutation() {
+            if let RevisionId::Commit(revision) = self.history.focus() {
+                return Basis::Revision(revision);
             }
         }
         Basis::WorkingTree
@@ -682,56 +736,260 @@ impl AppState {
 
     /// The expansion state actually laid out: the user's base expansion plus
     /// the history lens' temporary ancestor reveal.
-    pub(crate) fn effective_expansion(&self) -> ExpansionState {
-        if self.history_auto.is_empty() {
+    pub(crate) fn effective_expansion(&self) -> Rc<ExpansionState> {
+        let key = (self.expansion.revision(), self.history_auto_rev);
+        if let Some(cached) = read_cache(&self.graph_cache, |cache| cache.expansion.get(&key)) {
+            return cached;
+        }
+        let value = Rc::new(if self.history_auto.is_empty() {
             self.expansion.clone()
         } else {
             self.expansion.union(&self.history_auto)
+        });
+        write_cache(&self.graph_cache, |cache| {
+            cache.expansion.set(key, value.clone())
+        });
+        value
+    }
+
+    fn settings_key(&self) -> SettingsKey {
+        SettingsKey::new(&self.settings)
+    }
+
+    fn visible_key(&self) -> VisibleKey {
+        VisibleKey {
+            model_rev: self.active_model_rev,
+            settings: self.settings_key(),
+            expansion_rev: self.expansion.revision(),
+            history_auto_rev: self.history_auto_rev,
+            diff_active: self.active_result().is_some(),
         }
     }
 
     /// Ids the graph currently draws: expansion decides which decisions (and
     /// their connector/ghost paths) are present, then connectors follow the
     /// hide-evaluation setting.
-    pub(crate) fn graph_visible_nodes(&self) -> std::collections::BTreeSet<String> {
-        let Some(model) = self.active_model() else {
-            return Default::default();
-        };
-        let hide = self.settings.hide_evaluation;
-        let diff_active = self.active_result().is_some();
+    pub(crate) fn graph_visible_nodes(&self) -> Rc<BTreeSet<String>> {
+        let key = self.visible_key();
+        if let Some(cached) =
+            read_cache(&self.graph_cache, |cache| cache.visible_nodes.get(&key))
+        {
+            return cached;
+        }
         let expansion = self.effective_expansion();
-        crate::expansion::effective_visible_nodes(model, &expansion, hide, diff_active)
+        let value = match self.active_model() {
+            Some(model) => Rc::new(crate::expansion::effective_visible_nodes(
+                model,
+                &expansion,
+                key.settings.hide_evaluation,
+                key.diff_active,
+            )),
+            None => Rc::new(BTreeSet::new()),
+        };
+        write_cache(&self.graph_cache, |cache| {
+            cache.visible_nodes.set(key, value.clone())
+        });
+        value
+    }
+
+    /// Store nodes in rail order with hidden evaluation connectors dropped.
+    pub(crate) fn cached_store_order(&self) -> Rc<Vec<String>> {
+        let key = (self.active_model_rev, self.settings_key());
+        if let Some(cached) =
+            read_cache(&self.graph_cache, |cache| cache.store_order.get(&key))
+        {
+            return cached;
+        }
+        let value = Rc::new(match self.active_model() {
+            Some(model) => model
+                .order
+                .iter()
+                .filter(|id| model.nodes.contains_key(*id))
+                .filter(|id| {
+                    !key.1.hide_evaluation
+                        || model.nodes[*id].kind != deccy::record::Kind::Connector
+                })
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        });
+        write_cache(&self.graph_cache, |cache| {
+            cache.store_order.set(key, value.clone())
+        });
+        value
+    }
+
+    /// Store order narrowed to currently visible cards.
+    pub(crate) fn cached_selectable_order(&self) -> Rc<Vec<String>> {
+        let key = self.visible_key();
+        if let Some(cached) =
+            read_cache(&self.graph_cache, |cache| cache.selectable_order.get(&key))
+        {
+            return cached;
+        }
+        let visible = self.graph_visible_nodes();
+        let value: Rc<Vec<String>> = Rc::new(
+            self.cached_store_order()
+                .iter()
+                .filter(|id| visible.contains(*id))
+                .cloned()
+                .collect(),
+        );
+        write_cache(&self.graph_cache, |cache| {
+            cache.selectable_order.set(key, value.clone())
+        });
+        value
+    }
+
+    fn cached_search_index(&self) -> Rc<std::collections::BTreeMap<String, crate::graph_cache::SearchHaystack>> {
+        let key = self.active_model_rev;
+        if let Some(cached) =
+            read_cache(&self.graph_cache, |cache| cache.search_index.get(&key))
+        {
+            return cached;
+        }
+        let value = Rc::new(match self.active_model() {
+            Some(model) => GraphCache::search_index_for(model),
+            None => Default::default(),
+        });
+        write_cache(&self.graph_cache, |cache| {
+            cache.search_index.set(key, value.clone())
+        });
+        value
+    }
+
+    /// Whether `id` matches an already lowercased search query.
+    pub(crate) fn search_matches(&self, id: &str, query_lower: &str) -> bool {
+        self.cached_search_index()
+            .get(id)
+            .is_some_and(|haystack| haystack.matches(query_lower))
+    }
+
+    /// Visible selectable order narrowed by the search query and filters.
+    pub(crate) fn cached_visible_ids(&self) -> Rc<Vec<String>> {
+        let key = VisibleIdsKey {
+            visible: self.visible_key(),
+            selection: self.selection.clone(),
+            filters: self.panels.filters,
+            search: self.panels.search.clone(),
+        };
+        if let Some(cached) =
+            read_cache(&self.graph_cache, |cache| cache.visible_ids.get(&key))
+        {
+            return cached;
+        }
+        let query = self.panels.search.trim().to_lowercase();
+        let index = self.cached_search_index();
+        let value = Rc::new(match self.active_model() {
+            Some(model) => self
+                .cached_selectable_order()
+                .iter()
+                .filter(|id| self.panels.filters.matches(model, id))
+                .filter(|id| {
+                    query.is_empty()
+                        || index
+                            .get(*id)
+                            .is_some_and(|haystack| haystack.matches(&query))
+                })
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        });
+        write_cache(&self.graph_cache, |cache| {
+            cache.visible_ids.set(key, value.clone())
+        });
+        value
+    }
+
+    fn cached_adjacency(&self) -> Rc<std::collections::BTreeMap<String, BTreeSet<String>>> {
+        let key = self.active_model_rev;
+        if let Some(cached) =
+            read_cache(&self.graph_cache, |cache| cache.adjacency.get(&key))
+        {
+            return cached;
+        }
+        let value = Rc::new(match self.active_model() {
+            Some(model) => GraphCache::adjacency_for(model),
+            None => Default::default(),
+        });
+        write_cache(&self.graph_cache, |cache| {
+            cache.adjacency.set(key, value.clone())
+        });
+        value
+    }
+
+    /// Union of the visible neighbourhoods of every selected id.
+    pub(crate) fn cached_selected_neighbourhood(&self) -> Option<Rc<BTreeSet<String>>> {
+        let key = NeighbourhoodKey {
+            model_rev: self.active_model_rev,
+            settings: self.settings_key(),
+            selection: self.selection.clone(),
+        };
+        if let Some(cached) =
+            read_cache(&self.graph_cache, |cache| cache.neighbourhood.get(&key))
+        {
+            return cached;
+        }
+        let value = match self.active_model() {
+            Some(model) => GraphCache::neighbourhood_for(
+                model,
+                &self.selection,
+                key.settings.hide_evaluation,
+                &self.cached_adjacency(),
+            )
+            .map(Rc::new),
+            None => {
+                if self.selection.is_empty() {
+                    None
+                } else {
+                    Some(Rc::new(BTreeSet::new()))
+                }
+            }
+        };
+        write_cache(&self.graph_cache, |cache| {
+            cache.neighbourhood.set(key, value.clone())
+        });
+        value
     }
 
     /// Rebuild the graph layout from the current model, expansion and settings.
     /// Manual drag positions survive by id for the flow layout.
     pub(crate) fn rebuild_layout(&mut self) {
-        let Some(model) = self.active_model().cloned() else {
+        if self.active_model().is_none() {
             self.layout = None;
             return;
-        };
-        let hide = self.settings.hide_evaluation;
-        let visible = self.graph_visible_nodes();
-        self.layout = Some(if self.settings.group_by_type {
-            match self.settings.group_layout {
-                GroupLayout::Lanes => layout::layout_by_type_with_visible(&model, hide, &visible),
-                GroupLayout::Clusters => {
-                    layout::layout_by_type_clusters_with_visible(&model, hide, &visible)
+        }
+        let built = {
+            let model = self
+                .active_model()
+                .expect("active model checked above");
+            let hide = self.settings.hide_evaluation;
+            let visible = self.graph_visible_nodes();
+            let layout = if self.settings.group_by_type {
+                match self.settings.group_layout {
+                    GroupLayout::Lanes => {
+                        layout::layout_by_type_with_visible(model, hide, &visible)
+                    }
+                    GroupLayout::Clusters => {
+                        layout::layout_by_type_clusters_with_visible(model, hide, &visible)
+                    }
                 }
-            }
-        } else {
-            // The flow layout must obey the same connector/evaluation hiding as
-            // the rail and the grouped layouts, and honour dragged positions.
-            layout::layout_visible_with(&model, &self.graph.positions, hide, &visible)
-        });
-        // A stale selection pointing at a now-hidden node is reconciled away.
-        let order: Vec<String> = model
-            .order
-            .iter()
-            .filter(|id| visible.contains(*id))
-            .cloned()
-            .collect();
-        self.selection.retain(&order);
+            } else {
+                // The flow layout must obey the same connector/evaluation hiding
+                // as the rail and the grouped layouts, and honour dragged positions.
+                layout::layout_visible_with(model, &self.graph.positions, hide, &visible)
+            };
+            // A stale selection pointing at a now-hidden node is reconciled away.
+            let order: Vec<String> = model
+                .order
+                .iter()
+                .filter(|id| visible.contains(*id))
+                .cloned()
+                .collect();
+            (layout, order)
+        };
+        self.layout = Some(built.0);
+        self.selection.retain(&built.1);
         self.refresh_rationale_cache();
     }
 
@@ -857,6 +1115,7 @@ impl AppState {
             match loaded.result {
                 Ok(model) => {
                     self.applied_generation = loaded.generation;
+                    self.touch_active_model();
                     // The model changed: cached prose from the previous model
                     // must never answer under the new generation.
                     self.rationale_cache = None;
@@ -877,7 +1136,7 @@ impl AppState {
                         self.history_request = None;
                         self.history_range_request = None;
                         self.history_range_rx = None;
-                        self.history_auto.clear();
+                        self.clear_history_auto();
                         self.history_lens_latest.cancel();
                     }
                     self.model = Some(model);
@@ -910,6 +1169,7 @@ impl AppState {
                         self.model = None;
                         self.layout = None;
                         self.load_error = Some(error);
+                        self.touch_active_model();
                     }
                 }
             }
@@ -1075,7 +1335,7 @@ impl AppState {
     }
 
     /// Affected paths in the current history range, metadata only.
-    pub(crate) fn history_paths(&self) -> Vec<crate::history_view::HistoryPath> {
+    pub(crate) fn history_paths(&self) -> Rc<Vec<crate::history_view::HistoryPath>> {
         self.history.range_paths(&self.history.dag())
     }
 
@@ -1084,16 +1344,20 @@ impl AppState {
     pub(crate) fn select_history_path(&mut self, path: &str) {
         let Some(entry) = self
             .history_paths()
-            .into_iter()
+            .iter()
             .find(|entry| entry.path == path)
+            .cloned()
         else {
             return;
         };
-        if let Some(model) = self.model.clone() {
+        let next_expansion = self.model.as_ref().map(|model| {
             let base = self.expansion.clone();
             let mut targets = BTreeSet::new();
             targets.insert(entry.node.clone());
-            self.expansion = crate::expansion::reveal_for_search(&model, &base, &targets);
+            crate::expansion::reveal_for_search(model, &base, &targets)
+        });
+        if let Some(next) = next_expansion {
+            self.expansion = next;
         }
         self.rebuild_layout();
         let order = crate::ui::selectable_order(self);
@@ -1114,6 +1378,14 @@ impl AppState {
     pub(crate) fn select_history_branch(&mut self, branch: &str, head: &str) {
         if self.history.select_branch(branch, head) {
             self.apply_history_focus();
+        }
+    }
+
+    /// Auto-select the initial branch from the first async listing without
+    /// recentring the graph underneath the user.
+    pub(crate) fn select_history_branch_initial(&mut self, branch: &str, head: &str) {
+        if self.history.select_branch(branch, head) {
+            self.apply_history_focus_with_follow(false);
         }
     }
 
@@ -1291,35 +1563,48 @@ impl AppState {
             .and_then(|lens| lens.result.clone())
         else {
             if let Some(lens) = self.history_lens.as_mut() {
-                lens.display_model = None;
-            }
-            return;
-        };
-        let Some(working) = self.model.clone() else {
-            if let Some(lens) = self.history_lens.as_mut() {
-                lens.display_model = None;
+                if lens.display_model.take().is_some() {
+                    self.touch_active_model();
+                }
             }
             return;
         };
         let revision_basis = matches!(self.basis(), Basis::Revision(_));
         let display = if revision_basis {
+            let Some(working) = self.model.as_ref() else {
+                if let Some(lens) = self.history_lens.as_mut() {
+                    if lens.display_model.take().is_some() {
+                        self.touch_active_model();
+                    }
+                }
+                return;
+            };
             let base =
                 Model::from_snapshot(&working.root, &result.to_snapshot, working.vcs);
-            crate::model::with_removed(&base, &result.from_snapshot)
+            Some(crate::model::with_removed(&base, &result.from_snapshot))
         } else {
-            working
+            // The working model is already the active model; no clone needed.
+            None
         };
         if let Some(lens) = self.history_lens.as_mut() {
-            lens.display_model = Some(display);
+            if lens.display_model.as_ref() != display.as_ref() {
+                lens.display_model = display;
+                self.touch_active_model();
+            }
         }
     }
 
     /// Recompute the lens and temporary reveal from the current history focus.
     pub(crate) fn apply_history_focus(&mut self) {
+        self.apply_history_focus_with_follow(true);
+    }
+
+    fn apply_history_focus_with_follow(&mut self, follow: bool) {
+        self.touch_active_model();
         let dag = self.history.dag();
         let base = self.expansion.expanded().clone();
         let reveal = self.history.reveal(&dag, &base, RevealConfig::new(64));
-        self.history_auto = reveal.revealed;
+        self.set_history_auto(reveal.revealed);
 
         let anchored = self
             .history
@@ -1376,7 +1661,9 @@ impl AppState {
             }
             self.refresh_history_display();
             self.rebuild_layout();
-            self.follow_history_focus();
+            if follow {
+                self.follow_history_focus();
+            }
             return;
         }
 
@@ -1389,6 +1676,7 @@ impl AppState {
             display_model: None,
             text: None,
             text_generation: 0,
+            follow,
         };
         self.history_request = None;
         if lens.result.is_some() {
@@ -1413,7 +1701,9 @@ impl AppState {
         }
         self.refresh_history_display();
         self.rebuild_layout();
-        self.follow_history_focus();
+        if follow {
+            self.follow_history_focus();
+        }
     }
 
     /// Apply one history lens answer; a superseded generation writes nothing.
@@ -1422,12 +1712,17 @@ impl AppState {
         generation: u64,
         outcome: Result<DiffResult, String>,
     ) {
+        let matches = self
+            .history_lens
+            .as_ref()
+            .is_some_and(|lens| lens.generation == generation);
+        if !matches {
+            return;
+        }
+        self.touch_active_model();
         let Some(lens) = self.history_lens.as_mut() else {
             return;
         };
-        if lens.generation != generation {
-            return;
-        }
         lens.loading = false;
         match outcome {
             Ok(result) => {
@@ -1451,11 +1746,14 @@ impl AppState {
                 }
                 let dag = self.history.dag();
                 let base = self.expansion.expanded().clone();
-                self.history_auto =
-                    self.history.reveal(&dag, &base, RevealConfig::new(64)).revealed;
+                let revealed = self.history.reveal(&dag, &base, RevealConfig::new(64)).revealed;
+                self.set_history_auto(revealed);
+                let follow = self.history_lens.as_ref().is_some_and(|lens| lens.follow);
                 self.refresh_history_display();
                 self.rebuild_layout();
-                self.follow_history_focus();
+                if follow {
+                    self.follow_history_focus();
+                }
             }
             Err(error) => {
                 lens.error = Some(error);
@@ -1543,6 +1841,7 @@ impl AppState {
         self.diff.history.clear();
         self.diff.history_error = None;
         self.diff.history_loading = true;
+        self.touch_active_model();
         self.rebuild_layout();
         background::start_diff_history(self);
         background::start_diff_default(self);
@@ -1568,6 +1867,7 @@ impl AppState {
         self.diff_compute_latest.cancel();
         self.diff_text_latest.cancel();
         self.diff_default_latest.cancel();
+        self.touch_active_model();
         self.refresh_history_display();
         self.rebuild_layout();
     }

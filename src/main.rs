@@ -28,6 +28,7 @@ mod editor_state;
 mod expansion;
 mod field;
 mod graph;
+mod graph_cache;
 mod history;
 mod history_view;
 mod layout;
@@ -224,3 +225,7 @@ mod conflict_core_tests;
 mod conflict_resolve_tests;
 #[cfg(test)]
 mod history_tests;
+#[cfg(test)]
+mod stage1a_tests;
+#[cfg(test)]
+mod stage1a_judge_tests;

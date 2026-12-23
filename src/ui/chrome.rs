@@ -161,7 +161,8 @@ pub fn left_rail(state: &AppState, t: &Theme) -> El {
     // Nodes present in the store but hidden by collapsed decisions: listed
     // quietly below the rail so a collapsed graph still says what it holds.
     let hidden: Vec<String> = super::store_order(state)
-        .into_iter()
+        .iter()
+        .cloned()
         .filter(|id| !shown.contains(id))
         .filter(|id| {
             state
@@ -196,7 +197,8 @@ pub fn left_rail(state: &AppState, t: &Theme) -> El {
             .padding(10.0),
         );
     }
-    for id in ids {
+    for id in ids.iter() {
+        let id = id.clone();
         let Some(model) = &state.model else { continue };
         let Some(node) = model.nodes.get(&id) else {
             continue;

@@ -23,6 +23,8 @@ pub(crate) mod terminal_view;
 pub(crate) mod theme;
 mod widgets;
 
+use std::rc::Rc;
+
 use rune::{col, el, row, Cx, El, KeyEvent, QuitResponse, Tx};
 
 use crate::app_state::AppState;
@@ -125,48 +127,19 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 /// Real store nodes in left-rail order that the graph currently draws, with
 /// connectors dropped while they are hidden. This is the order selection
 /// operations and `j`/`k` walk.
-pub(crate) fn selectable_order(state: &AppState) -> Vec<String> {
-    let visible = state.graph_visible_nodes();
-    store_order(state)
-        .into_iter()
-        .filter(|id| visible.contains(id))
-        .collect()
+pub(crate) fn selectable_order(state: &AppState) -> Rc<Vec<String>> {
+    state.cached_selectable_order()
 }
 
 /// Every real store node the rail would list if expansion did not hide any:
 /// store order, connectors dropped while evaluation is hidden.
-pub(crate) fn store_order(state: &AppState) -> Vec<String> {
-    let Some(model) = state.active_model() else {
-        return Vec::new();
-    };
-    model
-        .order
-        .iter()
-        .filter(|id| model.nodes.contains_key(*id))
-        .filter(|id| {
-            !state.settings.hide_evaluation
-                || model.nodes[*id].kind != deccy::record::Kind::Connector
-        })
-        .cloned()
-        .collect()
+pub(crate) fn store_order(state: &AppState) -> Rc<Vec<String>> {
+    state.cached_store_order()
 }
 
 /// `selectable_order` narrowed by the search query and spotlight filters.
-pub(crate) fn visible_ids(state: &AppState) -> Vec<String> {
-    let query = state.panels.search.trim().to_lowercase();
-    let Some(model) = state.active_model() else {
-        return Vec::new();
-    };
-    selectable_order(state)
-        .into_iter()
-        .filter(|id| state.panels.filters.matches(model, id))
-        .filter(|id| {
-            if query.is_empty() {
-                return true;
-            }
-            node_matches(model, id, &query)
-        })
-        .collect()
+pub(crate) fn visible_ids(state: &AppState) -> Rc<Vec<String>> {
+    state.cached_visible_ids()
 }
 
 pub(crate) fn node_matches(model: &Model, id: &str, query: &str) -> bool {

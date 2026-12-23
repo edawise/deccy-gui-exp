@@ -25,6 +25,7 @@
 #![allow(dead_code)] // Pure core stage: the graph UI adopts these APIs in a later stage.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 
 // ---------------------------------------------------------------------------
 // Revisions and timelines
@@ -69,6 +70,19 @@ impl HistoryDag {
             id.to_string(),
             parents.iter().map(|parent| parent.to_string()).collect(),
         );
+    }
+
+    /// A content fingerprint of the described revision graph. Callers that
+    /// cache DAG-dependent derivations key on this value instead of an object
+    /// address, so a DAG mutated in place at the same address still invalidates.
+    pub fn fingerprint(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.parents.len().hash(&mut hasher);
+        for (id, parents) in &self.parents {
+            id.hash(&mut hasher);
+            parents.hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     /// The parents of `id`, first parent first, or `None` when it is not described.
