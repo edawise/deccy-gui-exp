@@ -5,7 +5,7 @@
 //! projection is `screen = world * zoom + pan`, with screen coordinates local
 //! to the graph canvas.
 
-use crate::layout::{Rect, ZoomToFit};
+use crate::layout::{EdgeFlags, Layout, Rect, ZoomToFit};
 
 /// Upper bound for the wheel-zoom factor of one step, so a hostile delta can
 /// never overflow the viewport arithmetic.
@@ -132,6 +132,118 @@ impl Viewport {
             ),
             zoom: self.zoom,
         }
+    }
+}
+
+
+/// World-space graph geometry for the canvas shape layer.
+///
+/// All coordinates are local to the world container: the layout's world bounds
+/// are translated to `(0, 0)` so the container can sit at the canvas origin,
+/// scale about `(0, 0)` and pan with a live offset while preserving
+/// `screen = world * zoom + pan`.
+#[derive(Debug, Clone)]
+pub struct WorldGeometry {
+    pub width: f32,
+    pub height: f32,
+    pub lanes: Vec<WorldLane>,
+    pub edges: Vec<WorldEdge>,
+    pub cards: Vec<WorldCard>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorldLane {
+    pub rect: Rect,
+    pub kind_type: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorldEdge {
+    pub from: String,
+    pub to: String,
+    /// Pre-sampled polyline in world-local coordinates, endpoints included.
+    pub points: Vec<[f32; 2]>,
+    /// Pre-computed arrowhead triangle at the edge end.
+    pub arrow: [[f32; 2]; 3],
+    pub flags: EdgeFlags,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorldCard {
+    pub id: String,
+    pub rect: Rect,
+    pub ghost: bool,
+}
+
+/// Pre-compute the world-space shape geometry once per layout revision: lanes,
+/// sampled edge polylines, arrowheads and card rects, all translated by
+/// `-bounds.origin` so the world container can be placed at `(0, 0)`.
+pub fn world_geometry(layout: &Layout, arrow_size: f32) -> WorldGeometry {
+    let ox = layout.bounds.x;
+    let oy = layout.bounds.y;
+    let local = |rect: &Rect| Rect {
+        x: rect.x - ox,
+        y: rect.y - oy,
+        w: rect.w,
+        h: rect.h,
+    };
+    let lanes = layout
+        .lanes
+        .iter()
+        .map(|lane| WorldLane {
+            rect: local(&lane.rect),
+            kind_type: lane.kind_type.clone(),
+        })
+        .collect();
+    let edges = layout
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let points: Vec<[f32; 2]> = if edge.path.is_empty() {
+                cubic_points(edge.start, edge.c1, edge.c2, edge.end, 20)
+                    .into_iter()
+                    .map(|(x, y)| [x - ox, y - oy])
+                    .collect()
+            } else {
+                edge.path
+                    .iter()
+                    .map(|(x, y)| [x - ox, y - oy])
+                    .collect()
+            };
+            if points.len() < 2 {
+                return None;
+            }
+            let last = points[points.len() - 1];
+            let prev = points[points.len() - 2];
+            let arrow = arrowhead((last[0], last[1]), (prev[0], prev[1]), arrow_size);
+            Some(WorldEdge {
+                from: edge.from.clone(),
+                to: edge.to.clone(),
+                points,
+                arrow: [
+                    [arrow[0].0, arrow[0].1],
+                    [arrow[1].0, arrow[1].1],
+                    [arrow[2].0, arrow[2].1],
+                ],
+                flags: edge.flags,
+            })
+        })
+        .collect();
+    let cards = layout
+        .cards
+        .iter()
+        .map(|card| WorldCard {
+            id: card.id.clone(),
+            rect: local(&card.rect),
+            ghost: card.ghost,
+        })
+        .collect();
+    WorldGeometry {
+        width: layout.bounds.w.max(1.0),
+        height: layout.bounds.h.max(1.0),
+        lanes,
+        edges,
+        cards,
     }
 }
 

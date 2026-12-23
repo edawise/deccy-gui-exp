@@ -198,9 +198,8 @@ pub fn left_rail(state: &AppState, t: &Theme) -> El {
         );
     }
     for id in ids.iter() {
-        let id = id.clone();
         let Some(model) = &state.model else { continue };
-        let Some(node) = model.nodes.get(&id) else {
+        let Some(node) = model.nodes.get(id) else {
             continue;
         };
         let is_selected = selected.as_deref() == Some(id.as_str());
@@ -208,66 +207,79 @@ pub fn left_rail(state: &AppState, t: &Theme) -> El {
             deccy::record::Kind::Decision => "decision",
             deccy::record::Kind::Connector => "connector",
         };
-        let mut flags = Vec::new();
-        if node.bad.stale > 0 {
-            flags.push(format!("stale {}", node.bad.stale));
-        }
-        if node.bad.drift > 0 {
-            flags.push(format!("drift {}", node.bad.drift));
-        }
-        let row = row()
-            .key(format!("rail-{id}"))
-            .w_full()
-            .min_h(38.0)
-            .px(8.0)
-            .py(5.0)
-            .gap(8.0)
-            .items_center()
-            .radius(5.0)
-            .fill(if is_selected { t.selection } else { t.base.bg })
-            .on_press(move |s: &mut AppState| {
-                let order = super::selectable_order(s);
-                s.selection.select_only(&id, &order);
-                s.graph.focused = Some(id.clone());
-                s.refresh_rationale_cache();
-            })
-            .child(
-                col()
-                    .gap(1.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .items_center()
-                            .child(
-                                text(node.short.clone())
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.accent),
-                            )
-                            .child(
-                                text(kind)
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.base.text_secondary),
-                            ),
-                    )
-                    .child(
-                        text(if node.title.is_empty() {
-                            "(untitled)".to_string()
-                        } else {
-                            node.title.clone()
-                        })
-                        .font(type_::BODY)
-                        .color(t.base.text)
-                        .truncate(),
-                    ),
-            )
-            .child(if flags.is_empty() {
-                el().w(0.0)
-            } else {
-                badge(&flags.join(" · "), t.warn, t)
-            });
-        list = list.child(row);
+        // Memoize each rail row so unrelated shell rebuilds (search typing,
+        // canvas hover) do not recreate every row's text tree. Handlers only
+        // capture the node id and read selection order from state.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        is_selected.hash(&mut hasher);
+        kind.hash(&mut hasher);
+        node.short.hash(&mut hasher);
+        node.title.hash(&mut hasher);
+        node.bad.stale.hash(&mut hasher);
+        node.bad.drift.hash(&mut hasher);
+        let version = hasher.finish();
+        list = list.child(rune::memo(format!("rail-{}", id), version, || {
+            let press_id = id.clone();
+            let mut flags = Vec::new();
+            if node.bad.stale > 0 {
+                flags.push(format!("stale {}", node.bad.stale));
+            }
+            if node.bad.drift > 0 {
+                flags.push(format!("drift {}", node.bad.drift));
+            }
+            row()
+                .w_full()
+                .min_h(38.0)
+                .px(8.0)
+                .py(5.0)
+                .gap(8.0)
+                .items_center()
+                .radius(5.0)
+                .fill(if is_selected { t.selection } else { t.base.bg })
+                .on_press(move |s: &mut AppState| {
+                    let order = super::selectable_order(s);
+                    s.selection.select_only(&press_id, &order);
+                    s.graph.focused = Some(press_id.clone());
+                    s.refresh_rationale_cache();
+                })
+                .child(
+                    col()
+                        .gap(1.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .items_center()
+                                .child(
+                                    text(node.short.clone())
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.accent),
+                                )
+                                .child(
+                                    text(kind)
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.base.text_secondary),
+                                ),
+                        )
+                        .child(
+                            text(if node.title.is_empty() {
+                                "(untitled)".to_string()
+                            } else {
+                                node.title.clone()
+                            })
+                            .font(type_::BODY)
+                            .color(t.base.text)
+                            .truncate(),
+                        ),
+                )
+                .child(if flags.is_empty() {
+                    el().w(0.0)
+                } else {
+                    badge(&flags.join(" · "), t.warn, t)
+                })
+        }));
     }
     if !hidden.is_empty() {
         list = list.child(
@@ -283,6 +295,11 @@ pub fn left_rail(state: &AppState, t: &Theme) -> El {
                         .color(t.base.text_secondary),
                 ),
         );
+        let expandable = state
+            .model
+            .as_ref()
+            .map(crate::expansion::expandable_decisions)
+            .unwrap_or_default();
         for id in hidden {
             let Some(model) = &state.model else {
                 break;
@@ -290,53 +307,61 @@ pub fn left_rail(state: &AppState, t: &Theme) -> El {
             let Some(node) = model.nodes.get(&id) else {
                 continue;
             };
-            let mut row = row()
-                .key(format!("hidden-{id}"))
-                .w_full()
-                .min_h(26.0)
-                .px(8.0)
-                .gap(6.0)
-                .items_center()
-                .radius(5.0)
-                .opacity(0.65)
-                .child(
-                    text(node.short.clone())
-                        .font(type_::MONO_CAPTION)
-                        .color(t.base.text_secondary),
-                )
-                .child(
-                    text(if node.title.is_empty() {
-                        "(untitled)".to_string()
-                    } else {
-                        node.title.clone()
-                    })
-                    .font(type_::BODY)
-                    .color(t.base.text_secondary)
-                    .truncate(),
-                );
-            if crate::expansion::is_expandable(model, &id) {
+            let can_expand = expandable.contains(&id);
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            use std::hash::{Hash, Hasher};
+            can_expand.hash(&mut hasher);
+            node.short.hash(&mut hasher);
+            node.title.hash(&mut hasher);
+            let version = hasher.finish();
+            list = list.child(rune::memo(format!("hidden-{id}"), version, || {
                 let reveal_id = id.clone();
-                row = row.child(
-                    el().key(format!("expand-{id}"))
-                        .size(18.0, 18.0)
-                        .radius(9.0)
-                        .center()
-                        .fill(t.raised)
-                        .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
-                            let next = s.model.as_ref().map(|model| {
-                                let mut targets = std::collections::BTreeSet::new();
-                                targets.insert(reveal_id.clone());
-                                crate::expansion::reveal_for_search(model, &s.expansion, &targets)
-                            });
-                            if let Some(next) = next {
-                                s.expansion = next;
-                                s.rebuild_layout();
-                            }
+                let mut row = row()
+                    .w_full()
+                    .min_h(26.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .items_center()
+                    .radius(5.0)
+                    .opacity(0.65)
+                    .child(
+                        text(node.short.clone())
+                            .font(type_::MONO_CAPTION)
+                            .color(t.base.text_secondary),
+                    )
+                    .child(
+                        text(if node.title.is_empty() {
+                            "(untitled)".to_string()
+                        } else {
+                            node.title.clone()
                         })
-                        .child(text("+").font(type_::MONO_CAPTION).color(t.base.text)),
-                );
-            }
-            list = list.child(row);
+                        .font(type_::BODY)
+                        .color(t.base.text_secondary)
+                        .truncate(),
+                    );
+                if can_expand {
+                    row = row.child(
+                        el().key(format!("expand-{id}"))
+                            .size(18.0, 18.0)
+                            .radius(9.0)
+                            .center()
+                            .fill(t.raised)
+                            .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
+                                let next = s.model.as_ref().map(|model| {
+                                    let mut targets = std::collections::BTreeSet::new();
+                                    targets.insert(reveal_id.clone());
+                                    crate::expansion::reveal_for_search(model, &s.expansion, &targets)
+                                });
+                                if let Some(next) = next {
+                                    s.expansion = next;
+                                    s.rebuild_layout();
+                                }
+                            })
+                            .child(text("+").font(type_::MONO_CAPTION).color(t.base.text)),
+                    );
+                }
+                row
+            }));
         }
     }
 

@@ -237,6 +237,10 @@ pub fn select_next_match(state: &mut AppState, delta: isize) {
 /// and clear this mode.
 pub fn fit_graph(state: &mut AppState) {
     state.graph.fit_mode = true;
+    if let (Some(pane), Some(layout)) = (state.graph.pane_size, state.layout.as_ref()) {
+        let fitted = crate::graph::Viewport::fit(&layout.bounds, pane, &layout.zoom_to_fit);
+        state.sync_camera_live(fitted);
+    }
 }
 
 /// `Enter`: bring the selected card into the middle of the pane at the
@@ -256,18 +260,9 @@ pub fn centre_selected(state: &mut AppState) {
         state.panels.toast = Some("centred on selection".to_string());
         return;
     };
-    let viewport = if state.graph.fit_mode {
-        crate::graph::Viewport::fit(&layout.bounds, pane, &layout.zoom_to_fit)
-    } else {
-        crate::graph::Viewport {
-            pan: state.graph.pan,
-            zoom: state.graph.zoom,
-        }
-    };
+    let viewport = state.camera_viewport(pane);
     let centred = viewport.centred_on(&card.rect, pane);
-    state.graph.zoom = centred.zoom;
-    state.graph.pan = centred.pan;
-    state.graph.fit_mode = false;
+    state.set_camera(centred);
     state.panels.toast = Some("centred on selection".to_string());
 }
 

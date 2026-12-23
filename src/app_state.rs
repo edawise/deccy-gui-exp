@@ -34,12 +34,15 @@ use crate::history_view::{
     side_from_revision, HistoryListing, HistoryVersionEntry, HistoryVersions, HistoryView,
     StackInfo,
 };
+use crate::graph::WorldGeometry;
 use crate::layout::{self, Layout};
 use crate::model::{Level, Model, VisNode};
 use crate::selection::Selection;
 use crate::settings::{self, GroupLayout, Settings};
 use crate::terminal::{Session, Size, TermSelection};
 use crate::watch::{ReloadState, Watcher};
+use rune as ru;
+use ru::{Live, LiveText};
 
 /// Default rail widths and drawer height, in points.
 pub(crate) const DEFAULT_LEFT_W: f32 = 300.0;
@@ -47,10 +50,20 @@ pub(crate) const DEFAULT_RIGHT_W: f32 = 380.0;
 pub(crate) const DEFAULT_DRAWER_H: f32 = 240.0;
 
 /// Graph pane state: viewport, manual card positions, and what is hidden.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct GraphState {
     pub(crate) zoom: f32,
     pub(crate) pan: (f32, f32),
+    /// Live world-container offset (`pan + layout.bounds.origin * zoom`) and
+    /// scale (`zoom`) bound to the canvas; pan/zoom handlers update these and
+    /// call `Tx::live_only()` so Rune never re-runs the view.
+    pub(crate) cam_pan: Live<[f32; 2]>,
+    pub(crate) cam_zoom: Live<f32>,
+    /// Header zoom percentage updated live without rebuilding the graph view.
+    pub(crate) zoom_text: LiveText,
+    /// Per-card live opacity bindings so search/filter/selection dimming does not
+    /// rebuild card subtrees (or a memoized card at all).
+    pub(crate) card_opacity: RefCell<std::collections::BTreeMap<String, Live<f32>>>,
     /// While true the pane derives zoom/pan from the layout and pane size
     /// (the fitted view); wheel/drag interactions pin the viewport and clear it.
     pub(crate) fit_mode: bool,
@@ -70,6 +83,10 @@ impl Default for GraphState {
         Self {
             zoom: 1.0,
             pan: (0.0, 0.0),
+            cam_pan: Live::new([0.0, 0.0]),
+            cam_zoom: Live::new(1.0),
+            zoom_text: LiveText::new("100%"),
+            card_opacity: RefCell::new(std::collections::BTreeMap::new()),
             fit_mode: true,
             pane_size: None,
             positions: std::collections::BTreeMap::new(),
@@ -397,6 +414,10 @@ pub(crate) struct AppState {
     pub(crate) model: Option<Model>,
     pub(crate) load_error: Option<String>,
     pub(crate) layout: Option<Layout>,
+    /// Bumped whenever the layout geometry changes; keys the world shape cache.
+    pub(crate) layout_rev: u64,
+    /// Pre-computed world-space shape geometry for the current layout revision.
+    pub(crate) world_geometry: RefCell<Option<(u64, Rc<WorldGeometry>)>>,
     pub(crate) selection: Selection,
     pub(crate) expansion: ExpansionState,
     pub(crate) settings: Settings,
@@ -478,6 +499,8 @@ impl Default for AppState {
             model: None,
             load_error: None,
             layout: None,
+            layout_rev: 0,
+            world_geometry: RefCell::new(None),
             selection: Selection::new(),
             expansion: ExpansionState::new(),
             settings: Settings::default(),
@@ -957,6 +980,14 @@ impl AppState {
     pub(crate) fn rebuild_layout(&mut self) {
         if self.active_model().is_none() {
             self.layout = None;
+            self.graph.card_opacity.borrow_mut().clear();
+            self.layout_rev = self.layout_rev.wrapping_add(1);
+            if !self.graph.fit_mode {
+                self.sync_camera_live(crate::graph::Viewport {
+                    pan: self.graph.pan,
+                    zoom: self.graph.zoom,
+                });
+            }
             return;
         }
         let built = {
@@ -989,8 +1020,63 @@ impl AppState {
             (layout, order)
         };
         self.layout = Some(built.0);
+        if let Some(layout) = &self.layout {
+            let cards: BTreeSet<&str> = layout.cards.iter().map(|card| card.id.as_str()).collect();
+            self.graph
+                .card_opacity
+                .borrow_mut()
+                .retain(|id, _| cards.contains(id.as_str()));
+        }
+        self.layout_rev = self.layout_rev.wrapping_add(1);
+        if !self.graph.fit_mode {
+            self.sync_camera_live(crate::graph::Viewport {
+                pan: self.graph.pan,
+                zoom: self.graph.zoom,
+            });
+        }
         self.selection.retain(&built.1);
         self.refresh_rationale_cache();
+    }
+
+    /// The camera actually displayed for `pane`: the fitted view while
+    /// `fit_mode` is on, otherwise the pinned wheel/drag camera.
+    pub(crate) fn camera_viewport(&self, pane: (f32, f32)) -> crate::graph::Viewport {
+        if self.graph.fit_mode {
+            if let Some(layout) = &self.layout {
+                return crate::graph::Viewport::fit(&layout.bounds, pane, &layout.zoom_to_fit);
+            }
+        }
+        crate::graph::Viewport {
+            pan: self.graph.pan,
+            zoom: self.graph.zoom,
+        }
+    }
+
+    /// Publish `viewport` to the live camera bindings. The world container is
+    /// placed at `(0, 0)` with children translated by `-bounds.origin`, so the
+    /// live offset is `pan + bounds.origin * zoom` to keep
+    /// `screen = world * zoom + pan` exact.
+    pub(crate) fn sync_camera_live(&self, viewport: crate::graph::Viewport) {
+        let (ox, oy) = self
+            .layout
+            .as_ref()
+            .map(|layout| (layout.bounds.x, layout.bounds.y))
+            .unwrap_or((0.0, 0.0));
+        self.graph
+            .cam_pan
+            .set([viewport.pan.0 + ox * viewport.zoom, viewport.pan.1 + oy * viewport.zoom]);
+        self.graph.cam_zoom.set(viewport.zoom);
+        self.graph
+            .zoom_text
+            .set(format!("{:.0}%", viewport.zoom * 100.0));
+    }
+
+    /// Pin the camera to `viewport` and publish it live.
+    pub(crate) fn set_camera(&mut self, viewport: crate::graph::Viewport) {
+        self.graph.fit_mode = false;
+        self.graph.zoom = viewport.zoom;
+        self.graph.pan = viewport.pan;
+        self.sync_camera_live(viewport);
     }
 
     /// Whether the inspector is showing the Rationale tab.
@@ -1168,6 +1254,7 @@ impl AppState {
                     } else {
                         self.model = None;
                         self.layout = None;
+                        self.layout_rev = self.layout_rev.wrapping_add(1);
                         self.load_error = Some(error);
                         self.touch_active_model();
                     }
@@ -1537,18 +1624,9 @@ impl AppState {
         else {
             return false;
         };
-        let base = if self.graph.fit_mode {
-            crate::graph::Viewport::fit(&layout.bounds, pane, &layout.zoom_to_fit)
-        } else {
-            crate::graph::Viewport {
-                pan: self.graph.pan,
-                zoom: self.graph.zoom,
-            }
-        };
+        let base = self.camera_viewport(pane);
         let centred = base.centred_on(&rect, pane);
-        self.graph.zoom = centred.zoom;
-        self.graph.pan = centred.pan;
-        self.graph.fit_mode = false;
+        self.set_camera(centred);
         true
     }
 
