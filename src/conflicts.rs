@@ -372,6 +372,192 @@ pub struct ConflictDocument {
     pub regions: Vec<ConflictRegion>,
 }
 
+/// Where one conflict version comes from: the shared base or one VCS side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictVersionRole {
+    Base,
+    Side(usize),
+}
+
+/// One version in a conflict stack: the VCS' own label, its role, its state and
+/// a stable identity (the VCS blob id when known, else the content identity).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictVersion {
+    pub label: String,
+    pub role: ConflictVersionRole,
+    pub state: SideState,
+    pub identity: String,
+}
+
+impl ConflictVersion {
+    /// Whether the VCS reports this version as deleted/absent.
+    pub fn is_absent(&self) -> bool {
+        matches!(self.state, SideState::Absent)
+    }
+}
+
+/// A conflict's versions as one stack: base first (when present), then every
+/// side in document order, absent sides included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictStack {
+    pub path: String,
+    /// Some(id) only when the conflict row is a record conflict; rationale and
+    /// claim conflicts stay file/path scoped.
+    pub node: Option<String>,
+    pub versions: Vec<ConflictVersion>,
+    pub current: usize,
+}
+
+impl ConflictStack {
+    /// The stack of a loaded document, path scoped and fronted by the version
+    /// matching the raw working text (a side wins over the base).
+    pub fn from_document(document: &ConflictDocument) -> Self {
+        let mut versions = Vec::new();
+        if let Some(base) = &document.base {
+            versions.push(conflict_version(base, ConflictVersionRole::Base));
+        }
+        for (index, side) in document.sides.iter().enumerate() {
+            versions.push(conflict_version(side, ConflictVersionRole::Side(index)));
+        }
+        let base_offset = usize::from(document.base.is_some());
+        let current = match document.raw.as_deref() {
+            Some(raw) => {
+                let bytes = raw.as_bytes();
+                if let Some(index) = document
+                    .sides
+                    .iter()
+                    .position(|side| side_matches(side, bytes))
+                {
+                    base_offset + index
+                } else if document
+                    .base
+                    .as_ref()
+                    .is_some_and(|base| side_matches(base, bytes))
+                {
+                    0
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        ConflictStack {
+            path: document.path.clone(),
+            node: None,
+            versions,
+            current,
+        }
+    }
+
+    /// The stack of one listed conflict row. Only a record conflict names a
+    /// deccy node; every other role remains path scoped.
+    pub fn for_row(row: &ConflictRow, document: &ConflictDocument) -> Self {
+        let mut stack = ConflictStack::from_document(document);
+        stack.path = row.path.clone();
+        stack.node = match &row.role {
+            ConflictRole::Record { id } => Some(id.clone()),
+            _ => None,
+        };
+        stack
+    }
+
+    /// The version on the front card.
+    pub fn front(&self) -> Option<&ConflictVersion> {
+        self.versions.get(self.current)
+    }
+
+    /// Every version label, base first.
+    pub fn labels(&self) -> Vec<&str> {
+        self.versions
+            .iter()
+            .map(|version| version.label.as_str())
+            .collect()
+    }
+
+    /// The version indices a user may take. The base is never a resolution; an
+    /// absent side is (taking it deletes the file).
+    pub fn takeable(&self) -> Vec<usize> {
+        self.versions
+            .iter()
+            .enumerate()
+            .filter(|(_, version)| matches!(version.role, ConflictVersionRole::Side(_)))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The document side index behind one stack version, if it is a side.
+    pub fn side_index(&self, version: usize) -> Option<usize> {
+        match self.versions.get(version)?.role {
+            ConflictVersionRole::Base => None,
+            ConflictVersionRole::Side(index) => Some(index),
+        }
+    }
+
+    /// The shared model both the history cards and this stack render.
+    pub fn model(&self) -> crate::history_view::VersionStackModel {
+        crate::history_view::VersionStackModel {
+            subject: self.path.clone(),
+            entries: self
+                .versions
+                .iter()
+                .map(|version| {
+                    let role = match version.role {
+                        ConflictVersionRole::Base => "base".to_string(),
+                        ConflictVersionRole::Side(index) => format!("side {}", index + 1),
+                    };
+                    crate::history_view::VersionStackEntry {
+                        label: version.label.clone(),
+                        detail: format!(
+                            "{role} · {}",
+                            if version.is_absent() { "absent" } else { "present" }
+                        ),
+                        digest: version.identity.clone(),
+                        absent: version.is_absent(),
+                    }
+                })
+                .collect(),
+            current: self.current,
+        }
+    }
+}
+
+fn conflict_version(side: &ConflictSide, role: ConflictVersionRole) -> ConflictVersion {
+    ConflictVersion {
+        label: side.label.clone(),
+        role,
+        state: side.state.clone(),
+        identity: version_identity(side),
+    }
+}
+
+fn side_matches(side: &ConflictSide, bytes: &[u8]) -> bool {
+    matches!(&side.state, SideState::Present(content) if content == bytes)
+}
+
+/// A stable identity: the VCS blob id when known, otherwise a content identity
+/// that distinguishes absent from an empty file.
+fn version_identity(side: &ConflictSide) -> String {
+    if let Some(id) = &side.id {
+        return format!("vcs:{id}");
+    }
+    match &side.state {
+        SideState::Absent => "absent".to_string(),
+        SideState::Present(bytes) => {
+            format!("content:{}:{:016x}", bytes.len(), content_hash(bytes))
+        }
+    }
+}
+
+/// Deterministic FNV-1a over the content bytes.
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveOutcome {
     Resolved,
@@ -489,10 +675,7 @@ fn path_refusal(path: &str, why: &str) -> deccy::refusal::Refusal {
 /// normalized repo-relative spelling. Rejects absolute paths, `..`
 /// components, symlinks in any existing component, and anything escaping
 /// the canonical root. Spaces and non-ASCII names pass through verbatim.
-pub(crate) fn validate_path(
-    root: &Path,
-    path: &str,
-) -> Result<SafePath, deccy::refusal::Refusal> {
+pub(crate) fn validate_path(root: &Path, path: &str) -> Result<SafePath, deccy::refusal::Refusal> {
     if path.is_empty() || path.contains('\0') {
         return Err(path_refusal(path, "empty or contains NUL"));
     }
@@ -1416,9 +1599,7 @@ fn load_jj(
             }
         }
         if unresolved {
-            if let Some((parent_sides, parent_base)) =
-                jj_sides_from_parents(root, path_var, safe)
-            {
+            if let Some((parent_sides, parent_base)) = jj_sides_from_parents(root, path_var, safe) {
                 if parent_sides.len() == sides.len() {
                     sides = parent_sides;
                     if base.is_none() {
@@ -1428,9 +1609,7 @@ fn load_jj(
             }
         }
     }
-    if sides.is_empty()
-        && jj_still_listed(root, path_var, &safe.relative).unwrap_or(false)
-    {
+    if sides.is_empty() && jj_still_listed(root, path_var, &safe.relative).unwrap_or(false) {
         // Last resort: the conflicted commit's parents (or nearest merge
         // ancestor's parents) via read-only `jj file show`.
         if let Some((parent_sides, parent_base)) = jj_sides_from_parents(root, path_var, safe) {
@@ -1566,11 +1745,7 @@ fn resolve_jj_base(
 /// Used when the working file is missing (or otherwise unusable) but `@`
 /// still lists the path conflicted. Returns the parse and whether it was
 /// exact UTF-8 (`true`) or a lossy label-only parse (`false`).
-fn jj_stored_parsed(
-    root: &Path,
-    path_var: &OsStr,
-    safe: &SafePath,
-) -> Option<(JjParsed, bool)> {
+fn jj_stored_parsed(root: &Path, path_var: &OsStr, safe: &SafePath) -> Option<(JjParsed, bool)> {
     let output = jj_file_show_raw(root, path_var, "@", &safe.relative).ok()?;
     if !output.status.success() || output.stdout.len() > 16 * 1024 * 1024 {
         return None;
@@ -1668,12 +1843,7 @@ fn jj_parent_infos(root: &Path, path_var: &OsStr, revision: &str) -> Vec<JjParen
 }
 
 /// Whether `jj resolve --list -r <revision>` lists `relative`, read-only.
-fn jj_listed_at_revision(
-    root: &Path,
-    path_var: &OsStr,
-    revision: &str,
-    relative: &str,
-) -> bool {
+fn jj_listed_at_revision(root: &Path, path_var: &OsStr, revision: &str, relative: &str) -> bool {
     let args = vec![
         "resolve".to_string(),
         "--list".to_string(),
@@ -1890,12 +2060,10 @@ pub fn take_side(
     // still be listed by `resolve --list` at `@` (read-only). Legitimate
     // modify/delete conflicts have stages/listing, so they still pass.
     let is_conflicted = match backend {
-        deccy::vcs::Backend::Git => {
-            match git_unmerged(root, path_var, &safe.relative) {
-                Ok(stages) => !stages.is_empty(),
-                Err(refusal) => return Err(fail(false, refusal)),
-            }
-        }
+        deccy::vcs::Backend::Git => match git_unmerged(root, path_var, &safe.relative) {
+            Ok(stages) => !stages.is_empty(),
+            Err(refusal) => return Err(fail(false, refusal)),
+        },
         deccy::vcs::Backend::Jj => match jj_still_listed(root, path_var, &safe.relative) {
             Ok(listed) => listed,
             Err(refusal) => return Err(fail(false, refusal)),
@@ -2001,10 +2169,6 @@ pub fn mark_resolved(
 
 // --- Stage 5 per-region resolution ---------------------------------------
 
-pub fn region_choices_needed(doc: &ConflictDocument) -> bool {
-    doc.kind == ConflictContentKind::Text && !doc.regions.is_empty()
-}
-
 pub fn resolve_regions(
     doc: &ConflictDocument,
     choices: &[Option<RegionChoice>],
@@ -2058,18 +2222,20 @@ pub fn resolve_regions(
             .with_evidence(format!("region: {}", index + 1)));
         };
         let text = match choice {
-            RegionChoice::Side(side_index) => region.sides.get(*side_index).cloned().ok_or_else(|| {
-                deccy::refusal::Refusal::new(format!(
-                    "invalid side {side_index} for region {} of {}: the region has {} side(s)",
-                    index + 1,
-                    doc.path,
-                    region.sides.len()
-                ))
-                .with_evidence(format!("path: {}", doc.path))
-                .with_evidence(format!("region: {}", index + 1))
-                .with_evidence(format!("side index: {side_index}"))
-                .with_evidence(format!("side count: {}", region.sides.len()))
-            })?,
+            RegionChoice::Side(side_index) => {
+                region.sides.get(*side_index).cloned().ok_or_else(|| {
+                    deccy::refusal::Refusal::new(format!(
+                        "invalid side {side_index} for region {} of {}: the region has {} side(s)",
+                        index + 1,
+                        doc.path,
+                        region.sides.len()
+                    ))
+                    .with_evidence(format!("path: {}", doc.path))
+                    .with_evidence(format!("region: {}", index + 1))
+                    .with_evidence(format!("side index: {side_index}"))
+                    .with_evidence(format!("side count: {}", region.sides.len()))
+                })?
+            }
             RegionChoice::Both => {
                 if region.sides.len() < 2 {
                     return Err(deccy::refusal::Refusal::new(format!(
@@ -2187,7 +2353,8 @@ fn parse_git_region_spans(raw: &str) -> Option<Vec<(usize, usize, ConflictRegion
                     }
                 }
                 State::Base => {
-                    if is_marker(content, '<') || is_marker(content, '|') || is_marker(content, '>') {
+                    if is_marker(content, '<') || is_marker(content, '|') || is_marker(content, '>')
+                    {
                         return None;
                     } else if is_separator(content) {
                         state = State::Theirs;
@@ -2266,8 +2433,10 @@ fn parse_jj_region_spans(raw: &str) -> Option<Vec<(usize, usize)>> {
 /// way the parsed regions must equal the document's regions exactly.
 fn find_region_spans(raw: &str, doc_regions: &[ConflictRegion]) -> Option<Vec<(usize, usize)>> {
     if let Some(git_spans) = parse_git_region_spans(raw) {
-        let parsed: Vec<ConflictRegion> =
-            git_spans.iter().map(|(_, _, region)| region.clone()).collect();
+        let parsed: Vec<ConflictRegion> = git_spans
+            .iter()
+            .map(|(_, _, region)| region.clone())
+            .collect();
         if parsed == doc_regions {
             return Some(
                 git_spans

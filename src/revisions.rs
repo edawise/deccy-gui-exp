@@ -656,15 +656,15 @@ mod tests {
         entry(revision, "", None, parents)
     }
 
-    /// Stage A source pin: `view.rs` must list the full graph — the old `, 50)` cap on
+    /// Stage A source pin: `background.rs` must list the full graph — the old `, 50)` cap on
     /// its `revisions::list` call is gone (the call itself stays).
     #[test]
     fn the_view_listing_call_carries_no_50_cap() {
-        let path = format!("{}/src/view.rs", env!("CARGO_MANIFEST_DIR"));
+        let path = format!("{}/src/background.rs", env!("CARGO_MANIFEST_DIR"));
         let source = fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
         let cut = source
             .find("\n#[cfg(test)]\nmod tests {")
-            .unwrap_or_else(|| panic!("src/view.rs must have a test-module marker"));
+            .unwrap_or_else(|| panic!("src/background.rs must have a test-module marker"));
         let production: String = source[..cut]
             .lines()
             .map(|line| line.split("//").next().unwrap_or(""))
@@ -672,15 +672,15 @@ mod tests {
             .join("\n");
         let start = production
             .find("revisions::list(")
-            .unwrap_or_else(|| panic!("src/view.rs production source must call revisions::list"));
+            .unwrap_or_else(|| panic!("src/background.rs production source must call revisions::list"));
         let call = &production[start..(start + 160).min(production.len())];
         assert!(
             !call.contains("50"),
-            "the revisions::list call in src/view.rs must carry no 50 cap: {call:?}"
+            "the revisions::list call in src/background.rs must carry no 50 cap: {call:?}"
         );
         assert!(
             !production.contains("&path, 50)"),
-            "src/view.rs production source must not pass the old 50 cap to revisions::list"
+            "src/background.rs production source must not pass the old 50 cap to revisions::list"
         );
     }
 
@@ -828,6 +828,7 @@ mod tests {
         );
     }
 
+    #[test]
 fn parse_splits_each_git_line_into_revision_parents_and_subject() {
         assert_eq!(
             parse(Backend::Git, "aaa111\tbbb222 ccc333\tfirst subject\nbbb222\t\tsecond subject\n"),
@@ -888,6 +889,7 @@ fn parse_splits_each_git_line_into_revision_parents_and_subject() {
         );
     }
 
+    #[test]
 fn parse_trims_git_ids_and_answers_nothing_for_blank_input() {
         assert_eq!(
             parse(Backend::Git, "  aaa111  \t bbb222  ccc333 \tfirst subject\n"),
@@ -1054,6 +1056,7 @@ fn parse_trims_git_ids_and_answers_nothing_for_blank_input() {
         );
     }
 
+    #[test]
 fn parse_reads_a_git_line_without_tabs_and_skips_a_blank_one() {
         assert_eq!(
             parse(Backend::Git, "aaa111\n"),

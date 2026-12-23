@@ -1,6 +1,6 @@
 //! Pure helpers for the Stage C2 user-facing agent flow.
 //!
-//! This module deliberately has no GPUI imports: row projection, command previews,
+//! This module deliberately has no UI-toolkit imports: row projection, command previews,
 //! run validation, status labels and the quit-guard state machine are all testable
 //! headlessly.
 
@@ -78,7 +78,9 @@ pub fn run_blocker(
         return Some("an agent is already running; wait for it to finish or cancel it".to_string());
     }
     if action_running {
-        return Some("a deccy action is running; wait for it to finish before starting an agent".to_string());
+        return Some(
+            "a deccy action is running; wait for it to finish before starting an agent".to_string(),
+        );
     }
     None
 }
@@ -98,7 +100,9 @@ impl AgentStatus {
     pub fn label(&self) -> String {
         match self {
             AgentStatus::Running => "running".to_string(),
-            AgentStatus::Exited { cancelled: true, .. } => "cancelled".to_string(),
+            AgentStatus::Exited {
+                cancelled: true, ..
+            } => "cancelled".to_string(),
             AgentStatus::Exited {
                 code: Some(0),
                 cancelled: false,
@@ -113,6 +117,14 @@ impl AgentStatus {
             } => "signal".to_string(),
         }
     }
+}
+
+/// The status-bar warning shown on the first quit while an agent runs.
+pub const AGENT_QUIT_NOTICE: &str = "agent running — ⌘q again to quit";
+
+/// Whether a toast is the agent quit warning (so a start/exit clears only it).
+pub fn is_agent_quit_notice(text: &str) -> bool {
+    text.starts_with("agent running")
 }
 
 /// What a `⌘q` press should do given editor and agent state.

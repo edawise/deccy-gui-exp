@@ -2,32 +2,28 @@
 name = "deccy-gui"
 version = "0.0.0"
 edition = "2021"
-# GPUI 0.3.0 (zed-industries/gpui) uses `core::mem::DropGuard`, stable only
-# from Rust 1.100 — so 1.100 is the floor, and any newer toolchain works.
 rust-version = "1.100"
+description = "Viewer and workspace for a deccy decision graph"
+license = "MIT OR Apache-2.0"
+default-run = "deccy-gui"
+
+[[bin]]
+name = "deccy-gui"
+path = "src/main.rs"
 
 [dependencies]
-# gpui-kit 1.0: the facade's default (`gpui-pre`) engine is official GPUI
-# (=0.3.0) from https://github.com/zed-industries/gpui, re-exported as `gpui`
-# with `gpui::component` from gpui-component 1.0 on top of it. The previous
-# 0.11 pin built on the renamed `gpui-pre-*` snapshot crates instead.
-gpui = { package = "gpui-kit", version = "1.0", features = ["tree-sitter-markdown"] }
 deccy = { package = "deccy-cli-exp", path = "../deccy-cli-exp" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "42a2073936bd98a4bc24c3029bb7245ebdb3808e" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "42a2073936bd98a4bc24c3029bb7245ebdb3808e", default-features = false, features = ["code-editor", "ansi-log", "shell-layout", "menu", "syntax"] }
+libc = "0.2"
 notify = "9"
 portable-pty = "0.9"
-vt100 = "0.15"
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 similar = "2"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[dev-dependencies]
-# Headless UI assertions: render components in a test window and drive events.
-gpui = { package = "gpui-kit", version = "1.0", features = ["test-support"] }
+vt100 = "0.15"
 
 [profile.dev]
 opt-level = 1
 
 [profile.dev.package."*"]
-opt-level = 3
+opt-level = 2

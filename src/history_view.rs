@@ -6,7 +6,7 @@
 //! module only composes it into the state the graph UI reads.
 //!
 //! The history lens is deliberately separate from Compare: it needs no
-//! [`crate::diff_view::DiffState`] and never retargets an open comparison. A
+//! the Compare state (`DiffState`) and never retargets an open comparison. A
 //! focus change asks for one `parent -> focus` layer, a cached edge answers
 //! without a new compute, and a superseded answer is rejected. Temporary
 //! reveal paths are composed over the user's base expansion, never written
@@ -129,7 +129,7 @@ impl StackInfo {
                 .versions
                 .iter()
                 .map(|version| VersionStackEntry {
-                    label: crate::diff_view::short(&version.digest, 8).to_string(),
+                    label: short(&version.digest, 8).to_string(),
                     detail: revision_text(&version.origin),
                     digest: version.digest.clone(),
                     absent: false,
@@ -184,7 +184,7 @@ fn revision_text(revision: &RevisionId) -> String {
 /// working-tree name (which is not a commit to abbreviate).
 fn short_revision_text(revision: &RevisionId) -> String {
     match revision {
-        RevisionId::Commit(id) => crate::diff_view::short(id, 8).to_string(),
+        RevisionId::Commit(id) => short(id, 8).to_string(),
         RevisionId::WorkingTree => "working tree".to_string(),
     }
 }
@@ -882,7 +882,7 @@ impl HistoryView {
             .map_or(0, |index| index + 1);
         format!(
             "{branch} · {} · {position}/{total}",
-            crate::diff_view::short(&change, 8)
+            short(&change, 8)
         )
     }
 
@@ -1259,476 +1259,118 @@ fn result_from_layer(layer: &ChangeLayer) -> DiffResult {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Rendering
-// ---------------------------------------------------------------------------
 
-use gpui::base::TestSupportExt as _;
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::input::Input as TextInput;
-use gpui::component::label::Label;
-use gpui::component::{Selectable as _, Sizable as _};
-use gpui::prelude::*;
-use gpui::{div, px};
-
-use crate::theme;
-use crate::view::AppView;
-
-/// The persistent, collapsible history panel: branch cursors, the revision
-/// listing, a working-tree entry and the scope/read-only badge.
-pub(crate) fn render_history_panel(
-    view: &mut AppView,
-    cx: &mut gpui::Context<AppView>,
-) -> gpui::AnyElement {
-    let collapsed = view.history.is_collapsed();
-    let listing = view.history.listing().clone();
-    let selected_branches: Vec<String> = view
-        .history
-        .selected_branches()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let focus = view.history.focus();
-    let scope = view.history.scope();
-    let allows = view.history.allows_mutation();
-    let follows = view.history.follows();
-    let dag = view.history.dag();
-    let breadcrumb = view.history.breadcrumb(&dag);
-    let progress = view.history.range_progress(&dag);
-    let coverage = view.history.range_coverage(&dag);
-    let range_errors = view.history.range_errors();
-    let shows_layers = view.history.shows_layers();
-    let shows_origins = view.history.shows_origins();
-    let branch_filter = view.history.branch_filter().to_string();
-    let branch_picker = view.history.branch_picker_open();
-    let affected_paths = view.history_paths();
-    let versions = view.history_versions().cloned();
-    let anchored = view
-        .history
-        .selection()
-        .primary()
-        .and_then(|branch| view.history.selection().cursor(branch))
-        .and_then(|cursor| cursor.anchor())
-        .is_some();
-
-    // Every head the listing names, selected or not: a branch button must be
-    // usable before its branch has ever been selected.
-    let mut heads: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    if let HistoryListing::Ready(rows) = &listing {
-        for row in rows {
-            heads
-                .entry(row.branch.clone())
-                .or_insert_with(|| row.revision.clone());
-        }
+/// The first `len` characters of `text`, used for abbreviated revision labels.
+pub(crate) fn short(text: &str, len: usize) -> &str {
+    match text.char_indices().nth(len) {
+        Some((index, _)) => &text[..index],
+        None => text,
     }
-    for branch in &selected_branches {
-        if let Some(cursor) = view.history.selection().cursor(branch) {
-            heads
-                .entry(branch.clone())
-                .or_insert_with(|| cursor.head().to_string());
-        }
-    }
-    let branches: Vec<String> = view.history.filtered_branches();
-
-    let header = div()
-        .id("history-panel-header")
-        .test_support()
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(
-            Button::new("history-collapse")
-                .label(if collapsed {
-                    "▸ history"
-                } else {
-                    "▾ history"
-                })
-                .tooltip("Collapse or expand the history panel")
-                .ghost()
-                .small()
-                .on_click(cx.listener(|view, _, _, cx| view.toggle_history_panel(cx))),
-        )
-        .child(
-            Label::new("History")
-                .id("history-title")
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::MUTED),
-        );
-
-    let mut body = div().flex().flex_col().gap_1();
-    if !collapsed {
-        let scope_text = match &scope {
-            HistoryScope::WorkingTree => "scope: working tree · writable".to_string(),
-            HistoryScope::Revision(revision) => format!(
-                "scope: {} · read-only",
-                match revision {
-                    crate::history::RevisionId::Commit(id) => id.as_str(),
-                    crate::history::RevisionId::WorkingTree => "working tree",
-                }
-            ),
-        };
-        body = body.child(
-            Label::new(scope_text)
-                .id("history-scope")
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(if allows { *theme::OK } else { *theme::WARN }),
-        );
-        body = body.child(
-            Label::new(breadcrumb)
-                .id("history-breadcrumb")
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::TEXT),
-        );
-        body = body.child(
-            Label::new(match coverage {
-                RangeCoverage::Final => "range: final".to_string(),
-                RangeCoverage::Provisional => format!(
-                    "range: provisional {}/{}",
-                    progress.answered, progress.total
-                ),
-            })
-            .id("history-range-status")
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(match coverage {
-                RangeCoverage::Final => *theme::OK,
-                RangeCoverage::Provisional => *theme::MUTED,
-            }),
-        );
-        for (error_index, (edge, message)) in range_errors.iter().enumerate() {
-            body = body.child(
-                Label::new(format!(
-                    "{} → {}: {message}",
-                    crate::diff_view::short(&revision_text(edge.parent()), 8),
-                    crate::diff_view::short(&revision_text(edge.child()), 8),
-                ))
-                .id(("history-layer-error", error_index))
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(*theme::DANGER),
-            );
-        }
-        body = body.child(
-            Button::new("history-working-tree")
-                .label("working tree")
-                .tooltip("Show the working tree")
-                .ghost()
-                .outline()
-                .small()
-                .selected(scope.is_working_tree())
-                .on_click(cx.listener(|view, _, _, cx| view.focus_history_working_tree(cx))),
-        );
-        body = body.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    Button::new("history-previous")
-                        .label("‹ change")
-                        .tooltip("Focus the previous listed change")
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(|view, _, _, cx| view.history_previous_change(cx))),
-                )
-                .child(
-                    Button::new("history-next")
-                        .label("change ›")
-                        .tooltip("Focus the next listed change")
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(|view, _, _, cx| view.history_next_change(cx))),
-                )
-                .child(
-                    Button::new("history-anchor")
-                        .label(if anchored { "unpin anchor" } else { "pin anchor" })
-                        .tooltip("Pin or clear the base anchor of the history range")
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(|view, _, _, cx| view.toggle_history_anchor(cx))),
-                )
-                .child(
-                    Button::new("history-follow")
-                        .label(if follows { "follow: on" } else { "follow: off" })
-                        .tooltip("Toggle following the primary history cursor")
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(|view, _, _, cx| view.toggle_history_follow(cx))),
-                )
-                .child(
-                    Button::new("history-layers")
-                        .label(if shows_layers { "layers: on" } else { "layers: off" })
-                        .tooltip("Show or hide layer markers (presentation only)")
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(|view, _, _, cx| view.toggle_history_layers(cx))),
-                )
-                .child(
-                    Button::new("history-origins")
-                        .label(if shows_origins { "origins: on" } else { "origins: off" })
-                        .tooltip("Show or hide origin labels (presentation only)")
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(|view, _, _, cx| view.toggle_history_origins(cx))),
-                ),
-        );
-        if branch_picker {
-            body = body.child(TextInput::new(&view.branch_filter_input));
-        }
-        if !branch_filter.is_empty() {
-            body = body.child(
-                Button::new("history-branch-filter-clear")
-                    .label(format!("filter: {branch_filter} ✕"))
-                    .tooltip("Clear the branch filter and show every branch")
-                    .ghost()
-                    .small()
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.clear_history_branch_filter(window, cx);
-                    })),
-            );
-        }
-        if !allows {
-            body = body.child(
-                Button::new("history-back-to-working-tree")
-                    .label("back to working tree")
-                    .tooltip("Leave the historical focus and restore mutations")
-                    .ghost()
-                    .outline()
-                    .small()
-                    .on_click(cx.listener(|view, _, _, cx| view.focus_history_working_tree(cx))),
-            );
-        }
-        for branch in &branches {
-            let head = heads.get(branch).cloned().unwrap_or_default();
-            let selected = selected_branches.iter().any(|name| name == branch);
-            let label = if head.is_empty() {
-                format!("branch {branch}")
-            } else {
-                format!("branch {branch} @ {}", crate::diff_view::short(&head, 8))
-            };
-            let branch = branch.clone();
-            body = body.child(
-                Button::new(format!("history-branch:{branch}"))
-                    .label(label)
-                    .tooltip("Select this branch in the history timeline (or promote it)")
-                    .ghost()
-                    .outline()
-                    .small()
-                    .selected(selected)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if view.history.selection().is_selected(&branch) {
-                            view.history_mut().set_primary(&branch);
-                            view.apply_history_focus(cx);
-                        } else {
-                            view.select_history_branch(&branch, &head, cx);
-                        }
-                    })),
-            );
-        }
-        if shows_layers && !affected_paths.is_empty() {
-            body = body.child(
-                Label::new("changed paths")
-                    .id("history-paths-title")
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(*theme::MUTED),
-            );
-            for entry in &affected_paths {
-                let path = entry.path.clone();
-                let label = format!(
-                    "{} · {} · {}",
-                    entry.path,
-                    entry.node,
-                    match entry.kind {
-                        ChangeKind::Added => "added",
-                        ChangeKind::Removed => "removed",
-                        ChangeKind::Changed => "changed",
-                    }
-                );
-                body = body.child(
-                    Button::new(format!("history-path:{}", entry.path))
-                        .label(label)
-                        .tooltip("Select this node and open its text diff")
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.select_history_path(&path, cx);
-                        })),
-                );
-            }
-        }
-        if let Some(rail) = &versions {
-            body = body.child(
-                Label::new(format!("versions · {}", rail.node))
-                    .id("history-versions-title")
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(*theme::MUTED),
-            );
-            for (index, entry) in rail.entries.iter().enumerate() {
-                let selected = rail.selected.contains(&index);
-                let label = rail.entry_label(index).unwrap_or_else(|| {
-                    let revision = revision_text(&entry.revision);
-                    format!(
-                        "{} · {} · {}",
-                        entry.branch,
-                        crate::diff_view::short(&revision, 8),
-                        crate::diff_view::short(&entry.digest, 8)
-                    )
-                });
-                body = body.child(
-                    Button::new(format!("history-version:{index}"))
-                        .label(label)
-                        .tooltip("Select this version (read-only)")
-                        .ghost()
-                        .small()
-                        .selected(selected)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.select_history_version(index, cx);
-                        })),
-                );
-                if shows_origins {
-                    if let Some(origin) = rail.introduced_in(index) {
-                        body = body.child(
-                            Label::new(origin)
-                                .id(("history-version-origin", index))
-                                .text_size(px(theme::TEXT_SMALL))
-                                .text_color(*theme::MUTED),
-                        );
-                    }
-                }
-                if view.can_compare_history_version_with_focus(index) {
-                    body = body.child(
-                        Button::new(format!("history-version-compare:{index}"))
-                            .label("compare with focus")
-                            .tooltip("Open Compare with this version and the history focus")
-                            .ghost()
-                            .outline()
-                            .small()
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.compare_history_version_with_focus(index, cx);
-                            })),
-                    );
-                }
-            }
-            if rail.entries.len() >= 2 {
-                body = body.child(
-                    Button::new("history-compare-versions")
-                        .label("compare first two")
-                        .tooltip("Open an explicit Compare of the first two versions")
-                        .ghost()
-                        .outline()
-                        .small()
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.compare_history_versions(0, 1, cx);
-                        })),
-                );
-            }
-        }
-        match &listing {
-            HistoryListing::Idle => {
-                body = body.child(
-                    Label::new("no history listed yet")
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::MUTED),
-                );
-            }
-            HistoryListing::Loading => {
-                body = body.child(
-                    Label::new("listing revisions…")
-                        .id("history-listing-pending")
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::MUTED),
-                );
-            }
-            HistoryListing::Failed(error) => {
-                body = body.child(
-                    Label::new(error.clone())
-                        .id("history-listing-error")
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(*theme::DANGER),
-                );
-            }
-            HistoryListing::Ready(rows) => {
-                if rows.is_empty() {
-                    body = body.child(
-                        Label::new("no revisions")
-                            .text_size(px(theme::TEXT_SMALL))
-                            .text_color(*theme::MUTED),
-                    );
-                }
-                for row in rows {
-                    let revision = row.revision.clone();
-                    let branch = row.branch.clone();
-                    let head = heads.get(&branch).cloned().unwrap_or_else(|| revision.clone());
-                    let focused = match &focus {
-                        crate::history::RevisionId::Commit(id) => id == &row.revision,
-                        crate::history::RevisionId::WorkingTree => false,
-                    };
-                    body = body.child(
-                        Button::new(format!("history-row:{revision}"))
-                            .label(format!(
-                                "{} · {}",
-                                crate::diff_view::short(&revision, 8),
-                                row.summary
-                            ))
-                            .tooltip(format!("Focus {} on {}", row.summary, branch))
-                            .ghost()
-                            .small()
-                            .selected(focused)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if !view.history.selection().is_selected(&branch) {
-                                    view.select_history_branch(&branch, &head, cx);
-                                }
-                                view.focus_history_revision(&branch, &revision, cx);
-                            })),
-                    );
-                }
-            }
-        }
-    }
-
-    div()
-        .id("history-panel")
-        .test_support()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .pt_2()
-        .px_2()
-        .size_full()
-        .bg(*theme::PANEL)
-        .child(header)
-        .child(body)
-        .into_any_element()
 }
 
-/// The always-visible history summary in the status bar: it keeps the panel's
-/// existence, scope and read-only state on screen while the full panel is not
-/// mounted in the left slot.
-pub(crate) fn render_history_strip(view: &AppView) -> gpui::AnyElement {
-    let scope = view.history.scope();
-    let text = match &scope {
-        HistoryScope::WorkingTree => "history · working tree".to_string(),
-        HistoryScope::Revision(revision) => format!(
-            "history · {} · read-only",
-            match revision {
-                crate::history::RevisionId::Commit(id) => id.as_str(),
-                crate::history::RevisionId::WorkingTree => "working tree",
+// ---------------------------------------------------------------------------
+// Mapping revision listings into panel rows
+// ---------------------------------------------------------------------------
+
+/// Project a listed timeline into panel rows, naming each row with a real ref.
+pub(crate) fn history_rows(
+    entries: &[crate::revisions::HistoryEntry],
+    refs: &[crate::revisions::HistoryRef],
+) -> Vec<HistoryRow> {
+    let mut by_revision: BTreeMap<&str, Vec<&crate::revisions::HistoryRef>> = BTreeMap::new();
+    for named in refs {
+        by_revision
+            .entry(named.revision.as_str())
+            .or_default()
+            .push(named);
+    }
+    let mut inherited: BTreeMap<String, String> = BTreeMap::new();
+    let mut rows = Vec::new();
+    for entry in entries {
+        let own = by_revision.get(entry.revision.as_str()).and_then(|names| {
+            if entry.working_copy {
+                names
+                    .iter()
+                    .find(|named| named.current)
+                    .or_else(|| names.first())
+            } else {
+                names.first()
             }
-        ),
-    };
-    div()
-        .id("history-strip")
-        .test_support()
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(
-            Label::new(text)
-                .id("history-strip-label")
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(if scope.is_working_tree() {
-                    *theme::MUTED
+        });
+        let branch = own
+            .map(|named| named.name.clone())
+            .or_else(|| inherited.get(&entry.revision).cloned())
+            .unwrap_or_else(|| {
+                if entry.working_copy {
+                    "working tree".to_string()
                 } else {
-                    *theme::WARN
-                }),
-        )
-        .into_any_element()
+                    "detached".to_string()
+                }
+            });
+        for parent in &entry.parents {
+            inherited
+                .entry(parent.clone())
+                .or_insert_with(|| branch.clone());
+        }
+        let parents: Vec<&str> = entry.parents.iter().map(String::as_str).collect();
+        rows.push(HistoryRow::new(
+            &entry.revision,
+            &parents,
+            &branch,
+            &entry.description,
+        ));
+    }
+    rows
+}
+
+
+/// The pure history revision behind one diff side.
+pub(crate) fn revision_from_side(side: &DiffSide) -> RevisionId {
+    match side {
+        DiffSide::Revision(id) => RevisionId::commit(id),
+        DiffSide::WorkingTree => RevisionId::WorkingTree,
+    }
+}
+
+/// The diff side naming one history revision.
+pub(crate) fn side_from_revision(revision: &RevisionId) -> DiffSide {
+    match revision {
+        RevisionId::Commit(id) => DiffSide::Revision(id.clone()),
+        RevisionId::WorkingTree => DiffSide::WorkingTree,
+    }
+}
+
+/// Fold one answered comparison into a cache layer for `edge`.
+pub(crate) fn layer_from_result(edge: &EdgeKey, result: &DiffResult) -> ChangeLayer {
+    let mut layer = ChangeLayer::new(edge.clone(), edge.child().clone());
+    for (node, mark) in &result.marks {
+        let kind = match mark {
+            Mark::Added => ChangeKind::Added,
+            Mark::Removed => ChangeKind::Removed,
+            Mark::Changed => ChangeKind::Changed,
+        };
+        let side = result
+            .to_snapshot
+            .node(node)
+            .or_else(|| result.from_snapshot.node(node));
+        let digest = result
+            .to_snapshot
+            .node(node)
+            .map(|entry| entry.digest.clone())
+            .unwrap_or_default();
+        let path = side
+            .and_then(|entry| {
+                entry
+                    .node
+                    .record
+                    .claims
+                    .keys()
+                    .next()
+                    .cloned()
+                    .or_else(|| entry.node.record.rationale.clone())
+            })
+            .unwrap_or_default();
+        layer.record(node, kind, &digest, &path);
+    }
+    layer
 }

@@ -1,4 +1,4 @@
-//! Stage C1 red tests: the GPUI-free agent process runner and rolling output log.
+//! Stage C1 red tests: the UI-free agent process runner and rolling output log.
 //!
 //! This module is intentionally test-only until the green step. It pins the expected API:
 //!
@@ -45,14 +45,8 @@ pub enum AgentStream {
 /// Every `Output` event for the process is delivered before the final `Exited` event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentEvent {
-    Output {
-        stream: AgentStream,
-        text: String,
-    },
-    Exited {
-        code: Option<i32>,
-        cancelled: bool,
-    },
+    Output { stream: AgentStream, text: String },
+    Exited { code: Option<i32>, cancelled: bool },
 }
 
 /// A handle to a spawned agent process.
@@ -271,7 +265,9 @@ fn kill_process_group(pid: u32) -> bool {
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn drain_stream(mut pipe: impl Read, stream: AgentStream, tx: Sender<AgentEvent>) {
@@ -282,11 +278,7 @@ fn drain_stream(mut pipe: impl Read, stream: AgentStream, tx: Sender<AgentEvent>
             Ok(0) => break,
             Ok(n) => {
                 let text = decoder.decode(&buf[..n], false);
-                if !text.is_empty()
-                    && tx
-                        .send(AgentEvent::Output { stream, text })
-                        .is_err()
-                {
+                if !text.is_empty() && tx.send(AgentEvent::Output { stream, text }).is_err() {
                     return;
                 }
             }
@@ -515,9 +507,7 @@ impl StreamNormalizer {
                 },
                 ParseState::Csi => match ch {
                     '\x1b' => self.state = ParseState::Escape,
-                    ch if ('\u{40}'..='\u{7e}').contains(&ch) => {
-                        self.state = ParseState::Normal
-                    }
+                    ch if ('\u{40}'..='\u{7e}').contains(&ch) => self.state = ParseState::Normal,
                     _ => {}
                 },
                 ParseState::Osc => match ch {
@@ -558,9 +548,7 @@ mod tests {
     use std::sync::mpsc::TryRecvError;
     use std::time::{Duration, Instant};
 
-    use crate::agent_run::{
-        AgentEvent, AgentLog, AgentSession, AgentStream, AGENT_LOG_MAX_LINES,
-    };
+    use crate::agent_run::{AgentEvent, AgentLog, AgentSession, AgentStream, AGENT_LOG_MAX_LINES};
 
     static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 
@@ -741,8 +729,15 @@ printf '%s' "$PATH" > path.txt
 
         let argv_dump = fs::read_to_string(temp.root.join("argv.txt")).expect("read argv.txt");
         let mut received: Vec<String> = argv_dump.split('\n').map(str::to_string).collect();
-        assert_eq!(received.pop().as_deref(), Some(""), "argv dump has trailing newline");
-        assert_eq!(received, arguments, "argv elements must arrive literally, without a shell");
+        assert_eq!(
+            received.pop().as_deref(),
+            Some(""),
+            "argv dump has trailing newline"
+        );
+        assert_eq!(
+            received, arguments,
+            "argv elements must arrive literally, without a shell"
+        );
 
         let path_dump = fs::read_to_string(temp.root.join("path.txt")).expect("read path.txt");
         assert_eq!(path_dump, std::env::var("PATH").unwrap_or_default());
@@ -808,7 +803,11 @@ done
 
         let nonzero = spawn_ok(
             &temp.root,
-            &strings(&["/bin/sh", "-c", "printf 'out\\n'; printf 'err\\n' >&2; exit 7"]),
+            &strings(&[
+                "/bin/sh",
+                "-c",
+                "printf 'out\\n'; printf 'err\\n' >&2; exit 7",
+            ]),
             None,
         );
         let nonzero_events = collect_until_exit(&nonzero, Duration::from_secs(5));
@@ -900,7 +899,10 @@ done
             }
         }
 
-        assert!(cancelled, "premise: partial output should be observed before cancel");
+        assert!(
+            cancelled,
+            "premise: partial output should be observed before cancel"
+        );
         let cancel_at = cancel_at.expect("cancel timestamp");
         assert!(
             cancel_at.elapsed() < Duration::from_secs(5),
@@ -909,7 +911,11 @@ done
         );
         let (code, was_cancelled) = exit_of(&events);
         assert!(was_cancelled, "exit event must report cancelled: true");
-        assert_ne!(code, Some(0), "cancelled child must not report natural success");
+        assert_ne!(
+            code,
+            Some(0),
+            "cancelled child must not report natural success"
+        );
         assert_eq!(
             stream_text(&events, AgentStream::Stdout),
             "partial-before-hang\n",
@@ -958,7 +964,10 @@ done
         let mut tail = collect_until_exit(&session, Duration::from_secs(5));
         events.append(&mut tail);
         let (_, was_cancelled) = exit_of(&events);
-        assert!(was_cancelled, "cross-thread cancel must mark the exit cancelled");
+        assert!(
+            was_cancelled,
+            "cross-thread cancel must mark the exit cancelled"
+        );
         assert!(stream_text(&events, AgentStream::Stdout).contains("thread-partial"));
     }
 
@@ -1276,18 +1285,12 @@ done
         log.push(AgentStream::Stderr, "warn ");
         log.push(AgentStream::Stderr, "two\n");
         log.finish();
-        assert_eq!(
-            log.text(),
-            "out one\n[stderr] warn one\n[stderr] warn two"
-        );
+        assert_eq!(log.text(), "out one\n[stderr] warn one\n[stderr] warn two");
 
         let mut multiline = AgentLog::new();
         multiline.push(AgentStream::Stderr, "first\nsecond\n");
         multiline.finish();
-        assert_eq!(
-            multiline.text(),
-            "[stderr] first\n[stderr] second"
-        );
+        assert_eq!(multiline.text(), "[stderr] first\n[stderr] second");
     }
 
     #[test]
@@ -1305,7 +1308,10 @@ done
 
         let text = log.text();
         assert_eq!(text, "plain red done\nosc keptend");
-        assert!(!text.contains('\x1b'), "no raw escape bytes may reach the UI");
+        assert!(
+            !text.contains('\x1b'),
+            "no raw escape bytes may reach the UI"
+        );
         assert!(!text.contains('\x07'), "no BEL bytes may reach the UI");
     }
 
@@ -1363,10 +1369,7 @@ done
     #[test]
     fn agent_log_preserves_tabs_and_unicode_and_strips_other_controls() {
         let mut log = AgentLog::new();
-        log.push(
-            AgentStream::Stdout,
-            "héllo\t世界 🚀\x00\x07\x08\x7f!\n",
-        );
+        log.push(AgentStream::Stdout, "héllo\t世界 🚀\x00\x07\x08\x7f!\n");
         log.finish();
         let text = log.text();
         assert_eq!(text, "héllo\t世界 🚀!");

@@ -4,7 +4,7 @@
 //! more connectors. Decision neighbours are the endpoints of those links in
 //! either direction; co-premises of one connector are never neighbours.
 //! Ghosts reached by a connector-only path from a decision (either
-//! direction) are leaves. This module is pure: no gpui types, no store I/O.
+//! direction) are leaves. This module is pure: no UI types, no store I/O.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

@@ -1,6 +1,6 @@
 //! RED contract tests for the pure history/version domain core (`crate::history`).
 //!
-//! Nothing here touches gpui, the filesystem or a VCS process: the module under
+//! Nothing here touches the UI toolkit, the filesystem or a VCS process: the module under
 //! test is pure Rust over `std` collections. `src/history.rs` does not exist
 //! yet, so this file is expected to fail to compile until the implementer
 //! creates it with the API below.

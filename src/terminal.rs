@@ -1,7 +1,7 @@
 //! Embedded PTY session and the pure terminal helpers used to draw it.
 //!
-//! The helpers below are headless (no gpui types), so the key/cell/colour logic stays testable
-//! without a window. Only `src/panels.rs` turns `RunSpec`s into gpui text runs.
+//! The helpers below are headless (no UI types), so the key/cell/colour logic stays testable
+//! without a window. `src/ui/terminal_view.rs` turns `RunSpec`s into Rune elements.
 
 use std::env;
 use std::ffi::OsStr;
@@ -94,7 +94,10 @@ pub(crate) fn default_shell() -> String {
 
 /// Prefer an explicit shell, then the platform default.
 pub(crate) fn shell_for(override_shell: Option<&str>) -> String {
-    if let Some(shell) = override_shell.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(shell) = override_shell
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         return shell.to_string();
     }
     default_shell()
@@ -212,7 +215,11 @@ pub(crate) fn ansi_rgb(color: Color) -> Option<[u8; 3]> {
 
 /// Approximate cell size for Menlo: 0.60em wide, 1.25em tall.
 pub(crate) fn cell_metrics(font_size: f32) -> (f32, f32) {
-    let size = if font_size.is_finite() && font_size > 0. { font_size } else { 1. };
+    let size = if font_size.is_finite() && font_size > 0. {
+        font_size
+    } else {
+        1.
+    };
     (size * 0.60, size * 1.25)
 }
 
@@ -576,8 +583,7 @@ mod tests {
 
     use super::{
         ansi_rgb, cell_at, cell_metrics, default_shell, encode_key, grid_size, row_runs,
-        selected_text, selection_contains, shell_for, word_key, TermSelection, ANSI, Session,
-        Size,
+        selected_text, selection_contains, shell_for, word_key, Session, Size, TermSelection, ANSI,
     };
 
     static SHELL_ENV: Mutex<()> = Mutex::new(());
@@ -684,7 +690,10 @@ mod tests {
         let _lock = SHELL_ENV.lock().expect("shell env lock");
         let _env = ShellEnv::set("/bin/sh");
         assert_eq!(shell_for(Some("  /bin/bash \n")), "/bin/bash");
-        assert_eq!(shell_for(Some("\t /usr/local/bin/fish  ")), "/usr/local/bin/fish");
+        assert_eq!(
+            shell_for(Some("\t /usr/local/bin/fish  ")),
+            "/usr/local/bin/fish"
+        );
         assert_eq!(shell_for(Some(" \t\n ")), default_shell());
         assert_eq!(shell_for(Some("")), default_shell());
     }
@@ -693,7 +702,10 @@ mod tests {
     fn default_shell_is_non_empty() {
         let _lock = SHELL_ENV.lock().expect("shell env lock");
         let shell = default_shell();
-        assert!(!shell.trim().is_empty(), "default_shell() must not be blank");
+        assert!(
+            !shell.trim().is_empty(),
+            "default_shell() must not be blank"
+        );
     }
 
     fn production_source(name: &str) -> String {
@@ -726,7 +738,9 @@ mod tests {
     }
 
     fn encode_key_source(production: &str) -> &str {
-        let start = production.find("fn encode_key(").expect("encode_key definition");
+        let start = production
+            .find("fn encode_key(")
+            .expect("encode_key definition");
         let rest = &production[start..];
         let end = ["\nfn ", "\npub fn ", "\npub(crate) fn "]
             .iter()
@@ -737,7 +751,9 @@ mod tests {
     }
 
     fn default_shell_source(production: &str) -> &str {
-        let start = production.find("fn default_shell(").expect("default_shell definition");
+        let start = production
+            .find("fn default_shell(")
+            .expect("default_shell definition");
         let cfg_start = production[..start].rfind("#[cfg(").unwrap_or(start);
         let end = production[start..]
             .find("fn encode_key(")
@@ -759,7 +775,10 @@ mod tests {
             .into_iter()
             .filter(|section| section.contains("#[cfg(target_os = \"macos\")]"))
             .collect();
-        assert!(!mac_regions.is_empty(), "encode_key needs a macOS-only region");
+        assert!(
+            !mac_regions.is_empty(),
+            "encode_key needs a macOS-only region"
+        );
         for byte in ["01", "05", "15"] {
             assert!(
                 mac_regions.iter().any(|section| has_byte(section, byte)),
@@ -828,7 +847,10 @@ mod tests {
         }
         let narrow = grid_size(400., 200., 11.);
         let wide = grid_size(800., 200., 11.);
-        assert!(wide.cols >= narrow.cols, "wider viewport must not lose columns");
+        assert!(
+            wide.cols >= narrow.cols,
+            "wider viewport must not lose columns"
+        );
         for (pane_width, pane_height) in [(800., 200.), (1., 1.), (0., 0.), (-5., -5.)] {
             for font_size in [11., 16.] {
                 let size = grid_size(pane_width, pane_height, font_size);
@@ -861,7 +883,10 @@ mod tests {
         let empty = Parser::new(24, 80, 0);
         let blank = row_runs(empty.screen(), 0);
         assert!(
-            blank.is_empty() || blank.iter().all(|run| run.text.chars().all(char::is_whitespace)),
+            blank.is_empty()
+                || blank
+                    .iter()
+                    .all(|run| run.text.chars().all(char::is_whitespace)),
             "an empty row must contain no runs or spaces only"
         );
     }
@@ -871,7 +896,9 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut session = Session::spawn("/bin/sh", root, Size::new(24, 80))
             .expect("spawn /bin/sh in the project directory");
-        session.write(b"printf 'hello\\n'\r").expect("write hello command");
+        session
+            .write(b"printf 'hello\\n'\r")
+            .expect("write hello command");
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             session.drain();
@@ -887,7 +914,9 @@ mod tests {
         }
 
         let _ = session.resize(Size::new(10, 40));
-        session.write(b"printf 'world\\n'\r").expect("write after resize");
+        session
+            .write(b"printf 'world\\n'\r")
+            .expect("write after resize");
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             session.drain();
@@ -935,11 +964,23 @@ mod tests {
             (-1, 0.),
             "two negative halves make one -1 step"
         );
-        assert_eq!(scroll_delta(rem, 0., h), (0, rem), "zero dy must keep the remainder");
+        assert_eq!(
+            scroll_delta(rem, 0., h),
+            (0, rem),
+            "zero dy must keep the remainder"
+        );
 
         assert_eq!(scroll_delta(0., h / 2., h), (0, h / 2.));
-        assert_eq!(scroll_delta(h / 2., -h / 2., h), (0, 0.), "mixed deltas must cancel");
-        assert_eq!(scroll_delta(-h / 2., h / 2., h), (0, 0.), "mixed deltas must cancel");
+        assert_eq!(
+            scroll_delta(h / 2., -h / 2., h),
+            (0, 0.),
+            "mixed deltas must cancel"
+        );
+        assert_eq!(
+            scroll_delta(-h / 2., h / 2., h),
+            (0, 0.),
+            "mixed deltas must cancel"
+        );
 
         let mut remainder: f32 = 0.;
         let mut total = 0;
@@ -1044,8 +1085,16 @@ mod tests {
                 "invalid cell size ({cell_w}, {cell_h}) must map to (0, 0)"
             );
         }
-        assert_eq!(cell_at(55., 66., w, h, 0, rows), (0, 0), "zero cols must map to (0, 0)");
-        assert_eq!(cell_at(55., 66., w, h, cols, 0), (0, 0), "zero rows must map to (0, 0)");
+        assert_eq!(
+            cell_at(55., 66., w, h, 0, rows),
+            (0, 0),
+            "zero cols must map to (0, 0)"
+        );
+        assert_eq!(
+            cell_at(55., 66., w, h, cols, 0),
+            (0, 0),
+            "zero rows must map to (0, 0)"
+        );
         assert_eq!(cell_at(55., 66., w, h, 0, 0), (0, 0));
     }
 
@@ -1054,19 +1103,34 @@ mod tests {
         // Cells are (col, row); range() normalizes lexicographically by
         // (row, col), so the start is the cell on the earlier row (or, on the
         // same row, the earlier column), regardless of anchor/head order.
-        let reversed = TermSelection { anchor: (5, 2), head: (1, 1) };
+        let reversed = TermSelection {
+            anchor: (5, 2),
+            head: (1, 1),
+        };
         assert_eq!(reversed.range(), ((1, 1), (5, 2)));
-        let forward = TermSelection { anchor: (1, 1), head: (5, 2) };
+        let forward = TermSelection {
+            anchor: (1, 1),
+            head: (5, 2),
+        };
         assert_eq!(forward.range(), ((1, 1), (5, 2)));
 
         // Earlier row wins even when its column is larger.
-        let row_first = TermSelection { anchor: (2, 3), head: (7, 1) };
+        let row_first = TermSelection {
+            anchor: (2, 3),
+            head: (7, 1),
+        };
         assert_eq!(row_first.range(), ((7, 1), (2, 3)));
 
-        let same_row = TermSelection { anchor: (7, 1), head: (2, 1) };
+        let same_row = TermSelection {
+            anchor: (7, 1),
+            head: (2, 1),
+        };
         assert_eq!(same_row.range(), ((2, 1), (7, 1)));
 
-        let single = TermSelection { anchor: (3, 3), head: (3, 3) };
+        let single = TermSelection {
+            anchor: (3, 3),
+            head: (3, 3),
+        };
         assert_eq!(single.range(), ((3, 3), (3, 3)));
 
         // Copy/Clone/Eq semantics the view state relies on.
@@ -1081,9 +1145,15 @@ mod tests {
         // lexicographic (row,col) membership in range(), so cells on the
         // start row extend past the end column and cells on the end row
         // start before the start column.
-        let sel = TermSelection { anchor: (2, 1), head: (4, 2) };
+        let sel = TermSelection {
+            anchor: (2, 1),
+            head: (4, 2),
+        };
         for (col, row) in [(2, 1), (4, 2), (3, 1), (99, 1), (0, 2), (4, 1), (2, 2)] {
-            assert!(selection_contains(&sel, col, row), "({col},{row}) must be inside {sel:?}");
+            assert!(
+                selection_contains(&sel, col, row),
+                "({col},{row}) must be inside {sel:?}"
+            );
         }
         for (col, row) in [(1, 1), (5, 2), (0, 0), (99, 3), (5, 3)] {
             assert!(
@@ -1093,7 +1163,10 @@ mod tests {
         }
 
         // Reversed anchor/head contains exactly the same cells.
-        let reversed = TermSelection { anchor: (4, 2), head: (2, 1) };
+        let reversed = TermSelection {
+            anchor: (4, 2),
+            head: (2, 1),
+        };
         assert_eq!(reversed.range(), sel.range());
         for col in 0..8usize {
             for row in 0..5usize {
@@ -1105,7 +1178,10 @@ mod tests {
             }
         }
 
-        let single = TermSelection { anchor: (3, 3), head: (3, 3) };
+        let single = TermSelection {
+            anchor: (3, 3),
+            head: (3, 3),
+        };
         assert!(selection_contains(&single, 3, 3));
         assert!(!selection_contains(&single, 2, 3));
         assert!(!selection_contains(&single, 4, 3));
@@ -1119,21 +1195,40 @@ mod tests {
         parser.process(b"hello world\r\nsecond line here\r\na  b");
         let screen = parser.screen();
 
-        let all_first = TermSelection { anchor: (0, 0), head: (4, 0) };
+        let all_first = TermSelection {
+            anchor: (0, 0),
+            head: (4, 0),
+        };
         assert_eq!(selected_text(screen, &all_first), "hello");
 
-        let partial = TermSelection { anchor: (6, 0), head: (10, 0) };
+        let partial = TermSelection {
+            anchor: (6, 0),
+            head: (10, 0),
+        };
         assert_eq!(selected_text(screen, &partial), "world");
 
         // Selecting past the text into empty cells yields spaces that
         // trim_end removes from the end of the line.
-        let trailing = TermSelection { anchor: (14, 1), head: (30, 1) };
-        assert_eq!(selected_text(screen, &trailing), "re", "trailing empty cells must trim");
-        let whole_second = TermSelection { anchor: (0, 1), head: (79, 1) };
+        let trailing = TermSelection {
+            anchor: (14, 1),
+            head: (30, 1),
+        };
+        assert_eq!(
+            selected_text(screen, &trailing),
+            "re",
+            "trailing empty cells must trim"
+        );
+        let whole_second = TermSelection {
+            anchor: (0, 1),
+            head: (79, 1),
+        };
         assert_eq!(selected_text(screen, &whole_second), "second line here");
 
         // Interior empty cells are spaces and are preserved.
-        let interior = TermSelection { anchor: (0, 2), head: (3, 2) };
+        let interior = TermSelection {
+            anchor: (0, 2),
+            head: (3, 2),
+        };
         assert_eq!(selected_text(screen, &interior), "a  b");
     }
 
@@ -1146,12 +1241,18 @@ mod tests {
         // Reversed: anchor below/right, head above/left. Normalized start is
         // (2,0), end is (6,2): first row from col 2, middle row in full,
         // last row through col 6, lines joined with '\n' and trimmed.
-        let reversed = TermSelection { anchor: (6, 2), head: (2, 0) };
+        let reversed = TermSelection {
+            anchor: (6, 2),
+            head: (2, 0),
+        };
         assert_eq!(
             selected_text(screen, &reversed),
             "llo world\nsecond line\nthird r"
         );
-        let forward = TermSelection { anchor: (2, 0), head: (6, 2) };
+        let forward = TermSelection {
+            anchor: (2, 0),
+            head: (6, 2),
+        };
         assert_eq!(
             selected_text(screen, &forward),
             "llo world\nsecond line\nthird r",
@@ -1166,15 +1267,24 @@ mod tests {
         let screen = parser.screen();
 
         // End row past the screen clamps to the last row, not extra blank lines.
-        let past_end = TermSelection { anchor: (0, 0), head: (2, 99) };
+        let past_end = TermSelection {
+            anchor: (0, 0),
+            head: (2, 99),
+        };
         assert_eq!(selected_text(screen, &past_end), "abc\ndef\nghi");
 
         // A selection entirely beyond the last row clamps onto the last row.
-        let beyond = TermSelection { anchor: (1, 99), head: (2, 500) };
+        let beyond = TermSelection {
+            anchor: (1, 99),
+            head: (2, 500),
+        };
         assert_eq!(selected_text(screen, &beyond), "hi");
 
         // End column past the screen clamps to the last column (then trims).
-        let past_cols = TermSelection { anchor: (0, 0), head: (99, 0) };
+        let past_cols = TermSelection {
+            anchor: (0, 0),
+            head: (99, 0),
+        };
         assert_eq!(selected_text(screen, &past_cols), "abc");
     }
 
@@ -1186,12 +1296,21 @@ mod tests {
 
         // '\u{3042}' occupies cols 0-1 (col 1 is a wide continuation): selecting
         // cols 0..=2 yields the character once, with no space for the continuation.
-        let whole = TermSelection { anchor: (0, 0), head: (2, 0) };
+        let whole = TermSelection {
+            anchor: (0, 0),
+            head: (2, 0),
+        };
         assert_eq!(selected_text(screen, &whole), "\u{3042}x");
-        let only_wide = TermSelection { anchor: (0, 0), head: (1, 0) };
+        let only_wide = TermSelection {
+            anchor: (0, 0),
+            head: (1, 0),
+        };
         assert_eq!(selected_text(screen, &only_wide), "\u{3042}");
         // Starting on the continuation cell skips it entirely.
-        let from_continuation = TermSelection { anchor: (1, 0), head: (2, 0) };
+        let from_continuation = TermSelection {
+            anchor: (1, 0),
+            head: (2, 0),
+        };
         assert_eq!(selected_text(screen, &from_continuation), "x");
     }
 
@@ -1200,7 +1319,8 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut session = Session::spawn("/bin/sh", root, Size::new(24, 80))
             .expect("spawn /bin/sh for scrollback");
-        session.write(b"for i in $(seq 1 60); do echo line$i; done\r")
+        session
+            .write(b"for i in $(seq 1 60); do echo line$i; done\r")
             .expect("write scrollback command");
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
@@ -1227,23 +1347,40 @@ mod tests {
                 .unwrap_or(usize::MAX)
         };
         let bottom_first = first_line(&bottom);
-        assert!(bottom_first < usize::MAX, "bottom screen has no numbered lines: {bottom:?}");
+        assert!(
+            bottom_first < usize::MAX,
+            "bottom screen has no numbered lines: {bottom:?}"
+        );
 
         let applied = session.scroll_to(10);
         assert!(applied > 0, "scroll_to(10) must apply a non-zero offset");
-        assert_eq!(session.scrollback(), applied, "scrollback() must report the applied offset");
+        assert_eq!(
+            session.scrollback(),
+            applied,
+            "scrollback() must report the applied offset"
+        );
         let back = session.screen().contents();
-        assert_ne!(back, bottom, "scrolling back must change the visible screen");
+        assert_ne!(
+            back, bottom,
+            "scrolling back must change the visible screen"
+        );
         let back_first = first_line(&back);
         assert!(
             back_first < bottom_first,
             "scrolled view must show older lines ({back_first} < {bottom_first})"
         );
 
-        assert_eq!(session.scroll_to(0), 0, "returning to the bottom clamps to zero");
+        assert_eq!(
+            session.scroll_to(0),
+            0,
+            "returning to the bottom clamps to zero"
+        );
         assert_eq!(session.scrollback(), 0);
         let restored = session.screen().contents();
-        assert!(restored.contains("line60"), "bottom must be restored: {restored:?}");
+        assert!(
+            restored.contains("line60"),
+            "bottom must be restored: {restored:?}"
+        );
         session.kill();
     }
 
@@ -1254,7 +1391,9 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut session = Session::spawn("/bin/sh", root, Size::new(24, 80))
             .expect("spawn /bin/sh for scrollback");
-        session.write(b"for i in $(seq 1 60); do echo line$i; done\r").expect("write lines");
+        session
+            .write(b"for i in $(seq 1 60); do echo line$i; done\r")
+            .expect("write lines");
         let deadline = Instant::now() + Duration::from_secs(3);
         while !session.screen().contents().contains("line60") {
             session.drain();
@@ -1384,7 +1523,11 @@ mod tests {
         use super::cursor_display_row;
 
         // Offset 0 (cursor at the bottom): identity -- existing behaviour.
-        assert_eq!(cursor_display_row(23, 0, 24), Some(23), "bottom prompt at offset 0");
+        assert_eq!(
+            cursor_display_row(23, 0, 24),
+            Some(23),
+            "bottom prompt at offset 0"
+        );
         assert_eq!(cursor_display_row(5, 0, 24), Some(5));
         assert_eq!(cursor_display_row(0, 0, 24), Some(0));
 
@@ -1407,8 +1550,16 @@ mod tests {
 
         // Degenerate inputs yield None rather than a bogus row.
         assert_eq!(cursor_display_row(0, 0, 0), None, "zero rows");
-        assert_eq!(cursor_display_row(24, 0, 24), None, "cursor row at/past the last row");
-        assert_eq!(cursor_display_row(0, 100, 24), None, "offset past the viewport must saturate");
+        assert_eq!(
+            cursor_display_row(24, 0, 24),
+            None,
+            "cursor row at/past the last row"
+        );
+        assert_eq!(
+            cursor_display_row(0, 100, 24),
+            None,
+            "offset past the viewport must saturate"
+        );
         // Judge addition: a wrapping add would turn MAX+5 into a small bogus
         // row; saturating_add must keep the result past every viewport.
         assert_eq!(
@@ -1466,10 +1617,19 @@ mod tests {
                 "encode_key({key:?}, None, {ctrl}, {alt}, {cmd})"
             );
         }
-        assert_eq!(encode_key("left", None, false, false, false), Some(b"\x1b[D".to_vec()));
-        assert_ne!(encode_key("left", None, false, true, false), Some(b"\x1b\x1b[D".to_vec()));
+        assert_eq!(
+            encode_key("left", None, false, false, false),
+            Some(b"\x1b[D".to_vec())
+        );
+        assert_ne!(
+            encode_key("left", None, false, true, false),
+            Some(b"\x1b\x1b[D".to_vec())
+        );
         assert_eq!(encode_key("a", None, false, false, true), None);
         // Shift is handled by the caller; only cmd is passed here.
-        assert_eq!(encode_key("left", None, false, false, true), Some(vec![0x01]));
+        assert_eq!(
+            encode_key("left", None, false, false, true),
+            Some(vec![0x01])
+        );
     }
 }

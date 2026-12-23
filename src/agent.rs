@@ -1,6 +1,6 @@
 //! Pure CLI-agent core: command validation/invocation and prompt construction.
 //!
-//! This module is deliberately GPUI-free; it only uses `std` and the model projection.
+//! This module is deliberately UI-free; it only uses `std` and the model projection.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -202,11 +202,7 @@ pub fn build_prompt(model: &Model, ids: &[String], note: &str) -> Result<String,
                     crate::model::Level::Problem => "problem",
                     crate::model::Level::WorkItem => "work-item",
                 };
-                let _ = writeln!(
-                    out,
-                    "  - [{}] ({}) {}",
-                    finding.code, level, finding.line
-                );
+                let _ = writeln!(out, "  - [{}] ({}) {}", finding.code, level, finding.line);
                 wrote_finding = true;
             }
         }
@@ -416,9 +412,9 @@ mod tests {
                 "validate must explain why {command:?} is invalid"
             );
             let invocation_error = match config.invocation("do the thing") {
-                Ok(invocation) => panic!(
-                    "invocation must reject invalid command {command:?}, got {invocation:?}"
-                ),
+                Ok(invocation) => {
+                    panic!("invocation must reject invalid command {command:?}, got {invocation:?}")
+                }
                 Err(error) => error,
             };
             assert!(
@@ -471,7 +467,10 @@ mod tests {
         let invocation = config
             .invocation(prompt)
             .expect("stdin-mode config must produce an invocation");
-        assert_eq!(invocation.argv, command, "argv must be the configured command verbatim");
+        assert_eq!(
+            invocation.argv, command,
+            "argv must be the configured command verbatim"
+        );
         assert_eq!(
             invocation.stdin.as_deref(),
             Some(prompt),
@@ -483,7 +482,9 @@ mod tests {
         let embedded = AgentConfig {
             command: embedded_command.clone(),
         };
-        embedded.validate().expect("embedded placeholder text is an ordinary argument");
+        embedded
+            .validate()
+            .expect("embedded placeholder text is an ordinary argument");
         let invocation = embedded.invocation(prompt).expect("stdin-mode invocation");
         assert_eq!(invocation.argv, embedded_command);
         assert_eq!(invocation.stdin.as_deref(), Some(prompt));
@@ -491,7 +492,8 @@ mod tests {
 
     #[test]
     fn agent_invocation_with_placeholder_substitutes_one_argv_element_and_no_stdin() {
-        let prompt = "first line\nsecond \"quoted\" line; $TOKEN `echo` $(nope) & | > < *\n trailing  ";
+        let prompt =
+            "first line\nsecond \"quoted\" line; $TOKEN `echo` $(nope) & | > < *\n trailing  ";
         let config = AgentConfig {
             command: vec![
                 "agent".to_string(),
@@ -500,7 +502,9 @@ mod tests {
                 "--json".to_string(),
             ],
         };
-        config.validate().expect("single placeholder config is valid");
+        config
+            .validate()
+            .expect("single placeholder config is valid");
         let invocation = config
             .invocation(prompt)
             .expect("placeholder config must produce an invocation");
@@ -712,10 +716,13 @@ mod tests {
             .expect("prompt");
         let second = build_prompt(&model, &[b.clone(), c.clone(), b.clone(), a.clone()], note)
             .expect("prompt");
-        let reordered = build_prompt(&model, &[a.clone(), c.clone(), b.clone()], note)
-            .expect("prompt");
+        let reordered =
+            build_prompt(&model, &[a.clone(), c.clone(), b.clone()], note).expect("prompt");
 
-        assert_eq!(first, second, "same inputs must produce the exact same prompt");
+        assert_eq!(
+            first, second,
+            "same inputs must produce the exact same prompt"
+        );
         assert_eq!(
             first, reordered,
             "input id order and duplicates must not change the prompt"
@@ -808,8 +815,7 @@ mod tests {
         );
 
         let note = "Nodes without an order entry must still be sent.";
-        let first = build_prompt(&model, &[b.clone(), a.clone(), b.clone()], note)
-            .expect("prompt");
+        let first = build_prompt(&model, &[b.clone(), a.clone(), b.clone()], note).expect("prompt");
         let second = build_prompt(&model, &[a.clone(), b.clone()], note).expect("prompt");
         assert_eq!(
             first, second,
@@ -862,9 +868,16 @@ mod tests {
             "the node facts must still be present: {prompt:?}"
         );
         assert!(
-            ["could not", "unreadable", "failed", "error", "ambiguous", "not found"]
-                .iter()
-                .any(|phrase| lower.contains(phrase)),
+            [
+                "could not",
+                "unreadable",
+                "failed",
+                "error",
+                "ambiguous",
+                "not found"
+            ]
+            .iter()
+            .any(|phrase| lower.contains(phrase)),
             "a non-UTF-8 rationale must be reported explicitly as unreadable: {prompt:?}"
         );
     }
@@ -960,8 +973,12 @@ mod tests {
             Vec::new(),
         );
 
-        let prompt = build_prompt(&model, &[a.clone(), b.clone()], "Inspect the rationale state")
-            .expect("prompt builder must not fail for unreadable rationale");
+        let prompt = build_prompt(
+            &model,
+            &[a.clone(), b.clone()],
+            "Inspect the rationale state",
+        )
+        .expect("prompt builder must not fail for unreadable rationale");
         let lower = prompt.to_lowercase();
 
         assert!(prompt.contains(&a) && prompt.contains(&b));

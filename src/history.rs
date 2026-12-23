@@ -1,7 +1,7 @@
 //! The pure history/version domain core: revision DAG walks, per-branch cursors,
 //! precomputed change layers and the version state they compose into.
 //!
-//! Everything here is plain Rust over `std` collections. Nothing touches gpui, the
+//! Everything here is plain Rust over `std` collections. Nothing touches the UI toolkit, the
 //! filesystem or a VCS process, so the graph UI can compute a history view (and the
 //! diff behind it) from already-read data, and the same logic is testable headless.
 //!

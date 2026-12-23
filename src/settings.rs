@@ -111,8 +111,7 @@ pub fn parse_agent_command(line: &str) -> Result<Vec<String>, String> {
                 '\\' => {
                     let Some(escaped) = chars.next() else {
                         return Err(
-                            "trailing backslash in agent command (no character to escape)"
-                                .into(),
+                            "trailing backslash in agent command (no character to escape)".into(),
                         );
                     };
                     current.push(escaped);
@@ -201,16 +200,10 @@ pub fn path(root: &Path) -> PathBuf {
     root.join(".deccy").join("settings.json")
 }
 
-fn parse_agent(
-    value: &Value,
-) -> Result<(crate::agent::AgentConfig, Map<String, Value>), String> {
+fn parse_agent(value: &Value) -> Result<(crate::agent::AgentConfig, Map<String, Value>), String> {
     let fields = match value {
         Value::Object(fields) => fields,
-        _ => {
-            return Err(
-                "agent must be a JSON object with a \"command\" array of strings".into(),
-            )
-        }
+        _ => return Err("agent must be a JSON object with a \"command\" array of strings".into()),
     };
     let command = match fields.get("command") {
         Some(Value::Array(items)) => items
@@ -222,9 +215,7 @@ fn parse_agent(
             })
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err("agent.command must be an array of strings".into()),
-        None => {
-            return Err("agent.command is required and must be an array of strings".into())
-        }
+        None => return Err("agent.command is required and must be an array of strings".into()),
     };
     let config = crate::agent::AgentConfig { command };
     config
@@ -240,8 +231,8 @@ fn parse_agent(
 
 /// Parse a settings document. Missing fields default; any wrong type is an error.
 pub fn parse(text: &str) -> Result<Settings, String> {
-    let value: Value = serde_json::from_str(text)
-        .map_err(|error| format!("invalid settings JSON: {error}"))?;
+    let value: Value =
+        serde_json::from_str(text).map_err(|error| format!("invalid settings JSON: {error}"))?;
     let fields = match value {
         Value::Object(fields) => fields,
         _ => return Err("settings must be a JSON object".into()),
@@ -313,7 +304,10 @@ pub fn parse(text: &str) -> Result<Settings, String> {
 /// Render stable, pretty settings with known fields first and unknown keys kept after.
 pub fn render(settings: &Settings) -> String {
     let mut fields: Vec<(String, Value)> = Vec::new();
-    fields.push(("hideEvaluation".into(), Value::Bool(settings.hide_evaluation)));
+    fields.push((
+        "hideEvaluation".into(),
+        Value::Bool(settings.hide_evaluation),
+    ));
     fields.push(("groupByType".into(), Value::Bool(settings.group_by_type)));
     fields.push((
         "groupLayout".into(),
@@ -339,14 +333,7 @@ pub fn render(settings: &Settings) -> String {
         let mut agent = Map::new();
         agent.insert(
             "command".into(),
-            Value::Array(
-                config
-                    .command
-                    .iter()
-                    .cloned()
-                    .map(Value::String)
-                    .collect(),
-            ),
+            Value::Array(config.command.iter().cloned().map(Value::String).collect()),
         );
         for (key, value) in &settings.agent_extra {
             agent.entry(key.clone()).or_insert_with(|| value.clone());
@@ -355,7 +342,12 @@ pub fn render(settings: &Settings) -> String {
     } else if let Some(raw) = &settings.agent_raw {
         fields.push(("agent".into(), raw.clone()));
     }
-    fields.extend(settings.extra.iter().map(|(key, value)| (key.clone(), value.clone())));
+    fields.extend(
+        settings
+            .extra
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
 
     let mut out = String::from("{\n");
     for (index, (key, value)) in fields.iter().enumerate() {
@@ -398,7 +390,9 @@ where
     let added = !missing.is_empty();
     let mut settings = settings;
     for (index, kind) in missing.into_iter().enumerate() {
-        settings.node_colors.insert(kind, PALETTE[index % PALETTE.len()].to_string());
+        settings
+            .node_colors
+            .insert(kind, PALETTE[index % PALETTE.len()].to_string());
     }
     (settings, added)
 }
@@ -431,7 +425,11 @@ pub fn contrast_text(color: &str) -> &'static str {
     let luminance = 0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue);
     let white_contrast = 1.05 / (luminance + 0.05);
     let black_contrast = (luminance + 0.05) / 0.05;
-    if black_contrast > white_contrast { "#000000" } else { "#ffffff" }
+    if black_contrast > white_contrast {
+        "#000000"
+    } else {
+        "#ffffff"
+    }
 }
 
 /// Exact, case-sensitive lookup of a node type's configured colour.
@@ -468,7 +466,10 @@ mod tests {
     fn parse_defaults_missing_fields_and_keeps_values_verbatim() {
         let empty = settings("{}");
         assert!(!empty.hide_evaluation);
-        assert!(empty.group_by_type, "groupByType must default to true when missing");
+        assert!(
+            empty.group_by_type,
+            "groupByType must default to true when missing"
+        );
         assert!(empty.node_colors.is_empty());
         assert!(
             super::Settings::default().group_by_type,
@@ -477,9 +478,18 @@ mod tests {
 
         let parsed = settings(r##"{"nodeColors":{"Text":"#AbCdEf","raw":"not-a-colour"}}"##);
         assert!(!parsed.hide_evaluation);
-        assert!(parsed.group_by_type, "missing groupByType defaults to true alongside other fields");
-        assert_eq!(parsed.node_colors.get("Text").map(String::as_str), Some("#AbCdEf"));
-        assert_eq!(parsed.node_colors.get("raw").map(String::as_str), Some("not-a-colour"));
+        assert!(
+            parsed.group_by_type,
+            "missing groupByType defaults to true alongside other fields"
+        );
+        assert_eq!(
+            parsed.node_colors.get("Text").map(String::as_str),
+            Some("#AbCdEf")
+        );
+        assert_eq!(
+            parsed.node_colors.get("raw").map(String::as_str),
+            Some("not-a-colour")
+        );
     }
 
     #[test]
@@ -511,15 +521,36 @@ mod tests {
     fn parse_preserves_unknown_top_level_keys_for_rewriting() {
         let text = r##"{"nodeColors":{"A":"#112233"},"groupByType":false,"theme":"dark","hideEvaluation":true,"extras":{"n":1}}"##;
         let parsed = settings(text);
-        assert!(!parsed.group_by_type, "an explicit groupByType=false must be honoured");
+        assert!(
+            !parsed.group_by_type,
+            "an explicit groupByType=false must be honoured"
+        );
         let rendered = super::render(&parsed);
-        for needle in ["\"theme\": \"dark\"", "\"extras\": {", "\"n\": 1", "\"groupByType\": false"] {
-            assert!(rendered.contains(needle), "unknown values must round-trip: {needle:?} in {rendered:?}");
+        for needle in [
+            "\"theme\": \"dark\"",
+            "\"extras\": {",
+            "\"n\": 1",
+            "\"groupByType\": false",
+        ] {
+            assert!(
+                rendered.contains(needle),
+                "unknown values must round-trip: {needle:?} in {rendered:?}"
+            );
         }
-        let keys = ["hideEvaluation", "groupByType", "nodeColors", "theme", "extras"];
+        let keys = [
+            "hideEvaluation",
+            "groupByType",
+            "nodeColors",
+            "theme",
+            "extras",
+        ];
         let positions: Vec<usize> = keys
             .iter()
-            .map(|key| rendered.find(&format!("\"{key}\":")).expect("key in rendered settings"))
+            .map(|key| {
+                rendered
+                    .find(&format!("\"{key}\":"))
+                    .expect("key in rendered settings")
+            })
             .collect();
         assert!(
             positions.windows(2).all(|pair| pair[0] < pair[1]),
@@ -535,7 +566,10 @@ mod tests {
             r##"{"nodeColors":{"A":"#112233"}}"##,
             r##"{"groupByType":true}"##,
         ] {
-            assert!(settings(text).group_by_type, "{text:?} must yield groupByType=true");
+            assert!(
+                settings(text).group_by_type,
+                "{text:?} must yield groupByType=true"
+            );
         }
         assert!(!settings(r##"{"groupByType":false}"##).group_by_type);
         // hideEvaluation keeps its own, independent default/behaviour.
@@ -580,8 +614,12 @@ mod tests {
                 rendered,
                 "groupByType={value} must round-trip stably: {rendered:?}"
             );
-            let group_pos = rendered.find("\"groupByType\":").expect("groupByType in rendered");
-            let colors_pos = rendered.find("\"nodeColors\":").expect("nodeColors in rendered");
+            let group_pos = rendered
+                .find("\"groupByType\":")
+                .expect("groupByType in rendered");
+            let colors_pos = rendered
+                .find("\"nodeColors\":")
+                .expect("nodeColors in rendered");
             let unknown_pos = rendered.find("\"zz\":").expect("unknown key in rendered");
             assert!(
                 group_pos < colors_pos && colors_pos < unknown_pos,
@@ -592,10 +630,15 @@ mod tests {
         let parsed = settings(r##"{"groupByTypeExtra":false}"##);
         assert!(parsed.group_by_type, "groupByTypeExtra is not groupByType");
         let rendered = super::render(&parsed);
-        assert!(rendered.contains("\"groupByTypeExtra\": false"), "similar unknown key preserved: {rendered:?}");
+        assert!(
+            rendered.contains("\"groupByTypeExtra\": false"),
+            "similar unknown key preserved: {rendered:?}"
+        );
         assert!(
             rendered.find("\"nodeColors\":").expect("nodeColors")
-                < rendered.find("\"groupByTypeExtra\":").expect("groupByTypeExtra"),
+                < rendered
+                    .find("\"groupByTypeExtra\":")
+                    .expect("groupByTypeExtra"),
             "unknown keys render after nodeColors: {rendered:?}"
         );
     }
@@ -604,9 +647,15 @@ mod tests {
     fn merge_preserves_group_by_type() {
         let (merged, added) = super::merge(settings(r##"{"groupByType":false}"##), ["new".into()]);
         assert!(added);
-        assert!(!merged.group_by_type, "merge must not reset an explicit groupByType=false");
+        assert!(
+            !merged.group_by_type,
+            "merge must not reset an explicit groupByType=false"
+        );
         let (merged, _) = super::merge(settings("{}"), ["new".into()]);
-        assert!(merged.group_by_type, "merge must not reset the groupByType=true default");
+        assert!(
+            merged.group_by_type,
+            "merge must not reset the groupByType=true default"
+        );
     }
 
     #[test]
@@ -616,7 +665,8 @@ mod tests {
             "{\n  \"hideEvaluation\": false,\n  \"groupByType\": true,\n  \"groupLayout\": \"lanes\",\n  \"nodeColors\": {}\n}\n"
         );
 
-        let parsed = settings(r##"{"nodeColors":{"z":"#222222","a":"#111111"},"hideEvaluation":true}"##);
+        let parsed =
+            settings(r##"{"nodeColors":{"z":"#222222","a":"#111111"},"hideEvaluation":true}"##);
         let expected = "{\n  \"hideEvaluation\": true,\n  \"groupByType\": true,\n  \"groupLayout\": \"lanes\",\n  \"nodeColors\": {\n    \"a\": \"#111111\",\n    \"z\": \"#222222\"\n  }\n}\n";
         assert_eq!(super::render(&parsed), expected);
         assert_eq!(super::render(&settings(&super::render(&parsed))), expected);
@@ -636,9 +686,9 @@ mod tests {
     #[test]
     fn group_layout_enum_field_and_defaults_are_declared() {
         let production = production_source();
-        let enum_at = production
-            .find("pub enum GroupLayout")
-            .unwrap_or_else(|| panic!("settings must declare `pub enum GroupLayout`: {production:?}"));
+        let enum_at = production.find("pub enum GroupLayout").unwrap_or_else(|| {
+            panic!("settings must declare `pub enum GroupLayout`: {production:?}")
+        });
         let before = &production[..enum_at];
         let derive = before
             .lines()
@@ -653,7 +703,10 @@ mod tests {
         }
         let enum_body = &production[enum_at..];
         let enum_body = &enum_body[..enum_body.find('}').expect("end of GroupLayout enum")];
-        assert!(enum_body.contains("Lanes"), "GroupLayout must have a Lanes variant: {enum_body:?}");
+        assert!(
+            enum_body.contains("Lanes"),
+            "GroupLayout must have a Lanes variant: {enum_body:?}"
+        );
         assert!(
             enum_body.contains("Clusters"),
             "GroupLayout must have a Clusters variant: {enum_body:?}"
@@ -676,7 +729,9 @@ mod tests {
             .find("impl Default for Settings")
             .expect("Settings Default impl");
         let default_body = &production[default_at..];
-        let default_body = &default_body[..default_body.find('}').expect("end of Settings Default impl")];
+        let default_body = &default_body[..default_body
+            .find('}')
+            .expect("end of Settings Default impl")];
         assert!(
             default_body.contains("group_layout: GroupLayout::default()")
                 || default_body.contains("group_layout: GroupLayout::Lanes"),
@@ -696,7 +751,8 @@ mod tests {
             .unwrap_or_else(|| panic!("parse must handle the groupLayout key: {parse:?}"));
         let window = &parse[field_at..(field_at + 1200).min(parse.len())];
         assert!(
-            window.contains("None =>") && (window.contains("Lanes") || window.contains("default()")),
+            window.contains("None =>")
+                && (window.contains("Lanes") || window.contains("default()")),
             "a missing groupLayout must default to Lanes: {window:?}"
         );
         assert!(
@@ -732,9 +788,15 @@ mod tests {
             );
             let parsed = settings(&text);
             let rendered = super::render(&parsed);
-            let group_at = rendered.find("\"groupByType\":").expect("groupByType in rendered");
-            let layout_at = rendered.find("\"groupLayout\":").expect("groupLayout in rendered");
-            let colors_at = rendered.find("\"nodeColors\":").expect("nodeColors in rendered");
+            let group_at = rendered
+                .find("\"groupByType\":")
+                .expect("groupByType in rendered");
+            let layout_at = rendered
+                .find("\"groupLayout\":")
+                .expect("groupLayout in rendered");
+            let colors_at = rendered
+                .find("\"nodeColors\":")
+                .expect("nodeColors in rendered");
             let unknown_at = rendered.find("\"zz\":").expect("unknown key in rendered");
             assert!(
                 group_at < layout_at && layout_at < colors_at && colors_at < unknown_at,
@@ -759,7 +821,10 @@ mod tests {
         // A merely similar key is unknown: preserved verbatim and does not set the setting.
         let parsed = settings(r##"{"groupLayoutX":"clusters"}"##);
         let rendered = super::render(&parsed);
-        assert!(rendered.contains("\"groupLayoutX\": \"clusters\""), "similar unknown key preserved: {rendered:?}");
+        assert!(
+            rendered.contains("\"groupLayoutX\": \"clusters\""),
+            "similar unknown key preserved: {rendered:?}"
+        );
         assert!(
             rendered.contains("\"groupLayout\": \"lanes\""),
             "groupLayoutX must not change the groupLayout default (lanes): {rendered:?}"
@@ -773,7 +838,9 @@ mod tests {
             "merge must preserve groupLayout=clusters: {merged_rendered:?}"
         );
         assert!(
-            merged_rendered.find("\"groupLayout\":").expect("groupLayout")
+            merged_rendered
+                .find("\"groupLayout\":")
+                .expect("groupLayout")
                 < merged_rendered.find("\"nodeColors\":").expect("nodeColors"),
             "merge must keep groupLayout as a known field before nodeColors: {merged_rendered:?}"
         );
@@ -783,21 +850,40 @@ mod tests {
     fn merge_adds_only_missing_types_with_a_deterministic_palette() {
         let (merged, added) = super::merge(
             settings(r##"{"nodeColors":{"keep":"#abcdef"}}"##),
-            ["z".into(), "a".into(), "keep".into(), "".into(), "  ".into(), "a".into()],
+            [
+                "z".into(),
+                "a".into(),
+                "keep".into(),
+                "".into(),
+                "  ".into(),
+                "a".into(),
+            ],
         );
         assert!(added, "merge must report new types");
-        assert_eq!(merged.node_colors.get("keep").map(String::as_str), Some("#abcdef"));
+        assert_eq!(
+            merged.node_colors.get("keep").map(String::as_str),
+            Some("#abcdef")
+        );
         for key in ["a", "z"] {
-            assert!(merged.node_colors.contains_key(key), "missing type {key:?} must be added");
+            assert!(
+                merged.node_colors.contains_key(key),
+                "missing type {key:?} must be added"
+            );
         }
         assert!(!merged.node_colors.contains_key(""));
         assert!(!merged.node_colors.contains_key("  "));
 
         let (first, _) = super::merge(settings("{}"), ["z".into(), "a".into()]);
         let (second, _) = super::merge(settings("{}"), ["a".into(), "z".into()]);
-        assert_eq!(first.node_colors, second.node_colors, "palette must not depend on input order");
+        assert_eq!(
+            first.node_colors, second.node_colors,
+            "palette must not depend on input order"
+        );
         for hex in first.node_colors.values() {
-            assert!(super::hex_to_rgb(hex).is_some(), "palette must emit #rrggbb, got {hex:?}");
+            assert!(
+                super::hex_to_rgb(hex).is_some(),
+                "palette must emit #rrggbb, got {hex:?}"
+            );
         }
     }
 
@@ -806,11 +892,18 @@ mod tests {
         let original = r##"{"nodeColors":{"Case":"#111111"}}"##;
         let (merged, added) = super::merge(settings(original), ["Case".into(), "case".into()]);
         assert!(added);
-        assert_eq!(merged.node_colors.get("Case").map(String::as_str), Some("#111111"));
-        assert!(merged.node_colors.contains_key("case"), "case is a distinct, case-sensitive type");
+        assert_eq!(
+            merged.node_colors.get("Case").map(String::as_str),
+            Some("#111111")
+        );
+        assert!(
+            merged.node_colors.contains_key("case"),
+            "case is a distinct, case-sensitive type"
+        );
 
         let both = r##"{"nodeColors":{"Case":"#111111","case":"#222222"}}"##;
-        let (unchanged, added) = super::merge(settings(both), ["Case".into(), "case".into(), "".into()]);
+        let (unchanged, added) =
+            super::merge(settings(both), ["Case".into(), "case".into(), "".into()]);
         assert!(!added, "nothing new means no write");
         assert_eq!(super::render(&unchanged), super::render(&settings(both)));
     }
@@ -821,7 +914,16 @@ mod tests {
         assert_eq!(super::hex_to_rgb("123456"), Some((0x12, 0x34, 0x56)));
         assert_eq!(super::hex_to_rgb("#ABCDEF"), Some((0xab, 0xcd, 0xef)));
         assert_eq!(super::hex_to_rgb("aBcDeF"), Some((0xab, 0xcd, 0xef)));
-        for invalid in ["", "#", "12345", "1234567", "#12345g", "  #123456", "#123456\n", "rgb(1,2,3)"] {
+        for invalid in [
+            "",
+            "#",
+            "12345",
+            "1234567",
+            "#12345g",
+            "  #123456",
+            "#123456\n",
+            "rgb(1,2,3)",
+        ] {
             assert_eq!(super::hex_to_rgb(invalid), None, "must reject {invalid:?}");
         }
     }
@@ -831,10 +933,18 @@ mod tests {
         for light in [
             "#ffffff", "ffffff", "#dddddd", "#F0F0F0", "#6fb6ff", "#c4a3ff", "#f0f0f0",
         ] {
-            assert_eq!(super::contrast_text(light), "#000000", "light colour {light:?}");
+            assert_eq!(
+                super::contrast_text(light),
+                "#000000",
+                "light colour {light:?}"
+            );
         }
         for dark in ["#000000", "123456", "nope", "#abc", "#101010", "#5a5a5a"] {
-            assert_eq!(super::contrast_text(dark), "#ffffff", "dark/invalid colour {dark:?}");
+            assert_eq!(
+                super::contrast_text(dark),
+                "#ffffff",
+                "dark/invalid colour {dark:?}"
+            );
         }
     }
 
@@ -871,8 +981,14 @@ mod tests {
         assert_eq!(parsed.agent_error, None);
         assert!(parsed.hide_evaluation);
         let rendered = super::render(&parsed);
-        assert!(!rendered.contains("\"agent\":"), "agentExtra must not become agent: {rendered:?}");
-        assert!(rendered.contains("\"agentExtra\""), "unknown agentExtra stays verbatim: {rendered:?}");
+        assert!(
+            !rendered.contains("\"agent\":"),
+            "agentExtra must not become agent: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("\"agentExtra\""),
+            "unknown agentExtra stays verbatim: {rendered:?}"
+        );
     }
 
     #[test]
@@ -902,7 +1018,10 @@ mod tests {
                 "agent": { "command": command },
             });
             let parsed = settings(&document.to_string());
-            assert_eq!(parsed.agent_error, None, "valid command {command:?} must not report an error");
+            assert_eq!(
+                parsed.agent_error, None,
+                "valid command {command:?} must not report an error"
+            );
             let expected = crate::agent::AgentConfig {
                 command: command.clone(),
             };
@@ -910,7 +1029,10 @@ mod tests {
             assert!(parsed.hide_evaluation);
             assert!(!parsed.group_by_type);
             assert_eq!(parsed.group_layout, super::GroupLayout::Clusters);
-            assert_eq!(parsed.node_colors.get("Keep").map(String::as_str), Some("#112233"));
+            assert_eq!(
+                parsed.node_colors.get("Keep").map(String::as_str),
+                Some("#112233")
+            );
 
             let rendered = super::render(&parsed);
             assert_eq!(
@@ -918,7 +1040,8 @@ mod tests {
                 1,
                 "valid agent must render exactly once as a known field: {rendered:?}"
             );
-            let rendered_value: Value = serde_json::from_str(&rendered).expect("rendered settings JSON");
+            let rendered_value: Value =
+                serde_json::from_str(&rendered).expect("rendered settings JSON");
             assert_eq!(
                 rendered_value.get("agent"),
                 Some(&serde_json::json!({ "command": command })),
@@ -935,7 +1058,11 @@ mod tests {
 
             let (merged, added) = super::merge(parsed, ["NewType".into()]);
             assert!(added, "merge must add the missing node type colour");
-            assert_eq!(merged.agent, Some(expected.clone()), "merge must preserve a valid agent");
+            assert_eq!(
+                merged.agent,
+                Some(expected.clone()),
+                "merge must preserve a valid agent"
+            );
             assert_eq!(merged.agent_error, None);
             assert!(merged.node_colors.contains_key("NewType"));
             let merged_rendered = super::render(&merged);
@@ -983,14 +1110,26 @@ mod tests {
                 .agent_error
                 .as_deref()
                 .unwrap_or_else(|| panic!("invalid agent {agent_value} must set agent_error"));
-            assert!(!error.is_empty(), "agent_error must explain why {agent_value} is invalid");
+            assert!(
+                !error.is_empty(),
+                "agent_error must explain why {agent_value} is invalid"
+            );
             assert!(
                 error.to_lowercase().contains("agent"),
                 "agent_error must name the setting for {agent_value}: {error:?}"
             );
-            assert_eq!(parsed.agent, None, "invalid agent {agent_value} must not produce an AgentConfig");
-            assert!(parsed.hide_evaluation, "hideEvaluation must survive invalid agent {agent_value}");
-            assert!(!parsed.group_by_type, "groupByType must survive invalid agent {agent_value}");
+            assert_eq!(
+                parsed.agent, None,
+                "invalid agent {agent_value} must not produce an AgentConfig"
+            );
+            assert!(
+                parsed.hide_evaluation,
+                "hideEvaluation must survive invalid agent {agent_value}"
+            );
+            assert!(
+                !parsed.group_by_type,
+                "groupByType must survive invalid agent {agent_value}"
+            );
             assert_eq!(parsed.group_layout, super::GroupLayout::Clusters);
             assert_eq!(
                 parsed.node_colors.get("Text").map(String::as_str),
@@ -1087,7 +1226,10 @@ mod tests {
             "groupLayout": "clusters"
         }"##;
         let parsed = settings(original);
-        assert_eq!(parsed.agent_error, None, "unknown nested agent fields must not invalidate it");
+        assert_eq!(
+            parsed.agent_error, None,
+            "unknown nested agent fields must not invalidate it"
+        );
         let expected = crate::agent::AgentConfig {
             command: vec![
                 "agent".to_string(),
@@ -1127,7 +1269,11 @@ mod tests {
         let reparsed = settings(&rendered);
         assert_eq!(reparsed.agent, Some(expected.clone()));
         assert_eq!(reparsed.agent_error, None);
-        assert_eq!(super::render(&reparsed), rendered, "valid agent with extras must round-trip stably");
+        assert_eq!(
+            super::render(&reparsed),
+            rendered,
+            "valid agent with extras must round-trip stably"
+        );
 
         let (merged, added) = super::merge(reparsed, ["NewType".into()]);
         assert!(added);
@@ -1217,8 +1363,14 @@ mod tests {
 
     #[test]
     fn parse_agent_command_tokenizes_like_a_shell_without_executing_one() {
-        assert_eq!(super::parse_agent_command("").expect("empty line"), Vec::<String>::new());
-        assert_eq!(super::parse_agent_command(" \t\n ").expect("blank line"), Vec::<String>::new());
+        assert_eq!(
+            super::parse_agent_command("").expect("empty line"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            super::parse_agent_command(" \t\n ").expect("blank line"),
+            Vec::<String>::new()
+        );
         assert_eq!(
             super::parse_agent_command("claude -p").expect("plain split"),
             argv(&["claude", "-p"])
@@ -1231,7 +1383,13 @@ mod tests {
         assert_eq!(
             super::parse_agent_command(r#"agent 'two words' '"quoted"' 'back\slash' {prompt}"#)
                 .expect("single quotes"),
-            argv(&["agent", "two words", "\"quoted\"", "back\\slash", "{prompt}"])
+            argv(&[
+                "agent",
+                "two words",
+                "\"quoted\"",
+                "back\\slash",
+                "{prompt}"
+            ])
         );
         // Double quotes escape `"`, `\` and any other escaped character.
         assert_eq!(
@@ -1351,7 +1509,10 @@ mod tests {
                 command: command.clone()
             })
         );
-        assert_eq!(doc.agent_error, None, "setting a valid command clears any agent error");
+        assert_eq!(
+            doc.agent_error, None,
+            "setting a valid command clears any agent error"
+        );
         let rendered = super::render(&doc);
         let value: Value = serde_json::from_str(&rendered).expect("rendered settings JSON");
         assert_eq!(
@@ -1365,10 +1526,15 @@ mod tests {
         let reparsed = settings(&rendered);
         assert_eq!(reparsed.agent, doc.agent);
         assert_eq!(reparsed.agent_error, None);
-        assert_eq!(super::render(&reparsed), rendered, "valid agent must round-trip stably");
+        assert_eq!(
+            super::render(&reparsed),
+            rendered,
+            "valid agent must round-trip stably"
+        );
 
         // Empty vector clears the agent key entirely.
-        doc.set_agent_command(Vec::new()).expect("empty command clears the agent");
+        doc.set_agent_command(Vec::new())
+            .expect("empty command clears the agent");
         assert_eq!(doc.agent, None, "empty vector must clear settings.agent");
         assert_eq!(doc.agent_error, None);
         let cleared = super::render(&doc);
@@ -1377,8 +1543,14 @@ mod tests {
             cleared_value.get("agent").is_none(),
             "clearing must omit the agent key from render: {cleared:?}"
         );
-        assert!(!cleared.contains("\"agent\""), "cleared JSON must not mention agent: {cleared:?}");
-        assert_eq!(cleared_value.get("zz"), Some(&serde_json::json!({"nested": true})));
+        assert!(
+            !cleared.contains("\"agent\""),
+            "cleared JSON must not mention agent: {cleared:?}"
+        );
+        assert_eq!(
+            cleared_value.get("zz"),
+            Some(&serde_json::json!({"nested": true}))
+        );
         assert_eq!(settings(&cleared).agent, None);
     }
 
@@ -1394,13 +1566,19 @@ mod tests {
             let error = empty
                 .set_agent_command(command.clone())
                 .expect_err("invalid command must be rejected");
-            assert!(!error.is_empty(), "invalid {command:?} must explain the error");
+            assert!(
+                !error.is_empty(),
+                "invalid {command:?} must explain the error"
+            );
             let lower = error.to_lowercase();
             assert!(
                 lower.contains("agent") || lower.contains("command"),
                 "error for {command:?} must name the agent/command setting: {error:?}"
             );
-            assert_eq!(empty.agent, None, "invalid {command:?} must not set an agent");
+            assert_eq!(
+                empty.agent, None,
+                "invalid {command:?} must not set an agent"
+            );
             assert_eq!(empty.agent_error, None);
         }
 
@@ -1430,9 +1608,8 @@ mod tests {
     #[test]
     fn set_agent_command_fixes_malformed_raw_and_preserves_valid_extras_until_cleared() {
         // Malformed raw agent: fixing with a valid command removes the error and raw value.
-        let mut broken = settings(
-            r##"{"hideEvaluation":true,"agent":{"command":["agent",7],"keep":{"a":1}}}"##,
-        );
+        let mut broken =
+            settings(r##"{"hideEvaluation":true,"agent":{"command":["agent",7],"keep":{"a":1}}}"##);
         assert_eq!(broken.agent, None);
         let broken_error = broken
             .agent_error
@@ -1463,13 +1640,17 @@ mod tests {
         assert_eq!(settings(&rendered).agent_error, None);
 
         // Malformed raw agent: clearing removes it completely.
-        let mut broken = settings(
-            r##"{"agent":{"command":["agent",7],"keep":1},"groupByType":false}"##,
-        );
+        let mut broken =
+            settings(r##"{"agent":{"command":["agent",7],"keep":1},"groupByType":false}"##);
         assert!(broken.agent_error.is_some());
-        broken.set_agent_command(Vec::new()).expect("clear malformed agent");
+        broken
+            .set_agent_command(Vec::new())
+            .expect("clear malformed agent");
         assert_eq!(broken.agent, None);
-        assert_eq!(broken.agent_error, None, "clearing must drop the malformed agent error");
+        assert_eq!(
+            broken.agent_error, None,
+            "clearing must drop the malformed agent error"
+        );
         let cleared = super::render(&broken);
         let cleared_value: Value = serde_json::from_str(&cleared).expect("cleared JSON");
         assert!(
@@ -1480,9 +1661,8 @@ mod tests {
         assert_eq!(settings(&cleared).agent_error, None);
 
         // Valid agent with unknown nested fields: a new command preserves extras, clearing drops them.
-        let mut with_extras = settings(
-            r##"{"agent":{"command":["old"],"mode":"fast","env":{"A":"B"}}}"##,
-        );
+        let mut with_extras =
+            settings(r##"{"agent":{"command":["old"],"mode":"fast","env":{"A":"B"}}}"##);
         with_extras
             .set_agent_command(argv(&["new", "--x"]))
             .expect("update command while keeping extras");
@@ -1497,7 +1677,9 @@ mod tests {
             })),
             "valid agent extras must be preserved when the command changes: {updated:?}"
         );
-        with_extras.set_agent_command(Vec::new()).expect("clear valid agent");
+        with_extras
+            .set_agent_command(Vec::new())
+            .expect("clear valid agent");
         let cleared = super::render(&with_extras);
         let cleared_value: Value = serde_json::from_str(&cleared).expect("cleared JSON");
         assert!(
@@ -1521,7 +1703,10 @@ mod tests {
             concat!("create", "_dir"),
             concat!("remove", "_file"),
         ] {
-            assert!(!tests.contains(api), "settings gate tests must not touch disk; found {api:?}");
+            assert!(
+                !tests.contains(api),
+                "settings gate tests must not touch disk; found {api:?}"
+            );
         }
     }
 }
