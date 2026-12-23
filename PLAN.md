@@ -1,12 +1,13 @@
-# deccy-gui: a small gpui viewer for a deccy store
+# deccy-gui: a small Rune viewer for a deccy store
 
 A native, read-mostly GUI over one `.deccy/` directory. It draws the decision graph, lets you
 inspect nodes, claims, rationale and findings, and runs the four safe maintenance verbs through the
 `deccy` binary. It never writes a record itself: the CLI stays the only writer, and it stays the
 only thing that knows the format.
 
-Target: one weekend of hacking, ~1,900 lines of Rust plus tests, macOS only (the machine is an
-M-series Mac with Xcode 26). Windows and Linux are untested; gpui makes them plausible, not free.
+Target: a compact Rust application plus tests. Rune runs natively on macOS, Windows and Linux;
+this project has only been exercised on macOS (an M-series Mac with Xcode 26) and in a headless
+Linux test environment.
 
 ## 0. Scope
 
@@ -105,29 +106,15 @@ While the search field holds text, printable keys append instead of firing short
 
 ## 2. Prerequisites (blocking, do this first)
 
-`gpui 0.2.2` compiles Metal shaders in its build script. This Mac has Xcode but **not** the Metal
-toolchain; a smoke build fails with:
+Rune is a native Rust UI framework: on macOS, Xcode (or the Command Line Tools) is enough, with
+no separate shader-toolchain step. The build needs Rust **1.100 or newer** (declared as
+`rust-version = "1.100"` in `Cargo.toml`), because Rune's crates use 1.100 language/library
+features. On Linux, install the windowing runtime libraries (e.g. `libxkbcommon0` and
+`libwayland-client0`; add `libxkbcommon-x11-0` for X11 sessions and a Vulkan driver such as
+`mesa-vulkan-drivers` if the renderer needs one).
 
-```
-error: cannot execute tool 'metal' due to missing Metal Toolchain;
-use: xcodebuild -downloadComponent MetalToolchain
-```
-
-So:
-
-```sh
-xcodebuild -downloadComponent MetalToolchain   # several GB, may ask for sudo, one-off
-xcrun metal --version                          # must print a version, not that error
-cp ~/.cargo/registry/src/*/gpui-0.2.2/examples/hello_world.rs /tmp/gpui-smoke/src/main.rs
-cargo run --manifest-path /tmp/gpui-smoke/Cargo.toml   # a window opens
-```
-
-The smoke crate already exists at `/tmp/gpui-smoke` (gpui `0.2.2`, hello_world main). Do not start
-step 1 until that window opens. First gpui build is 5–10 minutes, ~700 crates; later builds are
-seconds.
-
-Other prerequisites already present: Rust 1.99, Xcode 26, and
-`../deccy-cli-exp/target/debug/deccy` built. If the binary is missing:
+The `deccy` CLI is a separate path dependency: `../deccy-cli-exp/target/debug/deccy` should be
+built (or a `deccy` executable installed on `PATH`). If the binary is missing:
 
 ```sh
 cargo build --manifest-path ../deccy-cli-exp/Cargo.toml --bin deccy
@@ -142,21 +129,23 @@ cargo build --manifest-path ../deccy-cli-exp/Cargo.toml --bin deccy
 name = "deccy-gui"
 version = "0.0.0"
 edition = "2021"
+rust-version = "1.100"
 
 [dependencies]
-gpui = "=0.2.2"
+rune = { git = "https://github.com/anomalyco/rune", rev = "42a2073936bd98a4bc24c3029bb7245ebdb3808e" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "42a2073936bd98a4bc24c3029bb7245ebdb3808e", default-features = false, features = ["code-editor", "ansi-log", "shell-layout", "menu", "syntax"] }
 deccy = { package = "deccy-cli-exp", path = "../deccy-cli-exp" }
 notify = "9"
 
 [profile.dev]
-opt-level = 1          # gpui debug builds are unusably slow at opt-level 0
+opt-level = 1
 [profile.dev.package."*"]
-opt-level = 3
+opt-level = 2
 ```
 
-Pin gpui exactly: 0.x breaks API between patch releases, and the plan below is written against
-0.2.2's signatures (`Application::new().run`, `cx.open_window(opts, |window, cx| …)`,
-`KeyBinding::new(keys, action, Some(context))`).
+Pin Rune (and `rune-kit`) to the exact git revision: Rune's API moves quickly, so both crates use
+the same `rev` and `Cargo.lock` commits the resolved graph. The Rune reference checkout lives at
+`/tmp/rune` for API questions.
 
 `deccy` as a path dependency gives us the store reader and all derivations, so the GUI cannot
 disagree with the CLI about digests, staleness, drift or problems. It does **not** give us the
@@ -170,25 +159,29 @@ Commit `Cargo.lock`.
 ## 4. Modules
 
 ```
-src/main.rs        60   argv ([PATH] [--deccy-bin P] [--help|--version]), resolve root, open window
-src/theme.rs       90   colors, sizes, `scale(px, zoom)`
-src/model.rs      280   Graph → Model (cards, edges, findings index), loads in background; tests
-src/layout.rs     240   Model → geometry (ranks, ordering, rects, bezier control points); tests
-src/view.rs       420   AppView: state, reload, watcher, actions, keymap, render composition
-src/graph_pane.rs 240   canvas edges + absolutely positioned cards, pan/zoom, click, hover
-src/panels.rs     300   toolbar, left rail, detail tabs, status bar, drawer
-src/actions.rs    220   binary discovery, subprocess runner, `$EDITOR`, clipboard, drawer log
-src/diff_engine.rs 3025  read-only comparison, capped text diff, unified hunks; tests
-src/revisions.rs   1329  read-only 50-revision jj/git log, default `from` side; tests
-src/diff_view.rs   13961 Diff tab, revision pickers, text-diff pane, overlay wiring; tests
-src/watch.rs       70   notify watcher → debounced mpsc, held by AppView
+src/main.rs        Rune bootstrap: argv, root, AppSpec, scenes, setup/poll hooks
+src/ui.rs          Rune shell view: toolbar, rails, drawer strip, status bar
+src/ui/            centre graph, chrome, drawer, diff/conflict panes, editor pane,
+                   terminal and agent views, overlays, widgets, theme
+src/app_state.rs   application state shared by the view and background work
+src/background.rs  setup/poll: watcher, reloads and CLI action queue
+src/model.rs       Graph → Model (cards, edges, findings index), loads the store
+src/layout.rs      Model → world geometry (ranks, ordering, rects, control points); tests
+src/graph.rs       viewport/pointer geometry for the graph pane; tests
+src/expansion.rs   session-only expansion state; tests
+src/conflicts.rs   VCS conflict listing, loading and resolution; tests
+src/diff_engine.rs read-only comparison, capped text diff, unified hunks; tests
+src/revisions.rs   read-only 50-revision jj/git log, default `from` side; tests
+src/actions.rs     argv construction, binary discovery, run rendering; tests
+src/selection.rs   multi-node selection state machine; tests
+src/terminal.rs    embedded PTY session and pure terminal helpers; tests
+src/watch.rs       notify watcher → debounced mpsc, held by the app state
+src/agent*.rs      CLI agent core, process runner and row projection; tests
 ```
 
-The three diff module counts above are `wc -l` at the landed diff revision, including their test
-modules.
-
-Rule of thumb: `model.rs` and `layout.rs` contain no gpui types at all and are tested headlessly;
-everything gpui-shaped is in `view.rs`, `graph_pane.rs`, `panels.rs`, `diff_view.rs`.
+Rule of thumb: the pure modules (`model`, `layout`, `graph`, `expansion`, `conflicts`,
+`diff_engine`, `revisions`, `actions`, `selection`, `terminal`, …) contain no UI types and are
+tested headlessly; everything Rune-shaped lives in `src/ui`.
 
 ## 5. Model
 
@@ -196,7 +189,7 @@ Read once per reload, on a background executor. `Graph::load` does all the work;
 projects it into what the view needs, and pre-joins the findings so rendering never searches.
 
 ```rust
-// src/model.rs — no gpui imports.
+// src/model.rs — no UI imports.
 use deccy::graph::{Graph, NodeInfo};
 use deccy::record::Kind;
 
@@ -292,7 +285,7 @@ show text, and still shows bytes for a record the graph calls broken.
 
 ## 6. Layout
 
-Pure function; deterministic; no gpui. Output is world coordinates; the pane applies
+Pure function; deterministic; no UI types. Output is world coordinates; the pane applies
 `screen = world * zoom + pan`.
 
 ```
@@ -413,7 +406,7 @@ selection can copy without clicking a card.
 recursively (rationale too, so prose edits reload the Prose tab; if the second `watch` fails, keep
 going). The watcher handle must be held by `AppView` — dropping it stops events.
 
-Debounce in the gpui loop rather than in the callback:
+Debounce in the Rune event loop rather than in the callback:
 
 ```rust
 // in AppView::new — a failed watcher is a status-bar warning, not a failure to open
@@ -448,58 +441,13 @@ The selected node and the viewport survive a reload when the node still exists; 
 selection clears and the centre stays put. `f` is only applied automatically on the *first*
 successful load.
 
-## 9. gpui notes for 0.2.2
+## 9. Rune notes
 
-Confirmed against the vendored source and examples (`~/.cargo/registry/src/*/gpui-0.2.2`):
-
-- bootstrap: `Application::new().run(|cx: &mut App| { … cx.open_window(WindowOptions {
-  window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))),
-  ..Default::default() }, |window, cx| cx.new(|cx| AppView::new(window, cx))).expect("window");
-  cx.activate(true) })`. The window title is `window.set_window_title(&title)` on the first render
-  (`deccy-gui — <store basename>`).
-- there is **no** element transform/scale in `Style`, so zoom is manual: multiply every explicit
-  `px(...)` — card width, height, font size, gaps, bezier control offsets, stroke width — by
-  `zoom`. Every size therefore goes through `theme::scale`; never hard-code a px in the pane.
-  `theme::scale` is linear (`value * zoom`) with no fixed clamp, so text, padding and strokes
-  track the card/header geometry at every zoom. Fit-to-pane is the raw ratio so the full graph
-  always fits the pane; manual zoom-out is floored at 0.8× that ratio (a looser, dynamic limit),
-  and zoom-in is unbounded.
-- `canvas(|bounds, window, cx| T, |bounds, T, window, cx| ())` closures are `'static + FnOnce`:
-  build the edge geometry into a `Vec<…>`, then `move` a clone into the paint closure. The canvas
-  goes first in the pane's children so cards paint on top; both live in one `div().relative()`.
-- paint with `window.paint_path(PathBuilder::fill()…build().unwrap(), color)`; strokes need
-  `PathBuilder::stroke(px(w))`, dashes via `.dash_array(&[px(6.), px(4.)])`.
-- text wraps automatically when the parent gives a definite width and `WhiteSpace::Normal`; use
-  `.line_clamp(1)` on card titles (deccy titles are one line) and no wrapping tricks elsewhere.
-  `line_height` must scale with font size.
-- scroll: `.on_scroll_wheel(cx.listener(Self::on_scroll))` on the pane; `ScrollDelta::Pixels(p)` or
-  `Lines(p)`. Plain scroll zooms at the cursor (`1.0025^dy`, with
-  `pan = cursor - (cursor - pan) * (new / old)`); zoom-out is floored at 0.8× the current fit
-  ratio (no snapping or re-centring; at or below the floor an out-step is a no-op) while zoom-in
-  is unbounded;
-  shift or horizontal-only pans; `ScrollDelta::Lines` scales by 12px.
-- element event callbacks receive `&mut App`, not the view context: every handler is
-  `cx.listener(Self::…)`, which yields `(&mut Self, &E, &mut Window, &mut Context<Self>)`.
-- pan: `on_mouse_down(MouseButton::Left, …)` sets `dragging`, `on_mouse_move` adds delta while
-  dragging, `on_mouse_up` clears. Mouse-move events are only delivered while the pointer is over
-  the pane, which is sufficient.
-- keyboard: `div().track_focus(&self.focus).on_key_down(cx.listener(Self::on_key))` on the root,
-  with `self.mode: Normal | Search` deciding what a key means. This deliberately skips
-  `actions!`/`cx.bind_keys`: with mode-aware handling there is no context-predicate puzzle about
-  whether `j` should jump or type, and the only focusable element is the root (the search field is
-  painted text, not a widget). `window.focus(&self.focus)` once at startup. Keep the one global
-  binding that matters, `KeyBinding::new("cmd-q", Quit, None)` + `cx.on_action(|_: &Quit, cx|
-  cx.quit())`, so the app can quit from the keyboard. If real actions are ever wanted,
-  `div().on_action(cx.listener(Self::f))` is the typed route (0.2.2: `Context::listener` yields
-  `Fn(&A, &mut Window, &mut App)`; `App::on_action` is `Fn(&A, &mut App)`).
-- search input is a minimal key-driven field: `on_key` appending `ev.keystroke.key_char`, a
-  `backspace` branch, explicit `Enter`/`Esc`. No cursor, selection, IME or focus ring — the ~700-line
-  `examples/input.rs` `EntityInputHandler` implementation is the drop-in upgrade if that ever
-  matters.
-- toast and drawer are plain conditional children with a `cx.notify()` timer task; no overlay layer
-  needed.
-- keep every spawned `Task` (reload, watch loop, actions, toast expiry) in a field. Dropping a
-  `Task` cancels it.
+Rune provides the window, event loop, layout, text and drawing primitives. The app builds its
+shell from `El` trees in `src/ui`, uses `Cx` for input/commands and `Tx` for effects, and keeps
+platform-facing work (watcher, subprocesses, PTY) in the pure/background modules. Consult the
+Rune checkout at `/tmp/rune` for current API details rather than relying on remembered
+signatures; `cargo doc -p rune` is also available from the pinned revision.
 
 ## 10. Build order
 
@@ -590,7 +538,7 @@ the `repin` button should prove.
   pins map onto the right `PinRow` and `VisEdge`; dedupe keeps both ends; findings indices are
   stable and point at existing nodes.
 - `layout.rs`: the invariants in §6.
-- No gpui test context needed; do not use `TestAppContext` (it drags in the whole platform).
+- No UI test context is needed: the headless tests drive the pure modules directly.
 
 ### Acceptance script (manual, one pass)
 
@@ -616,8 +564,8 @@ the `repin` button should prove.
 
 | risk | mitigation |
 | --- | --- |
-| **Metal toolchain missing** — hard blocker, big download | §2, verified with the smoke crate before any vis code exists |
-| gpui 0.x API drift | pin `=0.2.2`, copy signatures from the vendored examples, not from docs on the web |
+| **Rune git dependency unavailable** | `Cargo.lock` pins the resolved graph; the `rev` in `Cargo.toml` must match for both Rune crates |
+| Rune API drift | pin one git `rev` for `rune` and `rune-kit`, and copy signatures from the `/tmp/rune` checkout, not from docs on the web |
 | first build 5–10 min, several hundred crates | one dependency tree; no UI kit, no `rfd`, no `image`; `opt-level = 1` in dev |
 | zoom without transforms | every size goes through linear `theme::scale` (no clamp); card titles and grouped lane headers are one clipped line, so nothing reflows or spills |
 | canvas paint is `'static` | precompute `Vec<EdgeGeom>` and move a clone into the closure |

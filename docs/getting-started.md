@@ -4,16 +4,13 @@ This guide covers system requirements, building and launching `deccy-gui`, how i
 
 ## Prerequisites
 
-1. **Rust Toolchain** — Rust **1.100 or newer** (`cargo` and `rustc`): GPUI 0.3.0 uses `core::mem::DropGuard`, stable only from 1.100, so older stables fail inside `gpui` with `E0658: use of unstable library feature 'drop_guard'`. The floor is declared as `rust-version = "1.100"` in `Cargo.toml`, so Cargo rejects older toolchains up front and accepts any newer stable — there is no exact toolchain pin. Verify with `rustc --version`.
+1. **Rust Toolchain** — Rust **1.100 or newer** (`cargo` and `rustc`): Rune and its crates require the 1.100 language and library features. The floor is declared as `rust-version = "1.100"` in `Cargo.toml`, so Cargo rejects older toolchains up front and accepts any newer stable — there is no exact toolchain pin. Verify with `rustc --version`.
 2. **Platform Graphics Dependencies**:
-   - **macOS**: Xcode and the Metal toolchain are required to compile the GPU shaders used by the UI framework. Install the Metal component once and verify it:
-     ```sh
-     xcodebuild -downloadComponent MetalToolchain
-     xcrun metal --version
-     ```
+   - **macOS**: Xcode (or the Command Line Tools) for the native window and Metal-backed renderer; no separate shader toolchain step is needed.
+   - **Linux**: the windowing/input runtime libraries, e.g. `libxkbcommon0` and `libwayland-client0` on Debian/Ubuntu; add `libxkbcommon-x11-0` for X11 sessions and a Vulkan driver (such as `mesa-vulkan-drivers`) if the default renderer needs one.
 3. **`deccy` CLI Binary** — `deccy-gui` invokes the `deccy` executable for store validation, repinning, and claim refreshes. Ensure `deccy` is installed on your `PATH` (for example, via `cargo install --path ../deccy-cli-exp`) or point to it explicitly with `--deccy-bin` or `$DECCY_BIN`.
 
-> **Note:** The first build compiles roughly 700 crates and typically takes 5–10 minutes. Subsequent incremental builds complete in a few seconds.
+> **Note:** The first build compiles several hundred crates (Rune is fetched from git at the pinned revision) and can take several minutes. Subsequent incremental builds complete in seconds.
 
 ## Building and Running
 
