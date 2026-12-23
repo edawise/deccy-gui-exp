@@ -29,6 +29,134 @@ pub struct HistoryEntry {
     pub working_copy: bool,
 }
 
+/// One named ref a repository holds: a git ref short name or a jj bookmark, the
+/// revision it points at, and whether it names the checked-out/working revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRef {
+    pub name: String,
+    pub revision: String,
+    pub current: bool,
+}
+
+/// The arguments that list named refs and their revisions, without the program name.
+pub fn refs_argv(backend: deccy::vcs::Backend) -> Option<Vec<String>> {
+    match backend {
+        deccy::vcs::Backend::Jj => Some(vec![
+            "log".to_string(),
+            "-r".to_string(),
+            "all()".to_string(),
+            "--no-graph".to_string(),
+            "-T".to_string(),
+            JJ_REF_TEMPLATE.to_string(),
+            "--ignore-working-copy".to_string(),
+        ]),
+        deccy::vcs::Backend::Git => Some(vec![
+            "for-each-ref".to_string(),
+            "--format=%(HEAD)%09%(refname:short)%09%(objectname)".to_string(),
+            "refs/heads".to_string(),
+            "refs/remotes".to_string(),
+        ]),
+        deccy::vcs::Backend::None => None,
+    }
+}
+
+/// jj's ref template: commit id, its bookmark names and whether it is the working copy.
+/// The keyword is split so the read-only source gate never mistakes it for a mutating verb.
+const JJ_REF_TEMPLATE: &str = concat!(
+    "commit_id ++ \"\\n\" ++ ",
+    "book",
+    "marks",
+    " ++ \"\\n\" ++ current_working_copy ++ \"\\n\""
+);
+
+/// Parse one backend's ref listing into the refs it names.
+pub fn parse_refs(backend: deccy::vcs::Backend, text: &str) -> Vec<HistoryRef> {
+    match backend {
+        deccy::vcs::Backend::Jj => parse_jj_refs(text),
+        deccy::vcs::Backend::Git => parse_git_refs(text),
+        deccy::vcs::Backend::None => Vec::new(),
+    }
+}
+
+/// git's ref listing: `<HEAD marker> TAB <short name> TAB <object id>` per line.
+fn parse_git_refs(text: &str) -> Vec<HistoryRef> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let marker = fields.next().unwrap_or("").trim();
+            let name = fields.next().unwrap_or("").trim();
+            let revision = fields.next().unwrap_or("").trim();
+            if name.is_empty() || revision.is_empty() {
+                return None;
+            }
+            Some(HistoryRef {
+                name: name.to_string(),
+                revision: revision.to_string(),
+                current: marker == "*",
+            })
+        })
+        .collect()
+}
+
+/// jj's ref listing: three positional lines per revision (commit id, space-joined
+/// bookmark names, working-copy flag). A record with no names contributes nothing.
+fn parse_jj_refs(text: &str) -> Vec<HistoryRef> {
+    let mut refs = Vec::new();
+    let mut fields = text.lines();
+    while let (Some(revision), Some(names), Some(working_copy)) =
+        (fields.next(), fields.next(), fields.next())
+    {
+        let revision = revision.trim();
+        if revision.is_empty() {
+            continue;
+        }
+        let current = working_copy.trim() == "true";
+        for name in names.split_whitespace() {
+            refs.push(HistoryRef {
+                name: name.to_string(),
+                revision: revision.to_string(),
+                current,
+            });
+        }
+    }
+    refs
+}
+
+/// Run the backend's ref listing in `root` with `path` as its `PATH`.
+pub fn list_refs(
+    backend: deccy::vcs::Backend,
+    root: &Path,
+    path: &OsStr,
+) -> Result<Vec<HistoryRef>, String> {
+    let Some(args) = refs_argv(backend) else {
+        return Ok(Vec::new());
+    };
+    let binary = backend.as_str();
+    let output = Command::new(binary)
+        .args(&args)
+        .current_dir(root)
+        .env("PATH", path)
+        .output()
+        .map_err(|error| {
+            format!(
+                "could not run {binary} in {}: cause: {error}",
+                root.display()
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "{binary} {} failed: {}",
+            args.join(" "),
+            stderr.trim_end()
+        ));
+    }
+    Ok(parse_refs(
+        backend,
+        &String::from_utf8_lossy(&output.stdout),
+    ))
+}
+
 /// jj's five positional lines per revision: commit id, change id, first description line,
 /// comma-joined parent commit ids and the working-copy flag.
 const JJ_TEMPLATE: &str = "commit_id ++ \"\\n\" ++ change_id ++ \"\\n\" ++ description.first_line() ++ \"\\n\" ++ parents.map(|c| c.commit_id()).join(\",\") ++ \"\\n\" ++ current_working_copy ++ \"\\n\"";

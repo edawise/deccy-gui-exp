@@ -9,6 +9,8 @@ mod diff_view;
 mod editor;
 mod expansion;
 mod graph_pane;
+mod history;
+mod history_view;
 mod layout;
 mod model;
 mod panels;
@@ -39,6 +41,14 @@ mod expansion_regression_tests;
 mod expansion_tests;
 #[cfg(test)]
 mod layout_stability_tests;
+#[cfg(test)]
+mod history_tests;
+#[cfg(test)]
+mod history_ui_tests;
+#[cfg(test)]
+mod history_range_tests;
+#[cfg(test)]
+mod history_conflict_tests;
 
 use std::env;
 use std::fs;

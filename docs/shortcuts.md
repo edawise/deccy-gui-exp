@@ -152,3 +152,15 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 | **Conflict List `✕` Button** | Left-click | Leave conflict mode entirely. |
 | **Conflict Workspace `✕` Button** | Left-click | Close the workspace only; conflict mode (the list pane) stays open. |
 | **`take side` / `mark resolved` / `apply regions` Buttons** | Left-click | Resolve the selected conflict whole-side, after a manual edit, or by the chosen regions. Disabled while a `deccy` action or agent is running; `apply regions` also stays disabled until every region is chosen. See [Conflicts](conflicts.md#resolving-conflicts). |
+
+
+## History lens
+
+| Key | Action |
+| --- | --- |
+| `[` / `]` | Previous / next change along the focused branch |
+| `b` | Toggle the branch picker/search |
+| `l` | Toggle layer markers |
+| `o` | Toggle origin/provenance markers |
+
+These shortcuts ignore modifiers and keep their typing meaning in the search field, built-in editor, terminal and branch filter.

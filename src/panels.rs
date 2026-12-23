@@ -225,8 +225,7 @@ pub(crate) fn dim_level(view: &AppView, model: &Model, id: &str) -> DimLevel {
     let outside = neighbourhood.is_some_and(|set| !set.contains(id));
     let inside = neighbourhood.is_some_and(|set| set.contains(id));
     let overlay_on = view
-        .diff
-        .as_ref()
+        .lens_diff()
         .is_some_and(|diff| diff.overlay && diff.result.is_some());
     let marked = diff_mark(view, id).is_some();
     if (overlay_on && !marked && !inside) || (outside && !(overlay_on && marked)) {
@@ -254,8 +253,7 @@ pub(crate) fn node_dimmed(view: &AppView, model: &Model, id: &str) -> bool {
 /// [`theme::DIFF_EDGE_DIM_ALPHA`] when neither is.
 pub(crate) fn diff_edge_alpha(view: &AppView, from: &str, to: &str) -> f32 {
     let overlay_on = view
-        .diff
-        .as_ref()
+        .lens_diff()
         .is_some_and(|diff| diff.overlay && diff.result.is_some());
     if !overlay_on {
         return 1.0;
@@ -285,16 +283,14 @@ pub(crate) fn search_ring(view: &AppView, model: &Model, id: &str) -> bool {
 /// Ghosts have no searchable or filterable fields, so any active query/filter dims them;
 /// the overlay dims them too, since a ghost is never a node the comparison could mark.
 pub(crate) fn ghost_dimmed(view: &AppView) -> bool {
-    !view.search.is_empty()
-        || view.filters.any_active()
-        || view.diff.as_ref().is_some_and(|diff| diff.overlay)
+    let lens = view.diff.as_ref().or(view.history_lens.as_ref());
+    !view.search.is_empty() || view.filters.any_active() || lens.is_some_and(|diff| diff.overlay)
 }
 
 /// The diff mark of one id, or `None` when diff mode is off, its overlay is off, no result has
 /// arrived, or the id carries no mark.
 pub(crate) fn diff_mark(view: &AppView, id: &str) -> Option<crate::diff_engine::Mark> {
-    view.diff
-        .as_ref()
+    view.lens_diff()
         .filter(|diff| diff.overlay)
         .and_then(|diff| diff.result.as_ref())
         .and_then(|result| result.marks.get(id).copied())
@@ -321,8 +317,7 @@ pub(crate) fn diff_edge_mark(
     // Answered overlay only: `diff_mark` already returns None otherwise, and the
     // pin scan below likewise needs the answered result.
     let result = view
-        .diff
-        .as_ref()
+        .lens_diff()
         .filter(|diff| diff.overlay)
         .and_then(|diff| diff.result.as_ref());
     let Some(result) = result else {
@@ -756,6 +751,7 @@ pub(crate) fn render_actions_menu(
                 agent_running,
                 diff,
                 working_tree,
+                mutable,
                 conflict_count,
                 conflicts_open,
             ) = view_entity.read_with(cx, |view, _| {
@@ -776,6 +772,7 @@ pub(crate) fn render_actions_menu(
                     agent_running,
                     diff,
                     view.shows_working_tree(),
+                    view.can_mutate(),
                     conflict_count,
                     view.conflict_view.open,
                 )
@@ -805,7 +802,7 @@ pub(crate) fn render_actions_menu(
                             .label(action.label())
                             .tooltip(action.label())
                             .ghost().outline().small()
-                            .disabled(deccy_bin.is_none() || action_task.is_some() || agent_running)
+                            .disabled(deccy_bin.is_none() || action_task.is_some() || agent_running || !mutable)
                             .on_click(move |_, _, cx| {
                                 let chosen = chosen.clone();
                                 row_view.update(cx, move |view, cx| {
@@ -2319,11 +2316,12 @@ pub(crate) fn render_text_diff_pane(view: &mut AppView, cx: &mut Context<AppView
             .and_then(|rest| rest.split_once(':').map(|(_, path)| path.to_string()))
             .unwrap_or_else(|| key.clone()),
     };
-    let (from, to) = crate::diff_view::side_labels(view.diff.as_ref());
+    let (from, to) = crate::diff_view::side_labels(view.lens_diff());
     let title = format!("{label} \u{b7} {from} \u{2192} {to}");
+    // Compare owns the viewer while it is open; otherwise the history lens' map is
+    // the one the path click filled.
     let state = view
-        .diff
-        .as_ref()
+        .lens_diff()
         .and_then(|diff| diff.text.get(&key).cloned());
     let wrap = view.diff_text_wrap;
     div()

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gpui::component::hover_card::HoverCard;
+use gpui::base::TestSupportExt as _;
 use gpui::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui::component::{label::Label, ElementExt as _};
 use gpui::prelude::*;
@@ -901,11 +902,10 @@ pub(crate) fn render_pane(
         group_layout: view.group_layout,
         search_query: view.search.query.clone(),
         filters: view.filters,
-        diff_overlay: view.diff.as_ref().is_some_and(|diff| diff.overlay),
-        diff_generation: view.diff.as_ref().map_or(0, |diff| diff.generation),
+        diff_overlay: view.lens_diff().is_some_and(|diff| diff.overlay),
+        diff_generation: view.lens_diff().map_or(0, |diff| diff.generation),
         diff_result_ptr: view
-            .diff
-            .as_ref()
+            .lens_diff()
             .and_then(|diff| diff.result.as_ref())
             .map_or(0, |result| std::rc::Rc::as_ptr(result) as usize),
         node_colors: view.settings.node_colors.clone(),
@@ -925,8 +925,7 @@ pub(crate) fn render_pane(
         let edge_width = theme::scale(1.4, zoom);
         let ghost_width = theme::scale(1., zoom);
         let diff_overlay_answered = view
-            .diff
-            .as_ref()
+            .lens_diff()
             .is_some_and(|diff| diff.overlay && diff.result.is_some());
         let mut edges = Vec::new();
         for geometry in &layout.edges {
@@ -1112,6 +1111,20 @@ pub(crate) fn render_pane(
             .is_some_and(|drag| drag.id == card.id)
     });
 
+    // Distinct history versions per node, computed once for the whole pane: a
+    // node with two or more versions paints a stack badge on its card.
+    let history_stacks: BTreeMap<String, usize> = {
+        let dag = view.history.dag();
+        let state = view.history.contributed_state(&dag);
+        state
+            .stacks()
+            .filter_map(|stack| {
+                let count = stack.len();
+                (count >= 2).then(|| (stack.node().to_string(), count))
+            })
+            .collect()
+    };
+
     for card in cards {
         let rect = screen_rect(&card.rect, &viewport);
         let left = px(rect.x);
@@ -1226,8 +1239,7 @@ pub(crate) fn render_pane(
         // overriding the selection/search accent above; under an answered overlay
         // amber means exclusively changed, so this tint is suppressed there.
         let diff_overlay_answered = view
-            .diff
-            .as_ref()
+            .lens_diff()
             .is_some_and(|diff| diff.overlay && diff.result.is_some());
         let badges = card_badges(node);
         if !selected && !search_ring(view, model, &card.id) && !diff_overlay_answered && !badges.is_empty() {
@@ -1339,8 +1351,7 @@ pub(crate) fn render_pane(
             }
             Some(crate::diff_engine::Mark::Changed) => {
                 let summary = view
-                    .diff
-                    .as_ref()
+                    .lens_diff()
                     .and_then(|diff| diff.result.as_ref())
                     .and_then(|result| {
                         result
@@ -1566,15 +1577,34 @@ pub(crate) fn render_pane(
                 });
             surface = surface.child(hover);
         }
+        if let Some(count) = history_stacks.get(&card.id) {
+            let stack_node = card.id.clone();
+            surface = surface.child(
+                div()
+                    .id(format!("history-stack-count:{}", card.id))
+                    .test_support()
+                    .absolute()
+                    .left(px(rect.x + rect.w - theme::scale(26., zoom)))
+                    .top(px(rect.y + theme::scale(4., zoom)))
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.open_history_versions(&stack_node, cx);
+                    }))
+                    .child(
+                        Label::new(format!("×{count}"))
+                            .text_size(small)
+                            .text_color(*theme::WARN),
+                    ),
+            );
+        }
     }
 
     // Slim diff legend, only while an answered overlay is displayed.
     let diff_overlay_answered = view
-        .diff
-        .as_ref()
+        .lens_diff()
         .is_some_and(|diff| diff.overlay && diff.result.is_some());
     if diff_overlay_answered {
-        if let Some(result) = view.diff.as_ref().and_then(|diff| diff.result.as_ref()) {
+        if let Some(result) = view.lens_diff().and_then(|diff| diff.result.as_ref()) {
             let mut legend = div()
                 .absolute()
                 .top(px(8.))

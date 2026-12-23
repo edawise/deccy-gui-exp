@@ -25,6 +25,11 @@ use crate::agent_ui::{self, AgentNodeRow, AgentStatus, QuitDecision};
 use crate::diff_engine;
 use crate::diff_view::{DiffState, HistoryTooltip, TextDiffState};
 use crate::graph_pane::{self, CanvasCacheKey, CanvasDraws, Viewport};
+use crate::history::{CacheStatus, RevealConfig as HistoryRevealConfig};
+use crate::history_view::{
+    HistoryListing, HistoryPath, HistoryRow, HistoryVersionEntry, HistoryVersions, HistoryView,
+    StackInfo,
+};
 use crate::layout::{self, Layout};
 use crate::model::{LoadError, Model};
 #[cfg(test)]
@@ -91,6 +96,7 @@ struct VisibleOrderCache {
     model_edges_len: usize,
     expansion_rev: u64,
     hide_connectors: bool,
+    history_auto: BTreeSet<String>,
     order: Vec<String>,
 }
 
@@ -190,6 +196,10 @@ pub struct AppView {
     pub(crate) search_input: Entity<InputState>,
     /// Kept alive so `InputEvent`s keep driving `search` and the graph.
     pub(crate) search_sub: Option<Subscription>,
+    /// Single-line component input backing the history branch filter.
+    pub(crate) branch_filter_input: Entity<InputState>,
+    /// Kept alive so branch-filter edits keep driving the history panel.
+    branch_filter_sub: Option<Subscription>,
     pub(crate) detail_tab: DetailTab,
     /// Measured layout of the two horizontal panes, owned by the resizable group.
     pub(crate) panes: Entity<ResizableState>,
@@ -263,6 +273,25 @@ pub struct AppView {
     pub(crate) diff_reload: watch::ReloadState,
     /// The in-flight revision listing behind the history half.
     pub(crate) diff_revisions_task: Option<Task<()>>,
+    /// The persistent history panel: branch cursors, listing and change cache.
+    pub(crate) history: HistoryView,
+    /// The history lens' own comparison state; Compare keeps `diff`.
+    pub(crate) history_lens: Option<DiffState>,
+    /// In-flight history lens compute.
+    pub(crate) history_lens_task: Option<Task<()>>,
+    /// The history cache request the current lens is waiting on, if any.
+    pub(crate) history_request: Option<crate::history::RequestId>,
+    /// The one in-flight prefetch of an anchored range: its generation token and task.
+    pub(crate) history_range_task: Option<(crate::history::RequestId, Task<()>)>,
+    /// Monotonic generation for history lens computes: a lens from an older
+    /// focus can never accept an answer into a newer one.
+    pub(crate) history_lens_serial: u64,
+    /// Temporary ancestor paths revealed by the history focus.
+    pub(crate) history_auto: BTreeSet<String>,
+    /// In-flight history listing.
+    pub(crate) history_task: Option<Task<()>>,
+    /// The Versions rail opened from a node's history stack.
+    pub(crate) history_versions: Option<crate::history_view::HistoryVersions>,
     /// The refusal text this diff state last wrote into `notice`, so a later successful
     /// recompute clears only the notice it wrote itself.
     diff_refusal: Option<String>,
@@ -300,6 +329,140 @@ fn visible_order_from(model: &Model, visible: &BTreeSet<String>) -> Vec<String> 
 pub(crate) enum Basis {
     WorkingTree,
     Revision(String),
+}
+
+/// A history revision as a diff side; the working-tree pseudo revision keeps its name.
+fn history_diff_side(revision: &crate::history::RevisionId) -> diff_engine::DiffSide {
+    match revision {
+        crate::history::RevisionId::Commit(id) => diff_engine::DiffSide::Revision(id.clone()),
+        crate::history::RevisionId::WorkingTree => diff_engine::DiffSide::WorkingTree,
+    }
+}
+
+/// The revision id behind one diff side; the working tree keeps its pseudo id.
+fn history_revision_id(side: &diff_engine::DiffSide) -> crate::history::RevisionId {
+    match side {
+        diff_engine::DiffSide::Revision(id) => crate::history::RevisionId::commit(id),
+        diff_engine::DiffSide::WorkingTree => crate::history::RevisionId::WorkingTree,
+    }
+}
+
+/// Project a listed timeline into panel rows, naming each row with a real ref.
+///
+/// A row keeps its own ref when it has one (the current ref wins for the
+/// working-copy entry); otherwise it inherits the first child's name, so an
+/// unreferenced ancestor still groups under the line that reaches it. The
+/// working-tree entry stays distinct when no ref names it at all.
+fn history_rows(
+    entries: &[revisions::HistoryEntry],
+    refs: &[revisions::HistoryRef],
+) -> Vec<HistoryRow> {
+    let mut by_revision: BTreeMap<&str, Vec<&revisions::HistoryRef>> = BTreeMap::new();
+    for named in refs {
+        by_revision
+            .entry(named.revision.as_str())
+            .or_default()
+            .push(named);
+    }
+    let mut inherited: BTreeMap<String, String> = BTreeMap::new();
+    let mut rows = Vec::new();
+    for entry in entries {
+        let own = by_revision.get(entry.revision.as_str()).and_then(|names| {
+            if entry.working_copy {
+                names
+                    .iter()
+                    .find(|named| named.current)
+                    .or_else(|| names.first())
+            } else {
+                names.first()
+            }
+        });
+        let branch = own
+            .map(|named| named.name.clone())
+            .or_else(|| inherited.get(&entry.revision).cloned())
+            .unwrap_or_else(|| {
+                if entry.working_copy {
+                    "working tree".to_string()
+                } else {
+                    "detached".to_string()
+                }
+            });
+        for parent in &entry.parents {
+            inherited
+                .entry(parent.clone())
+                .or_insert_with(|| branch.clone());
+        }
+        let parents: Vec<&str> = entry.parents.iter().map(String::as_str).collect();
+        rows.push(HistoryRow::new(
+            &entry.revision,
+            &parents,
+            &branch,
+            &entry.description,
+        ));
+    }
+    rows
+}
+
+/// Fold an answered history lens into a cache layer. The layer's edge is the
+/// exact `from -> to` the lens asked for, so the cache and the visible lens can
+/// never disagree about which revision an answer belongs to.
+fn history_layer(
+    lens: &DiffState,
+    result: &diff_engine::DiffResult,
+) -> Option<crate::history::ChangeLayer> {
+    let from = history_revision_id(&lens.request.from);
+    let to = history_revision_id(&lens.request.to);
+    let edge = crate::history::EdgeKey::new(from, to.clone());
+    let mut layer = crate::history::ChangeLayer::new(edge, to);
+    for (node, mark) in &result.marks {
+        let kind = match mark {
+            diff_engine::Mark::Added => crate::history::ChangeKind::Added,
+            diff_engine::Mark::Removed => crate::history::ChangeKind::Removed,
+            diff_engine::Mark::Changed => crate::history::ChangeKind::Changed,
+        };
+        layer.record(node, kind, "", "");
+    }
+    Some(layer)
+}
+
+/// Fold a computed range edge into a cache layer. The layer's edge is the exact
+/// `parent -> child` that was computed, and its versions carry the answered
+/// digest and a display path so stacks and affected paths stay meaningful.
+fn layer_from_result(
+    edge: &crate::history::EdgeKey,
+    result: &diff_engine::DiffResult,
+) -> crate::history::ChangeLayer {
+    let mut layer = crate::history::ChangeLayer::new(edge.clone(), edge.child().clone());
+    for (node, mark) in &result.marks {
+        let kind = match mark {
+            diff_engine::Mark::Added => crate::history::ChangeKind::Added,
+            diff_engine::Mark::Removed => crate::history::ChangeKind::Removed,
+            diff_engine::Mark::Changed => crate::history::ChangeKind::Changed,
+        };
+        let side = result
+            .to_snapshot
+            .node(node)
+            .or_else(|| result.from_snapshot.node(node));
+        let digest = result
+            .to_snapshot
+            .node(node)
+            .map(|entry| entry.digest.clone())
+            .unwrap_or_default();
+        let path = side
+            .and_then(|entry| {
+                entry
+                    .node
+                    .record
+                    .claims
+                    .keys()
+                    .next()
+                    .cloned()
+                    .or_else(|| entry.node.record.rationale.clone())
+            })
+            .unwrap_or_default();
+        layer.record(node, kind, &digest, &path);
+    }
+    layer
 }
 
 /// What one text-diff load has to read: two prose byte strings, or one claim path on two sides.
@@ -399,6 +562,15 @@ fn load_text_diff(load: TextLoad) -> TextDiffState {
     }
 }
 
+/// Which comparison owns the text-diff viewer's cache and in-flight load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextDiffOwner {
+    /// The explicit Compare state in `AppView::diff`.
+    Compare,
+    /// The persistent history lens in `AppView::history_lens`.
+    History,
+}
+
 impl AppView {
     pub fn new(
         root: PathBuf,
@@ -432,6 +604,8 @@ impl AppView {
         let shell = cx.new(|_| ResizableState::default());
         let diff_split = cx.new(|_| ResizableState::default());
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("search…"));
+        let branch_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("filter branches…"));
         window.focus(&focus, cx);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
@@ -502,6 +676,8 @@ impl AppView {
             search: SearchState::default(),
             search_input,
             search_sub: None,
+            branch_filter_input,
+            branch_filter_sub: None,
             detail_tab: DetailTab::default(),
             panes,
             shell,
@@ -544,6 +720,15 @@ impl AppView {
             diff_text_queue: VecDeque::new(),
             diff_reload: watch::ReloadState::default(),
             diff_revisions_task: None,
+            history: HistoryView::new(),
+            history_lens: None,
+            history_lens_task: None,
+            history_request: None,
+            history_range_task: None,
+            history_lens_serial: 0,
+            history_auto: BTreeSet::new(),
+            history_task: None,
+            history_versions: None,
             diff_refusal: None,
             base_model: None,
             diff_refit: false,
@@ -653,9 +838,12 @@ impl AppView {
             *self.visible_order_cache.borrow_mut() = None;
             return;
         };
+        // The history lens' temporary reveal composes over the user's base
+        // expansion for this arrangement only; the base is never written.
+        let expansion = self.expansion.union(&self.history_auto);
         let visible = crate::expansion::effective_visible_nodes(
             model,
-            &self.expansion,
+            &expansion,
             self.hide_connectors,
             self.diff.is_some(),
         );
@@ -667,6 +855,7 @@ impl AppView {
             model_edges_len: model.edges.len(),
             expansion_rev: self.expansion.revision(),
             hide_connectors: self.hide_connectors,
+            history_auto: self.history_auto.clone(),
             order,
         });
         let key = self.arrangement_key(model);
@@ -777,11 +966,23 @@ impl AppView {
     }
 
     /// Which side the canvas is showing: the working tree, or a revision (its label).
+    ///
+    /// Compare answers from its landed result (a pending side change must not move the
+    /// canvas). The history lens names its focused revision immediately, so the scope
+    /// badge and the mutation guards agree with the cursor even before a compute lands.
     pub(crate) fn basis(&self) -> Basis {
         let result = self.diff.as_ref().and_then(|diff| diff.result.as_ref());
         if let Some(result) = result {
             if let diff_engine::DiffSide::Revision(_) = &result.to {
                 return Basis::Revision(result.to.label());
+            }
+            return Basis::WorkingTree;
+        }
+        if self.diff.is_none() {
+            if let Some(lens) = self.history_lens.as_ref() {
+                if let diff_engine::DiffSide::Revision(revision) = &lens.request.to {
+                    return Basis::Revision(revision.clone());
+                }
             }
         }
         Basis::WorkingTree
@@ -790,6 +991,19 @@ impl AppView {
     /// `false` exactly when `basis()` is a revision.
     pub(crate) fn shows_working_tree(&self) -> bool {
         matches!(self.basis(), Basis::WorkingTree)
+    }
+
+    /// The scope guard for mutating actions: the displayed version must be the
+    /// working tree and the history cursor must not be parked on a revision.
+    pub(crate) fn can_mutate(&self) -> bool {
+        self.shows_working_tree() && self.history.allows_mutation()
+    }
+
+    /// The comparison the canvas paints: Compare when it is open, otherwise the
+    /// history lens. They are separate states, so moving one never retargets the
+    /// other; this is only the presentation precedence.
+    pub(crate) fn lens_diff(&self) -> Option<&DiffState> {
+        self.diff.as_ref().or(self.history_lens.as_ref())
     }
 
     /// The working-tree model: `base_model` while an augmented projection is displayed,
@@ -813,20 +1027,47 @@ impl AppView {
                 None => return,
             },
         };
-        let result = self.diff.as_ref().and_then(|diff| diff.result.clone());
+        // Compare owns the display while it is open; otherwise the history lens may
+        // have an answered revision. The two never share a DiffState.
+        let result = self
+            .diff
+            .as_ref()
+            .and_then(|diff| diff.result.clone())
+            .or_else(|| {
+                if self.diff.is_none() {
+                    self.history_lens
+                        .as_ref()
+                        .and_then(|lens| lens.result.clone())
+                } else {
+                    None
+                }
+            });
         match result {
             Some(result) => {
-                let base = if matches!(self.basis(), Basis::Revision(_)) {
-                    crate::model::Model::from_snapshot(
-                        &working.root,
-                        &result.to_snapshot,
-                        working.vcs,
-                    )
+                // Compare projects removed cards onto its base. The history
+                // lens over the live working tree only marks what is
+                // uncommitted: the working model already holds every present
+                // card, so overlaying the head's removed cards would show
+                // stale pre-reload content. A historical lens still projects
+                // the revision it names.
+                let history_working = self.diff.is_none()
+                    && self.history_lens.is_some()
+                    && !matches!(self.basis(), Basis::Revision(_));
+                if history_working {
+                    self.model = Some(working);
                 } else {
-                    working.clone()
-                };
-                self.model = Some(crate::model::with_removed(&base, &result.from_snapshot));
-                self.base_model = Some(working);
+                    let base = if matches!(self.basis(), Basis::Revision(_)) {
+                        crate::model::Model::from_snapshot(
+                            &working.root,
+                            &result.to_snapshot,
+                            working.vcs,
+                        )
+                    } else {
+                        working.clone()
+                    };
+                    self.model = Some(crate::model::with_removed(&base, &result.from_snapshot));
+                    self.base_model = Some(working);
+                }
             }
             None => self.model = Some(working),
         }
@@ -1157,6 +1398,24 @@ impl AppView {
         }
     }
 
+    /// Mirror the branch-filter input into the history panel's branch filter.
+    fn on_branch_filter_input(
+        &mut self,
+        _input: Entity<InputState>,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                let filter = self.branch_filter_input.read(cx).value().to_string();
+                self.history.set_branch_filter(&filter);
+                cx.notify();
+            }
+            InputEvent::Focus | InputEvent::Blur => cx.notify(),
+            InputEvent::PressEnter { .. } => {}
+        }
+    }
+
     /// Open the component settings dialog, or close the active one. `settings_open`
     /// stays the single source of truth; the dialog's `on_close` writes it back.
     pub(crate) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1400,6 +1659,14 @@ impl AppView {
             return Err("agent composer is not open".to_string());
         };
         let note_text = note.read(cx).value().to_string();
+        if !self.can_mutate() {
+            let error =
+                "the history lens is showing a revision — return to the working tree first"
+                    .to_string();
+            self.set_agent_composer_error(Some(error.clone()));
+            cx.notify();
+            return Err(error);
+        }
         let selected_ids = self.selected_ids();
         let blocker = agent_ui::run_blocker(
             selected_ids.len(),
@@ -1642,6 +1909,29 @@ impl AppView {
                 if self.diff.is_some() {
                     self.refresh_diff(cx);
                 }
+                // Working-tree content is generation-scoped: a reload invalidates
+                // its lens answer while immutable revision layers and lenses stay.
+                let working_lens = self.history_lens.as_ref().is_some_and(|lens| {
+                    matches!(lens.request.to, diff_engine::DiffSide::WorkingTree)
+                });
+                let working_focus = self.history.scope().is_working_tree();
+                self.history.bump_working();
+                if working_lens || working_focus {
+                    self.history_lens = None;
+                    self.history_lens_task = None;
+                    self.history_request = None;
+                    self.history_auto.clear();
+                }
+                if working_focus {
+                    // Refresh the working-tree focus against the new model. The
+                    // cleared lens makes this a fresh compute, not a same-request
+                    // no-op that would keep the pre-reload answer.
+                    self.apply_history_focus(cx);
+                } else if working_lens {
+                    self.display_model();
+                    self.rebuild_layout();
+                    cx.notify();
+                }
             }
             Err(failure) => {
                 let text = failure.to_string();
@@ -1722,6 +2012,825 @@ impl AppView {
         cx.notify();
     }
 
+    /// The persistent history panel state.
+    pub(crate) fn history(&self) -> &HistoryView {
+        &self.history
+    }
+
+    /// The persistent history panel state, mutably.
+    pub(crate) fn history_mut(&mut self) -> &mut HistoryView {
+        &mut self.history
+    }
+
+    /// Whether Compare is explicitly open. The history lens is not Compare.
+    pub(crate) fn compare_open(&self) -> bool {
+        self.diff.is_some()
+    }
+
+    /// Open Compare without toggling an already open comparison closed.
+    pub(crate) fn open_compare(&mut self, cx: &mut Context<Self>) {
+        if self.diff.is_none() {
+            self.toggle_diff(cx);
+        }
+    }
+
+    /// Close Compare, leaving the history panel mounted and focused.
+    pub(crate) fn close_compare(&mut self, cx: &mut Context<Self>) {
+        if self.diff.is_some() {
+            self.close_diff(cx);
+        }
+    }
+
+    /// The temporary reveal paths the history focus adds over the base expansion.
+    pub(crate) fn history_auto_expansion(&self) -> BTreeSet<String> {
+        self.history_auto.clone()
+    }
+
+    /// One node's history stack in the current contributed state.
+    pub(crate) fn history_stack(&self, node: &str) -> Option<StackInfo> {
+        self.history.stack_info(&self.history.dag(), node)
+    }
+
+    /// Open the read-only Versions rail for `node` without moving the cursor.
+    pub(crate) fn open_history_versions(&mut self, node: &str, cx: &mut Context<Self>) {
+        let Some(info) = self.history_stack(node) else {
+            return;
+        };
+        let branch_of = |revision: &crate::history::RevisionId| match revision {
+            crate::history::RevisionId::Commit(id) => match self.history.listing() {
+                HistoryListing::Ready(rows) => rows
+                    .iter()
+                    .find(|row| row.revision == *id)
+                    .map(|row| row.branch.clone())
+                    .or_else(|| self.history.selection().primary().map(str::to_string))
+                    .unwrap_or_default(),
+                _ => self
+                    .history
+                    .selection()
+                    .primary()
+                    .map(str::to_string)
+                    .unwrap_or_default(),
+            },
+            crate::history::RevisionId::WorkingTree => "working tree".to_string(),
+        };
+        let entries = info
+            .versions
+            .iter()
+            .map(|version| HistoryVersionEntry {
+                branch: branch_of(&version.origin),
+                revision: version.origin.clone(),
+                digest: version.digest.clone(),
+            })
+            .collect();
+        self.history_versions = Some(HistoryVersions {
+            node: node.to_string(),
+            entries,
+            selected: Vec::new(),
+        });
+        cx.notify();
+    }
+
+    /// The Versions rail, when one is open.
+    pub(crate) fn history_versions(&self) -> Option<&HistoryVersions> {
+        self.history_versions.as_ref()
+    }
+
+    /// Select one row in the Versions rail (toggling it).
+    pub(crate) fn select_history_version(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(rail) = self.history_versions.as_mut() else {
+            return;
+        };
+        if index >= rail.entries.len() {
+            return;
+        }
+        if let Some(position) = rail.selected.iter().position(|selected| *selected == index) {
+            rail.selected.remove(position);
+        } else {
+            rail.selected.push(index);
+        }
+        cx.notify();
+    }
+
+    /// Open an explicit Compare of two Versions rows. The history cursor is not
+    /// touched: Compare is its own comparison state.
+    pub(crate) fn compare_history_versions(
+        &mut self,
+        from: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rail) = self.history_versions.as_ref() else {
+            return;
+        };
+        let (Some(from), Some(to)) = (rail.entries.get(from), rail.entries.get(to)) else {
+            return;
+        };
+        let request = diff_engine::DiffRequest {
+            from: history_diff_side(&from.revision),
+            to: history_diff_side(&to.revision),
+        };
+        self.open_compare(cx);
+        if let Some(diff) = self.diff.as_mut() {
+            diff.request = request;
+            diff.result = None;
+            diff.error = None;
+            diff.running = true;
+            diff.overlay = true;
+            diff.resolve_default = false;
+            diff.text.clear();
+        }
+        self.refresh_diff(cx);
+        cx.notify();
+    }
+
+    /// Whether the Versions rail can compare `index` with the history focus:
+    /// a rail must be open, the entry must exist and it must not be the focus
+    /// version itself.
+    pub fn can_compare_history_version_with_focus(&self, index: usize) -> bool {
+        let Some(rail) = self.history_versions.as_ref() else {
+            return false;
+        };
+        let Some(entry) = rail.entries.get(index) else {
+            return false;
+        };
+        entry.revision != self.history.focus()
+    }
+
+    /// Open an explicit Compare of one Versions row with the history focus. The
+    /// history cursor is not moved: Compare is its own comparison state.
+    pub fn compare_history_version_with_focus(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_compare_history_version_with_focus(index) {
+            return;
+        }
+        let Some(entry) = self
+            .history_versions
+            .as_ref()
+            .and_then(|rail| rail.entries.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let focus = self.history.focus();
+        let request = diff_engine::DiffRequest {
+            from: history_diff_side(&entry.revision),
+            to: history_diff_side(&focus),
+        };
+        self.open_compare(cx);
+        if let Some(diff) = self.diff.as_mut() {
+            diff.request = request;
+            diff.result = None;
+            diff.error = None;
+            diff.running = true;
+            diff.overlay = true;
+            diff.resolve_default = false;
+            diff.text.clear();
+        }
+        self.refresh_diff(cx);
+        cx.notify();
+    }
+
+    /// Affected paths in the current history range, metadata only.
+    pub(crate) fn history_paths(&self) -> Vec<HistoryPath> {
+        self.history.range_paths(&self.history.dag())
+    }
+
+    /// Select and reveal the node behind one affected path, then open the lazy
+    /// text-diff viewer for it. The history cursor is untouched.
+    pub(crate) fn select_history_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .history_paths()
+            .into_iter()
+            .find(|entry| entry.path == path)
+        else {
+            return;
+        };
+        self.selected = Some(entry.node.clone());
+        self.sync_selection_from_selected();
+        if let Some(model) = self.model.clone() {
+            let base = self.expansion.clone();
+            let targets: BTreeSet<String> = [entry.node.clone()].into_iter().collect();
+            self.expansion = crate::expansion::reveal_for_search(&model, &base, &targets);
+        }
+        let key = format!("claim:{}:{}", entry.node, entry.path);
+        if self.diff.is_some() {
+            self.open_text_diff(key, cx);
+        } else if self.history_lens.is_some() {
+            // The history lens owns its own text map; the click starts the same lazy,
+            // capped load the Compare viewer uses instead of leaving `Loading` forever.
+            self.open_history_text_diff(key, cx);
+        }
+        self.rebuild_layout();
+        cx.notify();
+    }
+
+    /// Collapse or expand the persistent history panel.
+    pub(crate) fn toggle_history_panel(&mut self, cx: &mut Context<Self>) {
+        self.history.toggle_collapsed();
+        cx.notify();
+    }
+
+    /// Select a branch (and its head) in the history panel.
+    pub(crate) fn select_history_branch(
+        &mut self,
+        branch: &str,
+        head: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.history.select_branch(branch, head) {
+            self.apply_history_focus(cx);
+        }
+    }
+
+    /// Move the history focus to one revision and apply its lens.
+    pub(crate) fn focus_history_revision(
+        &mut self,
+        branch: &str,
+        revision: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.history.focus_revision(branch, revision) {
+            self.apply_history_focus(cx);
+        }
+    }
+
+    /// Return the history focus to the working tree and drop the temporary reveal.
+    pub(crate) fn focus_history_working_tree(&mut self, cx: &mut Context<Self>) {
+        if let Some(branch) = self
+            .history
+            .selection()
+            .primary()
+            .map(str::to_string)
+        {
+            self.history.focus_working_tree(&branch);
+        }
+        self.apply_history_focus(cx);
+    }
+
+    /// Start (or reuse) the one generation prefetching every missing edge of an
+    /// anchored range, nearest the focus first. A focus change supersedes the old
+    /// generation, so a late edge from it can never overwrite the new range.
+    fn start_history_range_prefetch(
+        &mut self,
+        dag: &crate::history::HistoryDag,
+        cx: &mut Context<Self>,
+    ) {
+        let missing: Vec<crate::history::EdgeKey> = self
+            .history
+            .range_edges(dag)
+            .into_iter()
+            .filter(|edge| {
+                !edge.parent().is_working_tree()
+                    && !edge.child().is_working_tree()
+                    && self.history.cached_layer(edge).is_none()
+            })
+            .collect();
+        if missing.is_empty() {
+            self.history_range_task = None;
+            return;
+        }
+        let Some(request_id) = self.history.request_for_range(dag) else {
+            return;
+        };
+        if self
+            .history_range_task
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == request_id)
+        {
+            return;
+        }
+        let root = self.root.clone();
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let task = cx.spawn(async move |this, cx| {
+            for edge in missing {
+                let request = diff_engine::DiffRequest {
+                    from: history_diff_side(edge.parent()),
+                    to: history_diff_side(edge.child()),
+                };
+                let root = root.clone();
+                let path_var = path_var.clone();
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move { diff_engine::compute(&root, &path_var, &request) })
+                    .await;
+                let keep = this
+                    .update(cx, |view, cx| {
+                        if !view
+                            .history_range_task
+                            .as_ref()
+                            .is_some_and(|(pending, _)| *pending == request_id)
+                        {
+                            return false;
+                        }
+                        match outcome {
+                            Ok(result) => {
+                                let layer = layer_from_result(&edge, &result);
+                                let status = view.history.apply_answer(request_id, layer);
+                                if matches!(
+                                    status,
+                                    CacheStatus::Inserted
+                                        | CacheStatus::Upgraded
+                                        | CacheStatus::Replaced
+                                        | CacheStatus::Unchanged
+                                ) {
+                                    view.history.store_lens_result(
+                                        edge.clone(),
+                                        std::rc::Rc::new(result),
+                                    );
+                                }
+                                // Each edge paints as it lands: stacks, paths and marks grow
+                                // while the range indicator stays provisional until the last one.
+                                view.display_model();
+                                view.rebuild_layout();
+                                view.follow_history_focus();
+                                cx.notify();
+                            }
+                            Err(error) => {
+                                // One failed edge is local: it records its own error and
+                                // leaves every other layer and mark browsable. The range
+                                // stays provisional while the error is present.
+                                view.history.record_layer_failure(
+                                    request_id,
+                                    edge.clone(),
+                                    &error.to_string(),
+                                );
+                                cx.notify();
+                            }
+                        }
+                        true
+                    })
+                    .ok();
+                if keep != Some(true) {
+                    break;
+                }
+            }
+            this.update(cx, |view, cx| {
+                if view
+                    .history_range_task
+                    .as_ref()
+                    .is_some_and(|(pending, _)| *pending == request_id)
+                {
+                    view.history_range_task = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        self.history_range_task = Some((request_id, task));
+    }
+
+    /// Recompute the lens and the temporary reveal from the current history focus.
+    ///
+    /// Revision edges consult [`HistoryView`]'s cache first: a cached focus is
+    /// painted without starting a new compute (and its request token rejects a
+    /// stale answer). The working-tree pseudo-change is generation-scoped, so it
+    /// is always computed against the current head; the working tree stays
+    /// mutable either way.
+    pub(crate) fn apply_history_focus(&mut self, cx: &mut Context<Self>) {
+        let dag = self.history.dag();
+        let base = self.expansion.expanded().clone();
+        let reveal = self
+            .history
+            .reveal(&dag, &base, HistoryRevealConfig::new(64));
+        self.history_auto = reveal.revealed;
+
+        // An anchored range prefetches every missing edge under one generation.
+        // The unanchored focus keeps its single parent -> focus edge.
+        let anchored = self
+            .history
+            .selection()
+            .primary()
+            .and_then(|branch| self.history.selection().cursor(branch))
+            .and_then(|cursor| cursor.anchor())
+            .is_some();
+        if anchored {
+            self.start_history_range_prefetch(&dag, cx);
+        } else {
+            self.history_range_task = None;
+        }
+
+        let request = self
+            .history
+            .lens_request(&dag)
+            .map(|(from, to)| diff_engine::DiffRequest {
+                from: history_diff_side(&from),
+                to: history_diff_side(&to),
+            });
+        let Some(request) = request else {
+            self.history_lens = None;
+            self.history_lens_task = None;
+            self.history_request = None;
+            self.history_range_task = None;
+            self.display_model();
+            self.rebuild_layout();
+            cx.notify();
+            return;
+        };
+
+        let working_tree = matches!(request.to, diff_engine::DiffSide::WorkingTree);
+        let lens_edge = self.history.lens_edges(&dag).first().cloned();
+        // A cache hit restores the whole answered lens (marks and model), not just
+        // its basis: the compact layer alone is projected into a result when that
+        // is all the cache kept. Working-tree answers are scoped to their head
+        // edge as well as their generation.
+        let cached_result = lens_edge.as_ref().and_then(|edge| {
+            if working_tree {
+                self.history
+                    .working_cached_result(self.history.working_key(), edge)
+            } else {
+                self.history.cached_lens_result(edge)
+            }
+        });
+
+        let same = self
+            .history_lens
+            .as_ref()
+            .is_some_and(|lens| lens.request == request);
+        if same {
+            if let (Some(result), Some(lens)) = (
+                cached_result,
+                self.history_lens
+                    .as_mut()
+                    .filter(|lens| lens.result.is_none()),
+            ) {
+                lens.result = Some(result);
+                lens.running = false;
+                self.history_lens_task = None;
+            }
+            self.display_model();
+            self.rebuild_layout();
+            self.follow_history_focus();
+            cx.notify();
+            return;
+        }
+
+        let mut lens = DiffState::new(request);
+        lens.resolve_default = false;
+        self.history_request = None;
+        if let Some(result) = cached_result {
+            lens.result = Some(result);
+            lens.running = false;
+            self.history_lens = Some(lens);
+            self.history_lens_task = None;
+        } else {
+            // The working tree is generation-scoped rather than a revision-cache
+            // entry; every other edge asks the cache, which returns no request on
+            // a hit (so a cached edge without a projection would still not compute).
+            // An anchored range already owns the cache generation through its
+            // prefetch, so its lens stays a display-only comparison and never
+            // supersedes that generation.
+            let request_id = if working_tree || anchored {
+                None
+            } else {
+                self.history.request_for_focus(&dag)
+            };
+            if request_id.is_some() || working_tree || anchored {
+                self.history_request = request_id;
+                self.history_lens = Some(lens);
+                self.refresh_history_lens(cx);
+            } else {
+                lens.running = false;
+                self.history_lens = Some(lens);
+                self.history_lens_task = None;
+            }
+        }
+        self.display_model();
+        self.rebuild_layout();
+        // A cached row click paints without an answer callback, so follow here as
+        // well; a fresh compute follows again when its answer lands.
+        self.follow_history_focus();
+        cx.notify();
+    }
+
+    /// Step the history focus to the previous listed revision.
+    pub(crate) fn history_previous_change(&mut self, cx: &mut Context<Self>) {
+        let order = self.history_revision_order();
+        if self.history.previous_change(&order).is_some() {
+            self.apply_history_focus(cx);
+            self.follow_history_focus();
+        }
+    }
+
+    /// Step the history focus to the next listed revision.
+    pub(crate) fn history_next_change(&mut self, cx: &mut Context<Self>) {
+        let order = self.history_revision_order();
+        if self.history.next_change(&order).is_some() {
+            self.apply_history_focus(cx);
+            self.follow_history_focus();
+        }
+    }
+
+    /// Pin an anchor at the focus' first parent, or clear the pinned anchor.
+    pub(crate) fn toggle_history_anchor(&mut self, cx: &mut Context<Self>) {
+        let Some(branch) = self.history.selection().primary().map(str::to_string) else {
+            return;
+        };
+        let anchored = self
+            .history
+            .selection()
+            .cursor(&branch)
+            .and_then(|cursor| cursor.anchor())
+            .is_some();
+        if anchored {
+            self.history.clear_anchor(&branch);
+        } else {
+            let anchor = match self.history.focus() {
+                crate::history::RevisionId::Commit(revision) => self
+                    .history
+                    .dag()
+                    .parents(&revision)
+                    .and_then(|parents| parents.first().cloned())
+                    .map(|id| crate::history::RevisionId::commit(&id)),
+                crate::history::RevisionId::WorkingTree => self
+                    .history
+                    .selection()
+                    .cursor(&branch)
+                    .map(|cursor| cursor.head())
+                    .filter(|head| !head.is_empty())
+                    .map(|head| crate::history::RevisionId::commit(head)),
+            };
+            if let Some(anchor) = anchor {
+                self.history.set_anchor(&branch, anchor);
+            }
+        }
+        self.apply_history_focus(cx);
+    }
+
+    /// Toggle whether the panel follows the primary cursor. Turning it on
+    /// immediately brings the current focus into view; turning it off leaves the
+    /// viewport exactly where it is.
+    pub(crate) fn toggle_history_follow(&mut self, cx: &mut Context<Self>) {
+        self.history.toggle_follow();
+        if self.history.follows() {
+            self.follow_history_focus();
+        }
+        cx.notify();
+    }
+
+    /// Toggle layer markers. Presentation only: the focus, marks, versions and
+    /// caches are untouched and nothing is recomputed.
+    pub(crate) fn toggle_history_layers(&mut self, cx: &mut Context<Self>) {
+        self.history.toggle_layers();
+        cx.notify();
+    }
+
+    /// Toggle origin/provenance labels. Presentation only.
+    pub(crate) fn toggle_history_origins(&mut self, cx: &mut Context<Self>) {
+        self.history.toggle_origins();
+        cx.notify();
+    }
+
+    /// Open or close the history branch picker, focusing its filter input when
+    /// it opens.
+    pub(crate) fn toggle_history_branch_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.history.toggle_branch_picker();
+        if self.history.branch_picker_open() {
+            let handle = self.branch_filter_input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        } else {
+            let handle = self.branch_filter_input.read(cx).focus_handle(cx);
+            if handle.is_focused(window) {
+                window.blur(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Clear the branch filter and its input, restoring every branch.
+    pub(crate) fn clear_history_branch_filter(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.history.set_branch_filter("");
+        self.branch_filter_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// The node the history lens most wants on screen: the first marked node of
+    /// the answered comparison that the displayed model holds, or the selection
+    /// while no answer names one.
+    pub(crate) fn history_follow_target(&self) -> Option<String> {
+        let marked = self
+            .lens_diff()
+            .and_then(|lens| lens.result.as_ref())
+            .and_then(|result| {
+                result
+                    .marks
+                    .keys()
+                    .find(|id| {
+                        self.model
+                            .as_ref()
+                            .is_some_and(|model| model.nodes.contains_key(*id))
+                    })
+                    .cloned()
+            });
+        marked.or_else(|| self.selected.clone())
+    }
+
+    /// Keep the focused/change node centred while follow is on. It reuses the
+    /// existing viewport centring (same zoom, no refit) and does nothing when
+    /// follow is off, the pane has not been measured, or no target is visible.
+    pub(crate) fn follow_history_focus(&mut self) -> bool {
+        if !self.history.follows() {
+            return false;
+        }
+        let Some(bounds) = self.graph_pane_bounds else {
+            return false;
+        };
+        let Some(target) = self.history_follow_target() else {
+            return false;
+        };
+        let Some(rect) = self.layout.as_ref().and_then(|layout| {
+            layout
+                .cards
+                .iter()
+                .find(|card| card.id == target)
+                .map(|card| card.rect)
+        }) else {
+            return false;
+        };
+        let pane = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        self.viewport = self.viewport.centred_on(&rect, pane);
+        true
+    }
+
+    /// The listed revisions oldest first, the order previous/next step through.
+    fn history_revision_order(&self) -> Vec<String> {
+        match self.history.listing() {
+            HistoryListing::Ready(rows) => {
+                rows.iter().rev().map(|row| row.revision.clone()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Start the background listing once, when the panel first renders.
+    pub(crate) fn ensure_history_listing(&mut self, cx: &mut Context<Self>) {
+        if self.history_task.is_none() && matches!(self.history.listing(), HistoryListing::Idle) {
+            self.start_history_listing(cx);
+        }
+    }
+
+    /// List the repository's revisions for the persistent history panel. A
+    /// failure stays in the panel and keeps the last good timeline. After a
+    /// successful listing with a repository, the current real ref is selected as
+    /// the primary cursor and the head -> working-tree lens is requested, so
+    /// uncommitted changes are shown by default without entering Compare.
+    pub(crate) fn start_history_listing(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        self.history.set_listing(HistoryListing::Loading);
+        self.history_task = Some(cx.spawn(async move |this, cx| {
+            let (listed, refs) = cx
+                .background_executor()
+                .spawn(async move {
+                    let backend = deccy::vcs::detect(&root, &path);
+                    let listed = revisions::list(backend, &root, &path, 0);
+                    let refs = revisions::list_refs(backend, &root, &path).unwrap_or_default();
+                    (listed, refs)
+                })
+                .await;
+            this.update(cx, |view, cx| {
+                view.history_task = None;
+                match listed {
+                    Ok(entries) => {
+                        let rows = history_rows(&entries, &refs);
+                        view.history
+                            .set_listing(HistoryListing::Ready(rows.clone()));
+                        // A repository's current ref becomes the primary cursor. With
+                        // no repository (or no refs) the working-tree focus stays as
+                        // it is and no revision side is ever requested.
+                        let primary = refs
+                            .iter()
+                            .find(|named| named.current)
+                            .map(|named| named.name.clone())
+                            .or_else(|| refs.first().map(|named| named.name.clone()))
+                            .or_else(|| rows.first().map(|row| row.branch.clone()))
+                            .filter(|name| !name.is_empty());
+                        if let Some(branch) = primary {
+                            let head = refs
+                                .iter()
+                                .find(|named| named.name == branch)
+                                .map(|named| named.revision.clone())
+                                .or_else(|| {
+                                    rows.iter()
+                                        .find(|row| row.branch == branch)
+                                        .map(|row| row.revision.clone())
+                                })
+                                .unwrap_or_default();
+                            if !head.is_empty() {
+                                view.select_history_branch(&branch, &head, cx);
+                            }
+                        }
+                    }
+                    Err(error) => view.history.set_listing(HistoryListing::Failed(error)),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Recompute the history lens' comparison in the background.
+    pub(crate) fn refresh_history_lens(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        // The serial spans every lens, not just this one: an answer from an
+        // older focus can never match a newer lens' generation.
+        self.history_lens_serial = self.history_lens_serial.wrapping_add(1);
+        let generation = self.history_lens_serial;
+        let Some(lens) = self.history_lens.as_mut() else {
+            return;
+        };
+        lens.generation = generation;
+        lens.running = true;
+        lens.error = None;
+        let request = lens.request.clone();
+        self.history_lens_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { diff_engine::compute(&root, &path_var, &request) })
+                .await;
+            this.update(cx, |view, cx| {
+                view.history_lens_task = None;
+                view.apply_history_lens(generation, outcome, cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Apply a history lens answer; a superseded generation writes nothing.
+    pub(crate) fn apply_history_lens(
+        &mut self,
+        generation: u64,
+        outcome: Result<diff_engine::DiffResult, diff_engine::DiffError>,
+        cx: &mut Context<Self>,
+    ) {
+        let applied = match self.history_lens.as_mut() {
+            Some(lens) => lens.accept(generation, outcome),
+            None => false,
+        };
+        if applied {
+            let sides = self
+                .history_lens
+                .as_ref()
+                .map(|lens| (lens.request.from.clone(), lens.request.to.clone()));
+            let answer = self.history_lens.as_ref().and_then(|lens| {
+                lens.result
+                    .as_ref()
+                    .and_then(|result| history_layer(lens, result))
+            });
+            let result = self
+                .history_lens
+                .as_ref()
+                .and_then(|lens| lens.result.clone());
+            if let (Some((from, to)), Some(result)) = (sides, result) {
+                let edge = crate::history::EdgeKey::new(
+                    history_revision_id(&from),
+                    history_revision_id(&to),
+                );
+                if matches!(to, diff_engine::DiffSide::WorkingTree) {
+                    // Working-tree content lives under the current generation, not
+                    // in the immutable revision cache.
+                    let key = self.history.working_key();
+                    if let Some(layer) = answer.clone() {
+                        self.history.set_working_layer(key, layer);
+                    }
+                    self.history.set_working_result(key, edge, result);
+                } else {
+                    if let (Some(request), Some(layer)) = (self.history_request.take(), answer) {
+                        self.history.apply_answer(request, layer);
+                    }
+                    // Keep the full answer beside the compact layer so returning to
+                    // this focus restores its marks and model with no recompute.
+                    self.history.store_lens_result(edge, result);
+                }
+            }
+            let dag = self.history.dag();
+            let base = self.expansion.expanded().clone();
+            self.history_auto = self
+                .history
+                .reveal(&dag, &base, HistoryRevealConfig::new(64))
+                .revealed;
+            self.display_model();
+            self.drop_selection_that_left_the_displayed_model(cx);
+            self.rebuild_layout();
+            self.follow_history_focus();
+            cx.notify();
+        }
+    }
+
     /// Enter or leave conflict mode. Entering closes diff mode first (the
     /// two modes are mutually exclusive); leaving clears the whole
     /// conflict view. The node selection is untouched either way.
@@ -1741,6 +2850,52 @@ impl AppView {
         self.fit_pending = true;
         self.fit_hold = true;
         cx.notify();
+    }
+
+    /// The version stack of the selected conflict, when conflict mode owns the
+    /// left slot and a document is loaded. Compare is its own read-only mode and
+    /// wins over the conflict left slot, so it never exposes a takeable stack.
+    pub fn conflict_stack(&self) -> Option<crate::conflict_view::ConflictStack> {
+        if self.diff.is_some() || !self.conflict_view.open {
+            return None;
+        }
+        let document = self.conflict_view.document.as_ref()?;
+        let row = self.model.as_ref().and_then(|model| {
+            crate::conflict_view::rows(model)
+                .iter()
+                .find(|row| row.path == document.path)
+        });
+        Some(match row {
+            Some(row) => crate::conflict_view::ConflictStack::for_row(row, document),
+            None => crate::conflict_view::ConflictStack::from_document(document),
+        })
+    }
+
+    /// Whether taking one conflict version is allowed now: conflict mode with a
+    /// loaded document, and only for a side (never the base).
+    pub fn can_take_conflict_version(&self, version: usize) -> bool {
+        self.conflict_stack()
+            .is_some_and(|stack| stack.takeable().contains(&version))
+    }
+
+    /// Take one conflict version through the existing guarded resolution path.
+    /// Returns false, changing nothing, when the version is not takeable now.
+    pub fn take_conflict_version(
+        &mut self,
+        version: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_take_conflict_version(version) {
+            return false;
+        }
+        let Some(side) = self
+            .conflict_stack()
+            .and_then(|stack| stack.side_index(version))
+        else {
+            return false;
+        };
+        self.take_conflict_side(side, cx);
+        true
     }
 
     /// Load the conflict document for `path` into the workspace.
@@ -2413,7 +3568,29 @@ impl AppView {
             self.close_editor(cx);
         }
         self.diff_text_viewer = Some(key.clone());
-        self.ensure_text_load(key, cx);
+        self.ensure_text_load_for(TextDiffOwner::Compare, key, cx);
+        cx.notify();
+    }
+
+    /// Open the centre text-diff viewer for a history-lens key. The history lens keeps its
+    /// own text map but shares the one in-flight slot and queue with Compare.
+    fn open_history_text_diff(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.history_lens.is_none() {
+            return;
+        }
+        if let Some(session) = self.editor.as_ref() {
+            if crate::editor::replace_decision(session.is_dirty())
+                == crate::editor::ReplaceDecision::Refuse
+            {
+                self.notice = Some("unsaved changes: save or close the editor first".into());
+                self.toast = None;
+                cx.notify();
+                return;
+            }
+            self.close_editor(cx);
+        }
+        self.diff_text_viewer = Some(key.clone());
+        self.ensure_text_load_for(TextDiffOwner::History, key, cx);
         cx.notify();
     }
 
@@ -2429,36 +3606,35 @@ impl AppView {
     }
 
     /// Start (or queue behind the in-flight) the load for one viewer key that has no answer yet.
-    fn ensure_text_load(&mut self, key: String, cx: &mut Context<Self>) {
-        let Some(diff) = self.diff.as_mut() else {
-            return;
-        };
-        match diff.text.get(&key) {
-            Some(TextDiffState::Ready(_) | TextDiffState::Failed(_)) => {
-                return;
-            }
-            Some(TextDiffState::Loading)
-                if self.diff_text_key.as_deref() == Some(key.as_str())
-                    || self.diff_text_queue.contains(&key) =>
-            {
-                return;
-            }
+    fn ensure_text_load_for(&mut self, owner: TextDiffOwner, key: String, cx: &mut Context<Self>) {
+        let in_flight = self.diff_text_key.as_deref() == Some(key.as_str())
+            || self.diff_text_queue.contains(&key);
+        let state = self
+            .text_owner_state(owner)
+            .and_then(|diff| diff.text.get(&key))
+            .cloned();
+        match state {
+            Some(TextDiffState::Ready(_) | TextDiffState::Failed(_)) => return,
+            Some(TextDiffState::Loading) if in_flight => return,
             _ => {}
         }
+        let Some(diff) = self.text_owner_state_mut(owner) else {
+            return;
+        };
         diff.text.insert(key.clone(), TextDiffState::Loading);
         if self.diff_text_task.is_some() || self.diff_text_key.is_some() {
             if !self.diff_text_queue.contains(&key) {
                 self.diff_text_queue.push_back(key);
             }
         } else {
-            self.start_text_load(key, cx);
+            self.start_text_load_for(owner, key, cx);
             self.drain_text_loads(cx);
         }
     }
 
-    /// Spawn one text load; only its own key may later write the answer back.
-    fn start_text_load(&mut self, key: String, cx: &mut Context<Self>) {
-        let Some(diff) = self.diff.as_ref() else {
+    /// Spawn one text load for `owner`; only its own key may later write the answer back.
+    fn start_text_load_for(&mut self, owner: TextDiffOwner, key: String, cx: &mut Context<Self>) {
+        let Some(diff) = self.text_owner_state(owner) else {
             return;
         };
         let generation = diff.generation;
@@ -2469,16 +3645,12 @@ impl AppView {
             // No side holds this key: an unanswerable load must end as a refusal, never as a
             // `Loading` entry with no task to resolve it. No slot is claimed here, so the
             // caller's drain loop moves straight on to the next queued key.
-            if let Some(diff) = self.diff.as_mut() {
-                if generation == diff.generation {
-                    diff.text.insert(
-                        key,
-                        TextDiffState::Failed(
-                            "no comparison yet: cannot load this text diff".into(),
-                        ),
-                    );
-                }
-            }
+            self.write_text_state(
+                owner,
+                generation,
+                key,
+                TextDiffState::Failed("no comparison yet: cannot load this text diff".into()),
+            );
             return;
         };
         self.diff_text_key = Some(key.clone());
@@ -2488,7 +3660,7 @@ impl AppView {
                 .spawn(async move { load_text_diff(load) })
                 .await;
             this.update(cx, move |view, cx| {
-                view.text_load_finished(generation, key, state, cx);
+                view.text_load_finished(owner, generation, key, state, cx);
                 cx.notify();
             })
             .ok();
@@ -2501,17 +3673,21 @@ impl AppView {
     /// the keys behind it. When the loop ends the queue is empty and, unless a load was
     /// started, no key or task owns the slot either.
     fn drain_text_loads(&mut self, cx: &mut Context<Self>) {
-        while self.diff.is_some() && self.diff_text_task.is_none() && self.diff_text_key.is_none() {
+        while self.diff_text_task.is_none() && self.diff_text_key.is_none() {
             let Some(next) = self.diff_text_queue.pop_front() else {
                 break;
             };
-            self.start_text_load(next, cx);
+            let Some(owner) = self.text_owner_for_key(&next) else {
+                continue;
+            };
+            self.start_text_load_for(owner, next, cx);
         }
     }
 
     /// Retire one finished load and start the oldest queued one, keeping each key's bytes apart.
     fn text_load_finished(
         &mut self,
+        owner: TextDiffOwner,
         generation: u64,
         key: String,
         state: TextDiffState,
@@ -2524,15 +3700,14 @@ impl AppView {
         }
         self.diff_text_task = None;
         self.diff_text_key = None;
-        self.apply_text_diff(generation, key.clone(), state, cx);
-        if self.diff.is_none() {
-            return;
-        }
+        self.apply_text_diff_for(owner, generation, key.clone(), state, cx);
         // A generation bump made this answer stale. Retry the still-expanded key at the newest
         // generation rather than leaving it `Loading` until somebody collapses and expands it.
-        let current = self.diff.as_ref().map_or(0, |diff| diff.generation);
-        if generation != current && !self.diff_text_queue.contains(&key) {
-            self.diff_text_queue.push_front(key);
+        let current = self.text_owner_state(owner).map(|diff| diff.generation);
+        if let Some(current) = current {
+            if generation != current && !self.diff_text_queue.contains(&key) {
+                self.diff_text_queue.push_front(key);
+            }
         }
         self.drain_text_loads(cx);
     }
@@ -2550,6 +3725,71 @@ impl AppView {
                 diff.text.insert(key, state);
                 cx.notify();
             }
+        }
+    }
+
+    /// Apply one finished load to the owner that started it; a stale generation writes nothing.
+    fn apply_text_diff_for(
+        &mut self,
+        owner: TextDiffOwner,
+        generation: u64,
+        key: String,
+        state: TextDiffState,
+        cx: &mut Context<Self>,
+    ) {
+        match owner {
+            TextDiffOwner::Compare => self.apply_text_diff(generation, key, state, cx),
+            TextDiffOwner::History => {
+                if self.write_text_state(owner, generation, key, state) {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Write one text state into `owner`'s map when `generation` is still current.
+    fn write_text_state(
+        &mut self,
+        owner: TextDiffOwner,
+        generation: u64,
+        key: String,
+        state: TextDiffState,
+    ) -> bool {
+        let Some(diff) = self.text_owner_state_mut(owner) else {
+            return false;
+        };
+        if generation != diff.generation {
+            return false;
+        }
+        diff.text.insert(key, state);
+        true
+    }
+
+    /// The comparison state behind one text-diff owner.
+    fn text_owner_state(&self, owner: TextDiffOwner) -> Option<&DiffState> {
+        match owner {
+            TextDiffOwner::Compare => self.diff.as_ref(),
+            TextDiffOwner::History => self.history_lens.as_ref(),
+        }
+    }
+
+    /// The comparison state behind one text-diff owner, mutably.
+    fn text_owner_state_mut(&mut self, owner: TextDiffOwner) -> Option<&mut DiffState> {
+        match owner {
+            TextDiffOwner::Compare => self.diff.as_mut(),
+            TextDiffOwner::History => self.history_lens.as_mut(),
+        }
+    }
+
+    /// Which owner a queued key belongs to: Compare first, then the history lens.
+    fn text_owner_for_key(&self, key: &str) -> Option<TextDiffOwner> {
+        let loading = |diff: &DiffState| matches!(diff.text.get(key), Some(TextDiffState::Loading));
+        if self.diff.as_ref().is_some_and(loading) {
+            Some(TextDiffOwner::Compare)
+        } else if self.history_lens.as_ref().is_some_and(loading) {
+            Some(TextDiffOwner::History)
+        } else {
+            None
         }
     }
 
@@ -2665,6 +3905,17 @@ impl AppView {
     }
 
     pub(crate) fn save_editor(&mut self, cx: &mut Context<Self>) {
+        // A historical focus is a read-only lens: saving would write the working
+        // tree behind the revision the canvas is showing. Compare keeps its own
+        // revision-basis editing behaviour, so the guard is the history lens'.
+        if self.diff.is_none() && !self.can_mutate() {
+            self.notice = Some(
+                "the history lens is showing a revision — return to the working tree first"
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         let Some(session) = self.editor.as_mut() else {
             return;
         };
@@ -2810,6 +4061,7 @@ impl AppView {
         let Some(model) = self.model.as_ref() else {
             return Vec::new();
         };
+        let expansion = self.expansion.union(&self.history_auto);
         let key = (
             model.order.as_ptr() as usize,
             model.order.len(),
@@ -2825,13 +4077,14 @@ impl AppView {
                 && cached.model_edges_len == key.3
                 && cached.expansion_rev == key.4
                 && cached.hide_connectors == key.5
+                && cached.history_auto == self.history_auto
             {
                 return cached.order.clone();
             }
         }
         let visible = crate::expansion::effective_visible_nodes(
             model,
-            &self.expansion,
+            &expansion,
             self.hide_connectors,
             self.diff.is_some(),
         );
@@ -2843,6 +4096,7 @@ impl AppView {
             model_edges_len: key.3,
             expansion_rev: key.4,
             hide_connectors: key.5,
+            history_auto: self.history_auto.clone(),
             order: order.clone(),
         });
         order
@@ -3239,6 +4493,19 @@ impl AppView {
             return;
         }
 
+        // The branch filter owns the keyboard while it is focused: its keystrokes
+        // are filter text, never root history shortcuts (b/l/o would otherwise
+        // close the picker or toggle presentation). Leaving the event unhandled
+        // lets the focused input receive it.
+        if self
+            .branch_filter_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return;
+        }
+
         let Some(action) = intent(&modifiers, key, self.search.active) else {
             return;
         };
@@ -3306,6 +4573,11 @@ impl AppView {
             Intent::Quit => cx.quit(),
             Intent::ToggleDiff => self.toggle_diff(cx),
             Intent::ToggleConflicts => self.toggle_conflicts(cx),
+            Intent::PreviousChange => self.history_previous_change(cx),
+            Intent::NextChange => self.history_next_change(cx),
+            Intent::BranchPicker => self.toggle_history_branch_picker(window, cx),
+            Intent::ToggleLayer => self.toggle_history_layers(cx),
+            Intent::ToggleOrigin => self.toggle_history_origins(cx),
         }
         cx.stop_propagation();
     }
@@ -3314,11 +4586,17 @@ impl AppView {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_count += 1;
+        self.ensure_history_listing(cx);
         if self.watch_task.is_none() {
             self.start_watch(cx);
         }
         if self.search_sub.is_none() {
             self.search_sub = Some(cx.subscribe(&self.search_input, Self::on_search_input));
+        }
+        if self.branch_filter_sub.is_none() {
+            self.branch_filter_sub = Some(
+                cx.subscribe(&self.branch_filter_input, Self::on_branch_filter_input),
+            );
         }
         let (feedback, feedback_color) = if self.agent_is_running() {
             if let Some(notice) = &self.notice {
@@ -3552,9 +4830,12 @@ impl Render for AppView {
         // deferred (the same path a drag uses), once the newly mounted panel has measured.
         // A held fit is re-armed there so it lands on a settled frame, not a cascade frame
         // from the resize itself.
-        let diff_on = self.diff.is_some() || self.conflict_view.open;
-        if diff_on != self.panes_left_shown {
-            self.panes_left_shown = diff_on;
+        // Compare and conflicts own the resizable left slot; the persistent
+        // history panel otherwise paints over the left edge as an overlay, so
+        // mounting it at startup never shifts the pane-group geometry.
+        let left_on = self.diff.is_some() || self.conflict_view.open;
+        if left_on != self.panes_left_shown {
+            self.panes_left_shown = left_on;
             let sizes_now: Vec<f32> = self
                 .panes
                 .read(cx)
@@ -3562,7 +4843,7 @@ impl Render for AppView {
                 .iter()
                 .map(|size| f32::from(*size))
                 .collect();
-            if diff_on {
+            if left_on {
                 if sizes_now.len() >= 2 {
                     if sizes_now[0] > 0. {
                         self.centre_restore_size = sizes_now[0];
@@ -3632,7 +4913,7 @@ impl Render for AppView {
                 .iter()
                 .map(|size| f32::from(*size))
                 .collect();
-            if diff_on {
+            if left_on {
                 if sizes_now.len() >= 3 {
                     if sizes_now[0] > 0. {
                         self.left_restore_size = sizes_now[0];
@@ -3655,11 +4936,7 @@ impl Render for AppView {
         }
 
         let viewport = window.viewport_size();
-        let rail_ix = if self.diff.is_some() || self.conflict_view.open {
-            2
-        } else {
-            1
-        };
+        let rail_ix = if left_on { 2 } else { 1 };
         let rail_w = self
             .panes
             .read(cx)
@@ -3676,7 +4953,7 @@ impl Render for AppView {
         // so the group can never overflow its container or declare min > max.
         let width = f32::from(viewport.width);
         let shell_h = (f32::from(viewport.height) - theme::TOOLBAR_H - theme::STATUS_H).max(0.);
-        let left_min = if self.diff.is_some() || self.conflict_view.open {
+        let left_min = if left_on {
             available_min(180., width)
         } else {
             0.
@@ -3720,6 +4997,21 @@ impl Render for AppView {
                 .into_any_element()
         } else {
             div().into_any_element()
+        };
+        // The persistent history panel: in the left slot while Compare or
+        // conflicts are closed, without joining the resizable pane group.
+        let history_overlay = if left_on {
+            None
+        } else {
+            Some(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(theme::LEFT_W))
+                    .child(crate::history_view::render_history_panel(self, cx)),
+            )
         };
 
         div()
@@ -3840,16 +5132,13 @@ impl Render for AppView {
                                         .child(
                                             h_resizable("panes")
                                                 .with_state(&self.panes)
-                                                .when(self.diff.is_some() || self.conflict_view.open, |panes| {
+                                                .when(left_on, |panes| {
                                                     panes.child(
                                                         resizable_panel()
                                                             .size(px(theme::LEFT_W))
                                                             .size_range(px(left_min)..px(max_left))
                                                             .flex_grow_0()
-                                                            .visible(
-                                                                self.diff.is_some()
-                                                                    || self.conflict_view.open,
-                                                            )
+                                                            .visible(left_on)
                                                             .child(left_pane),
                                                     )
                                                 })
@@ -3903,6 +5192,7 @@ impl Render for AppView {
                             ),
                     )
             )
+            .children(history_overlay)
             .child(
                 div()
                     .h(px(theme::STATUS_H))
@@ -3913,6 +5203,7 @@ impl Render for AppView {
                     .border_color(*theme::BORDER)
                     .px_3()
                     .gap_3()
+                    .child(crate::history_view::render_history_strip(self))
                     .child(
                         Button::new("drawer-toggle")
                             .label(if self.drawer_open {
@@ -3980,6 +5271,11 @@ pub enum Intent {
     Enter,
     ToggleDiff,
     ToggleConflicts,
+    PreviousChange,
+    NextChange,
+    BranchPicker,
+    ToggleLayer,
+    ToggleOrigin,
 }
 
 /// The step-6 keymap (PLAN §1 + §9). `platform` is ⌘ on macOS.
@@ -3993,6 +5289,11 @@ pub fn intent(modifiers: &gpui::Modifiers, key: &str, search_active: bool) -> Op
             "q" => Some(Intent::Quit),
             _ => None,
         };
+    }
+    // Shift is typing, not a shortcut: shift-[ is "{", shift-b is "B", and so
+    // on. Plain keys stay unaffected.
+    if modifiers.shift {
+        return None;
     }
     if search_active {
         return match key {
@@ -4012,6 +5313,11 @@ pub fn intent(modifiers: &gpui::Modifiers, key: &str, search_active: bool) -> Op
         "v" => Some(Intent::Validate),
         "d" => Some(Intent::ToggleDiff),
         "c" => Some(Intent::ToggleConflicts),
+        "[" => Some(Intent::PreviousChange),
+        "]" => Some(Intent::NextChange),
+        "b" => Some(Intent::BranchPicker),
+        "l" => Some(Intent::ToggleLayer),
+        "o" => Some(Intent::ToggleOrigin),
         _ => None,
     }
 }
@@ -4663,11 +5969,11 @@ mod tests {
         let render = function_source(&view, "fn render(");
         let panes = child_call_containing(render, "h_resizable(\"panes\")");
         assert!(panes.contains(".with_state(&self.panes)"), "the panes group must be bound to its state entity: {panes:?}");
-        // The left (diff) panel exists only in diff mode, mounted at LEFT_W; the centre
-        // panel follows it and the rail stays last at RIGHT_W.
-        assert!(render.contains("self.diff.is_some()"), "the left panel must be present iff diff mode is on: {render:?}");
+        // Stage B: the left area is the persistent history panel by default, and
+        // Compare mounts its own comparison pane when it is explicitly open; the
+        // centre panel follows it and the rail stays last at RIGHT_W.
         assert!(render.contains("theme::LEFT_W"), "the left panel's initial size is LEFT_W: {render:?}");
-        assert!(render.contains("render_diff_left_pane"), "render must mount the diff left pane: {render:?}");
+        assert!(render.contains("render_diff_left_pane"), "render must mount the Compare left pane: {render:?}");
         assert!(render.contains("theme::RIGHT_W"), "the rail starts at RIGHT_W");
         assert!(render.contains("theme::MIN_RAIL_W"), "the rail clamps at MIN_RAIL_W");
         assert!(render.contains("theme::MIN_GRAPH_W"), "the centre keeps MIN_GRAPH_W as its minimum");
