@@ -1,4 +1,5 @@
-//! Bottom drawer: always-visible tab header plus Terminal/Outputs/Agent bodies.
+//! Bottom drawer: an always-visible tab header plus (when open) an overlay
+//! panel that floats over the lower graph without resizing the canvas.
 
 use rune::tok::type_;
 use rune::{col, el, row, text, El, Phase, ScrollSpec};
@@ -6,12 +7,13 @@ use rune::{col, el, row, text, El, Phase, ScrollSpec};
 use crate::app_state::{AppState, DrawerTab};
 
 use super::theme::{Theme, DRAWER_HEADER_H, MAX_DRAWER_H, MIN_DRAWER_H};
-use super::widgets::{quiet_note, tab_button};
+use super::widgets::{compact_button, quiet_note, tab_button, tooltip, ButtonVariant};
 
-/// The whole drawer strip: a resize grip, the tab header, and (when open) the
-/// active tab's body.
-pub fn drawer(state: &AppState, t: &Theme) -> El {
-    let header = row()
+/// The always-present drawer header row: Terminal/Outputs/Agent tabs, optional
+/// running notice, and the single open/close arrow in the same line.
+pub fn drawer_header(state: &AppState, t: &Theme) -> El {
+    let open = state.panels.drawer_open;
+    let mut header = row()
         .key("drawer-header")
         .w_full()
         .h(DRAWER_HEADER_H)
@@ -40,14 +42,46 @@ pub fn drawer(state: &AppState, t: &Theme) -> El {
                         })
                 })),
         )
-        .child(el().grow(1.0))
-        .child(if let Some(running) = &state.running {
+        .child(el().grow(1.0));
+
+    if let Some(running) = &state.running {
+        header = header.child(
             text(format!("running {running}"))
                 .font(type_::MONO_CAPTION)
-                .color(t.warn)
+                .color(t.warn),
+        );
+    }
+
+    header.child(tooltip(
+        compact_button(
+            if open { "▾" } else { "▴" },
+            ButtonVariant::Ghost,
+            t,
+        )
+        .key("drawer-toggle")
+        .label(if open {
+            "close drawer"
         } else {
-            el().w(0.0)
-        });
+            "open drawer"
+        })
+        .on_press(|s: &mut AppState| {
+            s.panels.drawer_open = !s.panels.drawer_open;
+            if s.panels.drawer_open && s.panels.drawer_tab == DrawerTab::Terminal {
+                super::terminal_view::ensure_session(s);
+            }
+        }),
+        if open { "close drawer" } else { "open drawer" },
+        t,
+    ))
+}
+
+/// The open drawer panel, pinned to the bottom of the workspace so opening it
+/// overlays the graph instead of shrinking/re-fitting it. `None` while closed
+/// (which also keeps the resize grip out of the closed shell).
+pub fn drawer_panel(state: &AppState, t: &Theme) -> Option<El> {
+    if !state.panels.drawer_open {
+        return None;
+    }
 
     // A 5 pt grip on the drawer's top edge; `drag_start` remembers the height
     // at press so `d.dy` (total travel) is applied exactly once.
@@ -67,23 +101,30 @@ pub fn drawer(state: &AppState, t: &Theme) -> El {
             Phase::Up => s.panels.drag_start = None,
         });
 
-    let mut strip = col().w_full().fill(t.base.card).child(grip).child(header);
-    if state.panels.drawer_open {
-        strip = strip.child(
-            col()
-                .w_full()
-                .h(state.panels.drawer_height)
-                .min_h(0.0)
-                .padding(8.0)
-                .fill(t.base.card)
-                .child(match state.panels.drawer_tab {
-                    DrawerTab::Terminal => terminal_tab(state, t),
-                    DrawerTab::Outputs => outputs_tab(state, t),
-                    DrawerTab::Agent => agent_tab(state, t),
-                }),
-        );
-    }
-    strip
+    let body = col()
+        .w_full()
+        .h(state.panels.drawer_height)
+        .min_h(0.0)
+        .padding(8.0)
+        .fill(t.base.card)
+        .child(match state.panels.drawer_tab {
+            DrawerTab::Terminal => terminal_tab(state, t),
+            DrawerTab::Outputs => outputs_tab(state, t),
+            DrawerTab::Agent => agent_tab(state, t),
+        });
+
+    Some(
+        col()
+            .key("drawer-panel")
+            .pin(Some(0.0), None, Some(0.0), Some(0.0))
+            .w_full()
+            .h(state.panels.drawer_height + 5.0)
+            .min_h(0.0)
+            .fill(t.base.card)
+            .border(1.0, t.border)
+            .child(grip)
+            .child(body),
+    )
 }
 
 fn terminal_tab(state: &AppState, t: &Theme) -> El {

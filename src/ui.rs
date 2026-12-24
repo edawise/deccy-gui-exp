@@ -82,6 +82,19 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 .child(chrome::right_rail(state, &t)),
         );
 
+    // The drawer panel floats over the workspace so opening it never shrinks
+    // the graph pane or clears the fitted camera. The header row stays in the
+    // flow below the workspace, with the single open/close arrow on its line.
+    let mut workspace = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(body);
+    if let Some(panel) = drawer::drawer_panel(state, &t) {
+        workspace = workspace.child(panel);
+    }
+    let drawer_header = drawer::drawer_header(state, &t);
+
     let mut shell = col()
         .w_full()
         .h_full()
@@ -100,8 +113,8 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(body)
-                .child(drawer::drawer(state, &t)),
+                .child(workspace)
+                .child(drawer_header),
         )
         .child(el().w_full().h(1.0).fill(t.border))
         .child(chrome::status_bar(state, &t));

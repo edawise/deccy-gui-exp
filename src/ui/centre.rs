@@ -183,14 +183,9 @@ fn pane_size(state: &AppState, cx: &rune::Cx<AppState>) -> (f32, f32) {
     }
     let (window_w, window_h) = cx.window_size();
     let width = (window_w - state.panels.right_width - 5.0).max(1.0);
-    let drawer = 5.0
-        + DRAWER_HEADER_H
-        + if state.panels.drawer_open {
-            state.panels.drawer_height
-        } else {
-            0.0
-        };
-    let height = (window_h - TOOLBAR_H - STATUS_H - 2.0 - drawer).max(1.0);
+    // The drawer panel floats over the workspace: only its fixed header row is
+    // in the shell flow, so opening the drawer never changes the canvas size.
+    let height = (window_h - TOOLBAR_H - STATUS_H - 2.0 - DRAWER_HEADER_H).max(1.0);
     (width, height)
 }
 

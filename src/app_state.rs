@@ -410,6 +410,7 @@ pub(crate) struct AppState {
     /// Cached lane graph, revision->row index and keyed row names for the listing.
     pub(crate) history_graph: Rc<HistoryGraph>,
     pub(crate) history_row_index: Rc<HashMap<String, usize>>,
+    pub(crate) history_row_branches: Rc<Vec<String>>,
     pub(crate) history_row_keys: Rc<Vec<String>>,
     pub(crate) history_gutter_keys: Rc<Vec<String>>,
     pub(crate) history_working_copy_index: Option<usize>,
@@ -515,6 +516,7 @@ impl Default for AppState {
                 lane_count: 0,
             }),
             history_row_index: Rc::new(HashMap::new()),
+            history_row_branches: Rc::new(Vec::new()),
             history_row_keys: Rc::new(Vec::new()),
             history_gutter_keys: Rc::new(Vec::new()),
             history_working_copy_index: None,
@@ -660,6 +662,10 @@ impl AppState {
         refs: Vec<HistoryRef>,
     ) {
         let heads = crate::replay::branch_heads(&entries, &refs);
+        let row_branches: Vec<String> = crate::history_view::history_rows(&entries, &refs)
+            .into_iter()
+            .map(|row| row.branch)
+            .collect();
         let graph = crate::revisions::history_graph(&entries);
         let mut index: HashMap<String, usize> = HashMap::with_capacity(entries.len());
         let mut row_keys = Vec::with_capacity(entries.len());
@@ -687,6 +693,7 @@ impl AppState {
         self.history_heads = Rc::new(heads);
         self.history_graph = Rc::new(graph);
         self.history_row_index = Rc::new(index);
+        self.history_row_branches = Rc::new(row_branches);
         self.history_row_keys = Rc::new(row_keys);
         self.history_gutter_keys = Rc::new(gutter_keys);
         self.history_working_copy_index = working_copy_index;
@@ -702,6 +709,7 @@ impl AppState {
             lane_count: 0,
         });
         self.history_row_index = Rc::new(HashMap::new());
+        self.history_row_branches = Rc::new(Vec::new());
         self.history_row_keys = Rc::new(Vec::new());
         self.history_gutter_keys = Rc::new(Vec::new());
         self.history_working_copy_index = None;
@@ -1777,15 +1785,74 @@ impl AppState {
         }
     }
 
-    /// Focus the primary branch on a clicked revision row.
+    /// Focus a clicked revision row: select/promote the branch that owns the
+    /// row (records inherit a branch from their newest descendant) and focus
+    /// the clicked revision, extending the base to its parent when the row sits
+    /// below the branch's default fork base. Every listed revision is therefore
+    /// clickable, not just the current branch's fork-base-to-head window.
     pub(crate) fn click_replay_row(&mut self, revision: &str) {
-        let Some(branch) = self.replay.primary().map(str::to_string) else {
+        let entries = self.history_entries.clone();
+        let refs = self.history_refs.clone();
+        let heads = self.history_heads.clone();
+        let dag = self.history.dag();
+        let branch = self
+            .history_row_index
+            .get(revision)
+            .copied()
+            .and_then(|index| self.history_row_branches.get(index).cloned())
+            .or_else(|| self.replay.primary().map(str::to_string));
+        let Some(branch) = branch else {
             return;
         };
-        if self
+        let mut selection_changed = false;
+        if !self.replay.is_selected(&branch) {
+            selection_changed =
+                self.replay.toggle_branch(&branch, &heads, &entries, &refs, &dag);
+        } else if self.replay.primary() != Some(branch.as_str()) {
+            selection_changed = self.replay.promote_branch(&branch);
+        }
+        let mut focused = self
             .replay
-            .set_focus(&branch, RevisionId::commit(revision))
-        {
+            .set_focus(&branch, RevisionId::commit(revision));
+        if !focused {
+            if let Some(head) = heads.iter().find(|head| head.branch == branch) {
+                let path = dag.first_parent_path(&head.revision);
+                if let Some(index) = path.iter().position(|item| item == revision) {
+                    let base = path
+                        .get(index + 1)
+                        .cloned()
+                        .unwrap_or_else(|| revision.to_string());
+                    if self.replay.set_base(&branch, &base, &dag) {
+                        focused = self
+                            .replay
+                            .set_focus(&branch, RevisionId::commit(revision));
+                    }
+                }
+            }
+        }
+        if !focused {
+            // Rows on a merged side branch are not on any head's first-parent
+            // path. Focus the single change directly (its first parent -> it),
+            // keeping the row clickable without dropping the branch.
+            if let Some(track) = self.replay.track_mut(&branch) {
+                let base = dag
+                    .parents(revision)
+                    .and_then(|parents| parents.first())
+                    .cloned()
+                    .unwrap_or_else(|| revision.to_string());
+                let focus = RevisionId::commit(revision);
+                track.base = base.clone();
+                track.focus = focus.clone();
+                track.positions = if base == revision {
+                    vec![focus]
+                } else {
+                    vec![RevisionId::commit(&base), focus]
+                };
+                track.base_overridden = true;
+                focused = true;
+            }
+        }
+        if selection_changed || focused {
             self.replay_changed();
         }
     }

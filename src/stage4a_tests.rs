@@ -387,7 +387,7 @@ fn current_branch_label_prefers_the_current_ref_then_falls_back_to_the_first_row
     let working_entries = vec![entry("w1", "working copy", &[], true)];
     assert_eq!(
         ReplaySelection::current_branch_label(&working_entries, &[]),
-        Some("working tree".to_string()),
+        Some("HEAD".to_string()),
         "without a current ref, the first row's branch label is used"
     );
     assert_eq!(
@@ -453,10 +453,10 @@ fn from_listing_without_a_current_ref_falls_back_to_the_first_head_or_row() {
     let refs: Vec<HistoryRef> = Vec::new();
 
     let selection = ReplaySelection::from_listing(&entries, &refs, &dag);
-    assert_eq!(selection.primary(), Some("working tree"));
-    assert_eq!(selection.selected_branches(), vec!["working tree"]);
+    assert_eq!(selection.primary(), Some("HEAD"));
+    assert_eq!(selection.selected_branches(), vec!["HEAD"]);
     let track = selection.primary_track().expect("primary track exists");
-    assert_eq!(track.branch, "working tree");
+    assert_eq!(track.branch, "HEAD");
     assert_eq!(track.head, "w1");
     assert_eq!(track.base, "root");
     assert_eq!(track.focus, RevisionId::WorkingTree);
@@ -1580,7 +1580,7 @@ true\n";
                 current: false,
             },
             BranchHead {
-                branch: "working tree".to_string(),
+                branch: "HEAD".to_string(),
                 revision: "wwww".to_string(),
                 current: true,
             },
@@ -1594,7 +1594,7 @@ true\n";
     );
     assert_eq!(
         ReplaySelection::current_branch_label(&jj_entries, &jj_named),
-        Some("working tree".to_string()),
+        Some("HEAD".to_string()),
         "with no current ref the first projected jj row names the default branch"
     );
 

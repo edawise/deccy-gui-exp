@@ -77,7 +77,10 @@ pub fn button(label: &str, variant: ButtonVariant, t: &Theme) -> El {
     let is_icon = matches!(variant, ButtonVariant::Icon);
     let px = if is_icon { 0.0 } else { t.space_3 };
     let label_style = if is_icon {
-        TextStyle::new(17.0, 500.0)
+        // The gear glyph's ink is visually smaller than the reload arrow at the
+        // same point size; size it up so both toolbar icons read equally strong.
+        let size = if label == "⚙" { 21.0 } else { 17.0 };
+        TextStyle::new(size, 500.0)
     } else {
         t.text_body()
     };

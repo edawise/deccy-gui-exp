@@ -3,7 +3,7 @@
 use rune::tok::type_;
 use rune::{col, el, row, text, text_input, Align, El, ScrollSpec};
 
-use crate::app_state::{AppState, DrawerTab};
+use crate::app_state::AppState;
 
 use super::theme::{Theme, STATUS_H};
 
@@ -814,6 +814,7 @@ pub fn status_bar(state: &AppState, t: &Theme) -> El {
     };
 
     row()
+        .key("status-bar")
         .w_full()
         .h(STATUS_H)
         .px(12.0)
@@ -828,11 +829,6 @@ pub fn status_bar(state: &AppState, t: &Theme) -> El {
                 .min_w(0.0)
                 .grow(1.0),
             None => el().grow(1.0),
-        })
-        .child(if state.on_revision_basis() {
-            status_text("revision · read-only", t.warn, t)
-        } else {
-            el().w(0.0)
         })
         .child(if state.agent.running || state.agent.starting {
             status_text("running agent", t.warn, t)
@@ -854,29 +850,4 @@ pub fn status_bar(state: &AppState, t: &Theme) -> El {
         } else {
             el().w(0.0)
         })
-        .child(tooltip(
-            compact_button(
-                if state.panels.drawer_open { "▾" } else { "▴" },
-                ButtonVariant::Ghost,
-                t,
-            )
-            .key("drawer-toggle")
-            .label(if state.panels.drawer_open {
-                "close drawer"
-            } else {
-                "open drawer"
-            })
-            .on_press(|s: &mut AppState| {
-                s.panels.drawer_open = !s.panels.drawer_open;
-                if s.panels.drawer_open {
-                    s.panels.drawer_tab = DrawerTab::Terminal;
-                }
-            }),
-            if state.panels.drawer_open {
-                "close drawer"
-            } else {
-                "open drawer"
-            },
-            t,
-        ))
 }

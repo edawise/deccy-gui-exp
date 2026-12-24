@@ -495,12 +495,6 @@ pub fn history_overlay(state: &AppState, t: &Theme) -> El {
                 .min_h(20.0)
                 .items_center()
                 .gap(8.0)
-                .child(
-                    text("revision · read-only")
-                        .key("history-readonly")
-                        .font(t.text_caption())
-                        .color(t.warn),
-                )
                 .child(tooltip(
                     compact_button("return to working tree", ButtonVariant::Secondary, t)
                         .key("history-return-working-tree")

@@ -119,10 +119,7 @@ fn actions_menu(state: &AppState, t: &Theme) -> Option<El> {
             s.collapse_all();
         });
     }
-    menu.child(divider(t))
-        .child(expand_all)
-        .child(collapse_all)
-        .into()
+    menu.child(expand_all).child(collapse_all).into()
 }
 
 fn filters_menu(state: &AppState, t: &Theme) -> Option<El> {

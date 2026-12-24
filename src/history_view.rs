@@ -1143,7 +1143,7 @@ pub(crate) fn history_rows(
             .or_else(|| inherited.get(&entry.revision).cloned())
             .unwrap_or_else(|| {
                 if entry.working_copy {
-                    "working tree".to_string()
+                    "HEAD".to_string()
                 } else {
                     "detached".to_string()
                 }
