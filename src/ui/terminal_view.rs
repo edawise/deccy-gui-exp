@@ -100,7 +100,19 @@ pub(crate) fn terminal_tab(state: &AppState, t: &Theme) -> El {
         .on_drag(on_drag);
 
     if let Some(error) = &state.terminal.error {
-        pane = pane.child(text(error.clone()).font(mono).color(t.danger).w_full());
+        // Spawn errors carry a long shell path/OS message: wrap them instead
+        // of clipping mid-word at narrow 900px panes.
+        pane = pane.child(
+            text(error.clone())
+                .key("terminal-error")
+                .font(mono)
+                .color(t.danger)
+                .wrap()
+                .min_w(0.0)
+                .w_full()
+                .px(6.0)
+                .py(4.0),
+        );
     }
 
     let Some(session) = &state.terminal.session else {
@@ -119,8 +131,13 @@ pub(crate) fn terminal_tab(state: &AppState, t: &Theme) -> El {
     if scrollback > 0 {
         pane = pane.child(
             row().w_full().justify_end().child(
-                super::widgets::toolbar_button(&format!("↓ bottom ({scrollback})"), t)
+                super::widgets::button(
+                    &format!("↓ bottom ({scrollback})"),
+                    super::widgets::ButtonVariant::Secondary,
+                    t,
+                )
                     .key("terminal-scroll-bottom")
+                    .label("scroll terminal to bottom")
                     .on_press(|s: &mut AppState, _tx: &mut Tx| {
                         if let Some(session) = s.terminal.session.as_mut() {
                             session.scroll_to(0);

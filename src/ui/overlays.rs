@@ -14,7 +14,11 @@ use crate::app_state::AppState;
 use crate::settings::GroupLayout;
 
 use super::theme::Theme;
-use super::widgets::{check_row, divider, heading, menu_row, toolbar_button};
+use super::widgets::{
+    button, checkbox_row, compact_button, divider, error_note, menu_item,
+    menu_item_with_shortcut, quiet_note, section_heading, set_disabled, toggle_row,
+    ButtonVariant,
+};
 
 /// All open overlays, back to front (modals last).
 pub fn overlays(state: &AppState, t: &Theme) -> Vec<El> {
@@ -52,8 +56,9 @@ fn popover(key: &str, anchor: &str, t: &Theme, width: f32) -> El {
         .padding(6.0)
         .gap(1.0)
         .radius(8.0)
-        .fill(t.base.card)
+        .fill(t.surface_overlay)
         .border(1.0, t.border)
+        .box_shadow(t.shadow)
         .on_escape(|s: &mut AppState, _| {
             s.panels.actions_open = false;
             s.panels.filters_open = false;
@@ -87,15 +92,20 @@ fn actions_menu(state: &AppState, t: &Theme) -> Option<El> {
             for action in available {
                 let label = action.label();
                 let key = format!("action-{}", label.replace(' ', "-"));
-                menu = menu.child(
-                    menu_row(&label, t)
-                        .key(key)
-                        .disabled(state.agent.running || state.agent.starting)
-                        .on_press(move |s: &mut AppState| {
-                            s.panels.actions_open = false;
-                            crate::background::start_action(s, action.clone());
-                        }),
-                );
+                let item = if label == "validate" {
+                    menu_item_with_shortcut(&label, "v", t).key(key)
+                } else {
+                    menu_item(&label, t).key(key)
+                };
+                let item = set_disabled(
+                    item,
+                    state.agent.running || state.agent.starting,
+                )
+                .on_press(move |s: &mut AppState| {
+                    s.panels.actions_open = false;
+                    crate::background::start_action(s, action.clone());
+                });
+                menu = menu.child(item);
             }
         } else {
             menu = menu.child(
@@ -107,11 +117,11 @@ fn actions_menu(state: &AppState, t: &Theme) -> Option<El> {
         }
     }
     let diff_open = state.diff.open;
-    let mut expand_all = menu_row("expand all", t).key("action-expand-all");
-    let mut collapse_all = menu_row("collapse all", t).key("action-collapse-all");
+    let mut expand_all = menu_item("expand all", t).key("action-expand-all");
+    let mut collapse_all = menu_item("collapse all", t).key("action-collapse-all");
     if diff_open {
-        expand_all = expand_all.disabled(true);
-        collapse_all = collapse_all.disabled(true);
+        expand_all = set_disabled(expand_all, true);
+        collapse_all = set_disabled(collapse_all, true);
     } else {
         expand_all = expand_all.on_press(|s: &mut AppState| {
             s.panels.actions_open = false;
@@ -136,28 +146,28 @@ fn filters_menu(state: &AppState, t: &Theme) -> Option<El> {
     Some(
         popover("filters-menu", "filters-button", t, 220.0)
             .child(
-                check_row("stale", filters.stale, t)
+                checkbox_row("stale", filters.stale, t)
                     .key("filter-stale")
                     .on_press(|s: &mut AppState| {
                         s.panels.filters.stale = !s.panels.filters.stale;
                     }),
             )
             .child(
-                check_row("drift", filters.drift, t)
+                checkbox_row("drift", filters.drift, t)
                     .key("filter-drift")
                     .on_press(|s: &mut AppState| {
                         s.panels.filters.drift = !s.panels.filters.drift;
                     }),
             )
             .child(
-                check_row("problems", filters.problems, t)
+                checkbox_row("problems", filters.problems, t)
                     .key("filter-problems")
                     .on_press(|s: &mut AppState| {
                         s.panels.filters.problems = !s.panels.filters.problems;
                     }),
             )
             .child(divider(t))
-            .child(menu_row("clear filters", t).key("filter-clear").on_press(
+            .child(menu_item("clear filters", t).key("filter-clear").on_press(
                 |s: &mut AppState| {
                     s.panels.filters = Default::default();
                 },
@@ -180,12 +190,13 @@ fn hover_card(state: &AppState, t: &Theme) -> Option<El> {
         .padding(8.0)
         .gap(4.0)
         .radius(8.0)
-        .fill(t.base.card)
+        .fill(t.surface_overlay)
         .border(1.0, t.border)
+        .box_shadow(t.shadow)
         .child(
             text(node.title.clone())
-                .font(type_::TITLE)
-                .color(t.base.text),
+                .font(t.text_title())
+                .color(t.text),
         )
         .child(
             row()
@@ -243,21 +254,22 @@ fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
         .padding(6.0)
         .gap(1.0)
         .radius(8.0)
-        .fill(t.base.card)
+        .fill(t.surface_overlay)
         .border(1.0, t.border)
+        .box_shadow(t.shadow)
         .on_escape(|s: &mut AppState, _| s.panels.context_menu = None);
 
     // `ask agent` is a working-tree affordance: absent on a revision basis.
     if state.can_mutate() {
         let ask_label = format!("ask agent ({selected_count})…");
-        menu = menu.child(menu_row(&ask_label, t).on_press(|s: &mut AppState| {
+        menu = menu.child(menu_item(&ask_label, t).on_press(|s: &mut AppState| {
             s.panels.context_menu = None;
             s.agent.composer_open = true;
         }));
     }
 
     let copy_id = id.clone();
-    menu = menu.child(menu_row("copy id", t).on_press(
+    menu = menu.child(menu_item_with_shortcut("copy id", "⌘C", t).on_press(
         move |s: &mut AppState, tx: &mut rune::Tx| {
             s.panels.context_menu = None;
             tx.copy(copy_id.clone());
@@ -278,7 +290,7 @@ fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
     match first_claim {
         Some(claim) => {
             menu = menu.child(
-                menu_row("open claims in editor", t)
+                menu_item("open claims in editor", t)
                     .key("card-menu-open-claims")
                     .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                         s.panels.context_menu = None;
@@ -288,16 +300,17 @@ fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
         }
         None => {
             menu = menu.child(
-                menu_row("open claims in editor", t)
-                    .key("card-menu-open-claims")
-                    .disabled(true),
+                set_disabled(
+                    menu_item("open claims in editor", t).key("card-menu-open-claims"),
+                    true,
+                ),
             );
         }
     }
     match rationale {
         Some(pointer) => {
             menu = menu.child(
-                menu_row("open rationale in editor", t)
+                menu_item("open rationale in editor", t)
                     .key("card-menu-open-rationale")
                     .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                         s.panels.context_menu = None;
@@ -307,9 +320,10 @@ fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
         }
         None => {
             menu = menu.child(
-                menu_row("open rationale in editor", t)
-                    .key("card-menu-open-rationale")
-                    .disabled(true),
+                set_disabled(
+                    menu_item("open rationale in editor", t).key("card-menu-open-rationale"),
+                    true,
+                ),
             );
         }
     }
@@ -317,10 +331,10 @@ fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
     let is_expanded = state.effective_expansion().is_expanded(&id);
     let expand_id = id.clone();
     let expand_row =
-        menu_row(if is_expanded { "collapse" } else { "expand" }, t).key("card-menu-expand");
+        menu_item(if is_expanded { "collapse" } else { "expand" }, t).key("card-menu-expand");
     menu = menu.child(if state.diff.open {
         // Expansion is frozen while a diff overlay is displayed.
-        expand_row.disabled(true)
+        set_disabled(expand_row, true)
     } else {
         expand_row.on_press(move |s: &mut AppState| {
             s.panels.context_menu = None;
@@ -329,7 +343,7 @@ fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
     });
     let centre_id = id.clone();
     menu = menu.child(
-        menu_row("centre on card", t).on_press(move |s: &mut AppState| {
+        menu_item("centre on card", t).on_press(move |s: &mut AppState| {
             s.panels.context_menu = None;
             s.graph.focused = Some(centre_id.clone());
             s.selection
@@ -341,10 +355,10 @@ fn context_menu(state: &AppState, t: &Theme) -> Option<El> {
         }),
     );
     if node.is_some() {
-        let validate = menu_row("validate store", t).key("card-menu-validate");
+        let validate = menu_item("validate store", t).key("card-menu-validate");
         menu = menu.child(divider(t)).child(if state.on_revision_basis() {
             // A revision has no working tree to validate.
-            validate.disabled(true)
+            set_disabled(validate, true)
         } else {
             validate.on_press(|s: &mut AppState| {
                 s.panels.context_menu = None;
@@ -370,11 +384,12 @@ fn claim_context_menu(state: &AppState, t: &Theme) -> Option<El> {
             .padding(6.0)
             .gap(1.0)
             .radius(8.0)
-            .fill(t.base.card)
+            .fill(t.surface_overlay)
             .border(1.0, t.border)
+            .box_shadow(t.shadow)
             .on_escape(|s: &mut AppState, _| s.panels.claim_menu = None)
             .child(
-                menu_row("open in editor", t)
+                menu_item("open in editor", t)
                     .key("claim-menu-open")
                     .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                         s.panels.claim_menu = None;
@@ -382,7 +397,7 @@ fn claim_context_menu(state: &AppState, t: &Theme) -> Option<El> {
                     }),
             )
             .child(
-                menu_row("copy claim path", t)
+                menu_item("copy claim path", t)
                     .key("claim-menu-copy")
                     .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                         s.panels.claim_menu = None;
@@ -427,16 +442,27 @@ fn settings_modal(state: &AppState, t: &Theme) -> Option<El> {
                     .padding(16.0)
                     .gap(8.0)
                     .radius(10.0)
-                    .fill(t.base.card)
+                    .fill(t.surface_overlay)
                     .border(1.0, t.border)
+                    .box_shadow(t.shadow)
                     .child(
                         row()
                             .w_full()
                             .items_center()
-                            .child(heading("settings", t).grow(1.0))
-                            .child(toolbar_button("close", t).on_press(|s: &mut AppState| {
-                                s.panels.settings_open = false;
-                            })),
+                            .child(
+                                text("settings")
+                                    .font(t.text_title())
+                                    .color(t.text)
+                                    .role("heading")
+                                    .grow(1.0),
+                            )
+                            .child(
+                                compact_button("close", ButtonVariant::Ghost, t)
+                                    .label("close settings")
+                                    .on_press(|s: &mut AppState| {
+                                        s.panels.settings_open = false;
+                                    }),
+                            ),
                     )
                     .child(divider(t))
                     .child(
@@ -451,7 +477,7 @@ fn settings_modal(state: &AppState, t: &Theme) -> Option<El> {
                                     .grow(1.0),
                             )
                             .child(
-                                toolbar_button("open settings.json", t)
+                                button("open settings.json", ButtonVariant::Secondary, t)
                                     .key("open-settings-json")
                                     .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                                         s.panels.settings_open = false;
@@ -460,64 +486,59 @@ fn settings_modal(state: &AppState, t: &Theme) -> Option<El> {
                             ),
                     )
                     .child(
-                        toggle_row(
-                            "hide connectors",
-                            settings.hide_evaluation,
-                            t,
-                            |s: &mut AppState| {
+                        toggle_row("hide connectors", settings.hide_evaluation, t)
+                            .key("settings-hide-connectors")
+                            .on_press(|s: &mut AppState| {
                                 s.settings.hide_evaluation = !s.settings.hide_evaluation;
                                 s.panels.settings_dirty = true;
                                 s.rebuild_layout();
-                            },
-                        )
-                        .key("settings-hide-connectors"),
+                            }),
                     )
                     .child(
-                        toggle_row(
-                            "group by type",
-                            settings.group_by_type,
-                            t,
-                            |s: &mut AppState| {
+                        toggle_row("group by type", settings.group_by_type, t)
+                            .key("settings-group-by-type")
+                            .on_press(|s: &mut AppState| {
                                 s.settings.group_by_type = !s.settings.group_by_type;
                                 s.panels.settings_dirty = true;
                                 s.rebuild_layout();
-                            },
+                            }),
+                    )
+                    .child(section_heading("group layout", t))
+                    .child({
+                        let mut strip = super::widgets::segmented_control(
+                            &[
+                                ("lanes", settings.group_layout == GroupLayout::Lanes),
+                                ("clusters", settings.group_layout == GroupLayout::Clusters),
+                            ],
+                            t,
                         )
-                        .key("settings-group-by-type"),
-                    )
-                    .child(
-                        text("group layout")
-                            .font(type_::LABEL)
-                            .color(t.base.text_secondary),
-                    )
-                    .child(
-                        row()
-                            .gap(4.0)
-                            .child(
-                                toolbar_button("lanes", t)
-                                    .key("settings-group-lanes")
-                                    .on_press(|s: &mut AppState| {
-                                        s.settings.group_layout = GroupLayout::Lanes;
-                                        s.panels.settings_dirty = true;
-                                        s.rebuild_layout();
-                                    }),
-                            )
-                            .child(
-                                toolbar_button("clusters", t)
-                                    .key("settings-group-clusters")
-                                    .on_press(|s: &mut AppState| {
-                                        s.settings.group_layout = GroupLayout::Clusters;
-                                        s.panels.settings_dirty = true;
-                                        s.rebuild_layout();
-                                    }),
-                            ),
-                    )
+                        .label("group layout");
+                        if let Some(segment) = strip.children.get_mut(0) {
+                            let previous = std::mem::replace(segment, el());
+                            *segment = previous
+                                .key("settings-group-lanes")
+                                .label("lanes")
+                                .on_press(|s: &mut AppState| {
+                                    s.settings.group_layout = GroupLayout::Lanes;
+                                    s.panels.settings_dirty = true;
+                                    s.rebuild_layout();
+                                });
+                        }
+                        if let Some(segment) = strip.children.get_mut(1) {
+                            let previous = std::mem::replace(segment, el());
+                            *segment = previous
+                                .key("settings-group-clusters")
+                                .label("clusters")
+                                .on_press(|s: &mut AppState| {
+                                    s.settings.group_layout = GroupLayout::Clusters;
+                                    s.panels.settings_dirty = true;
+                                    s.rebuild_layout();
+                                });
+                        }
+                        strip
+                    })
                     .child(divider(t))
-                    .child(
-                        text("agent command")
-                            .font(type_::LABEL)
-                            .color(t.base.text_secondary),
-                    )
+                    .child(section_heading("agent command", t))
                     .child(
                         text(agent)
                             .font(type_::BODY.mono())
@@ -531,26 +552,6 @@ fn settings_modal(state: &AppState, t: &Theme) -> Option<El> {
                     }),
             ),
     )
-}
-
-fn toggle_row<F>(label: &str, value: bool, t: &Theme, f: F) -> El
-where
-    F: Fn(&mut AppState) + 'static,
-{
-    row()
-        .w_full()
-        .h(30.0)
-        .px(8.0)
-        .radius(5.0)
-        .items_center()
-        .gap(8.0)
-        .on_press(move |s: &mut AppState| f(s))
-        .child(
-            text(if value { "✓" } else { " " })
-                .font(type_::BODY)
-                .color(t.accent),
-        )
-        .child(text(label).font(type_::BODY).color(t.base.text))
 }
 
 fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
@@ -612,8 +613,9 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                         .grow(1.0),
                 )
                 .child(
-                    toolbar_button("✕", t)
+                    compact_button("✕", ButtonVariant::Icon, t)
                         .key(format!("agent-remove-{}", entry.id))
+                        .label(format!("remove {}", entry.short))
                         .on_press(move |s: &mut AppState| {
                             let order = super::selectable_order(s);
                             s.selection.toggle(&remove_id, &order);
@@ -640,13 +642,20 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                     .padding(16.0)
                     .gap(8.0)
                     .radius(10.0)
-                    .fill(t.base.card)
+                    .fill(t.surface_overlay)
                     .border(1.0, t.border)
+                    .box_shadow(t.shadow)
                     .child(
                         row()
                             .w_full()
                             .items_center()
-                            .child(heading("ask agent", t).grow(1.0))
+                            .child(
+                                text("ask agent")
+                                    .font(t.text_title())
+                                    .color(t.text)
+                                    .role("heading")
+                                    .grow(1.0),
+                            )
                             .child(
                                 text(format!("{} nodes", rows.len()))
                                     .font(type_::MONO_CAPTION)
@@ -654,12 +663,13 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                             ),
                     )
                     .child(divider(t))
-                    .child(heading("selection", t))
+                    .child(section_heading("selection", t))
                     .child(selected)
-                    .child(heading("note", t))
+                    .child(section_heading("note", t))
                     .child(
                         text_input(&state.agent.note_edit.edit, type_::BODY)
                             .key("agent-note")
+                            .label("agent note")
                             .min_h(96.0)
                             .padding(8.0)
                             .radius(6.0)
@@ -672,7 +682,7 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                                 s.agent.note = s.agent.note_edit.text().to_string();
                             }),
                     )
-                    .child(heading("command", t))
+                    .child(section_heading("command", t))
                     .child(
                         text(command)
                             .font(type_::BODY.mono())
@@ -680,13 +690,13 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                             .w_full(),
                     )
                     .child(if let Some(blocker) = &blocker {
-                        text(blocker.clone()).font(type_::BODY).color(t.warn)
+                        quiet_note(blocker, t.warn, t)
                     } else {
                         el().h(0.0)
                     })
                     .child(match &state.agent.spawn_error {
                         Some(error) if Some(error) != blocker.as_ref() => {
-                            text(error.clone()).font(type_::BODY).color(t.danger)
+                            error_note(error, t)
                         }
                         _ => el().h(0.0),
                     })
@@ -695,11 +705,27 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                             .w_full()
                             .gap(8.0)
                             .justify_end()
-                            .child(toolbar_button("cancel", t).on_press(|s: &mut AppState| {
-                                s.agent.composer_open = false;
-                            }))
-                            .child(toolbar_button("run agent", t).on_press(
-                                move |s: &mut AppState| {
+                            .child(
+                                button("cancel", ButtonVariant::Ghost, t).on_press(
+                                    |s: &mut AppState| {
+                                        s.agent.composer_open = false;
+                                    },
+                                ),
+                            )
+                            .child({
+                                let run = button(
+                                    "run agent",
+                                    if can_run {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    },
+                                    t,
+                                )
+                                .aria_disabled(!can_run)
+                                .aria_disabled_pressable(!can_run)
+                                .opacity(if can_run { 1.0 } else { 0.55 });
+                                run.on_press(move |s: &mut AppState| {
                                     if !can_run {
                                         // Keep the composer open and explain why.
                                         if let Some(blocker) = &blocker {
@@ -713,8 +739,8 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                                         s.agent.composer_context = Some(s.agent_composer_context());
                                         s.agent.spawn_error = Some(error);
                                     }
-                                },
-                            )),
+                                })
+                            }),
                     ),
             ),
     )

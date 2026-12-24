@@ -13,7 +13,7 @@ use crate::agent_ui::{self, AgentStatus};
 use crate::app_state::{AppState, DrawerTab};
 
 use super::theme::Theme;
-use super::widgets::{heading, toolbar_button};
+use super::widgets::{button, section_heading, ButtonVariant};
 
 /// Validate the composer and start the agent process.
 ///
@@ -108,7 +108,7 @@ pub(crate) fn agent_tab(state: &AppState, t: &Theme) -> El {
         .w_full()
         .items_center()
         .gap(8.0)
-        .child(heading("agent", t))
+        .child(section_heading("agent", t))
         .child(text(status).font(type_::MONO_CAPTION).color(if running {
             t.warn
         } else {
@@ -119,13 +119,14 @@ pub(crate) fn agent_tab(state: &AppState, t: &Theme) -> El {
         // Kept after the exit too (muted by the status badge) so the control
         // key is stable for tooling; it only acts while a process is alive.
         header = header.child(
-            toolbar_button("cancel", t)
+            button("cancel", ButtonVariant::Danger, t)
                 .key("agent-cancel")
+                .label("cancel agent")
                 .on_press(|s: &mut AppState, _tx: &mut rune::Tx| cancel(s)),
         );
     }
     header = header.child(
-        toolbar_button("ask agent…", t).on_press(|s: &mut AppState| {
+        button("ask agent…", ButtonVariant::Secondary, t).on_press(|s: &mut AppState| {
             s.agent.composer_open = true;
             s.panels.drawer_open = true;
             s.panels.drawer_tab = DrawerTab::Agent;

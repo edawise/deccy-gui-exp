@@ -1344,6 +1344,15 @@ pub struct TreeElement {
     pub rect: Rect,
     pub clips: bool,
     pub text: Option<String>,
+    pub focusable: bool,
+    pub label: Option<String>,
+    pub radius: f32,
+    pub fill: Option<String>,
+    pub color: Option<String>,
+    pub text_size: Option<f32>,
+    pub text_weight: Option<f32>,
+    pub checked: Option<bool>,
+    pub opacity: f32,
 }
 
 impl TreeElement {
@@ -1389,6 +1398,7 @@ impl TreeSnapshot {
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0) as f32
                 };
+                let text_style = item.get("textStyle");
                 elements.push(TreeElement {
                     path: path.to_string(),
                     key: item.get("key").and_then(Value::as_str).map(str::to_string),
@@ -1405,6 +1415,24 @@ impl TreeSnapshot {
                     },
                     clips: item.get("clips").and_then(Value::as_bool).unwrap_or(false),
                     text: item.get("text").and_then(Value::as_str).map(str::to_string),
+                    focusable: item
+                        .get("focusable")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    label: item.get("label").and_then(Value::as_str).map(str::to_string),
+                    radius: item.get("radius").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                    fill: item.get("fill").and_then(Value::as_str).map(str::to_string),
+                    color: item.get("color").and_then(Value::as_str).map(str::to_string),
+                    text_size: text_style
+                        .and_then(|style| style.get("size"))
+                        .and_then(Value::as_f64)
+                        .map(|value| value as f32),
+                    text_weight: text_style
+                        .and_then(|style| style.get("weight"))
+                        .and_then(Value::as_f64)
+                        .map(|value| value as f32),
+                    checked: item.get("checked").and_then(Value::as_bool),
+                    opacity: item.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32,
                 });
             }
         }
@@ -1763,38 +1791,6 @@ impl LayoutPolicy {
             required_keys: Vec::new(),
             require_nonzero_keys: Vec::new(),
             skip_key_prefixes: Vec::new(),
-            skip_path_contains: Vec::new(),
-            skip_roles: Vec::new(),
-        }
-    }
-
-    /// Lenient Stage 2 policy documenting the one remaining known layout
-    /// issue: the status-bar drawer toggle is taller than the 26px bar. The
-    /// removed left rail, history panel and graph header exemptions are gone so
-    /// the full-width shell is guarded at every viewport. Stage 3B removes the
-    /// drawer-toggle exemption and uses [`LayoutPolicy::strict`].
-    pub fn lenient_current() -> Self {
-        Self {
-            tolerance: 0.5,
-            check_window: true,
-            check_parent: true,
-            skip_clipped_descendants: true,
-            required_keys: vec![
-                "search".into(),
-                "history-button".into(),
-                "actions-button".into(),
-                "filters-button".into(),
-                "settings-button".into(),
-                "reload-button".into(),
-                "graph-canvas".into(),
-                "drawer-toggle".into(),
-            ],
-            require_nonzero_keys: vec![
-                "search".into(),
-                "graph-canvas".into(),
-                "drawer-toggle".into(),
-            ],
-            skip_key_prefixes: vec!["drawer-toggle".into()],
             skip_path_contains: Vec::new(),
             skip_roles: Vec::new(),
         }

@@ -14,7 +14,7 @@ use crate::revisions::HistoryEntry;
 
 use super::theme::Theme;
 use super::vcs_graph::{self, ROW_H};
-use super::widgets::toolbar_button;
+use super::widgets::{button, compact_button, ButtonVariant};
 
 const WORKTREE_ROW_H: f32 = ROW_H;
 const HANDLE_SIZE: f32 = 12.0;
@@ -192,8 +192,15 @@ fn commit_row(state: &AppState, index: usize, lane_count: usize, jj: bool, t: &T
                 .h(16.0)
                 .px(4.0)
                 .items_center()
-                .radius(3.0)
+                .radius(t.radius_sm)
                 .fill(fill_color)
+                .hover_fill(t.hover)
+                .press_fill(t.pressed)
+                .focusable(true)
+                .focus_ring(2.0, -2.0, t.accent)
+                .role("button")
+                .label(format!("select branch {branch}"))
+                .checked(selected)
                 .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut AppState, _tx: &mut Tx| {
                     s.press_replay_branch(&branch);
@@ -340,11 +347,9 @@ fn replay_layer(state: &AppState, t: &Theme) -> El {
         };
         let track_top = track_top.min((max_y - track_height).max(0.0));
         layer = layer.child(
-            el().key(format!("replay-track-{}", track.branch))
-                .absolute((x - 1.0).max(0.0), track_top)
-                .w(2.0)
-                .h(track_height)
-                .radius(1.0)
+            super::widgets::slider_track(true, track_height, t, color)
+                .key(format!("replay-track-{}", track.branch))
+                .absolute((x - 2.0).max(0.0), track_top)
                 .fill(color.alpha(0.55)),
         );
 
@@ -377,36 +382,46 @@ fn replay_layer(state: &AppState, t: &Theme) -> El {
 
         let branch = track.branch.clone();
         let active = state.replay.primary() == Some(branch.as_str());
-        let handle = el()
+        let handle_size = if active {
+            HANDLE_SIZE + 4.0
+        } else {
+            HANDLE_SIZE
+        };
+        let handle = super::widgets::slider_handle(t, color, active)
             .key(format!("replay-handle-{branch}"))
-            .size(HANDLE_SIZE, HANDLE_SIZE)
-            .radius(HANDLE_SIZE * 0.5)
-            .fill(if active { color } else { t.surface_raised })
-            .border(2.0, if active { t.canvas } else { color })
+            .focusable(true)
+            .focus_ring(2.0, -2.0, t.accent)
             .cursor(rune::Cursor::Pointer)
+            .role("slider")
+            .label(format!("replay focus for {branch}"))
             .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
                 handle_drag(s, drag, &branch, tx);
             });
+        let handle = super::widgets::tooltip(
+            handle,
+            "drag or press [ / ] to move the replay focus",
+            t,
+        );
 
         if pinned_worktree_focus {
             layer = layer.child(
                 handle.absolute(
-                    (x - HANDLE_SIZE * 0.5).max(0.0),
-                    WORKTREE_ROW_H * 0.5 - HANDLE_SIZE * 0.5,
+                    (x - handle_size * 0.5).max(0.0),
+                    WORKTREE_ROW_H * 0.5 - handle_size * 0.5,
                 ),
             );
         } else if let Some(index) = revision_index(state, &track.focus, jj) {
             let local_center = marker_center_local(index, scroll_y);
-            let (top, opacity) = clamp_marker_top(local_center, HANDLE_SIZE, viewport_h);
+            let (top, opacity) = clamp_marker_top(local_center, handle_size, viewport_h);
             scroll_layer = scroll_layer.child(
                 handle
-                    .absolute((x - HANDLE_SIZE * 0.5).max(0.0), top)
+                    .absolute((x - handle_size * 0.5).max(0.0), top)
                     .opacity(opacity),
             );
         } else {
             scroll_layer = scroll_layer.child(
                 handle
-                    .absolute((x - HANDLE_SIZE * 0.5).max(0.0), 0.0)
+                    .absolute((x - handle_size * 0.5).max(0.0), 0.0)
                     .opacity(0.0),
             );
         }
@@ -425,32 +440,39 @@ pub fn history_overlay(state: &AppState, t: &Theme) -> El {
         .min_h(0.0)
         .padding(8.0)
         .gap(6.0)
-        .fill(t.base.card)
-        .border(1.0, t.border);
+        .radius(t.radius_md)
+        .fill(t.surface_overlay)
+        .border(1.0, t.border)
+        .box_shadow(t.shadow);
 
     let mut header = row()
         .key("history-overlay-header")
         .w_full()
+        .min_w(0.0)
         .min_h(28.0)
         .items_center()
         .gap(6.0)
         .child(
             text("History")
-                .font(type_::SECTION)
-                .color(t.base.text)
+                .font(t.text_title())
+                .color(t.text)
+                .role("heading")
+                .truncate()
                 .grow(1.0)
                 .min_w(0.0),
         );
     if state.replay_base_overridden() {
         header = header.child(
-            toolbar_button("reset base", t)
+            compact_button("reset base", ButtonVariant::Secondary, t)
                 .key("history-reset-base")
+                .label("reset replay base")
                 .on_press(|s: &mut AppState| s.reset_replay_base()),
         );
     }
     header = header.child(
-        toolbar_button("✕", t)
+        button("✕", ButtonVariant::Icon, t)
             .key("history-close")
+            .label("close history")
             .on_press(|s: &mut AppState| {
                 s.panels.history_overlay_open = false;
             }),
@@ -467,15 +489,13 @@ pub fn history_overlay(state: &AppState, t: &Theme) -> El {
                 .child(
                     text("read-only")
                         .key("history-readonly")
-                        .font(type_::MONO_CAPTION)
+                        .font(t.text_caption())
                         .color(t.warn),
                 )
                 .child(
-                    text("working tree")
+                    compact_button("working tree", ButtonVariant::Secondary, t)
                         .key("history-return-working-tree")
-                        .font(type_::MONO_CAPTION)
-                        .color(t.accent)
-                        .cursor(rune::Cursor::Pointer)
+                        .label("return to working tree")
                         .on_press(|s: &mut AppState, _tx: &mut Tx| {
                             s.return_to_working_tree();
                         }),
@@ -486,13 +506,7 @@ pub fn history_overlay(state: &AppState, t: &Theme) -> El {
 
     if let HistoryListing::Failed(error) = state.history.listing() {
         overlay = overlay.child(
-            text(error.clone())
-                .key("history-overlay-note")
-                .font(type_::MONO_CAPTION)
-                .color(t.danger)
-                .w_full()
-                .truncate()
-                .min_w(0.0),
+            super::widgets::error_note(error, t).key("history-overlay-note"),
         );
     }
 

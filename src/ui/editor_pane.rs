@@ -15,7 +15,7 @@ use crate::app_state::AppState;
 use crate::editor_state::{language_for_path, UNSAVED_NOTICE};
 
 use super::theme::{Theme, STATUS_H, TOOLBAR_H};
-use super::widgets::{divider, toolbar_button};
+use super::widgets::{button, divider, ButtonVariant};
 
 /// Open `path` in the built-in editor, reading it synchronously.
 ///
@@ -164,17 +164,21 @@ pub(crate) fn editor(state: &AppState, cx: &mut Cx<AppState>, t: &Theme) -> El {
     }
     header = header
         .child(
-            toolbar_button("save", t)
+            button("save", ButtonVariant::Primary, t)
                 .key("editor-save")
                 .on_press(|s: &mut AppState, tx: &mut Tx| save(s, tx)),
         )
         .child(
-            toolbar_button(if e.wrap { "wrap on" } else { "wrap off" }, t)
+            button(
+                if e.wrap { "wrap on" } else { "wrap off" },
+                ButtonVariant::Ghost,
+                t,
+            )
                 .key("editor-wrap")
                 .on_press(|s: &mut AppState| toggle_wrap(s)),
         )
         .child(
-            toolbar_button("close", t)
+            button("close", ButtonVariant::Ghost, t)
                 .key("editor-close")
                 .on_press(|s: &mut AppState, tx: &mut Tx| escape(s, tx)),
         );

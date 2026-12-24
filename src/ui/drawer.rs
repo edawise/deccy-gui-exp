@@ -6,39 +6,40 @@ use rune::{col, el, row, text, El, Phase, ScrollSpec};
 use crate::app_state::{AppState, DrawerTab};
 
 use super::theme::{Theme, DRAWER_HEADER_H, MAX_DRAWER_H, MIN_DRAWER_H};
-use super::widgets::toolbar_button;
+use super::widgets::{button, tab_button, ButtonVariant};
 
 /// The whole drawer strip: a resize grip, the tab header, and (when open) the
 /// active tab's body.
 pub fn drawer(state: &AppState, t: &Theme) -> El {
     let header = row()
+        .key("drawer-header")
         .w_full()
         .h(DRAWER_HEADER_H)
+        .min_h(DRAWER_HEADER_H)
         .px(8.0)
         .items_center()
         .gap(4.0)
-        .fill(t.base.card)
-        .children(DrawerTab::ALL.into_iter().map(|tab| {
-            let active = state.panels.drawer_tab == tab;
-            el().key(format!("drawer-tab-{}", tab.label()))
-                .h(24.0)
-                .px(10.0)
-                .radius(5.0)
-                .center()
-                .fill(if active { t.raised } else { t.base.card })
-                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-                    s.panels.drawer_tab = tab;
-                    s.panels.drawer_open = true;
-                    if tab == DrawerTab::Terminal {
-                        super::terminal_view::open(s, tx);
-                    }
-                })
-                .child(text(tab.label()).font(type_::LABEL).color(if active {
-                    t.base.text
-                } else {
-                    t.base.text_secondary
-                }))
-        }))
+        .fill(t.surface)
+        .child(
+            row()
+                .key("drawer-tabs")
+                .role("tablist")
+                .label("drawer tabs")
+                .items_center()
+                .gap(4.0)
+                .children(DrawerTab::ALL.into_iter().map(|tab| {
+                    let active = state.panels.drawer_tab == tab;
+                    tab_button(tab.label(), active, t)
+                        .key(format!("drawer-tab-{}", tab.label()))
+                        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                            s.panels.drawer_tab = tab;
+                            s.panels.drawer_open = true;
+                            if tab == DrawerTab::Terminal {
+                                super::terminal_view::open(s, tx);
+                            }
+                        })
+                })),
+        )
         .child(el().grow(1.0))
         .child(if let Some(running) = &state.running {
             text(format!("running {running}"))
@@ -48,15 +49,17 @@ pub fn drawer(state: &AppState, t: &Theme) -> El {
             el().w(0.0)
         })
         .child(
-            toolbar_button(
+            button(
                 if state.panels.drawer_open {
                     "▾ close"
                 } else {
                     "▴ open"
                 },
+                ButtonVariant::Ghost,
                 t,
             )
             .key("drawer-open-toggle")
+            .label("toggle drawer")
             .on_press(|s: &mut AppState| s.panels.drawer_open = !s.panels.drawer_open),
         );
 

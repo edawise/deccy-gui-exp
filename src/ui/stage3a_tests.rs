@@ -533,16 +533,136 @@ fn semantic_widgets_construct_with_representative_inputs() {
     let _: El = widgets::slider_track(true, 96.0, &t, t.accent);
 }
 
+fn contains_identifier_call(source: &str, name: &str) -> bool {
+    // Strip `//` line comments while preserving newlines so a call split
+    // across lines is still recognized.
+    let mut cleaned = String::with_capacity(source.len());
+    for line in source.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        cleaned.push_str(code);
+        cleaned.push('\n');
+    }
+    let mut search = 0usize;
+    while let Some(rel) = cleaned[search..].find(name) {
+        let index = search + rel;
+        let before = cleaned[..index].chars().next_back();
+        let boundary_before = before.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if boundary_before {
+            let rest = cleaned[index + name.len()..].trim_start();
+            if rest.starts_with('(') {
+                return true;
+            }
+        }
+        search = index + name.len();
+    }
+    false
+}
+
+fn defines_function(source: &str, name: &str) -> bool {
+    for line in source.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        let mut search = 0usize;
+        while let Some(rel) = code[search..].find("fn") {
+            let index = search + rel;
+            let before = code[..index].chars().next_back();
+            let boundary_before = before.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            if boundary_before {
+                let rest = code[index + 2..].trim_start();
+                if let Some(after) = rest.strip_prefix(name) {
+                    let boundary_after = after
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                    if boundary_after {
+                        return true;
+                    }
+                }
+            }
+            search = index + 2;
+        }
+    }
+    false
+}
+
 #[test]
-fn legacy_widgets_remain_available_until_stage_3b_migrates_views() {
-    let t = Theme::dark();
-    let _: El = widgets::toolbar_button("Reload", &t);
-    let _: El = widgets::icon_button("r", &t);
-    let _: El = widgets::menu_row("Open", &t);
-    let _: El = widgets::check_row("Hide connectors", true, &t);
-    let _: El = widgets::check_row("Hide connectors", false, &t);
-    let _: El = widgets::heading("Inspector", &t);
-    let _: El = widgets::divider(&t);
+fn legacy_widget_helpers_are_removed_and_views_use_semantic_widgets() {
+    // Replaces the Stage 3A `legacy_widgets_remain_available_until_stage_3b_migrates_views`
+    // test: Stage 3B removes the legacy helpers entirely and migrates every
+    // production view onto the semantic widget API. This test never calls the
+    // removed functions, so the module still compiles after the migration.
+    const LEGACY: &[&str] = &[
+        "toolbar_button",
+        "icon_button",
+        "menu_row",
+        "check_row",
+        "heading",
+    ];
+    for legacy in LEGACY {
+        assert!(
+            !defines_function(WIDGETS_SRC, legacy),
+            "widgets.rs must remove the legacy fn {legacy}; Stage 3B migrates every view to semantic widgets"
+        );
+    }
+
+    let ui_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+    let mut production = Vec::new();
+    for entry in fs::read_dir(&ui_dir).expect("read src/ui") {
+        let path = entry.expect("directory entry").path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".rs")
+            || matches!(name, "widgets.rs" | "theme.rs" | "stage3a_tests.rs")
+        {
+            continue;
+        }
+        let source = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {} failed: {error}", path.display()));
+        production.push((name.to_string(), source));
+    }
+    assert!(
+        production.len() >= 8,
+        "expected the production view modules beside src/ui.rs, found {:?}",
+        production.iter().map(|(name, _)| name).collect::<Vec<_>>()
+    );
+
+    for (name, source) in &production {
+        for (line_index, line) in source.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for legacy in LEGACY {
+                if contains_identifier_call(code, legacy) {
+                    panic!(
+                        "src/ui/{name}:{} still calls removed legacy helper {legacy}(...): {}",
+                        line_index + 1,
+                        line.trim()
+                    );
+                }
+            }
+            assert!(
+                !code.contains("t.raised") && !code.contains("theme.raised"),
+                "src/ui/{name}:{} still uses the flat compat `raised` fill instead of Stage 3A surface/accent tokens: {}",
+                line_index + 1,
+                line.trim()
+            );
+        }
+    }
+
+    let combined = production
+        .iter()
+        .map(|(_, source)| source.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for helper in ["button", "checkbox_row", "toggle_row", "section_heading"] {
+        assert!(
+            contains_identifier_call(&combined, helper),
+            "production views must use the semantic widgets::{helper} helper after Stage 3B migration"
+        );
+    }
+    assert!(
+        contains_identifier_call(&combined, "menu_item")
+            || contains_identifier_call(&combined, "menu_item_with_shortcut"),
+        "production views must use widgets::menu_item / menu_item_with_shortcut for menu rows"
+    );
 }
 
 // ---------------------------------------------------------------------------

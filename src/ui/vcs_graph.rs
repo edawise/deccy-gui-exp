@@ -201,6 +201,7 @@ pub(crate) fn revision_row(
     text_color: Color,
     t: &Theme,
 ) -> El {
+    let a11y_label = label.clone();
     row()
         .key(row_key.to_string())
         .w_full()
@@ -209,6 +210,13 @@ pub(crate) fn revision_row(
         .items_center()
         .gap(6.0)
         .fill(fill)
+        .hover_fill(t.hover)
+        .press_fill(t.pressed)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, t.accent)
+        .cursor(rune::Cursor::Pointer)
+        .role("button")
+        .label(a11y_label)
         .child(
             el().key(gutter_key.to_string())
                 .w(gutter_width(lane_count))
@@ -249,6 +257,13 @@ pub(crate) fn worktree_row(
         } else {
             Color::TRANSPARENT
         })
+        .hover_fill(t.hover)
+        .press_fill(t.pressed)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, t.accent)
+        .cursor(rune::Cursor::Pointer)
+        .role("button")
+        .label("working tree")
         .child(
             el().key(gutter_key.to_string())
                 .w(gutter_width(lane_count))

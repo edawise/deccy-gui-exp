@@ -111,16 +111,42 @@ pub fn centre(state: &AppState, cx: &mut rune::Cx<AppState>, t: &Theme) -> El {
     // An open fact text diff fills the centre next, and the conflict
     // workspace replaces the graph while conflict mode is open.
     if let Some(viewer) = super::diff_pane::text_viewer(state, t) {
+        let overlay_present = state.diff.open
+            || state.panels.conflict_mode
+            || state.panels.history_overlay_open;
+        if overlay_present && !state.editor.open {
+            // Leave the overlay's gutter clear so Compare's history/
+            // changelist and the text viewer do not cover each other. The
+            // width is the same computed overlay width the slot uses.
+            let overlay_w = super::chrome::overlay_width(state, cx.window_size().0);
+            return row()
+                .w_full()
+                .h_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .child(el().w(overlay_w).h_full())
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .min_h(0.0)
+                        .child(viewer),
+                );
+        }
         return viewer;
     }
     if state.panels.conflict_mode {
         // The conflict list floats in the left overlay slot; keep the centre
-        // workspace controls clear of it so both stay reachable.
+        // workspace controls clear of it so both stay reachable. The gutter
+        // uses the same computed overlay width as the slot itself.
+        let overlay_w = super::chrome::overlay_width(state, cx.window_size().0);
         return row()
             .w_full()
             .h_full()
+            .min_w(0.0)
             .min_h(0.0)
-            .child(el().w(super::chrome::OVERLAY_W).h_full())
+            .child(el().w(overlay_w).h_full())
             .child(
                 col()
                     .grow(1.0)
@@ -344,7 +370,9 @@ fn graph_canvas(
         canvas = canvas.child(el().absolute(0.0, 0.0).size(pane.0, pane.1).shape(mshape));
     }
 
-    if let Some(result) = result {
+    if result.is_some() {
+        // The changelist owns the counts; the canvas legend is only a quiet
+        // colour key and must not repeat the count labels.
         canvas = canvas.child(
             row()
                 .key("diff-legend")
@@ -352,21 +380,21 @@ fn graph_canvas(
                 .items_center()
                 .gap(8.0)
                 .padding(4.0)
-                .radius(5.0)
-                .fill(t.base.card)
-                .border(1.0, t.border)
+                .radius(t.radius_sm)
+                .fill(t.surface_overlay)
+                .border(1.0, t.border_subtle)
                 .child(
-                    text(format!("+{} added", result.graph.added.len()))
+                    text("added")
                         .font(type_::MONO_CAPTION)
                         .color(t.ok),
                 )
                 .child(
-                    text(format!("~{} changed", result.graph.changed.len()))
+                    text("changed")
                         .font(type_::MONO_CAPTION)
                         .color(t.warn),
                 )
                 .child(
-                    text(format!("−{} removed", result.graph.removed.len()))
+                    text("removed")
                         .font(type_::MONO_CAPTION)
                         .color(t.danger),
                 ),
@@ -653,9 +681,9 @@ fn card_memo(
             card_title(title.as_ref(), removed, t)
         });
         let fill = if is_selected {
-            t.selection
+            t.accent_selected
         } else {
-            t.base.card
+            t.surface
         };
         let border_color = if is_selected {
             t.accent
@@ -673,8 +701,10 @@ fn card_memo(
         let menu_id = card.id.clone();
         let hover_id = card.id.clone();
         let drag_id = card.id.clone();
-        el().absolute(local_x, local_y)
+        col()
+            .absolute(local_x, local_y)
             .size(width, height)
+            .min_w(0.0)
             .padding(CARD_PAD)
             .radius(CARD_RADIUS)
             .gap(CARD_GAP)
@@ -749,7 +779,9 @@ fn card_head(
             el().key(format!("history-stack-count:{}", id))
                 .px(3.0)
                 .radius(3.0)
-                .fill(t.raised)
+                .fill(t.surface_raised)
+                .hover_fill(t.hover)
+                .press_fill(t.pressed)
                 .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
                     s.open_history_versions(&stack_node);
                 })
@@ -763,7 +795,9 @@ fn card_head(
                 .size(CHIP, CHIP)
                 .radius(CHIP * 0.5)
                 .center()
-                .fill(t.raised)
+                .fill(t.surface_raised)
+                .hover_fill(t.hover)
+                .press_fill(t.pressed)
                 .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
                     let was_expanded = s.effective_expansion().is_expanded(&expand_id);
                     s.toggle_expansion(&expand_id);
@@ -789,10 +823,11 @@ fn card_head(
 
 fn card_title(title: &str, removed: bool, t: &Theme) -> El {
     text(title)
-        .font(type_::BODY)
-        .color(if removed { t.danger } else { t.base.text })
+        .font(t.text_body())
+        .color(if removed { t.danger } else { t.text })
         .truncate()
         .w_full()
+        .min_w(0.0)
 }
 
 /// Card drag: a 4-point threshold, then the card's world centre follows the
@@ -1095,8 +1130,8 @@ fn empty_state(state: &AppState, t: &Theme) -> El {
         .gap(6.0)
         .padding(24.0)
         .fill(t.canvas)
-        .child(text(title).font(type_::TITLE).color(t.base.text))
-        .child(text(detail).font(type_::BODY).color(t.base.text_secondary))
+        .child(text(title).font(t.text_title()).color(t.text))
+        .child(text(detail).font(t.text_body()).color(t.text_secondary))
         .child(
             text(super::chrome::store_name(state))
                 .font(type_::MONO_CAPTION)

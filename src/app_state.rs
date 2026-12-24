@@ -663,7 +663,7 @@ impl AppState {
     pub(crate) fn overlay_state(&self) -> Rc<crate::ui::centre::OverlayState> {
         let key = self.overlay_rev;
         let cached = {
-            let cache = self.overlay_cache.borrow();
+            let cache = std::cell::RefCell::borrow(&self.overlay_cache);
             cache
                 .as_ref()
                 .filter(|(rev, _)| *rev == key)

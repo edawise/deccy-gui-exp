@@ -9,14 +9,16 @@
 use std::borrow::Cow;
 
 use rune::tok::type_;
-use rune::{col, el, row, text, El, ScrollSpec};
+use rune::{col, el, row, text, Color, El, ScrollSpec};
 
 use crate::app_state::{AppState, DiffTarget, TextDiffStatus};
 use crate::diff_engine::{DiffSide, LineKind, Mark, MAX_TEXT_BYTES};
 
 use super::theme::Theme;
 use super::vcs_graph::{self, ROW_H};
-use super::widgets::{divider, heading, toolbar_button};
+use super::widgets::{
+    button, compact_button, divider, section_heading, ButtonVariant,
+};
 
 fn mark_slug(mark: Mark) -> &'static str {
     match mark {
@@ -59,7 +61,9 @@ pub fn diff_pane(state: &AppState, t: &Theme) -> El {
         .min_h(0.0)
         .gap(6.0)
         .padding(8.0)
-        .fill(t.base.card)
+        .radius(t.radius_md)
+        .fill(t.surface_overlay)
+        .border(1.0, t.border)
         .child(header(state, t))
         .child(side_toggles(state, t))
         .child(match state.diff.marker {
@@ -75,7 +79,7 @@ pub fn diff_pane(state: &AppState, t: &Theme) -> El {
             .color(t.accent),
             None => el().key("diff-marker").h(0.0),
         })
-        .child(heading("history", t).key("diff-history-heading"))
+        .child(section_heading("history", t).key("diff-history-heading"))
         .child(history(state, t))
         .child(divider(t).key("diff-divider"))
         .child(changelist(state, t));
@@ -86,12 +90,14 @@ fn header(_state: &AppState, t: &Theme) -> El {
     row()
         .key("diff-header")
         .w_full()
+        .min_w(0.0)
         .items_center()
         .gap(6.0)
-        .child(heading("diff", t).grow(1.0))
+        .child(section_heading("diff", t).grow(1.0))
         .child(
-            toolbar_button("↻", t)
+            button("↻", ButtonVariant::Icon, t)
                 .key("diff-refresh")
+                .label("refresh compare")
                 .on_press(|s: &mut AppState| {
                     s.diff.history_generation += 1;
                     s.diff.history_loading = true;
@@ -100,8 +106,9 @@ fn header(_state: &AppState, t: &Theme) -> El {
                 }),
         )
         .child(
-            toolbar_button("✕", t)
+            button("✕", ButtonVariant::Icon, t)
                 .key("diff-close")
+                .label("close compare")
                 .on_press(|s: &mut AppState| s.close_diff()),
         )
 }
@@ -109,64 +116,84 @@ fn header(_state: &AppState, t: &Theme) -> El {
 fn side_toggles(state: &AppState, t: &Theme) -> El {
     let from_armed = state.diff.marker == Some(DiffTarget::From);
     let to_armed = state.diff.marker == Some(DiffTarget::To);
-    row()
+    // Stack From and To on separate rows: the overlay can shrink to 120px
+    // when the right rail is widened, and a single four-control row leaves
+    // each side selector only a few pixels of label text.
+    col()
         .key("diff-sides")
         .w_full()
-        .items_center()
+        .min_w(0.0)
         .gap(4.0)
         .child(
-            el().key("diff-side-from")
-                .h(24.0)
-                .px(8.0)
-                .radius(5.0)
-                .center()
-                .fill(if from_armed { t.raised } else { t.base.bg })
-                .border(1.0, if from_armed { t.accent } else { t.border })
-                .on_press(|s: &mut AppState| {
-                    s.diff.marker = if s.diff.marker == Some(DiffTarget::From) {
-                        None
-                    } else {
-                        Some(DiffTarget::From)
-                    };
-                })
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(4.0)
                 .child(
-                    text(format!("From · {}", side_label(&state.diff.from)))
-                        .font(type_::MONO_CAPTION)
-                        .color(t.base.text),
+                    compact_button(
+                        &format!("From · {}", side_label(&state.diff.from)),
+                        if from_armed {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        t,
+                    )
+                    .key("diff-side-from")
+                    .label("choose compare From side")
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .on_press(|s: &mut AppState| {
+                        s.diff.marker = if s.diff.marker == Some(DiffTarget::From) {
+                            None
+                        } else {
+                            Some(DiffTarget::From)
+                        };
+                    }),
+                )
+                .child(
+                    compact_button("⇄", ButtonVariant::Icon, t)
+                        .key("diff-swap")
+                        .label("swap compare sides")
+                        .on_press(|s: &mut AppState| {
+                            std::mem::swap(&mut s.diff.from, &mut s.diff.to);
+                            crate::background::start_diff_compute(s);
+                        }),
                 ),
         )
         .child(
-            text("→")
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text_secondary),
-        )
-        .child(
-            toolbar_button("⇄", t)
-                .key("diff-swap")
-                .on_press(|s: &mut AppState| {
-                    std::mem::swap(&mut s.diff.from, &mut s.diff.to);
-                    crate::background::start_diff_compute(s);
-                }),
-        )
-        .child(
-            el().key("diff-side-to")
-                .h(24.0)
-                .px(8.0)
-                .radius(5.0)
-                .center()
-                .fill(if to_armed { t.raised } else { t.base.bg })
-                .border(1.0, if to_armed { t.accent } else { t.border })
-                .on_press(|s: &mut AppState| {
-                    s.diff.marker = if s.diff.marker == Some(DiffTarget::To) {
-                        None
-                    } else {
-                        Some(DiffTarget::To)
-                    };
-                })
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(4.0)
                 .child(
-                    text(format!("To · {}", side_label(&state.diff.to)))
-                        .font(type_::MONO_CAPTION)
-                        .color(t.base.text),
+                    text("→")
+                        .font(t.text_caption())
+                        .color(t.text_secondary),
+                )
+                .child(
+                    compact_button(
+                        &format!("To · {}", side_label(&state.diff.to)),
+                        if to_armed {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                        t,
+                    )
+                    .key("diff-side-to")
+                    .label("choose compare To side")
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .on_press(|s: &mut AppState| {
+                        s.diff.marker = if s.diff.marker == Some(DiffTarget::To) {
+                            None
+                        } else {
+                            Some(DiffTarget::To)
+                        };
+                    }),
                 ),
         )
 }
@@ -212,14 +239,16 @@ fn history(state: &AppState, t: &Theme) -> El {
             working_selected,
             lane_count,
             t,
-        );
+        )
+        .on_press(move |s: &mut AppState| {
+            choose_history(s, DiffSide::WorkingTree, head.clone());
+        });
+        // The shared row is the single focusable button; the legacy key
+        // remains a plain press-target wrapper around it.
         body = body.child(
             el().key("diff-history-working-tree")
                 .w_full()
                 .min_w(0.0)
-                .on_press(move |s: &mut AppState| {
-                    choose_history(s, DiffSide::WorkingTree, head.clone());
-                })
                 .child(shared),
         );
     }
@@ -289,10 +318,12 @@ fn history(state: &AppState, t: &Theme) -> El {
                 };
                 let label = format!("{row_short} {subject}");
                 let fill = if selected {
-                    theme_for_rows.selection
+                    theme_for_rows.accent_selected
                 } else {
-                    theme_for_rows.base.bg
+                    Color::TRANSPARENT
                 };
+                let side = DiffSide::Revision(entry.revision.clone());
+                let parent = entry.parents.first().cloned();
                 let shared = vcs_graph::revision_row(
                     &row_key,
                     &gutter_key,
@@ -302,15 +333,15 @@ fn history(state: &AppState, t: &Theme) -> El {
                     fill,
                     theme_for_rows.base.text,
                     &theme_for_rows,
-                );
-                let side = DiffSide::Revision(entry.revision.clone());
-                let parent = entry.parents.first().cloned();
+                )
+                .on_press(move |s: &mut AppState| {
+                    choose_history(s, side.clone(), parent.clone());
+                });
+                // The shared revision row is the single focusable button;
+                // the legacy key stays as its press-target wrapper.
                 el().key(format!("diff-history-row-{row_short}"))
                     .w_full()
                     .min_w(0.0)
-                    .on_press(move |s: &mut AppState| {
-                        choose_history(s, side.clone(), parent.clone());
-                    })
                     .child(shared)
             },
         );
@@ -523,12 +554,15 @@ fn node_sections(state: &AppState, result: &crate::diff_engine::DiffResult, t: &
         (Mark::Removed, result.graph.removed.len()),
         (Mark::Changed, result.graph.changed.len()),
     ] {
+        if count == 0 {
+            continue;
+        }
         let slug = mark_slug(mark);
         let mut section = col()
             .key(format!("diff-section-{slug}"))
             .w_full()
             .gap(1.0)
-            .child(heading(&format!("{slug} {count}"), t));
+            .child(section_heading(slug, t));
         let ids: Vec<String> = match mark {
             Mark::Added => result.graph.added.iter().map(|s| s.id.clone()).collect(),
             Mark::Removed => result.graph.removed.iter().map(|s| s.id.clone()).collect(),
@@ -587,11 +621,20 @@ fn node_sections(state: &AppState, result: &crate::diff_engine::DiffResult, t: &
             let mut row = row()
                 .key(format!("diff-mark-{slug}-{id}"))
                 .w_full()
+                .min_w(0.0)
                 .min_h(24.0)
                 .px(6.0)
                 .gap(6.0)
                 .items_center()
-                .radius(4.0)
+                .radius(t.radius_sm)
+                .fill(Color::TRANSPARENT)
+                .hover_fill(t.hover)
+                .press_fill(t.pressed)
+                .focusable(true)
+                .focus_ring(2.0, -2.0, t.accent)
+                .cursor(rune::Cursor::Pointer)
+                .role("button")
+                .label(format!("select {slug} node {id}"))
                 .on_press(move |s: &mut AppState| select_marked(s, &row_id))
                 .child(
                     text(mark_glyph(mark))
@@ -615,7 +658,8 @@ fn node_sections(state: &AppState, result: &crate::diff_engine::DiffResult, t: &
                                 } else {
                                     t.base.text
                                 })
-                                .truncate(),
+                                .truncate()
+                                .min_w(0.0),
                         )
                         .child(
                             text(if detail.is_empty() {
@@ -625,7 +669,8 @@ fn node_sections(state: &AppState, result: &crate::diff_engine::DiffResult, t: &
                             })
                             .font(type_::MONO_CAPTION)
                             .color(t.base.text_secondary)
-                            .truncate(),
+                            .truncate()
+                            .min_w(0.0),
                         ),
                 );
             if absent {
@@ -722,18 +767,19 @@ fn changes(state: &AppState, result: &crate::diff_engine::DiffResult, t: &Theme)
         .clone()
         .or_else(|| state.selection.primary().map(str::to_string))
     else {
-        return col().key("diff-changes").child(
-            text("no node selected")
-                .key("diff-changes-note")
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text_secondary)
-                .padding(4.0),
-        );
+        // The inspector already owns the empty-selection message; the
+        // changelist stays quiet instead of repeating it.
+        return el().key("diff-changes").h(0.0);
     };
-    let mut section = col().key("diff-changes").w_full().gap(2.0).child(heading(
-        &format!("Changes · {}", id.chars().take(8).collect::<String>()),
-        t,
-    ));
+    let mut section = col()
+        .key("diff-changes")
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(section_heading(
+            &format!("Changes · {}", id.chars().take(8).collect::<String>()),
+            t,
+        ));
 
     if let Some(change) = result.graph.changed.iter().find(|change| change.id == id) {
         section = section.child(
@@ -949,16 +995,26 @@ fn fact_row(key: &str, label: &str, t: &Theme) -> El {
     row()
         .key(key.to_string())
         .w_full()
+        .min_w(0.0)
         .min_h(22.0)
         .px(4.0)
         .gap(4.0)
         .items_center()
-        .radius(4.0)
+        .radius(t.radius_sm)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(t.hover)
+        .press_fill(t.pressed)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, t.accent)
+        .cursor(rune::Cursor::Pointer)
+        .role("button")
+        .label(label.to_string())
         .child(
             text(label.to_string())
                 .font(type_::MONO_CAPTION)
                 .color(t.accent)
                 .truncate()
+                .min_w(0.0)
                 .grow(1.0),
         )
 }
@@ -1075,48 +1131,69 @@ pub fn text_viewer(state: &AppState, t: &Theme) -> Option<El> {
             .fill(t.canvas)
             .on_press(|_: &mut AppState, _: &mut rune::Tx| {})
             .child(
-                row()
+                // Two compact header rows keep the title and the From → To
+                // sides readable even when the viewer is only ~155px wide.
+                col()
+                    .key("diff-text-header")
                     .w_full()
                     .min_w(0.0)
-                    .h(30.0)
-                    .px(10.0)
-                    .items_center()
-                    .gap(8.0)
-                    .fill(t.base.bg)
+                    .px(8.0)
+                    .py(4.0)
+                    .gap(2.0)
+                    .fill(t.surface)
                     .child(
-                        text(view.title.clone())
-                            .font(type_::SECTION)
-                            .color(t.base.text)
-                            .truncate()
+                        row()
+                            .w_full()
                             .min_w(0.0)
-                            .grow(1.0),
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                text(view.title.clone())
+                                    .font(t.text_title())
+                                    .color(t.text)
+                                    .truncate()
+                                    .min_w(0.0)
+                                    .grow(1.0),
+                            )
+                            .child(
+                                button("✕", ButtonVariant::Icon, t)
+                                    .key("diff-text-close")
+                                    .label("close text diff")
+                                    .on_press(|s: &mut AppState| s.close_active_text()),
+                            ),
                     )
                     .child(
-                        text(format!(
-                            "{} → {}",
-                            side_label(&view.from),
-                            side_label(&view.to)
-                        ))
-                        .font(type_::MONO_CAPTION)
-                        .color(t.base.text_secondary)
-                        .truncate()
-                        .min_w(0.0),
-                    )
-                    .child(toolbar_button(wrap, t).key("diff-text-wrap").on_press(
-                        |s: &mut AppState| {
-                            if s.diff.open {
-                                if let Some(view) = s.diff.text.as_mut() {
-                                    view.wrap = !view.wrap;
-                                }
-                            } else if let Some(text_view) = s.history_text.as_mut() {
-                                text_view.wrap = !text_view.wrap;
-                            }
-                        },
-                    ))
-                    .child(
-                        toolbar_button("✕", t)
-                            .key("diff-text-close")
-                            .on_press(|s: &mut AppState| s.close_active_text()),
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                text(format!(
+                                    "{} → {}",
+                                    side_label(&view.from),
+                                    side_label(&view.to)
+                                ))
+                                .font(type_::MONO_CAPTION)
+                                .color(t.base.text_secondary)
+                                .truncate()
+                                .min_w(0.0)
+                                .grow(1.0),
+                            )
+                            .child(
+                                compact_button(wrap, ButtonVariant::Ghost, t)
+                                    .key("diff-text-wrap")
+                                    .label("toggle diff text wrap")
+                                    .on_press(|s: &mut AppState| {
+                                        if s.diff.open {
+                                            if let Some(view) = s.diff.text.as_mut() {
+                                                view.wrap = !view.wrap;
+                                            }
+                                        } else if let Some(text_view) = s.history_text.as_mut() {
+                                            text_view.wrap = !text_view.wrap;
+                                        }
+                                    }),
+                            ),
                     ),
             )
             .child(el().w_full().h(1.0).fill(t.border))

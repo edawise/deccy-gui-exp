@@ -1,11 +1,10 @@
 //! Small hand-built Rune widgets shared by the shell.
 //!
 //! They return plain [`El`]s; the call site adds keys and handlers, so these
-//! helpers stay generic over the app state. New views use the semantic
-//! widgets (`button`, `menu_item_with_shortcut`, `checkbox_row`, ...); the
-//! legacy helpers at the bottom stay until every view migrates.
+//! helpers stay generic over the app state. Every view uses these semantic
+//! widgets (`button`, `menu_item_with_shortcut`, `checkbox_row`, ...).
 
-use rune::{el, row, text, tok::type_, Color, Cursor, El, TextStyle};
+use rune::{el, row, text, Color, Cursor, El, TextStyle};
 
 use super::theme::Theme;
 
@@ -35,12 +34,12 @@ pub fn button(label: &str, variant: ButtonVariant, t: &Theme) -> El {
             ),
             ButtonVariant::Secondary => (
                 t.surface_raised,
-                t.raised,
+                t.border,
                 t.surface_overlay,
                 t.text,
                 t.border,
                 t.border_strong,
-                t.border,
+                t.border_strong,
                 30.0,
             ),
             ButtonVariant::Ghost => (
@@ -280,7 +279,7 @@ pub fn toggle_row(label: &str, checked: bool, t: &Theme) -> El {
         .child(
             el().w(34.0)
                 .h(18.0)
-                .radius(9.0)
+                .radius(t.radius_md)
                 .fill(if checked { t.accent } else { t.border })
                 .hover_fill(if checked {
                     t.accent_hover
@@ -421,65 +420,67 @@ pub fn slider_track(vertical: bool, length: f32, t: &Theme, color: Color) -> El 
         .border(1.0, color.alpha(0.35))
 }
 
-// ---------------------------------------------------------------------------
-// Legacy helpers (kept until Stage 3B migrates every view)
-// ---------------------------------------------------------------------------
-
-/// A compact toolbar button.
-pub fn toolbar_button(label: &str, t: &Theme) -> El {
-    el().h(28.0)
-        .px(10.0)
-        .radius(6.0)
-        .center()
-        .gap(6.0)
-        .fill(t.raised)
-        .child(text(label).font(type_::LABEL).color(t.base.text))
+/// A compact semantic button for dense strips (status bar, dialog rows).
+pub fn compact_button(label: &str, variant: ButtonVariant, t: &Theme) -> El {
+    let is_icon = matches!(variant, ButtonVariant::Icon);
+    let mut el = button(label, variant, t)
+        .h(22.0)
+        .min_h(22.0)
+        .py(1.0)
+        .px(if is_icon { 0.0 } else { t.space_2 });
+    if is_icon {
+        el = el.w(22.0);
+    }
+    el
 }
 
-/// An icon-ish square toolbar button (text glyph, no icon font dependency).
-pub fn icon_button(glyph: &str, t: &Theme) -> El {
-    el().size(28.0, 28.0)
-        .radius(6.0)
-        .center()
-        .fill(t.raised)
-        .child(text(glyph).font(type_::LABEL).color(t.base.text))
-}
-
-/// A quiet row inside a menu or list.
-pub fn menu_row(label: &str, t: &Theme) -> El {
-    el().w_full()
-        .h(28.0)
-        .px(8.0)
-        .radius(5.0)
+/// A semantic tab button used by headers (drawer, inspector).
+pub fn tab_button(label: &str, active: bool, t: &Theme) -> El {
+    el()
+        .min_h(24.0)
+        .h(24.0)
+        .px(t.space_2)
+        .py(1.0)
         .items_center()
-        .gap(8.0)
-        .child(text(label).font(type_::BODY).color(t.base.text))
-}
-
-/// A menu row with a leading check mark column.
-pub fn check_row(label: &str, checked: bool, t: &Theme) -> El {
-    el().w_full()
-        .h(28.0)
-        .px(8.0)
-        .radius(5.0)
-        .items_center()
-        .gap(8.0)
-        .child(
-            text(if checked { "✓" } else { " " })
-                .font(type_::BODY)
-                .color(t.accent),
+        .justify_center()
+        .radius(t.radius_md)
+        .fill(if active {
+            t.accent_selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active {
+                t.accent.alpha(0.65)
+            } else {
+                Color::TRANSPARENT
+            },
         )
-        .child(text(label).font(type_::BODY).color(t.base.text))
+        .hover_fill(if active { t.accent_selected } else { t.hover })
+        .hover_border(if active {
+            t.accent
+        } else {
+            t.border_subtle
+        })
+        .press_fill(t.pressed)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, t.accent)
+        .cursor(Cursor::Pointer)
+        .role("tab")
+        .label(label)
+        .checked(active)
+        .child(
+            text(label)
+                .font(t.text_body())
+                .color(if active { t.text } else { t.text_secondary })
+                .truncate()
+                .min_w(0.0),
+        )
 }
 
-/// A one-line section heading.
-pub fn heading(label: &str, t: &Theme) -> El {
-    text(label)
-        .font(type_::SECTION)
-        .color(t.base.text_secondary)
-}
-
-/// A one-point divider.
+/// A quiet one-point divider between sections.
 pub fn divider(t: &Theme) -> El {
     el().w_full().h(1.0).fill(t.border)
 }
+

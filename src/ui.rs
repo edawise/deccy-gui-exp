@@ -39,6 +39,7 @@ use theme::Theme;
 /// `AppSpec::view`: assemble the whole shell.
 pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let t = Theme::dark();
+    let window_w = cx.window_size().0;
 
     let right_grip = el()
         .key("right-grip")
@@ -65,7 +66,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .clip_rounded(0.0)
         .child(centre::centre(state, cx, &t));
-    if let Some(overlay) = chrome::overlay_slot(state, &t) {
+    if let Some(overlay) = chrome::overlay_slot(state, &t, window_w) {
         centre_pane = centre_pane.child(overlay);
     }
 

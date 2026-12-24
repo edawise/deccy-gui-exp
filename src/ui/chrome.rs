@@ -7,9 +7,31 @@ use crate::app_state::{AppState, DrawerTab};
 
 use super::theme::{Theme, STATUS_H};
 
-/// Width of the shared left overlay slot over the graph pane.
+/// Maximum width of the shared left overlay slot over the graph pane.
 pub(crate) const OVERLAY_W: f32 = 300.0;
-use super::widgets::{heading, icon_button, toolbar_button};
+/// Minimum width the overlay may shrink to when the centre workspace is open.
+const MIN_OVERLAY_W: f32 = 120.0;
+/// Minimum centre workspace width reserved beside a shrunk overlay.
+const MIN_WORKSPACE_W: f32 = 160.0;
+
+/// Computed overlay width shared by the overlay slot and the centre gutters.
+///
+/// Plain history/Compare overlays clamp to the available canvas. When the
+/// centre must also host a workspace (conflict mode or the text-diff viewer),
+/// the overlay shrinks so the workspace keeps a usable minimum width.
+pub(crate) fn overlay_width(state: &AppState, window_w: f32) -> f32 {
+    let canvas_w = (window_w - state.panels.right_width - 5.0).max(1.0);
+    let workspace_open = state.panels.conflict_mode || state.active_text().is_some();
+    if workspace_open {
+        OVERLAY_W.min((canvas_w - MIN_WORKSPACE_W).max(MIN_OVERLAY_W))
+    } else {
+        OVERLAY_W.min(canvas_w)
+    }
+}
+use super::widgets::{
+    button, compact_button, section_heading, status_text, tab_button, tooltip,
+    tooltip_with_shortcut, ButtonVariant,
+};
 
 /// The store's display name (the last path component).
 pub fn store_name(state: &AppState) -> String {
@@ -30,12 +52,12 @@ pub fn toolbar(state: &AppState, t: &Theme) -> El {
         .single_line()
         .h(28.0)
         .grow(1.0)
-        .max_w(440.0)
+        .min_w(0.0)
         .px(10.0)
-        .radius(6.0)
-        .fill(t.base.card)
-        .placeholder("search nodes…", t.base.text_secondary)
-        .color(t.base.text)
+        .radius(t.radius_md)
+        .fill(t.surface)
+        .placeholder("search nodes…", t.text_secondary)
+        .color(t.text)
         .on_edit(|s: &mut AppState| &mut s.panels.search_edit.edit)
         .on_input_change(|s: &mut AppState, _| {
             s.panels.search = s.panels.search_edit.text().to_string();
@@ -58,103 +80,138 @@ pub fn toolbar(state: &AppState, t: &Theme) -> El {
         0 => "filters ▾".to_string(),
         n => format!("filters ({n}) ▾"),
     };
+    let history_active = state.panels.history_overlay_open
+        && !state.diff.open
+        && !state.panels.conflict_mode;
+    let diff_active = state.diff.open;
+    let actions_active = state.panels.actions_open;
+    let filters_active = state.panels.filters_open;
+    let toggle_variant = |active: bool| {
+        if active {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Ghost
+        }
+    };
 
     row()
         .w_full()
         .h(super::theme::TOOLBAR_H)
         .px(12.0)
         .items_center()
-        .gap(10.0)
+        .gap(8.0)
         .fill(t.base.bg)
         .child(
             row()
+                .min_w(0.0)
+                .grow(1.0)
                 .items_center()
                 .gap(8.0)
-                .child(text("deccy-gui").font(type_::TITLE).color(t.base.text))
-                .child(el().w(1.0).h(16.0).fill(t.border))
+                .child(text("deccy-gui").font(t.text_body()).color(t.text))
+                .child(el().w(1.0).h(16.0).fill(t.border_subtle))
                 .child(
                     text(store_name(state))
-                        .font(type_::LABEL)
-                        .color(t.base.text_secondary),
+                        .font(t.text_caption())
+                        .color(t.text_secondary)
+                        .truncate()
+                        .min_w(0.0)
+                        .grow(1.0),
                 ),
         )
         .child(
             row()
+                .min_w(0.0)
                 .grow(1.0)
+                .max_w(460.0)
                 .items_center()
                 .gap(8.0)
                 .child(
                     text("search")
-                        .font(type_::MONO_CAPTION)
-                        .color(t.base.text_secondary),
+                        .font(t.text_caption())
+                        .color(t.text_secondary),
                 )
                 .child(search),
         )
         .child({
             let conflicts = state.conflict_count();
             if conflicts > 0 || state.panels.conflict_mode {
-                el().key("conflicts-button")
-                    .h(28.0)
-                    .px(10.0)
-                    .radius(6.0)
-                    .center()
-                    .fill(t.raised)
-                    .on_press(|s: &mut AppState| s.toggle_conflict_mode())
-                    .child(
-                        text(format!("conflicts {conflicts}"))
-                            .font(type_::LABEL)
-                            .color(if conflicts > 0 { t.danger } else { t.base.text }),
-                    )
+                button(
+                    &format!("conflicts {conflicts}"),
+                    if state.panels.conflict_mode {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Danger
+                    },
+                    t,
+                )
+                .key("conflicts-button")
+                .on_press(|s: &mut AppState| s.toggle_conflict_mode())
             } else {
                 el().w(0.0)
             }
         })
-        .child(
-            toolbar_button("history", t)
+        .child(tooltip_with_shortcut(
+            button("history", toggle_variant(history_active), t)
                 .key("history-button")
+                .label("toggle history overlay")
                 .on_press(|s: &mut AppState| {
                     s.panels.history_overlay_open = !s.panels.history_overlay_open;
                 }),
-        )
-        .child(
-            toolbar_button("diff", t)
+            "toggle history overlay",
+            "h",
+            t,
+        ))
+        .child(tooltip_with_shortcut(
+            button("diff", toggle_variant(diff_active), t)
                 .key("diff-button")
+                .label("toggle compare")
                 .on_press(|s: &mut AppState| s.toggle_diff()),
-        )
+            "toggle compare",
+            "d",
+            t,
+        ))
         .child(
-            toolbar_button("actions ▾", t)
+            button("actions ▾", toggle_variant(actions_active), t)
                 .key("actions-button")
+                .label("actions menu")
                 .on_press(|s: &mut AppState| {
                     s.panels.actions_open = !s.panels.actions_open;
                     s.panels.filters_open = false;
                 }),
         )
         .child(
-            toolbar_button(&filters_label, t)
+            button(&filters_label, toggle_variant(filters_active), t)
                 .key("filters-button")
+                .label("filters menu")
                 .on_press(|s: &mut AppState| {
                     s.panels.filters_open = !s.panels.filters_open;
                     s.panels.actions_open = false;
                 }),
         )
-        .child(
-            icon_button("⚙", t)
+        .child(tooltip(
+            button("⚙", ButtonVariant::Icon, t)
                 .key("settings-button")
+                .label("settings")
                 .on_press(|s: &mut AppState| {
                     s.panels.settings_open = !s.panels.settings_open;
                     s.panels.actions_open = false;
                     s.panels.filters_open = false;
                 }),
-        )
-        .child(
-            icon_button("↻", t)
+            "settings",
+            t,
+        ))
+        .child(tooltip(
+            button("↻", ButtonVariant::Icon, t)
                 .key("reload-button")
+                .label("reload store")
                 .on_press(|s: &mut AppState, _tx: &mut rune::Tx| s.request_reload()),
-        )
+            "reload store",
+            t,
+        ))
         .child(if state.graph.positions.is_empty() {
             el().w(0.0)
         } else {
-            toolbar_button("reset", t)
+            button("reset", ButtonVariant::Secondary, t)
                 .key("reset-button")
                 .on_press(|s: &mut AppState| super::keys::reset_view(s))
         })
@@ -162,7 +219,7 @@ pub fn toolbar(state: &AppState, t: &Theme) -> El {
 
 /// The shared left overlay slot: exactly one of the history overlay shell,
 /// Compare, or the conflict list. It floats over the graph without shifting it.
-pub fn overlay_slot(state: &AppState, t: &Theme) -> Option<El> {
+pub fn overlay_slot(state: &AppState, t: &Theme, window_w: f32) -> Option<El> {
     let content = if state.diff.open {
         super::diff_pane::diff_pane(state, t)
     } else if state.panels.conflict_mode {
@@ -172,12 +229,27 @@ pub fn overlay_slot(state: &AppState, t: &Theme) -> Option<El> {
     } else {
         return None;
     };
+    let slot = el().key("overlay-slot").absolute(0.0, 0.0);
+    // The built-in editor owns the whole centre pane. Keep the overlay key
+    // mounted for state continuity but collapse/clip it so it cannot cover the
+    // editor header, path or code surface.
+    if state.editor.open {
+        return Some(
+            slot.size(0.0, 0.0)
+                .opacity(0.0)
+                .clip_rounded(0.0)
+                .child(content),
+        );
+    }
+    let width = overlay_width(state, window_w);
     Some(
-        el().key("overlay-slot")
-            .absolute(0.0, 0.0)
-            .w(OVERLAY_W)
+        slot.w(width)
+            .max_w(width)
+            .min_w(0.0)
             .h_full()
             .min_h(0.0)
+            .hit()
+            .on_press(|_: &mut AppState, _: &mut rune::Tx| {})
             .child(content),
     )
 }
@@ -187,7 +259,10 @@ pub fn right_rail(state: &AppState, t: &Theme) -> El {
     let tab = state.panels.inspector.as_deref().unwrap_or("details");
     let tabs = row()
         .w_full()
+        .items_center()
         .gap(4.0)
+        .role("tablist")
+        .label("inspector tabs")
         .child(
             tab_button("Details", tab == "details", t)
                 .key("inspector-tab-details")
@@ -214,7 +289,10 @@ pub fn right_rail(state: &AppState, t: &Theme) -> El {
         .and_then(|id| active.and_then(|model| model.nodes.get(id).map(|node| (node, model))));
     let body = match selected {
         Some((node, _)) if tab == "rationale" => rationale_body(state, node, t),
-        Some((node, model)) => details_body(state, node, model, t),
+        Some((node, model)) => {
+            let mark = state.active_mark(&node.id);
+            details_body(state, node, model, mark, t)
+        }
         None => empty_inspector(t),
     };
 
@@ -225,10 +303,14 @@ pub fn right_rail(state: &AppState, t: &Theme) -> El {
         .padding(10.0)
         .fill(t.base.card)
         .child(tabs);
-    if let Some((node, _)) = selected {
-        let mark = state.active_mark(&node.id);
-        if let Some(strip) = warning_strip(node, mark, t) {
-            rail = rail.child(strip);
+    // The status strip belongs under the title in Details; the Rationale tab
+    // has no title row, so it stays between the tabs and the prose.
+    if tab == "rationale" {
+        if let Some((node, _)) = selected {
+            let mark = state.active_mark(&node.id);
+            if let Some(strip) = warning_strip(node, mark, t) {
+                rail = rail.child(strip);
+            }
         }
     }
     rail.child(el().w_full().h(1.0).fill(t.border)).child(body)
@@ -313,7 +395,9 @@ fn warning_strip(
     let mut strip = row()
         .key("inspector-status")
         .w_full()
+        .min_w(0.0)
         .items_center()
+        .flex_wrap()
         .gap(4.0);
     let last = parts.len() - 1;
     for (index, (label, color)) in parts.into_iter().enumerate() {
@@ -329,19 +413,6 @@ fn warning_strip(
     Some(strip)
 }
 
-fn tab_button(label: &str, active: bool, t: &Theme) -> El {
-    el().h(26.0)
-        .px(8.0)
-        .radius(5.0)
-        .center()
-        .fill(if active { t.raised } else { t.base.card })
-        .child(text(label).font(type_::LABEL).color(if active {
-            t.base.text
-        } else {
-            t.base.text_secondary
-        }))
-}
-
 fn empty_inspector(t: &Theme) -> El {
     col().grow(1.0).gap(4.0).padding(4.0).child(
         text("no node selected")
@@ -354,15 +425,18 @@ fn details_body(
     _state: &AppState,
     node: &crate::model::VisNode,
     model: &crate::model::Model,
+    mark: Option<crate::diff_engine::Mark>,
     t: &Theme,
 ) -> El {
     let kind = match node.kind {
         deccy::record::Kind::Decision => "decision",
         deccy::record::Kind::Connector => "connector",
     };
+    // Title first, then the status/warning strip, then the facts.
     let mut inspector = col()
         .key("inspector-details")
         .w_full()
+        .min_w(0.0)
         .grow(1.0)
         .min_h(0.0)
         .gap(6.0)
@@ -373,10 +447,15 @@ fn details_body(
             } else {
                 node.title.clone()
             })
-            .font(type_::TITLE)
-            .color(t.base.text)
-            .w_full(),
-        )
+            .font(t.text_title())
+            .color(t.text)
+            .w_full()
+            .min_w(0.0),
+        );
+    if let Some(strip) = warning_strip(node, mark, t) {
+        inspector = inspector.child(strip);
+    }
+    inspector = inspector
         .child(
             row()
                 .w_full()
@@ -399,15 +478,13 @@ fn details_body(
                 .gap(8.0)
                 .items_center()
                 .child(
-                    text(node.id.clone())
-                        .font(type_::MONO_CAPTION)
-                        .color(t.base.text_secondary)
-                        .truncate()
+                    super::widgets::truncating(&node.id, t.text_caption(), t.text_secondary)
                         .grow(1.0),
                 )
                 .child(
-                    toolbar_button("copy", t)
+                    compact_button("copy", ButtonVariant::Ghost, t)
                         .key("copy-id")
+                        .label("copy node id")
                         .on_press(super::keys::copy_selected),
                 ),
         )
@@ -422,11 +499,8 @@ fn details_body(
                         .color(t.base.text_secondary),
                 )
                 .child(
-                    text(node.digest.clone())
+                    super::widgets::truncating(&node.digest, t.text_caption(), t.text)
                         .key("inspector-digest")
-                        .font(type_::MONO_CAPTION)
-                        .color(t.base.text)
-                        .truncate()
                         .grow(1.0),
                 ),
         )
@@ -436,6 +510,7 @@ fn details_body(
     let mut claims = col()
         .key("inspector-claims")
         .w_full()
+        .min_w(0.0)
         .gap(3.0)
         .child(meta_row("Claims", node.claims.len(), t));
     let claim_node = node.id.clone();
@@ -450,15 +525,25 @@ fn details_body(
         if claim.missing.is_some() {
             flags.push("missing".to_string());
         }
+        let claim_label = claim.path.clone();
         claims = claims.child(
             row()
                 .key(format!("claim-{}", claim.path))
                 .w_full()
+                .min_w(0.0)
                 .h(22.0)
                 .px(4.0)
                 .radius(4.0)
                 .gap(6.0)
                 .items_center()
+                .fill(rune::Color::TRANSPARENT)
+                .hover_fill(t.hover)
+                .press_fill(t.pressed)
+                .focusable(true)
+                .focus_ring(2.0, -2.0, t.accent)
+                .cursor(rune::Cursor::Pointer)
+                .role("button")
+                .label(claim_label)
                 .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                     // In Compare, on a historical revision, or on a node with
                     // accumulated provenance a claim path opens its content diff
@@ -476,9 +561,10 @@ fn details_body(
                 })
                 .child(
                     text(claim.path.clone())
-                        .font(type_::MONO_CAPTION)
-                        .color(t.base.text)
+                        .font(t.text_caption())
+                        .color(t.text)
                         .truncate()
+                        .min_w(0.0)
                         .grow(1.0),
                 )
                 .child(if flags.is_empty() {
@@ -500,7 +586,7 @@ fn details_body(
     }
 
     if !node.findings.is_empty() {
-        inspector = inspector.child(heading("findings", t));
+        inspector = inspector.child(section_heading("findings", t));
         for index in &node.findings {
             if let Some(finding) = model.findings.get(*index) {
                 inspector =
@@ -568,11 +654,12 @@ fn rationale_body(state: &AppState, node: &crate::model::VisNode, t: &Theme) -> 
     let mut body = col()
         .key("inspector-rationale")
         .w_full()
+        .min_w(0.0)
         .grow(1.0)
         .min_h(0.0)
         .gap(6.0)
         .scroll(ScrollSpec::default())
-        .child(heading("rationale", t));
+        .child(section_heading("rationale", t));
     let Some(pointer) = &node.rationale else {
         return body.child(
             text("no rationale")
@@ -585,16 +672,18 @@ fn rationale_body(state: &AppState, node: &crate::model::VisNode, t: &Theme) -> 
     body = body.child(
         row()
             .w_full()
+            .min_w(0.0)
             .items_center()
             .gap(8.0)
             .child(
                 text(pointer.clone())
-                    .font(type_::MONO_CAPTION)
-                    .color(t.base.text_secondary)
+                    .font(t.text_caption())
+                    .color(t.text_secondary)
                     .truncate()
+                    .min_w(0.0)
                     .grow(1.0),
             )
-            .child(toolbar_button("edit", t).key("edit-rationale").on_press(
+            .child(compact_button("edit", ButtonVariant::Ghost, t).key("edit-rationale").label("edit rationale").on_press(
                 move |s: &mut AppState, tx: &mut rune::Tx| {
                     if s.should_open_fact_diff(&node_for_edit) {
                         crate::background::start_diff_text(
@@ -641,14 +730,16 @@ fn rationale_body(state: &AppState, node: &crate::model::VisNode, t: &Theme) -> 
 fn meta_row(label: &str, value: usize, t: &Theme) -> El {
     row()
         .w_full()
+        .min_w(0.0)
         .items_center()
         .gap(8.0)
-        .child(text(label).font(type_::LABEL).color(t.base.text_secondary))
         .child(
-            text(value.to_string())
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text),
+            text(label)
+                .font(t.text_section())
+                .color(t.text_secondary)
+                .grow(1.0),
         )
+        .child(super::widgets::count_label(value, t.text, t))
 }
 
 /// Bottom status bar: store identity (or load error), read-only scope warning,
@@ -677,48 +768,42 @@ pub fn status_bar(state: &AppState, t: &Theme) -> El {
                 .grow(1.0),
         )
         .child(if state.on_revision_basis() {
-            text("read-only").font(type_::MONO_CAPTION).color(t.warn)
+            status_text("read-only", t.warn, t)
         } else {
             el().w(0.0)
         })
         .child(if state.agent.running || state.agent.starting {
-            text("running agent")
-                .font(type_::MONO_CAPTION)
-                .color(t.warn)
+            status_text("running agent", t.warn, t)
         } else {
             el().w(0.0)
         })
         .child(if let Some(running) = &state.running {
-            text(format!("running {running}…"))
-                .font(type_::MONO_CAPTION)
-                .color(t.warn)
+            status_text(&format!("running {running}…"), t.warn, t)
         } else {
             el().w(0.0)
         })
         .child(if state.diff.open && state.diff.loading {
-            text("computing diff")
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text_secondary)
+            status_text("computing diff", t.base.text_secondary, t)
         } else {
             el().w(0.0)
         })
         .child(if let Some(toast) = &state.panels.toast {
-            text(toast.clone())
-                .font(type_::MONO_CAPTION)
-                .color(t.accent)
+            status_text(toast, t.accent, t)
         } else {
             el().w(0.0)
         })
         .child(
-            toolbar_button(
+            compact_button(
                 if state.panels.drawer_open {
                     "▾ drawer"
                 } else {
                     "▴ drawer"
                 },
+                ButtonVariant::Ghost,
                 t,
             )
             .key("drawer-toggle")
+            .label("toggle drawer")
             .on_press(|s: &mut AppState| {
                 s.panels.drawer_open = !s.panels.drawer_open;
                 if s.panels.drawer_open {
