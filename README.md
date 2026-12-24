@@ -4,7 +4,7 @@
 
 The graph fills the window. There is no node list beside it: history, Compare and conflict mode share one non-modal **left overlay slot** that floats over the canvas without shifting or refitting the graph. The **history overlay** (toolbar `history`, or `h`) paints the shared **VCS history graph** — lanes, gutters, revision rows and working-tree row — with branch selection at **branch heads**. Each selected branch has one replay **slider/handle** focus along its track from a **base marker**, and right-clicking a revision row overrides the base for the primary branch (`reset base` clears it). The active **accumulated** diff is the union of every **selected branch**'s range (the primary/last selected branch chooses the displayed snapshot), and its added, removed and changed **cards** are visible in the normal graph view, outside Compare, along with accumulated edge marks. `[`/`]` step the primary replay focus.
 
-**Compare** (`d` or toolbar `diff`) remains an explicit two-side A/B tool in the same overlay slot, reusing the shared VCS graph component, with From/To sides, swap, refresh, changelist, centre-pane text diffs and its own revision-basis rules; it never moves the history overlay's replay selection. A historical focus is read-only (status bar `read-only`) with a **return to working tree** action in the history overlay header. The right **inspector** shows `Details` and `Rationale` for the selected node. The bottom **drawer** holds `Terminal`, `Outputs` and `Agent`; the built-in **editor** edits claims, rationale and settings. Canonical controls live in the **toolbar** (`search`, `history`, `diff`, `actions ▾`, `filters ▾`, `⚙`, `↻`, and conditional `reset`), while the optional CLI agent command is configured in `.deccy/settings.json`.
+**Compare** (`d` or toolbar `diff`) remains an explicit two-side A/B tool in the same overlay slot, reusing the shared VCS graph component, with From/To sides, swap, refresh, changelist, centre-pane text diffs and its own revision-basis rules; it never moves the history overlay's replay selection. A historical focus is read-only (status bar `revision · read-only`, overlay header `revision · read-only`) with a **return to working tree** action in the history overlay header. The right **inspector** shows `Details` and `Rationale` for the selected node. The bottom **drawer** holds `Terminal`, `Outputs` and `Agent`; the built-in **editor** edits claims, rationale and settings. The toolbar starts with the store folder name (inset from the macOS traffic lights / window controls). Canonical controls live in the **toolbar** (`search`, `history`, `diff`, `actions ▾`, `filters ▾`, `⚙`, `↻`, and conditional `reset`), while the optional CLI agent command is configured in `.deccy/settings.json`.
 
 The store load also detects unresolved git or jj **conflicts** in the working copy — node records conflicted instead of broken, grouped with the rationales, claims and other paths they touch. Conflict mode (toolbar `conflicts N`, shown only when `N > 0` or conflict mode is open, or `c`) lists them in the shared overlay slot and opens each one in a centre workspace with native sides, whole-side resolution, per-region merges for safely parsed text conflicts, and a `mark resolved` step for manual edits. Compare and conflict mode are mutually exclusive and take turns in the same overlay slot; closing either restores the history overlay.
 
@@ -14,7 +14,7 @@ The store load also detects unresolved git or jj **conflicts** in the working co
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────────────┐
-│ deccy-gui  store-name  [ search… ] [conflicts N] [history] [diff] [actions ▾] [filters ▾] [⚙] [↻] │ 44px
+│ store-name  [ search… ] [conflicts N] [history] [diff] [actions ▾] [filters ▾] [⚙] [↻] │ 44px
 ├──────────────────────────────────────────────────────────┬───────────────────────────┤
 │ ┌────────────────────────┐                               │ [Details] [Rationale]     │
 │ │ History             ✕ │   full-width graph canvas      │ stale 1 · drift 1         │
@@ -27,16 +27,16 @@ The store load also detects unresolved git or jj **conflicts** in the working co
 │ └────────────────────────┘          │                     │ Head / Tail (connectors)  │
 │                                     ▽                     │                           │
 ├──────────────────────────────────────────────────────────┴───────────────────────────┤
-│ [Terminal] [Outputs] [Agent]                                          [▴ open]       │
+│ [Terminal] [Outputs] [Agent]                                                         │
 │ drawer body (when open): terminal, CLI output log, or agent run                     │
 ├──────────────────────────────────────────────────────────────────────────────────────┤
-│ store-name  read-only · running action · notice                  [▴ drawer]         │ 26px
+│ revision · read-only · running action · notice                         [▴]          │ 26px
 └──────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 - The left overlay is one slot: it shows the history overlay, Compare, or the conflict list — never more than one, and never a layout column.
 - The right inspector is always mounted (empty state `no node selected`); drag its divider to resize it.
-- The drawer strip is always visible above the status bar; `Terminal`, `Outputs` and `Agent` tabs and the drawer toggle live there.
+- The drawer strip is always visible above the status bar with the `Terminal`, `Outputs` and `Agent` tabs; the single `▴`/`▾` arrow toggle sits at the far right of the status bar.
 
 ## Quick Start
 

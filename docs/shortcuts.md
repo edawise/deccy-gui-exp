@@ -157,9 +157,9 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 | **History Overlay Branch Head** | Left-click | Select/toggle the branch, or promote it to primary; the primary has one focus handle and base marker. |
 | **History Overlay Revision Row** | Left-click | Focus the primary branch on that revision (or the working tree). |
 | **History Overlay Revision Row** | Right-click | Set the primary branch's base to that revision (base override; reset with `reset base` in the overlay header). |
-| **History Overlay Focus Handle** | Drag | Move the branch's replay focus to the nearest position along its track. |
+| **History Overlay Focus Handle** | Drag | Move that branch's replay focus to the nearest position along its track; the dragged branch becomes primary so its handle is the solid/active one. |
 | **History Overlay `✕`** | Left-click | Close the history overlay. |
-| **History Overlay `working tree` (read-only)** | Left-click | Return to the working tree (selects/promotes the current branch, restores writable scope). |
+| **History Overlay `return to working tree` (read-only)** | Left-click | Return to the working tree (selects/promotes the current branch, restores writable scope). |
 | **Compare From / To** | Left-click | Arm the marker for that side, or disarm it if already armed. |
 | **Compare History Row** | Left-click | Relocate the armed marker to that side, or preview the change/parent comparison when no marker is armed. |
 | **Compare `⇄` / `↻` / `✕`** | Left-click | Swap sides and recompute, refresh history and recompute, or close Compare. |
@@ -176,4 +176,4 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 | **Conflict Overlay `✕` Button** | Left-click | Leave conflict mode entirely. |
 | **Conflict Workspace `✕` Button** | Left-click | Close the workspace only; conflict mode (the overlay list) stays open. |
 | **`take side` / `mark resolved` / `apply regions` Buttons** | Left-click | Resolve the selected conflict whole-side, after a manual edit, or by the chosen regions. Disabled while a `deccy` action, agent run, or resolution is in progress; `apply regions` also stays disabled until every region is chosen. See [Conflicts](conflicts.md#resolving-conflicts). |
-| **Drawer Strip / Status Bar Drawer Toggle** | Left-click | The drawer header shows `▴ open` / `▾ close`; the status bar shows `▴ drawer` / `▾ drawer`. Both toggle the bottom drawer. |
+| **Status Bar Drawer Arrow** | Left-click | The single `▴` / `▾` arrow at the right end of the status bar toggles the bottom drawer; there is no separate `open`/`close` button in the drawer header. |

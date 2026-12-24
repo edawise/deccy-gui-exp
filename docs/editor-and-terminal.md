@@ -69,8 +69,7 @@ The bottom drawer starts closed when `deccy-gui` launches, but its tab strip is 
 
 ### Opening, Closing, and Resizing the Drawer
 
-- **Status Bar Toggle**: Click **`▴ drawer`** / **`▾ drawer`** at the right end of the status bar at any time (even before any action has run). Clicking it while closed opens the drawer on the `Terminal` tab.
-- **Drawer Header Toggle**: The drawer strip's right end has its own **`▴ open`** / **`▾ close`** button (accessible label `toggle drawer`) that toggles the drawer body without changing tabs.
+- **Status Bar Arrow Toggle**: Click the **`▴`** / **`▾`** arrow at the right end of the status bar at any time (even before any action has run). This is the only drawer toggle; clicking it while closed opens the drawer on the `Terminal` tab.
 - **Keyboard Toggle (`⌃`` / `Ctrl+``)**: Press `Ctrl+`` from any mode (graph, search, editor, or terminal) to open the drawer directly to the `Terminal` tab and focus it, or to close the drawer if `Terminal` is already open.
 - **Resizing**: Drag the 5px grip along the top edge of the drawer. Its height defaults to `240px`, has a minimum of `120px`, and is clamped up to `620px`. The drawer remembers its last height when closed and reopened during the same session.
 

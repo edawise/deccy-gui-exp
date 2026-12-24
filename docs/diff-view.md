@@ -83,7 +83,7 @@ When the answered `to` side is a revision, the canvas is built from that revisio
 
 While a revision basis is displayed:
 
-- The `actions ▾` menu has no action rows; instead a muted note reads exactly `this diff shows a revision — actions need the working tree`. The `expand all` / `collapse all` rows remain in the menu (disabled while Compare is open).
+- The `actions ▾` menu has no action rows (and no description note). The `expand all` / `collapse all` rows remain in the menu (disabled while Compare is open).
 - The editor still opens from a claim row's `open in editor` context-menu item, a card's `open claims in editor` / `open rationale in editor` context-menu items (and from the editor when already open). On a revision basis, left-clicking a claim path in `Details` and the `Rationale` tab's `edit` button open the claim/rationale content diff in the centre viewer instead of the editor; the card and claim context menus open the working-tree file. Saving writes the working-tree file and reloads/recomputes the comparison; it never alters the revision. Displayed rationale comes from the comparison's snapshot (the `to` side, or the `from` side for a removed card).
 - The card context menu omits `ask agent` on a revision basis (and offers it on a working-tree basis, including a working-tree comparison); it also disables `validate store` on a revision basis. `copy id`, `centre on card`, and the two editor items still work; `expand`/`collapse` is disabled while Compare is open.
 - The toolbar's reload and settings icons stay usable. Leaving Compare with `d`, the toolbar `diff` button, or the overlay `✕` restores the working-tree model and every affordance.

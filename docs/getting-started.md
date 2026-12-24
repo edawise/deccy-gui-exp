@@ -71,7 +71,7 @@ If no `deccy` binary is found:
 When `deccy-gui` opens a directory:
 
 - **Window Title**: `deccy-gui`.
-- **Toolbar Label**: Shows `deccy-gui` followed by the store directory's basename (for example `deccy-new`), truncated when narrow so the toolbar controls stay visible.
+- **Toolbar Label**: Shows only the store directory's basename (for example `deccy-new`), inset from the leading window controls (macOS traffic lights) and truncated when narrow so the toolbar controls stay visible.
 - **Initial Viewport**: On the first successful load, the graph automatically zooms and pans to fit the center canvas.
 - **Initial Overlay**: The non-modal history overlay starts open at launch in the shared left overlay slot over the graph; with no repository revisions it shows its empty/listing state, and `h` or the toolbar `history` button toggles it closed or open.
 - **Initial Selection / Inspector**: Nothing is selected at launch; the right inspector rail is still present and shows `no node selected`.

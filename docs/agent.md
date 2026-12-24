@@ -1,6 +1,6 @@
 # Agent Composer & Agent Drawer Tab
 
-`deccy-gui` can hand a selection of nodes and a free-form note to an optional CLI agent configured in `.deccy/settings.json`. Configure the `agent` object as JSON in `.deccy/settings.json` (the settings dialog's `open settings.json` button opens it in the built-in editor). The Settings modal only shows a read-only preview of the configured `command` and any parse/validation error; it does not edit the command. The agent is spawned directly (no shell), its output streams into the drawer's `Agent` tab, and the store reloads when it exits.
+`deccy-gui` can hand a selection of nodes and a free-form note to an optional CLI agent configured in `.deccy/settings.json`. Configure the `agent` object as JSON in `.deccy/settings.json` (the settings dialog's `open settings.json` button opens it in the built-in editor). The Settings modal only shows a read-only preview of the configured `command` (wrapped/scrollable so long commands stay inside the dialog) and any parse/validation error; it does not edit the command. The agent is spawned directly (no shell), its output streams into the drawer's `Agent` tab, and the store reloads when it exits.
 
 ## Selecting Nodes for an Agent
 
@@ -21,7 +21,7 @@ The **ask agent** dialog shows:
 
 - The selected real nodes in stable store order (short ID and title), each with a remove control. Removing a node toggles it out of the selection without closing the composer; reloading a store that removes nodes updates the list live.
 - A multiline note field. The note is required (whitespace-only notes are rejected).
-- A literal preview of the currently configured `command` argv, with `{prompt}` left visible (the full rendered prompt is not substituted into the preview). The preview follows the current `.deccy/settings.json` `agent` config rather than reusing the last run's template kept for the Agent drawer header.
+- A literal preview of the currently configured `command` argv, wrapped inside a bounded scroll area, with `{prompt}` left visible (the full rendered prompt is not substituted into the preview). The preview follows the current `.deccy/settings.json` `agent` config rather than reusing the last run's template kept for the Agent drawer header.
 - Inline validation/config errors, including `.deccy/settings.json` guidance when `agent.command` is missing or malformed. The live blocker is always shown ahead of any stored submit error, and stored errors clear when the selection changes or settings configuration changes while the draft note is preserved.
 - **`cancel`** and **`run agent`** buttons. `run agent` is disabled while any blocker applies; blocked submissions keep the composer open and preserve the note.
 

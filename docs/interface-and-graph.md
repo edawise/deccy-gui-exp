@@ -6,24 +6,24 @@
 
 | Region | Default Size | Resize Bounds | Notes |
 | --- | --- | --- | --- |
-| **Toolbar** | `44px` tall | Fixed | Shows `deccy-gui` and the store folder name, the `search` field, the conditional `conflicts N` indicator, `history` and `diff` toggles, `actions ▾`, `filters ▾`, the settings gear, the reload icon, and `reset` only while manual card positions exist. |
+| **Toolbar** | `44px` tall | Fixed | Shows the store folder name (inset from the macOS traffic lights / window controls; no `deccy-gui` prefix), the `search` field (no separate `search` caption), the conditional `conflicts N` indicator, `history` and `diff` toggles, `actions ▾`, `filters ▾`, the settings gear, the reload icon, and `reset` only while manual card positions exist. |
 | **Center Graph / Workspace** | Flexible | Minimum `320px` wide, `120px` tall | Renders the full-width graph canvas, or the built-in editor, a conflict workspace, or a centre text-diff viewer. The shared left **overlay slot** (default `300px`, shrinking beside a workspace when needed) floats over the canvas and never shifts it. |
 | **Shared Left Overlay Slot** | `300px` wide | Clamped to the canvas / workspace | Hosts exactly one of the **history overlay** (shared VCS graph and replay controls), **Compare** (`diff`), or the **conflict list**. The history overlay starts open; Compare and conflict mode are mutually exclusive and closing either restores the history overlay when it was open. The slot floats over the graph and leaves its canvas geometry unchanged. |
 | **Right Inspector Rail** | `380px` wide | Minimum `180px`, maximum `620px` | Always present; holds the full-width `Details` and `Rationale` tabs and the plain-text warning status strip. With no selection it shows `no node selected`. |
-| **Bottom Drawer** | `240px` tall (closed on launch) | `120px` to `620px` | The header strip with `Terminal`, `Outputs`, `Agent` tabs and `▴ open` / `▾ close` is always visible; the body appears only while open. Remembers its height across open/close toggles during a session. |
-| **Status Bar** | `26px` tall | Fixed | Store identity (or load error), `read-only` scope warning when historical, `running agent`, `running <action>…`, `computing diff`, one transient toast/notice line, and the `▴ drawer` / `▾ drawer` toggle. |
+| **Bottom Drawer** | `240px` tall (closed on launch) | `120px` to `620px` | The header strip with `Terminal`, `Outputs`, `Agent` tabs is always visible (no separate open/close button); the body appears only while open. Remembers its height across open/close toggles during a session. |
+| **Status Bar** | `26px` tall | Fixed | Load error only when no store is loaded (the store folder name is not repeated here), `revision · read-only` scope warning when historical, `running agent`, `running <action>…`, `computing diff`, one transient toast/notice line, and the single `▴` / `▾` arrow drawer toggle. |
 
 ### Resizing Rules
 
 - Drag the vertical divider between the center pane and the right inspector rail to adjust the inspector width. The graph canvas spans the remaining width; toggling the shared overlay or resizing the inspector never shifts the canvas itself.
 - When the drawer is open, drag its top border to adjust its height.
-- **Viewport Stability**: Dragging a pane divider, toggling the drawer, or opening/closing the history overlay never alters graph zoom or pan. The graph viewport changes only when you explicitly fit (`f`), centre (`Enter`), reset moved cards (`reset`), toggle `hide connectors`, toggle `group by type`, switch between `lanes` and `clusters`, load the store for the first time, or change the displayed model (entering/leaving Compare, selecting another branch focus, or changing a Compare side). A change of arrangement refits while the view is in fit mode and preserves a manually pinned viewport otherwise. Expanding or collapsing cards (single or all) never refits — a single-card toggle pans so the card stays anchored on screen.
+- **Viewport Stability**: Dragging a pane divider, toggling the drawer, or opening/closing the history overlay never alters graph zoom or pan. The graph viewport changes only when you explicitly fit (`f`), centre (`Enter`), reset moved cards (`reset`), toggle `hide connectors`, toggle `group by type`, switch between `lanes` and `clusters`, load the store for the first time, or change the displayed model (entering/leaving Compare, selecting another branch focus, or changing a Compare side). A change of arrangement refits while the view is in fit mode and preserves a manually pinned viewport otherwise. Expanding or collapsing individual cards never refits — a single-card toggle pans so the card stays anchored on screen. `collapse all` refits the collapsed graph into the viewport so it cannot disappear after a manual pan/zoom.
 - Both `f` (fit) and `Enter` (centre on selection) account for the current positions of the right inspector rail and bottom drawer splitters.
 - Pane sizes are session-only and reset to their defaults on restart.
 
 ### Bottom Status Bar
 
-The right side of the `26px` bottom bar shows, in order: the store identity (or load error) at the left, then the `read-only` scope warning when the primary history focus (or Compare `to` side) is a revision, `running agent` while an agent starts or runs, `running <action>…` while a `deccy` CLI command executes, `computing diff` while a comparison is loading, and one transient toast/notice (copy/edit/save confirmations, `wrap on`/`wrap off`, read-only refusals, watch/settings messages, reload failures, diff refusals). The `▴ drawer` / `▾ drawer` toggle sits at the far right and opens or closes the bottom drawer.
+The `26px` bottom bar keeps its left side clear when a store is loaded (only a load error or `no store loaded` appears there; the store folder name is not repeated), then shows the `revision · read-only` scope warning when the primary history focus (or Compare `to` side) is a revision, `running agent` while an agent starts or runs, `running <action>…` while a `deccy` CLI command executes, `computing diff` while a comparison is loading, and one transient toast/notice (copy/edit/save confirmations, `wrap on`/`wrap off`, read-only refusals, watch/settings messages, reload failures, diff refusals). The single `▴` / `▾` arrow toggle sits at the far right and opens or closes the bottom drawer.
 
 ---
 
@@ -115,7 +115,7 @@ Unmarked cards dim to `25%` under the overlay unless they are in the selected no
 
 Hovering the cursor over any real node card opens a `320px` popover anchored to the right of the card containing details that may be clipped on the card face:
 
-- Full node title, large
+- Full node title, large (wrapped inside the popover width)
 - The node's short ID in accent monospace beside the literal kind `decision` or `connector` in muted monospace (not the node's `type` string)
 - One optional warnings line with `stale <n>`, `drift <n>`, `unpinned <n>` and/or `dangling <n>` joined by ` · ` in amber, including only counts greater than zero
 

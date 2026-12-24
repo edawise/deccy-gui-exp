@@ -6,10 +6,10 @@ The right-hand inspector rail (`380px` wide by default, resizable between `180px
 
 At the top of the right rail are two tabs spanning the rail's full width:
 
-- **`Details`** — Node title, kind/type, ID, claims, connector pins and inline findings.
+- **`Details`** — Node title, kind/type, one full ID with copy, digest, claims, connector pins and concise findings.
 - **`Rationale`** — Wrapped monospace rationale text and an `edit` control (working tree; on a revision basis or marked history node the control opens the rationale content diff in the centre viewer).
 
-Immediately below the tab bar (and visible on **both** tabs when a node is selected) is the **status strip**: the selected node's warnings as plain coloured text joined by `·`, with no pill styling. The strip can include the active mark as plain text and the node's deccy warnings:
+Immediately below the tab bar and above the `Details` title is the **status strip**: the selected node's warnings as plain coloured text joined by `·`, with no pill styling. It is not repeated above the `Rationale` tab (whose body already states missing/unset rationale). The strip can include the active mark as plain text and the node's deccy warnings:
 
 | Plain status text | Color | Meaning |
 | --- | --- | --- |
@@ -18,6 +18,7 @@ Immediately below the tab bar (and visible on **both** tabs when a node is selec
 | `drift <n>` | Amber warning | Node has `n` claimed files whose on-disk contents differ from the recorded claim digest. |
 | `unpinned <n>` | Amber warning | Connector has `n` pins with no recorded `at` digest. |
 | `dangling <n>` | Red danger | Connector has `n` pins pointing to a target ID that does not exist in `.deccy/nodes`. |
+| `orphan` | Amber warning | Node is not connected to the graph. |
 | `missing <n>` | Red danger | Node has `n` claimed files that cannot be read from disk. |
 | `missing rationale` | Red danger | Node's record points to a rationale file under `.deccy/` that is missing or unreadable. |
 | `no rationale` | Muted grey | Node has no rationale pointer set. |
@@ -38,21 +39,21 @@ Selecting a card populates the `Details` tab from top to bottom:
 
 1. **Title**: The node's full title, large (`(untitled)` when empty).
 2. **Status Strip**: The plain-text warnings described above, when present.
-3. **Kind/Type & Short ID**: `<kind> · <type>` (for example `decision · text`) and the abbreviated short ID.
-4. **ID & Copy Button**: The full 32-character node ID in monospace alongside a `copy` button (shortcut: `⌘c` on macOS, `Ctrl+C` on Linux/Windows). Copying places the full ID on the clipboard and shows `copied <short>` in the status bar for 2 seconds.
+3. **Kind/Type**: `<kind> · <type>` (for example `decision · text`); no separate short-ID row.
+4. **ID & Copy Button**: The full 32-character node ID shown once in monospace alongside a `copy` button (shortcut: `⌘c` on macOS, `Ctrl+C` on Linux/Windows). Copying places the full ID on the clipboard and shows `copied <short>` in the status bar for 2 seconds.
 5. **Digest**: The node's 64-character digest, truncated visually (not selectable).
 6. **`Claims <n>`**: Lists each file path claimed by the node:
    - Left-click a claim path to open the file in the built-in code editor on a plain working tree; in Compare, on a historical/revision basis, or for a node with accumulated provenance, it opens the claim's content diff in the centre viewer instead.
    - Right-click a claim path to open its context menu with `open in editor` and `copy claim path`.
    - If a claimed file has changed on disk or cannot be read, plain `drift` or `missing` text appears beside its path.
 7. **`Head <n>` and `Tail <n>` (Connectors Only)**: When a connector is selected, these sections list the abbreviated ID of every pinned target node alongside plain `stale`, `unpinned` or `dangling` status text. Decision nodes omit the `Head` and `Tail` sections.
-8. **Inline Findings**: When the node owns findings, a `findings` heading lists each finding line as plain mono text (amber for work items, red for problems).
+8. **Inline Findings**: Findings already summarized by the status strip or claim/pin rows (no rationale, missing rationale, orphan, missing claims) are omitted; remaining findings are deduplicated, drop the selected node's own full ID, abbreviate other node IDs, wrap inside the rail, and render as plain mono text (amber for work items, red for problems).
 
 The `type` in `<kind> · <type>` is the type string that `nodeColors` entries in `.deccy/settings.json` are keyed by (see [Configuration & Live Reloading](configuration.md#customizing-node-colors-nodecolors)).
 
 ### With a Revision Basis
 
-When the displayed basis is a revision (Compare's `to` side is a revision, or the primary history focus is a revision), the `actions ▾` menu replaces its action rows with the muted note: `this diff shows a revision — actions need the working tree` in Compare, or `the history overlay is showing a revision — return to the working tree first` on a historical history focus. The node's title, ID, claims, pins, findings and kind/type still appear in `Details`. On a revision basis, left-clicking a claim row or the `Rationale` tab's `edit` control opens the capped content diff in the centre viewer; the claim row's `open in editor` item, the card menu's `open claims in editor` / `open rationale in editor`, and an already-open editor still open or edit the working-tree file the path resolves to (or show a `could not read …` notice if the revision renamed it away). Leaving the revision basis restores the working-tree model and its actions. The card context menu's `ask agent (N)…` item is absent on a revision basis; it is available on a working-tree basis, including a working-tree comparison.
+When the displayed basis is a revision (Compare's `to` side is a revision, or the primary history focus is a revision), the `actions ▾` menu withholds its action rows and shows no description note. The node's title, ID, claims, pins, findings and kind/type still appear in `Details`. On a revision basis, left-clicking a claim row or the `Rationale` tab's `edit` control opens the capped content diff in the centre viewer; the claim row's `open in editor` item, the card menu's `open claims in editor` / `open rationale in editor`, and an already-open editor still open or edit the working-tree file the path resolves to (or show a `could not read …` notice if the revision renamed it away). Leaving the revision basis restores the working-tree model and its actions. The card context menu's `ask agent (N)…` item is absent on a revision basis; it is available on a working-tree basis, including a working-tree comparison.
 
 ---
 
@@ -105,7 +106,7 @@ Right-clicking elements in the graph or inspector opens quick-action context men
 
 ## Running CLI Actions
 
-All structural maintenance commands are executed by spawning the discovered `deccy` CLI binary as a subprocess with the store root as its working directory. Actions live in the toolbar's `actions ▾` menu; Compare and conflict mode are toolbar toggles and do not appear here. Actions require a working-tree basis: on a revision basis the action rows are replaced by the note described under [With a Revision Basis](#with-a-revision-basis). The `actions ▾` menu always ends with a divider, `expand all` and `collapse all` (disabled while Compare is open).
+All structural maintenance commands are executed by spawning the discovered `deccy` CLI binary as a subprocess with the store root as its working directory. Actions live in the toolbar's `actions ▾` menu; Compare and conflict mode are toolbar toggles and do not appear here. Actions require a working-tree basis: on a revision basis the action rows are withheld (no description note), as described under [With a Revision Basis](#with-a-revision-basis). The `actions ▾` menu always ends with a divider, `expand all` and `collapse all` (disabled while Compare is open).
 
 The `actions ▾` menu does not offer `ask agent`; the agent composer opens from the first item of the graph card right-click context menu (see [Agent Composer & Agent Drawer Tab](agent.md)). That item is offered on a working-tree basis only and stays clickable even without a configured agent so the composer can show the configuration error. While an agent is running, only the `deccy` CLI action rows are disabled (and UI-triggered `deccy` actions refused); the card menu's `ask agent (N)…` item stays clickable and the composer explains the running-agent blocker.
 
