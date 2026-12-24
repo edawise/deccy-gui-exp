@@ -259,16 +259,6 @@ fn graph_canvas(
         );
     }
 
-    let history_stacks: BTreeMap<String, usize> = {
-        let dag = state.history.dag();
-        state
-            .history
-            .stack_counts(&dag)
-            .iter()
-            .filter(|(_, count)| **count >= 2)
-            .map(|(node, count)| (node.clone(), *count))
-            .collect()
-    };
     let effective_expansion = state.effective_expansion();
     // Expandability is a graph-wide property: compute it once per view instead
     // of rebuilding adjacency for every card.
@@ -321,7 +311,6 @@ fn graph_canvas(
             expandable_set.contains(card.id.as_str()),
             &opacity_live,
             overlay.marks.get(card.id.as_str()).copied(),
-            history_stacks.get(&card.id).copied(),
             t,
         ));
     }
@@ -630,7 +619,6 @@ fn card_memo(
     expandable: bool,
     opacity: &Live<f32>,
     mark: Option<Mark>,
-    stack_count: Option<usize>,
     t: &Theme,
 ) -> El {
     let (short, title, face, accent) = card_face(card, model, t);
@@ -641,7 +629,6 @@ fn card_memo(
     (face as u8).hash(&mut head_hasher);
     expandable.hash(&mut head_hasher);
     expanded.hash(&mut head_hasher);
-    stack_count.hash(&mut head_hasher);
     let head_version = head_hasher.finish();
 
     let mut title_hasher = DefaultHasher::new();
@@ -673,7 +660,6 @@ fn card_memo(
                 accent,
                 expandable,
                 expanded,
-                stack_count,
                 t,
             )
         });
@@ -765,7 +751,6 @@ fn card_head(
     accent: Color,
     expandable: bool,
     expanded: bool,
-    stack_count: Option<usize>,
     t: &Theme,
 ) -> El {
     let caption = type_::MONO_CAPTION;
@@ -773,21 +758,6 @@ fn card_head(
     // Card faces carry the short id and title only: no kind glyphs.
     head = head.child(text(short).font(caption).color(accent));
     head = head.child(el().grow(1.0));
-    if let Some(count) = stack_count.filter(|count| *count >= 2) {
-        let stack_node = id.to_string();
-        head = head.child(
-            el().key(format!("history-stack-count:{}", id))
-                .px(3.0)
-                .radius(3.0)
-                .fill(t.surface_raised)
-                .hover_fill(t.hover)
-                .press_fill(t.pressed)
-                .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
-                    s.open_history_versions(&stack_node);
-                })
-                .child(text(format!("×{count}")).font(caption).color(t.warn)),
-        );
-    }
     if expandable {
         let expand_id = id.to_string();
         head = head.child(

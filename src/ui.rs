@@ -32,7 +32,6 @@ use std::rc::Rc;
 use rune::{col, el, row, Cx, El, KeyEvent, QuitResponse, Tx};
 
 use crate::app_state::AppState;
-use crate::model::Model;
 
 use theme::Theme;
 
@@ -113,36 +112,16 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     shell
 }
 
-/// Real store nodes in left-rail order that the graph currently draws, with
+/// Real store nodes in store order that the graph currently draws, with
 /// connectors dropped while they are hidden. This is the order selection
 /// operations and `j`/`k` walk.
 pub(crate) fn selectable_order(state: &AppState) -> Rc<Vec<String>> {
     state.cached_selectable_order()
 }
 
-/// Every real store node the rail would list if expansion did not hide any:
-/// store order, connectors dropped while evaluation is hidden.
-pub(crate) fn store_order(state: &AppState) -> Rc<Vec<String>> {
-    state.cached_store_order()
-}
-
 /// `selectable_order` narrowed by the search query and spotlight filters.
 pub(crate) fn visible_ids(state: &AppState) -> Rc<Vec<String>> {
     state.cached_visible_ids()
-}
-
-pub(crate) fn node_matches(model: &Model, id: &str, query: &str) -> bool {
-    let Some(node) = model.nodes.get(id) else {
-        return false;
-    };
-    node.id.to_lowercase().contains(query)
-        || node.short.to_lowercase().contains(query)
-        || node.title.to_lowercase().contains(query)
-        || node.kind_type.to_lowercase().contains(query)
-        || node
-            .claims
-            .iter()
-            .any(|claim| claim.path.to_lowercase().contains(query))
 }
 
 /// `AppSpec::on_key` entry point used by `main`.

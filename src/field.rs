@@ -21,12 +21,6 @@ impl Default for Field {
 }
 
 impl Field {
-    pub(crate) fn new(text: impl Into<String>) -> Self {
-        Self {
-            edit: TextEdit::new(text),
-        }
-    }
-
     pub(crate) fn text(&self) -> &str {
         &self.edit.text
     }

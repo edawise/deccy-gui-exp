@@ -23,7 +23,7 @@ use super::widgets::{button, section_heading, ButtonVariant};
 pub(crate) fn start(state: &mut AppState) -> Result<(), String> {
     if !state.can_mutate() {
         return Err(
-            "the history lens is showing a revision — return to the working tree first".to_string(),
+            "the history overlay is showing a revision — return to the working tree first".to_string(),
         );
     }
     let order = super::selectable_order(state);

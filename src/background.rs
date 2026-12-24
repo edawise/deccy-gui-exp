@@ -26,11 +26,10 @@ use crate::agent_run::{AgentEvent, AgentSession};
 use crate::agent_ui::{self, AgentStatus};
 use crate::app_state::{AppState, DrawerTab, TextDiffStatus, TextDiffView};
 use crate::diff_engine::{self, DiffRequest, DiffResult, DiffSide, TextDiff, MAX_TEXT_BYTES};
-use crate::history::{EdgeKey, RequestId};
-use crate::history_view::{history_rows, layer_from_result, side_from_revision, HistoryListing};
+use crate::history_view::{history_rows, HistoryListing};
 use crate::model::Model;
 use crate::revisions::{self, HistoryEntry, HistoryRef};
-use crate::watch::{self, Watcher};
+use crate::watch;
 
 /// The waker Rune hands to `AppSpec::setup`; cloneable and `Send + Sync`.
 pub(crate) type AppWaker = Waker;
@@ -68,7 +67,7 @@ pub(crate) struct DiffComputeResult {
 /// One answered file-level text diff for the centre viewer.
 pub(crate) struct DiffTextResult {
     pub(crate) generation: u64,
-    /// True when this answer belongs to the history lens' text map.
+    /// True when this answer belongs to the history overlay's text map.
     pub(crate) history: bool,
     pub(crate) node: String,
     pub(crate) path: String,
@@ -97,28 +96,14 @@ pub(crate) type DiffComputeLatest = Latest<DiffComputeResult>;
 pub(crate) type DiffTextLatest = Latest<DiffTextResult>;
 pub(crate) type ConflictLoadLatest = Latest<ConflictLoadResult>;
 
-/// One listing of revisions and named refs for the persistent history panel.
+/// One listing of revisions and named refs for the history overlay.
 pub(crate) struct HistoryListResult {
     pub(crate) generation: u64,
     pub(crate) entries: Result<Vec<HistoryEntry>, String>,
     pub(crate) refs: Vec<HistoryRef>,
 }
 
-/// One answered history lens comparison.
-pub(crate) struct HistoryLensResult {
-    pub(crate) generation: u64,
-    pub(crate) result: Result<DiffResult, String>,
-}
-
-/// One answered edge of an anchored history range.
-pub(crate) struct HistoryRangeAnswer {
-    pub(crate) request: RequestId,
-    pub(crate) edge: EdgeKey,
-    pub(crate) result: Result<DiffResult, String>,
-}
-
 pub(crate) type HistoryListLatest = Latest<HistoryListResult>;
-pub(crate) type HistoryLensLatest = Latest<HistoryLensResult>;
 pub(crate) type ConflictResolveLatest = Latest<ConflictResolveResult>;
 
 /// One background range answer for a selected branch's replay track.
@@ -206,7 +191,6 @@ pub(crate) fn setup(state: &mut AppState, waker: Waker) {
     state.diff_compute_latest.set_waker(waker.clone());
     state.diff_text_latest.set_waker(waker.clone());
     state.history_list_latest.set_waker(waker.clone());
-    state.history_lens_latest.set_waker(waker.clone());
     state.accumulated_latest.set_waker(waker.clone());
     state.conflict_load_latest.set_waker(waker.clone());
     state.conflict_resolve_latest.set_waker(waker.clone());
@@ -275,10 +259,10 @@ fn path_var() -> std::ffi::OsString {
 }
 
 // ---------------------------------------------------------------------------
-// History panel jobs
+// History listing jobs
 // ---------------------------------------------------------------------------
 
-/// List the repository's revisions and named refs for the history panel.
+/// List the repository's revisions and named refs for the history overlay.
 pub(crate) fn start_history_listing(state: &mut AppState) {
     let backend = state
         .model
@@ -457,145 +441,6 @@ fn apply_accumulated(state: &mut AppState, answer: AccumulatedResult) {
     state.touch_active_model();
     state.touch_overlay();
     state.rebuild_layout();
-}
-
-/// Compute the history lens' current comparison in the background.
-pub(crate) fn start_history_lens(state: &mut AppState) {
-    let root = state.root.clone();
-    let path = path_var();
-    let Some(lens) = state.history_lens.as_mut() else {
-        return;
-    };
-    state.history_lens_serial = state.history_lens_serial.wrapping_add(1);
-    let generation = state.history_lens_serial;
-    lens.generation = generation;
-    lens.loading = true;
-    lens.error = None;
-    let request = lens.request.clone();
-    let work = move |generation| HistoryLensResult {
-        generation,
-        result: diff_engine::compute(&root, &path, &request).map_err(|error| error.to_string()),
-    };
-    if state.waker.is_some() {
-        state.history_lens_latest.request(generation, work);
-    } else {
-        let answer = work(generation);
-        apply_history_lens(state, answer);
-    }
-}
-
-fn apply_history_lens(state: &mut AppState, answer: HistoryLensResult) {
-    state.apply_history_lens_answer(answer.generation, answer.result);
-}
-
-/// Prefetch every missing edge of an anchored history range, nearest focus first.
-pub(crate) fn start_history_range(state: &mut AppState) {
-    let dag = state.history.dag();
-    let missing: Vec<EdgeKey> = state
-        .history
-        .range_edges(&dag)
-        .iter()
-        .filter(|edge| {
-            !edge.parent().is_working_tree()
-                && !edge.child().is_working_tree()
-                && state.history.cached_layer(edge).is_none()
-        })
-        .cloned()
-        .collect();
-    if missing.is_empty() {
-        state.history_range_request = None;
-        state.history_range_rx = None;
-        return;
-    }
-    let Some(request) = state.history.request_for_range(&dag) else {
-        return;
-    };
-    if state.history_range_request == Some(request) && state.history_range_rx.is_some() {
-        return;
-    }
-    state.history_range_request = Some(request);
-    let root = state.root.clone();
-    let path = path_var();
-    let waker = state.waker.clone();
-    if waker.is_none() {
-        for edge in missing {
-            let ask = diff_engine::DiffRequest {
-                from: side_from_revision(edge.parent()),
-                to: side_from_revision(edge.child()),
-            };
-            let result =
-                diff_engine::compute(&root, &path, &ask).map_err(|error| error.to_string());
-            let answer = HistoryRangeAnswer {
-                request,
-                edge,
-                result,
-            };
-            apply_history_range(state, answer);
-        }
-        state.history_range_request = None;
-    } else {
-        let (tx, rx) = std::sync::mpsc::channel();
-        state.history_range_rx = Some(rx);
-        std::thread::spawn(move || {
-            for edge in missing {
-                let ask = diff_engine::DiffRequest {
-                    from: side_from_revision(edge.parent()),
-                    to: side_from_revision(edge.child()),
-                };
-                let result =
-                    diff_engine::compute(&root, &path, &ask).map_err(|error| error.to_string());
-                let answer = HistoryRangeAnswer {
-                    request,
-                    edge,
-                    result,
-                };
-                if tx.send(answer).is_err() {
-                    break;
-                }
-                if let Some(waker) = &waker {
-                    waker();
-                }
-            }
-        });
-    }
-}
-
-fn apply_history_range(state: &mut AppState, answer: HistoryRangeAnswer) {
-    if state.history_range_request != Some(answer.request) {
-        return;
-    }
-    match answer.result {
-        Ok(result) => {
-            let layer = layer_from_result(&answer.edge, &result);
-            let status = state.history.apply_answer(answer.request, layer);
-            if matches!(
-                status,
-                crate::history::CacheStatus::Inserted
-                    | crate::history::CacheStatus::Upgraded
-                    | crate::history::CacheStatus::Replaced
-                    | crate::history::CacheStatus::Unchanged
-            ) {
-                state
-                    .history
-                    .store_lens_result(answer.edge.clone(), std::rc::Rc::new(result));
-            }
-            let dag = state.history.dag();
-            let base = state.expansion.expanded().clone();
-            let revealed = state
-                .history
-                .reveal(&dag, &base, crate::history::RevealConfig::new(64))
-                .revealed;
-            state.set_history_auto(revealed);
-            state.refresh_history_display();
-            state.rebuild_layout();
-            state.follow_history_focus();
-        }
-        Err(error) => {
-            state
-                .history
-                .record_layer_failure(answer.request, answer.edge, &error);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1225,44 +1070,10 @@ pub(crate) fn poll(state: &mut AppState, now: f64, tx: &mut AppTx) -> bool {
         changed = true;
         tx.instant();
     }
-    if let Some(answer) = state.history_lens_latest.take() {
-        apply_history_lens(state, answer);
-        changed = true;
-        tx.instant();
-    }
     if let Some(answer) = state.accumulated_latest.take() {
         apply_accumulated(state, answer);
         changed = true;
         tx.instant();
-    }
-    {
-        let mut disconnected = false;
-        let answers: Vec<HistoryRangeAnswer> = match state.history_range_rx.as_ref() {
-            Some(rx) => {
-                let mut answers = Vec::new();
-                loop {
-                    match rx.try_recv() {
-                        Ok(answer) => answers.push(answer),
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
-                }
-                answers
-            }
-            None => Vec::new(),
-        };
-        for answer in answers {
-            apply_history_range(state, answer);
-            changed = true;
-            tx.instant();
-        }
-        if disconnected {
-            state.history_range_rx = None;
-            state.history_range_request = None;
-        }
     }
     if let Some(answer) = state.conflict_load_latest.take() {
         apply_conflict_load(state, answer);
@@ -1472,7 +1283,7 @@ pub(crate) fn start_action(state: &mut AppState, action: Action) {
         state.panels.toast = Some(if state.diff.open {
             "this diff shows a revision — actions need the working tree".to_string()
         } else {
-            "the history lens is showing a revision — return to the working tree first".to_string()
+            "the history overlay is showing a revision — return to the working tree first".to_string()
         });
         return;
     }
@@ -1558,9 +1369,6 @@ pub(crate) fn resolve_binary(explicit: Option<PathBuf>) -> Option<PathBuf> {
 pub(crate) fn run_channel() -> (Sender<Run>, Receiver<Run>) {
     std::sync::mpsc::channel()
 }
-
-/// The watcher handle type kept in [`AppState`].
-pub(crate) type StoreWatcher = Watcher;
 
 #[cfg(test)]
 mod tests {

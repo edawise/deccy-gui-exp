@@ -17,11 +17,11 @@ use crate::agent_run::{AgentLog, AgentSession};
 use crate::agent_ui::AgentStatus;
 use crate::background::{
     self, AccumulatedLatest, AgentStartLatest, AppWaker, ConflictLoadLatest, ConflictResolveLatest,
-    DefaultFromLatest, DiffComputeLatest, DiffTextLatest, HistoryLatest, HistoryLensLatest,
-    HistoryListLatest, ReloadLatest, ReloadResult, SharedReplaySnapshots,
+    DefaultFromLatest, DiffComputeLatest, DiffTextLatest, HistoryLatest, HistoryListLatest,
+    ReloadLatest, ReloadResult, SharedReplaySnapshots,
 };
 use crate::conflicts::{ConflictDocument, ConflictState, RegionChoice};
-use crate::diff_engine::{DiffLine, DiffRequest, DiffResult, DiffSide};
+use crate::diff_engine::{DiffLine, DiffResult, DiffSide};
 use crate::editor_state::EditorState;
 use crate::expansion::ExpansionState;
 use crate::field::Field;
@@ -30,10 +30,7 @@ use crate::graph_cache::{
     read_cache, write_cache, GraphCache, NeighbourhoodKey, SettingsKey, VisibleIdsKey, VisibleKey,
 };
 use crate::history::RevisionId;
-use crate::history_view::{
-    side_from_revision, HistoryListing, HistoryVersionEntry, HistoryVersions, HistoryView,
-    StackInfo,
-};
+use crate::history_view::{HistoryListing, HistoryView};
 use crate::layout::{self, Layout};
 use crate::model::{Level, Model, VisNode};
 use crate::replay::{AccumulatedView, ReplaySelection};
@@ -73,8 +70,6 @@ pub(crate) struct GraphState {
     pub(crate) positions: std::collections::BTreeMap<String, (f32, f32)>,
     /// In-progress marquee rectangle `[x, y, w, h]` in canvas points.
     pub(crate) marquee: Option<[f32; 4]>,
-    pub(crate) hide_connectors: bool,
-    pub(crate) hide_evaluation: bool,
     pub(crate) focused: Option<String>,
 }
 
@@ -91,8 +86,6 @@ impl Default for GraphState {
             pane_size: None,
             positions: std::collections::BTreeMap::new(),
             marquee: None,
-            hide_connectors: false,
-            hide_evaluation: false,
             focused: None,
         }
     }
@@ -135,22 +128,6 @@ pub(crate) struct TextDiffView {
 pub(crate) enum Basis {
     WorkingTree,
     Revision(String),
-}
-
-/// The history lens' own comparison state. Compare keeps `DiffState`; the two
-/// are separate so moving the history cursor never retargets an open Compare.
-pub(crate) struct HistoryLens {
-    pub(crate) request: DiffRequest,
-    pub(crate) result: Option<DiffResult>,
-    pub(crate) error: Option<String>,
-    pub(crate) loading: bool,
-    pub(crate) generation: u64,
-    pub(crate) display_model: Option<Model>,
-    pub(crate) text: Option<TextDiffView>,
-    pub(crate) text_generation: u64,
-    /// Whether the lens' async answer should recentre the graph (initial
-    /// startup listing never pans the first frame).
-    pub(crate) follow: bool,
 }
 
 /// Diff pane state: the requested sides, the history list and the last answered
@@ -409,7 +386,6 @@ pub(crate) struct TerminalState {
 /// and every pane's state. Fields are extended by later UI phases.
 pub(crate) struct AppState {
     pub(crate) root: PathBuf,
-    pub(crate) deccy_bin: Option<PathBuf>,
     /// `deccy` resolved at startup from the flag, `$DECCY_BIN`, then `PATH`.
     pub(crate) resolved_bin: Option<PathBuf>,
     pub(crate) model: Option<Model>,
@@ -455,7 +431,6 @@ pub(crate) struct AppState {
     /// The normal-view history text diff viewer.
     pub(crate) history_text: Option<TextDiffView>,
     pub(crate) history_text_generation: u64,
-    pub(crate) history_lens: Option<HistoryLens>,
     pub(crate) history_auto: BTreeSet<String>,
     /// Cards the user collapsed while they were expanded only by the temporary
     /// history reveal. Subtracted from `effective_expansion`, never from the
@@ -467,14 +442,8 @@ pub(crate) struct AppState {
     pub(crate) active_model_rev: u64,
     /// Derived graph visibility/order/adjacency/search caches.
     pub(crate) graph_cache: RefCell<GraphCache>,
-    pub(crate) history_versions: Option<HistoryVersions>,
-    pub(crate) history_lens_serial: u64,
-    pub(crate) history_request: Option<crate::history::RequestId>,
-    pub(crate) history_range_request: Option<crate::history::RequestId>,
-    pub(crate) history_range_rx: Option<Receiver<crate::background::HistoryRangeAnswer>>,
     pub(crate) history_list_generation: u64,
     /// Branch filter text field for the history panel.
-    pub(crate) history_branch_edit: Field,
     /// The generation whose model was actually applied last. Caches keyed on
     /// store content use this, never the request generation, so an in-flight
     /// reload cannot populate them from the old model under the new number.
@@ -493,9 +462,8 @@ pub(crate) struct AppState {
     pub(crate) diff_default_latest: DefaultFromLatest,
     pub(crate) diff_compute_latest: DiffComputeLatest,
     pub(crate) diff_text_latest: DiffTextLatest,
-    /// Latest-wins slots for the persistent history listing and lens compute.
+    /// Latest-wins slot for the history listing.
     pub(crate) history_list_latest: HistoryListLatest,
-    pub(crate) history_lens_latest: HistoryLensLatest,
     /// Latest-wins slots for conflict document loads and resolutions.
     pub(crate) conflict_load_latest: ConflictLoadLatest,
     pub(crate) conflict_resolve_latest: ConflictResolveLatest,
@@ -527,7 +495,6 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            deccy_bin: None,
             resolved_bin: None,
             model: None,
             load_error: None,
@@ -564,19 +531,12 @@ impl Default for AppState {
             replay_snapshots: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
             history_text: None,
             history_text_generation: 0,
-            history_lens: None,
             history_auto: BTreeSet::new(),
             history_collapsed: BTreeSet::new(),
             history_auto_rev: 0,
             active_model_rev: 0,
             graph_cache: RefCell::new(GraphCache::default()),
-            history_versions: None,
-            history_lens_serial: 0,
-            history_request: None,
-            history_range_request: None,
-            history_range_rx: None,
             history_list_generation: 0,
-            history_branch_edit: Field::default(),
             applied_generation: 0,
             watcher: None,
             watch_rx: None,
@@ -588,7 +548,6 @@ impl Default for AppState {
             diff_compute_latest: DiffComputeLatest::default(),
             diff_text_latest: DiffTextLatest::default(),
             history_list_latest: HistoryListLatest::default(),
-            history_lens_latest: HistoryLensLatest::default(),
             conflict_load_latest: ConflictLoadLatest::default(),
             conflict_resolve_latest: ConflictResolveLatest::default(),
             agent_start_latest: AgentStartLatest::default(),
@@ -629,7 +588,6 @@ impl AppState {
         let resolved_bin = background::resolve_binary(deccy_bin.clone());
         let mut state = Self {
             root,
-            deccy_bin,
             resolved_bin,
             run_tx: Some(run_tx),
             settings_tx: Some(settings_tx),
@@ -643,6 +601,7 @@ impl AppState {
 
     /// Synchronous history bootstrap for waker-less unit tests; the real app
     /// starts the same work asynchronously from `background::setup`.
+    #[allow(dead_code)]
     pub(crate) fn bootstrap_history(&mut self) {
         if matches!(self.history.listing(), HistoryListing::Idle) {
             crate::background::start_history_listing(self);
@@ -748,6 +707,7 @@ impl AppState {
         self.history_working_copy_index = None;
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_history_auto(&mut self, revealed: BTreeSet<String>) {
         let collapsed: BTreeSet<String> = self
             .history_collapsed
@@ -971,15 +931,6 @@ impl AppState {
             self.diff.result.as_ref()
         } else {
             None
-        }
-    }
-
-    /// The accumulated union of the selected branches' replay ranges.
-    pub(crate) fn accumulated_view(&self) -> Option<&AccumulatedView> {
-        if self.diff.open {
-            None
-        } else {
-            self.accumulated.as_ref()
         }
     }
 
@@ -1553,21 +1504,12 @@ impl AppState {
         }
     }
 
-    // -- history lens ------------------------------------------------------
+    // -- history overlay state ---------------------------------------------
 
-    /// The persistent history panel state.
+    /// The history listing/cache state shared with the history overlay.
+    #[allow(dead_code)]
     pub(crate) fn history(&self) -> &HistoryView {
         &self.history
-    }
-
-    /// The persistent history panel state, mutably.
-    pub(crate) fn history_mut(&mut self) -> &mut HistoryView {
-        &mut self.history
-    }
-
-    /// Whether Compare is explicitly open. The history lens is not Compare.
-    pub(crate) fn compare_open(&self) -> bool {
-        self.diff.open
     }
 
     /// Open Compare without toggling an already open comparison closed.
@@ -1577,205 +1519,10 @@ impl AppState {
         }
     }
 
-    /// Close Compare, leaving the history panel mounted and focused.
-    pub(crate) fn close_compare(&mut self) {
-        if self.diff.open {
-            self.close_diff();
-        }
-    }
-
     /// The temporary reveal paths the history focus adds over the base expansion.
+    #[allow(dead_code)]
     pub(crate) fn history_auto_expansion(&self) -> BTreeSet<String> {
         self.history_auto.clone()
-    }
-
-    /// One node's history stack in the current contributed state.
-    pub(crate) fn history_stack(&self, node: &str) -> Option<StackInfo> {
-        self.history.stack_info(&self.history.dag(), node)
-    }
-
-    /// Open the read-only Versions rail for `node` without moving the cursor.
-    pub(crate) fn open_history_versions(&mut self, node: &str) {
-        let Some(info) = self.history_stack(node) else {
-            return;
-        };
-        let branch_of = |revision: &RevisionId| match revision {
-            RevisionId::Commit(id) => match self.history.listing() {
-                HistoryListing::Ready(rows) => rows
-                    .iter()
-                    .find(|row| row.revision == *id)
-                    .map(|row| row.branch.clone())
-                    .or_else(|| self.history.selection().primary().map(str::to_string))
-                    .unwrap_or_default(),
-                _ => self
-                    .history
-                    .selection()
-                    .primary()
-                    .map(str::to_string)
-                    .unwrap_or_default(),
-            },
-            RevisionId::WorkingTree => "working tree".to_string(),
-        };
-        let entries = info
-            .versions
-            .iter()
-            .map(|version| HistoryVersionEntry {
-                branch: branch_of(&version.origin),
-                revision: version.origin.clone(),
-                digest: version.digest.clone(),
-            })
-            .collect();
-        self.history_versions = Some(HistoryVersions {
-            node: node.to_string(),
-            entries,
-            selected: Vec::new(),
-        });
-    }
-
-    /// The Versions rail, when one is open.
-    pub(crate) fn history_versions(&self) -> Option<&HistoryVersions> {
-        self.history_versions.as_ref()
-    }
-
-    /// Select one row in the Versions rail (toggling it).
-    pub(crate) fn select_history_version(&mut self, index: usize) {
-        let Some(rail) = self.history_versions.as_mut() else {
-            return;
-        };
-        if index >= rail.entries.len() {
-            return;
-        }
-        if let Some(position) = rail.selected.iter().position(|selected| *selected == index) {
-            rail.selected.remove(position);
-        } else {
-            rail.selected.push(index);
-        }
-    }
-
-    /// Open an explicit Compare of two Versions rows; the history cursor stays put.
-    pub(crate) fn compare_history_versions(&mut self, from: usize, to: usize) {
-        let Some(rail) = self.history_versions.as_ref() else {
-            return;
-        };
-        let (Some(from), Some(to)) = (rail.entries.get(from), rail.entries.get(to)) else {
-            return;
-        };
-        let from_side = side_from_revision(&from.revision);
-        let to_side = side_from_revision(&to.revision);
-        self.start_compare_sides(from_side, to_side);
-    }
-
-    /// Whether the Versions rail can compare `index` with the history focus.
-    pub(crate) fn can_compare_history_version_with_focus(&self, index: usize) -> bool {
-        let Some(rail) = self.history_versions.as_ref() else {
-            return false;
-        };
-        let Some(entry) = rail.entries.get(index) else {
-            return false;
-        };
-        entry.revision != self.history.focus()
-    }
-
-    /// Open an explicit Compare of one Versions row with the history focus.
-    pub(crate) fn compare_history_version_with_focus(&mut self, index: usize) {
-        if !self.can_compare_history_version_with_focus(index) {
-            return;
-        }
-        let Some(entry) = self
-            .history_versions
-            .as_ref()
-            .and_then(|rail| rail.entries.get(index))
-            .cloned()
-        else {
-            return;
-        };
-        let focus = self.history.focus();
-        self.start_compare_sides(
-            side_from_revision(&entry.revision),
-            side_from_revision(&focus),
-        );
-    }
-
-    /// Open Compare with explicit sides, cancelling any pending default resolution.
-    fn start_compare_sides(&mut self, from: DiffSide, to: DiffSide) {
-        self.open_diff();
-        self.diff.resolve_default = false;
-        self.diff.default_generation += 1;
-        self.diff.from = from;
-        self.diff.to = to;
-        self.diff.text = None;
-        self.diff.text_generation += 1;
-        background::start_diff_compute(self);
-    }
-
-    /// Affected paths in the current history range, metadata only.
-    pub(crate) fn history_paths(&self) -> Rc<Vec<crate::history_view::HistoryPath>> {
-        self.history.range_paths(&self.history.dag())
-    }
-
-    /// Select and reveal the node behind one affected path, then open its lazy
-    /// text-diff viewer. The history cursor is untouched.
-    pub(crate) fn select_history_path(&mut self, path: &str) {
-        let Some(entry) = self
-            .history_paths()
-            .iter()
-            .find(|entry| entry.path == path)
-            .cloned()
-        else {
-            return;
-        };
-        let next_expansion = self.model.as_ref().map(|model| {
-            let base = self.expansion.clone();
-            let mut targets = BTreeSet::new();
-            targets.insert(entry.node.clone());
-            crate::expansion::reveal_for_search(model, &base, &targets)
-        });
-        if let Some(next) = next_expansion {
-            self.expansion = next;
-        }
-        self.rebuild_layout();
-        let order = crate::ui::selectable_order(self);
-        if order.iter().any(|candidate| candidate == &entry.node) {
-            self.selection.select_only(&entry.node, &order);
-            self.graph.focused = Some(entry.node.clone());
-        }
-        background::start_diff_text(self, &entry.node, &entry.path, &entry.path);
-        self.refresh_rationale_cache();
-    }
-
-    /// Collapse or expand the persistent history panel.
-    pub(crate) fn toggle_history_panel(&mut self) {
-        self.history.toggle_collapsed();
-    }
-
-    /// Select a branch (and its head) in the history panel.
-    pub(crate) fn select_history_branch(&mut self, branch: &str, head: &str) {
-        if self.history.select_branch(branch, head) {
-            self.apply_history_focus();
-        }
-    }
-
-    /// Auto-select the initial branch from the first async listing without
-    /// recentring the graph underneath the user.
-    pub(crate) fn select_history_branch_initial(&mut self, branch: &str, head: &str) {
-        if self.history.select_branch(branch, head) {
-            self.apply_history_focus_with_follow(false);
-        }
-    }
-
-    /// Move the history focus to one revision and apply its lens.
-    pub(crate) fn focus_history_revision(&mut self, branch: &str, revision: &str) {
-        if self.history.focus_revision(branch, revision) {
-            self.apply_history_focus();
-        }
-    }
-
-    /// Return the history focus to the working tree and drop the temporary reveal.
-    pub(crate) fn focus_history_working_tree(&mut self) {
-        if let Some(branch) = self.history.selection().primary().map(str::to_string) {
-            self.history.focus_working_tree(&branch);
-        }
-        self.apply_history_focus();
     }
 
     /// Step the primary replay focus to the previous revision position.
@@ -1790,114 +1537,6 @@ impl AppState {
         if self.replay.step_primary_focus(1) {
             self.replay_changed();
         }
-    }
-
-    /// Pin an anchor at the focus' first parent, or clear the pinned anchor.
-    pub(crate) fn toggle_history_anchor(&mut self) {
-        let Some(branch) = self.history.selection().primary().map(str::to_string) else {
-            return;
-        };
-        let anchored = self
-            .history
-            .selection()
-            .cursor(&branch)
-            .and_then(|cursor| cursor.anchor())
-            .is_some();
-        if anchored {
-            self.history.clear_anchor(&branch);
-        } else {
-            let anchor = match self.history.focus() {
-                RevisionId::Commit(revision) => self
-                    .history
-                    .dag()
-                    .parents(&revision)
-                    .and_then(|parents| parents.first().cloned())
-                    .map(|id| RevisionId::commit(&id)),
-                RevisionId::WorkingTree => self
-                    .history
-                    .selection()
-                    .cursor(&branch)
-                    .map(|cursor| cursor.head())
-                    .filter(|head| !head.is_empty())
-                    .map(RevisionId::commit),
-            };
-            if let Some(anchor) = anchor {
-                self.history.set_anchor(&branch, anchor);
-            }
-        }
-        self.apply_history_focus();
-    }
-
-    /// Toggle whether the panel follows the primary cursor.
-    pub(crate) fn toggle_history_follow(&mut self) {
-        self.history.toggle_follow();
-        if self.history.follows() {
-            self.follow_history_focus();
-        }
-    }
-
-    /// Toggle layer markers. Presentation only.
-    pub(crate) fn toggle_history_layers(&mut self) {
-        self.history.toggle_layers();
-    }
-
-    /// Toggle origin/provenance labels. Presentation only.
-    pub(crate) fn toggle_history_origins(&mut self) {
-        self.history.toggle_origins();
-    }
-
-    /// Open or close the history branch picker.
-    pub(crate) fn toggle_history_branch_picker(&mut self) {
-        self.history.toggle_branch_picker();
-    }
-
-    /// Clear the branch filter and its input, restoring every branch.
-    pub(crate) fn clear_history_branch_filter(&mut self) {
-        self.history.set_branch_filter("");
-        self.history_branch_edit.clear();
-    }
-
-    /// The node the history lens most wants on screen.
-    pub(crate) fn history_follow_target(&self) -> Option<String> {
-        let marked = self
-            .active_result()
-            .and_then(|result| {
-                result.marks.keys().find(|id| {
-                    self.model
-                        .as_ref()
-                        .is_some_and(|model| model.nodes.contains_key(*id))
-                })
-            })
-            .cloned();
-        marked.or_else(|| self.selection.primary().map(str::to_string))
-    }
-
-    /// Keep the focused/change node centred while follow is on.
-    pub(crate) fn follow_history_focus(&mut self) -> bool {
-        if !self.history.follows() {
-            return false;
-        }
-        let Some(pane) = self.graph.pane_size else {
-            return false;
-        };
-        let Some(target) = self.history_follow_target() else {
-            return false;
-        };
-        let Some(layout) = self.layout.as_ref() else {
-            return false;
-        };
-        let Some(rect) = layout
-            .cards
-            .iter()
-            .find(|card| card.id == target)
-            .map(|card| card.rect)
-        else {
-            return false;
-        };
-        let base = self.camera_viewport(pane);
-        let centred = base.centred_on(&rect, pane);
-        self.set_camera(centred);
-        true
     }
 
     // -- replay selection and accumulated diff ----------------------------
@@ -2231,29 +1870,6 @@ impl AppState {
         self.replay
             .primary_track()
             .is_some_and(|track| track.base_overridden)
-    }
-
-    /// Retired single-edge lens answer path (kept as a no-op for old callers).
-    pub(crate) fn apply_history_lens_answer(
-        &mut self,
-        _generation: u64,
-        _outcome: Result<DiffResult, String>,
-    ) {
-    }
-
-    /// Compatibility shim for older call sites; the replay selection owns focus
-    /// and the accumulated diff now.
-    pub(crate) fn apply_history_focus(&mut self) {
-        self.replay_changed();
-    }
-
-    fn apply_history_focus_with_follow(&mut self, _follow: bool) {
-        self.replay_changed();
-    }
-
-    /// Recompute the history display model (normal view uses the replay sync).
-    pub(crate) fn refresh_history_display(&mut self) {
-        self.sync_replay_state();
     }
 
     /// The version stack of the selected conflict, when conflict mode owns the

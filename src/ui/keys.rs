@@ -128,8 +128,9 @@ pub fn on_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-/// Escape priority: menus, then search, then selection. Modals and the agent
-/// composer have their own `modal`/`on_escape` dismissal.
+/// Escape priority: editor, text viewer, conflict workspace, menus, search,
+/// then selection. Modals and the agent composer have their own
+/// `modal`/`on_escape` dismissal.
 fn escape(state: &mut AppState, tx: &mut Tx) -> bool {
     // An in-flight marquee never survives an escape.
     state.graph.marquee = None;
@@ -163,13 +164,6 @@ fn escape(state: &mut AppState, tx: &mut Tx) -> bool {
     if state.panels.actions_open || state.panels.filters_open {
         state.panels.actions_open = false;
         state.panels.filters_open = false;
-        return true;
-    }
-    if state.history.branch_picker_open() {
-        state.history.close_branch_picker();
-        if tx.text_focused() {
-            tx.blur();
-        }
         return true;
     }
     if !state.panels.search.is_empty() || tx.text_focused() {

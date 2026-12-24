@@ -1059,6 +1059,7 @@ pub fn layout_by_type_with_visible(
 /// stay exactly the flow ranks and form aligned horizontal bands across lanes.
 /// Edges carry a full orthogonal `path` routed through inter-rank gaps and
 /// inter-lane gutters (forward) or around the outside of all lanes (back/cycle).
+#[allow(dead_code)]
 pub fn layout_by_type(model: &Model, hide: bool) -> Layout {
     layout_by_type_filtered(model, hide, None)
 }
@@ -1802,6 +1803,7 @@ pub fn layout_by_type_clusters_with_visible(
     layout_by_type_clusters_filtered(model, hide, Some(visible))
 }
 
+#[allow(dead_code)]
 pub fn layout_by_type_clusters(model: &Model, hide: bool) -> Layout {
     let layout = layout_by_type_clusters_filtered(model, hide, None);
     // The projection is built from Lane records (each with its kind_type and

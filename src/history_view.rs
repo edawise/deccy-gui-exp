@@ -1,26 +1,18 @@
-//! The persistent history panel and the graph history lens it drives.
+//! History listing/range cache and derived views for the history overlay.
 //!
-//! [`HistoryView`] owns the panel's presentation state (collapsed or not), the
-//! revision listing, the per-branch cursors and the progressive change-layer
-//! cache. The pure revision/version logic lives in [`crate::history`]; this
-//! module only composes it into the state the graph UI reads.
-//!
-//! The history lens is deliberately separate from Compare: it needs no
-//! the Compare state (`DiffState`) and never retargets an open comparison. A
-//! focus change asks for one `parent -> focus` layer, a cached edge answers
-//! without a new compute, and a superseded answer is rejected. Temporary
-//! reveal paths are composed over the user's base expansion, never written
-//! into it.
+//! [`HistoryView`] owns the listed timeline, per-branch cursors, the
+//! progressive change-layer cache and memoized range/composed views. The pure
+//! revision/version logic lives in [`crate::history`]; this module composes it
+//! into the state the graph UI reads.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
-use crate::diff_engine::{DiffResult, DiffSide, Mark};
 use crate::history::{
-    compose_range, reveal_for_changes, BranchCursor, CacheStatus, ChangeKind, ChangeLayer,
-    Coverage, EdgeKey, HistoryCache, HistoryDag, HistorySelection, LayerCache, NodeVersion,
-    RequestId, RevealConfig, RevealResult, RevisionId, VersionState, WorkingTreeKey,
+    compose_range, BranchCursor, CacheStatus, ChangeKind, ChangeLayer, Coverage, EdgeKey,
+    HistoryCache, HistoryDag, HistorySelection, LayerCache, NodeVersion, RequestId, RevisionId,
+    VersionState, WorkingTreeKey,
 };
 
 /// One row of the listed revision timeline.
@@ -58,7 +50,8 @@ pub(crate) enum HistoryListing {
     Failed(String),
 }
 
-/// Which version the history lens is showing.
+/// Which version the history focus is showing.
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HistoryScope {
     /// The live working tree, where mutations are allowed.
@@ -67,6 +60,7 @@ pub(crate) enum HistoryScope {
     Revision(RevisionId),
 }
 
+#[allow(dead_code)]
 impl HistoryScope {
     /// Whether this scope is the live working tree.
     pub fn is_working_tree(&self) -> bool {
@@ -75,6 +69,7 @@ impl HistoryScope {
 }
 
 /// How much of a range's edges have been answered.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RangeCoverage {
     /// Some edge is still missing, so the counts may grow.
@@ -90,6 +85,7 @@ pub(crate) struct RangeProgress {
     pub total: usize,
 }
 
+#[allow(dead_code)]
 impl RangeProgress {
     /// Whether every edge in the range is cached.
     pub fn is_complete(&self) -> bool {
@@ -115,81 +111,6 @@ pub(crate) struct StackInfo {
     pub current: usize,
 }
 
-impl StackInfo {
-    /// The version on the front card: the primary focus's occurrence.
-    pub fn front(&self) -> Option<&NodeVersion> {
-        self.versions.get(self.current)
-    }
-
-    /// The shared version-stack model the history cards and conflict resolution
-    /// both render: one entry per version, fronted by the current one.
-    pub fn model(&self) -> VersionStackModel {
-        VersionStackModel {
-            subject: self.node.clone(),
-            entries: self
-                .versions
-                .iter()
-                .map(|version| VersionStackEntry {
-                    label: short(&version.digest, 8).to_string(),
-                    detail: revision_text(&version.origin),
-                    digest: version.digest.clone(),
-                    absent: false,
-                })
-                .collect(),
-            current: self.current,
-        }
-    }
-}
-
-/// One version in a shared stack: its own label, where it came from, its content
-/// identity and whether the VCS reports it absent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct VersionStackEntry {
-    pub label: String,
-    pub detail: String,
-    pub digest: String,
-    pub absent: bool,
-}
-
-/// The one version-stack model shared by the history cards and conflict
-/// resolution. `subject` is the node id for history and the path (or node) for a
-/// conflict; `current` is the front entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct VersionStackModel {
-    pub subject: String,
-    pub entries: Vec<VersionStackEntry>,
-    pub current: usize,
-}
-
-impl VersionStackModel {
-    /// The entry on the front card.
-    pub fn front(&self) -> Option<&VersionStackEntry> {
-        self.entries.get(self.current)
-    }
-
-    /// Whether the stack has no versions at all.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
-
-/// The display text of a revision: its commit id, or the working-tree name.
-fn revision_text(revision: &RevisionId) -> String {
-    match revision {
-        RevisionId::Commit(id) => id.clone(),
-        RevisionId::WorkingTree => "working tree".to_string(),
-    }
-}
-
-/// The short display text of a revision: an abbreviated commit id, or the full
-/// working-tree name (which is not a commit to abbreviate).
-fn short_revision_text(revision: &RevisionId) -> String {
-    match revision {
-        RevisionId::Commit(id) => short(id, 8).to_string(),
-        RevisionId::WorkingTree => "working tree".to_string(),
-    }
-}
-
 /// One affected path in the current range: metadata only, never file text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HistoryPath {
@@ -198,46 +119,9 @@ pub(crate) struct HistoryPath {
     pub kind: ChangeKind,
 }
 
-/// One version row in the Versions rail.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HistoryVersionEntry {
-    pub branch: String,
-    pub revision: RevisionId,
-    pub digest: String,
-}
-
-/// The Versions rail for one node.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HistoryVersions {
-    pub node: String,
-    pub entries: Vec<HistoryVersionEntry>,
-    pub selected: Vec<usize>,
-}
-
-impl HistoryVersions {
-    /// The branch and commit of one entry: `<branch> · <commit>`.
-    pub fn entry_label(&self, index: usize) -> Option<String> {
-        let entry = self.entries.get(index)?;
-        let revision = short_revision_text(&entry.revision);
-        if entry.branch.is_empty() {
-            Some(revision)
-        } else {
-            Some(format!("{} · {revision}", entry.branch))
-        }
-    }
-
-    /// Which change introduced one entry: `introduced in <commit>`.
-    pub fn introduced_in(&self, index: usize) -> Option<String> {
-        let entry = self.entries.get(index)?;
-        Some(format!(
-            "introduced in {}",
-            short_revision_text(&entry.revision)
-        ))
-    }
-}
-
 /// Lazily computed DAG-dependent derived values, valid for one derived revision
 /// and the content fingerprint of any DAG passed from outside the view.
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 struct DagMemo {
     rev: Option<u64>,
@@ -250,13 +134,13 @@ struct DagMemo {
     range_paths: Option<Rc<Vec<HistoryPath>>>,
     contributed: Option<Rc<VersionState>>,
     stack_infos: BTreeMap<String, Option<StackInfo>>,
-    stack_counts: Option<Rc<BTreeMap<String, usize>>>,
     lens_marks: Option<Rc<BTreeMap<String, ChangeKind>>>,
 }
 
 /// Lazily computed derived values keyed by an internal revision bumped on every
 /// mutation that can affect history reads (listing, layers, cursors, filter,
 /// working-tree key).
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 struct DerivedMemo {
     rev: Option<u64>,
@@ -267,14 +151,10 @@ struct DerivedMemo {
 }
 
 /// The persistent history panel's state and the lens state derived from it.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct HistoryView {
-    collapsed: bool,
-    follow: bool,
     branch_filter: String,
-    branch_picker: bool,
-    shows_layers: bool,
-    shows_origins: bool,
     listing: HistoryListing,
     dag: Rc<HistoryDag>,
     /// Bumped whenever anything affecting a derived read changes.
@@ -282,7 +162,6 @@ pub(crate) struct HistoryView {
     derived: RefCell<DerivedMemo>,
     selection: HistorySelection,
     cache: HistoryCache,
-    pending: Option<RequestId>,
     /// The one generation covering the current range's missing edges, with the
     /// range bounds it was issued for so a repeated seek reuses it and a focus
     /// change supersedes it.
@@ -304,62 +183,27 @@ pub(crate) struct HistoryView {
     /// to exactly one range generation, so a late answer or an abandoned range
     /// can neither read nor clear another generation's errors.
     range_errors_owner: Option<(RequestId, Option<RevisionId>, RevisionId)>,
-    /// Full answered lens results by edge, kept beside the compact layer cache so a
-    /// cached cursor move can restore the marks and model without a recompute.
-    lens_results: BTreeMap<EdgeKey, Rc<DiffResult>>,
-    /// The working-tree lens results by edge, for the current generation.
-    /// Working-tree content is generation- and head-scoped, so a bump drops
-    /// these with the cached layers and a different head never reads another
-    /// head's answer.
-    working_results: BTreeMap<EdgeKey, (WorkingTreeKey, Rc<DiffResult>)>,
 }
 
+#[allow(dead_code)]
 impl HistoryView {
     /// An expanded panel with nothing selected and no listing yet.
     pub fn new() -> Self {
         HistoryView {
-            collapsed: false,
-            follow: true,
             branch_filter: String::new(),
-            branch_picker: false,
-            shows_layers: true,
-            shows_origins: true,
             listing: HistoryListing::Idle,
             dag: Rc::new(HistoryDag::new()),
             derived_rev: 0,
             derived: RefCell::new(DerivedMemo::default()),
             selection: HistorySelection::new(),
             cache: HistoryCache::new(),
-            pending: None,
             range_pending: None,
             range_answers: BTreeMap::new(),
             range_answers_bounds: None,
             range_edges: Vec::new(),
             range_errors: BTreeMap::new(),
             range_errors_owner: None,
-            lens_results: BTreeMap::new(),
-            working_results: BTreeMap::new(),
         }
-    }
-
-    /// Whether the panel is collapsed to its header.
-    pub fn is_collapsed(&self) -> bool {
-        self.collapsed
-    }
-
-    /// Collapse or expand the panel; the focus and cache are untouched.
-    pub fn toggle_collapsed(&mut self) {
-        self.collapsed = !self.collapsed;
-    }
-
-    /// Whether the panel follows the primary cursor.
-    pub fn follows(&self) -> bool {
-        self.follow
-    }
-
-    /// Toggle following the primary cursor.
-    pub fn toggle_follow(&mut self) {
-        self.follow = !self.follow;
     }
 
     /// The current listing state.
@@ -482,11 +326,6 @@ impl HistoryView {
         value
     }
 
-    /// The branch filter text.
-    pub fn branch_filter(&self) -> &str {
-        &self.branch_filter
-    }
-
     /// Set the branch filter. Matching is case-insensitive substring.
     pub fn set_branch_filter(&mut self, filter: &str) {
         if self.branch_filter != filter {
@@ -524,41 +363,6 @@ impl HistoryView {
         value
     }
 
-    /// Whether the branch picker is open.
-    pub fn branch_picker_open(&self) -> bool {
-        self.branch_picker
-    }
-
-    /// Open or close the branch picker.
-    pub fn toggle_branch_picker(&mut self) {
-        self.branch_picker = !self.branch_picker;
-    }
-
-    /// Close the branch picker.
-    pub fn close_branch_picker(&mut self) {
-        self.branch_picker = false;
-    }
-
-    /// Whether layer markers are shown.
-    pub fn shows_layers(&self) -> bool {
-        self.shows_layers
-    }
-
-    /// Toggle layer markers. Presentation only: no state is recomputed.
-    pub fn toggle_layers(&mut self) {
-        self.shows_layers = !self.shows_layers;
-    }
-
-    /// Whether origin/provenance labels are shown.
-    pub fn shows_origins(&self) -> bool {
-        self.shows_origins
-    }
-
-    /// Toggle origin/provenance labels. Presentation only: no state is recomputed.
-    pub fn toggle_origins(&mut self) {
-        self.shows_origins = !self.shows_origins;
-    }
-
     /// The selected branches, primary first and the rest sorted by name.
     pub fn selected_branches(&self) -> Vec<&str> {
         let mut branches = Vec::new();
@@ -567,11 +371,6 @@ impl HistoryView {
         }
         branches.extend(self.selection.secondary());
         branches
-    }
-
-    /// The branch cursors.
-    pub fn selection(&self) -> &HistorySelection {
-        &self.selection
     }
 
     /// The primary cursor's focus, the working tree by default.
@@ -742,28 +541,6 @@ impl HistoryView {
         }
     }
 
-    /// The lens edges without a cached answer yet.
-    pub fn pending_edges(&self, dag: &HistoryDag) -> Vec<EdgeKey> {
-        self.cache.missing(&self.lens_edges(dag))
-    }
-
-    /// Start one compute for the current focus when an edge is missing. A cache
-    /// hit starts nothing, so re-selecting a computed focus is free.
-    pub fn request_for_focus(&mut self, dag: &HistoryDag) -> Option<RequestId> {
-        let pending = self.pending_edges(dag);
-        if pending.is_empty() {
-            // `pending` only tracks in-flight work; it is not an input to any
-            // DAG-derived memo, so clearing it need not invalidate them.
-            self.pending = None;
-            return None;
-        }
-        let request = self.cache.request();
-        if self.pending != Some(request) {
-            self.pending = Some(request);
-        }
-        Some(request)
-    }
-
     /// The `(anchor, focus]` edges, nearest focus first. Without an anchor this
     /// is the focus' own single edge (parent -> focus, or head -> working tree).
     pub fn range_edges(&self, dag: &HistoryDag) -> Rc<Vec<EdgeKey>> {
@@ -850,14 +627,6 @@ impl HistoryView {
         self.range_errors.insert(edge, message.to_string());
         self.bump_derived();
         true
-    }
-
-    /// The failure recorded for one edge of the current range, if any.
-    pub fn layer_error(&self, edge: &EdgeKey) -> Option<&str> {
-        if !self.range_errors_visible() {
-            return None;
-        }
-        self.range_errors.get(edge).map(String::as_str)
     }
 
     /// Every failure recorded for the current range.
@@ -1052,23 +821,6 @@ impl HistoryView {
         value
     }
 
-    /// Stack counts for every present node in the contributed state.
-    pub fn stack_counts(&self, dag: &HistoryDag) -> Rc<BTreeMap<String, usize>> {
-        self.sync_dag_memo(dag);
-        if let Some(cached) = self.derived.borrow().dag.stack_counts.clone() {
-            return cached;
-        }
-        let state = self.contributed_state(dag);
-        let value: Rc<BTreeMap<String, usize>> = Rc::new(
-            state
-                .stacks()
-                .map(|stack| (stack.node().to_string(), stack.len()))
-                .collect(),
-        );
-        self.derived.borrow_mut().dag.stack_counts = Some(value.clone());
-        value
-    }
-
     /// `<branch> · <change> · <position>/<total>` in listed order.
     pub fn breadcrumb(&self, _dag: &HistoryDag) -> String {
         self.sync_memo();
@@ -1192,9 +944,6 @@ impl HistoryView {
     pub fn apply_answer(&mut self, request: RequestId, layer: ChangeLayer) -> CacheStatus {
         let edge = layer.edge().clone();
         let status = self.cache.apply(request, layer.clone(), Coverage::Final);
-        if status != CacheStatus::Stale {
-            self.pending = None;
-        }
         // Only an answer the cache accepted (or upgraded) may paint. A refused
         // conflicting final describes content the cached final already
         // contradicts, so it must never replace the cached marks or result.
@@ -1226,38 +975,9 @@ impl HistoryView {
             {
                 self.range_answers.insert(edge.clone(), layer.clone());
             }
-            // A layer alone still answers the lens' marks; a full result stored by
-            // the view is richer and is never replaced by this projection.
-            self.lens_results
-                .entry(edge)
-                .or_insert_with(|| Rc::new(result_from_layer(&layer)));
             self.bump_derived();
         }
         status
-    }
-
-    /// The answered lens result cached for `edge`, if any. A layer cached without a
-    /// full result is projected into one so a cache hit always paints its marks.
-    pub fn cached_lens_result(&self, edge: &EdgeKey) -> Option<Rc<DiffResult>> {
-        self.lens_results.get(edge).cloned().or_else(|| {
-            self.cache
-                .layer(edge)
-                .map(|layer| Rc::new(result_from_layer(layer)))
-        })
-    }
-
-    /// Keep one full answered lens result under its edge. The compact layer cache is
-    /// unchanged; this is the model/marks half a cache hit restores. Derived
-    /// memos read the layer cache, never `lens_results`, so storing this result
-    /// does not invalidate them.
-    pub fn store_lens_result(&mut self, edge: EdgeKey, result: Rc<DiffResult>) {
-        let unchanged = self
-            .lens_results
-            .get(&edge)
-            .is_some_and(|existing| Rc::ptr_eq(existing, &result));
-        if !unchanged {
-            self.lens_results.insert(edge, result);
-        }
     }
 
     /// The current working-tree generation key.
@@ -1267,7 +987,6 @@ impl HistoryView {
 
     /// Invalidate working-tree content and return the next generation key.
     pub fn bump_working(&mut self) -> WorkingTreeKey {
-        self.working_results.clear();
         let key = self.cache.bump_working();
         self.bump_derived();
         key
@@ -1281,54 +1000,6 @@ impl HistoryView {
             self.bump_derived();
         }
         accepted
-    }
-
-    /// The working-tree layer for `key` and `edge`, if both are current.
-    pub fn working_layer(&self, key: WorkingTreeKey, edge: &EdgeKey) -> Option<&ChangeLayer> {
-        self.cache.working_tree_for(key, edge)
-    }
-
-    /// Cache a full working-tree lens result for `key` and `edge`; an old
-    /// generation is refused and another head's result is never overwritten.
-    /// Derived memos read the working-tree layer cache, not this result map.
-    pub fn set_working_result(
-        &mut self,
-        key: WorkingTreeKey,
-        edge: EdgeKey,
-        result: Rc<DiffResult>,
-    ) -> bool {
-        if key != self.cache.working_key() {
-            return false;
-        }
-        let unchanged = self
-            .working_results
-            .get(&edge)
-            .is_some_and(|(stored, existing)| *stored == key && Rc::ptr_eq(existing, &result));
-        if !unchanged {
-            self.working_results.insert(edge, (key, result));
-        }
-        true
-    }
-
-    /// The answered working-tree lens result for `key` and `edge`, projected
-    /// from its cached layer when only the compact answer was kept.
-    pub fn working_cached_result(
-        &self,
-        key: WorkingTreeKey,
-        edge: &EdgeKey,
-    ) -> Option<Rc<DiffResult>> {
-        if key != self.cache.working_key() {
-            return None;
-        }
-        self.working_results
-            .get(edge)
-            .filter(|(stored, _)| *stored == key)
-            .map(|(_, result)| result.clone())
-            .or_else(|| {
-                self.cache
-                    .working_tree_for(key, edge)
-                    .map(|layer| Rc::new(result_from_layer(layer)))
-            })
     }
 
     /// The cached layer for one edge, if any. Working-tree content is read from
@@ -1394,31 +1065,12 @@ impl HistoryView {
         Some(RevisionId::commit(&next))
     }
 
-    /// Compose the temporary reveal for the current focus over `base`.
-    pub fn reveal(
-        &self,
-        dag: &HistoryDag,
-        base: &BTreeSet<String>,
-        config: RevealConfig,
-    ) -> RevealResult {
-        let mut changed = BTreeSet::new();
-        for edge in self.range_edges(dag).iter() {
-            let Some(layer) = self.cached_layer(&edge) else {
-                continue;
-            };
-            if layer.affected().is_empty() {
-                continue;
-            }
-            if let RevisionId::Commit(revision) = edge.child() {
-                changed.insert(revision.clone());
-            }
-        }
-        reveal_for_changes(dag, base, &changed, config)
-    }
+
 }
 
 /// Every edge in `(base, tip]`, nearest the tip first, visited breadth first
 /// along parent links so a merge's own incoming edges come before its ancestry.
+#[allow(dead_code)]
 fn edges_in_range(dag: &HistoryDag, base: &str, tip: &str) -> Vec<EdgeKey> {
     let included: BTreeSet<String> = dag.range_revisions(base, tip).into_iter().collect();
     if included.is_empty() {
@@ -1448,57 +1100,8 @@ fn edges_in_range(dag: &HistoryDag, base: &str, tip: &str) -> Vec<EdgeKey> {
     edges
 }
 
-/// The diff side naming one history revision.
-fn revision_side(revision: &RevisionId) -> DiffSide {
-    match revision {
-        RevisionId::Commit(id) => DiffSide::Revision(id.clone()),
-        RevisionId::WorkingTree => DiffSide::WorkingTree,
-    }
-}
-
-/// An empty `GraphDiff`, for a lens result reconstructed from a layer alone.
-fn empty_graph_diff() -> deccy::diff::GraphDiff {
-    deccy::diff::GraphDiff {
-        added: Vec::new(),
-        removed: Vec::new(),
-        changed: Vec::new(),
-        unchanged: 0,
-        impact: deccy::diff::Impact {
-            stale: Vec::new(),
-            dangling: Vec::new(),
-            collisions: Vec::new(),
-            cycles: Vec::new(),
-            orphans: Vec::new(),
-        },
-    }
-}
-
-/// Project a compact change layer into the lens result shape: the marks it
-/// records, with empty snapshots because a layer carries no model of either side.
-fn result_from_layer(layer: &ChangeLayer) -> DiffResult {
-    let marks = layer
-        .affected()
-        .keys()
-        .filter_map(|node| {
-            let mark = match layer.fact(node)? {
-                ChangeKind::Added => Mark::Added,
-                ChangeKind::Removed => Mark::Removed,
-                ChangeKind::Changed => Mark::Changed,
-            };
-            Some((node.clone(), mark))
-        })
-        .collect();
-    DiffResult {
-        from: revision_side(layer.edge().parent()),
-        to: revision_side(layer.edge().child()),
-        graph: empty_graph_diff(),
-        from_snapshot: deccy::diff::Snapshot::default(),
-        to_snapshot: deccy::diff::Snapshot::default(),
-        marks,
-    }
-}
-
 /// The first `len` characters of `text`, used for abbreviated revision labels.
+#[allow(dead_code)]
 pub(crate) fn short(text: &str, len: usize) -> &str {
     match text.char_indices().nth(len) {
         Some((index, _)) => &text[..index],
@@ -1561,53 +1164,3 @@ pub(crate) fn history_rows(
     rows
 }
 
-/// The pure history revision behind one diff side.
-pub(crate) fn revision_from_side(side: &DiffSide) -> RevisionId {
-    match side {
-        DiffSide::Revision(id) => RevisionId::commit(id),
-        DiffSide::WorkingTree => RevisionId::WorkingTree,
-    }
-}
-
-/// The diff side naming one history revision.
-pub(crate) fn side_from_revision(revision: &RevisionId) -> DiffSide {
-    match revision {
-        RevisionId::Commit(id) => DiffSide::Revision(id.clone()),
-        RevisionId::WorkingTree => DiffSide::WorkingTree,
-    }
-}
-
-/// Fold one answered comparison into a cache layer for `edge`.
-pub(crate) fn layer_from_result(edge: &EdgeKey, result: &DiffResult) -> ChangeLayer {
-    let mut layer = ChangeLayer::new(edge.clone(), edge.child().clone());
-    for (node, mark) in &result.marks {
-        let kind = match mark {
-            Mark::Added => ChangeKind::Added,
-            Mark::Removed => ChangeKind::Removed,
-            Mark::Changed => ChangeKind::Changed,
-        };
-        let side = result
-            .to_snapshot
-            .node(node)
-            .or_else(|| result.from_snapshot.node(node));
-        let digest = result
-            .to_snapshot
-            .node(node)
-            .map(|entry| entry.digest.clone())
-            .unwrap_or_default();
-        let path = side
-            .and_then(|entry| {
-                entry
-                    .node
-                    .record
-                    .claims
-                    .keys()
-                    .next()
-                    .cloned()
-                    .or_else(|| entry.node.record.rationale.clone())
-            })
-            .unwrap_or_default();
-        layer.record(node, kind, &digest, &path);
-    }
-    layer
-}

@@ -3,6 +3,7 @@
 use std::path::Path;
 
 /// Whether rationale prose at `path` is Markdown and should be parsed before display.
+#[allow(dead_code)]
 pub fn prose_is_markdown(path: &Path) -> bool {
     let extension = path
         .extension()

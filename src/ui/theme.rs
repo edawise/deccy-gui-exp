@@ -32,6 +32,7 @@ pub struct Theme {
     pub danger: Color,
     pub ok: Color,
     pub purple: Color,
+    #[allow(dead_code)]
     pub raised: Color,
     pub selection: Color,
     pub overlay: Color,
@@ -77,13 +78,16 @@ pub struct Theme {
     // ---- radius scale ----
     pub radius_sm: f32,
     pub radius_md: f32,
+    #[allow(dead_code)]
     pub radius_lg: f32,
+    #[allow(dead_code)]
     pub radius_xl: f32,
 
     // ---- spacing scale ----
     pub space_1: f32,
     pub space_2: f32,
     pub space_3: f32,
+    #[allow(dead_code)]
     pub space_4: f32,
 
     // ---- elevation ----
@@ -166,10 +170,5 @@ impl Theme {
     /// Caption, metadata and shortcut hint text.
     pub fn text_caption(&self) -> TextStyle {
         TextStyle::new(11.0, 500.0)
-    }
-
-    /// Monospaced text for ids, paths and diffs.
-    pub fn text_mono(&self) -> TextStyle {
-        self.text_body().mono()
     }
 }

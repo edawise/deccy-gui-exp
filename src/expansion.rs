@@ -58,19 +58,6 @@ impl ExpansionState {
         removed
     }
 
-    pub fn toggle(&mut self, model: &Model, id: &str) -> bool {
-        if !is_expandable(model, id) && !is_isolated_decision(model, id) {
-            return false;
-        }
-        if self.expanded.contains(id) {
-            self.expanded.remove(id);
-        } else {
-            self.expanded.insert(id.to_string());
-        }
-        self.touch();
-        true
-    }
-
     pub fn expand_all(&mut self, model: &Model) {
         self.expanded.extend(expandable_decisions(model));
         self.touch();
@@ -252,10 +239,6 @@ fn ghost_links_from_adj(
     links
 }
 
-pub fn decision_links(model: &Model) -> BTreeSet<(String, String)> {
-    links_with_paths(model).into_keys().collect()
-}
-
 fn neighbour_map(model: &Model) -> BTreeMap<String, BTreeSet<String>> {
     let links = links_with_paths(model);
     neighbour_map_from_links(model, &links)
@@ -274,21 +257,6 @@ fn neighbour_map_from_links(
         map.entry(to.clone()).or_default().insert(from.clone());
     }
     map
-}
-
-pub fn decision_neighbours(model: &Model, id: &str) -> BTreeSet<String> {
-    neighbour_map(model).get(id).cloned().unwrap_or_default()
-}
-
-pub fn ghost_neighbours(model: &Model, id: &str) -> BTreeSet<String> {
-    if !is_decision(model, id) {
-        return BTreeSet::new();
-    }
-    ghost_links_with_paths(model)
-        .into_keys()
-        .filter(|(decision, _)| decision == id)
-        .map(|(_, ghost)| ghost)
-        .collect()
 }
 
 pub fn is_expandable(model: &Model, id: &str) -> bool {

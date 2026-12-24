@@ -461,19 +461,6 @@ impl ConflictStack {
         stack
     }
 
-    /// The version on the front card.
-    pub fn front(&self) -> Option<&ConflictVersion> {
-        self.versions.get(self.current)
-    }
-
-    /// Every version label, base first.
-    pub fn labels(&self) -> Vec<&str> {
-        self.versions
-            .iter()
-            .map(|version| version.label.as_str())
-            .collect()
-    }
-
     /// The version indices a user may take. The base is never a resolution; an
     /// absent side is (taking it deletes the file).
     pub fn takeable(&self) -> Vec<usize> {
@@ -493,36 +480,6 @@ impl ConflictStack {
         }
     }
 
-    /// The shared model both the history cards and this stack render.
-    pub fn model(&self) -> crate::history_view::VersionStackModel {
-        crate::history_view::VersionStackModel {
-            subject: self.path.clone(),
-            entries: self
-                .versions
-                .iter()
-                .map(|version| {
-                    let role = match version.role {
-                        ConflictVersionRole::Base => "base".to_string(),
-                        ConflictVersionRole::Side(index) => format!("side {}", index + 1),
-                    };
-                    crate::history_view::VersionStackEntry {
-                        label: version.label.clone(),
-                        detail: format!(
-                            "{role} · {}",
-                            if version.is_absent() {
-                                "absent"
-                            } else {
-                                "present"
-                            }
-                        ),
-                        digest: version.identity.clone(),
-                        absent: version.is_absent(),
-                    }
-                })
-                .collect(),
-            current: self.current,
-        }
-    }
 }
 
 fn conflict_version(side: &ConflictSide, role: ConflictVersionRole) -> ConflictVersion {

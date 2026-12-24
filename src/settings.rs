@@ -51,6 +51,7 @@ impl Settings {
     /// An empty command clears the `agent` setting (and any malformed raw value) entirely.
     /// A valid command clears any stored parse error while preserving unknown fields that were
     /// nested inside a previously valid `agent` object.
+    #[allow(dead_code)]
     pub fn set_agent_command(&mut self, command: Vec<String>) -> Result<(), String> {
         if command.is_empty() {
             self.agent = None;
@@ -78,6 +79,7 @@ impl Settings {
 /// editing can round-trip control whitespace; outside quotes a backslash escapes the next
 /// character. Adjacent quoted and unquoted fragments concatenate, and empty quoted
 /// arguments are preserved as empty strings.
+#[allow(dead_code)]
 pub fn parse_agent_command(line: &str) -> Result<Vec<String>, String> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mode {
@@ -165,6 +167,7 @@ pub fn parse_agent_command(line: &str) -> Result<Vec<String>, String> {
 }
 
 /// Format an argv back into a single-line command that `parse_agent_command` round-trips.
+#[allow(dead_code)]
 pub fn format_agent_command(command: &[String]) -> String {
     let mut out = String::new();
     for (index, token) in command.iter().enumerate() {
@@ -372,11 +375,13 @@ pub fn render(settings: &Settings) -> String {
 }
 
 /// Fixed palette for newly discovered node types, cycled in sorted type order.
+#[allow(dead_code)]
 const PALETTE: &[&str] = &[
     "#6fb6ff", "#f0b95c", "#61d39a", "#ff9ff3", "#8dd9e8", "#ffc48c", "#c4a3ff", "#b7e36b",
 ];
 
 /// Add palette colours for every distinct, non-empty node type without an entry.
+#[allow(dead_code)]
 pub fn merge<I>(settings: Settings, types: I) -> (Settings, bool)
 where
     I: IntoIterator<Item = String>,
@@ -398,6 +403,7 @@ where
 }
 
 /// Parse `#rrggbb` or `rrggbb`; anything else is not a colour.
+#[allow(dead_code)]
 pub fn hex_to_rgb(text: &str) -> Option<(u8, u8, u8)> {
     let digits = text.strip_prefix('#').unwrap_or(text);
     if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -410,6 +416,7 @@ pub fn hex_to_rgb(text: &str) -> Option<(u8, u8, u8)> {
 }
 
 /// WCAG relative luminance: pick whichever text has the higher contrast ratio.
+#[allow(dead_code)]
 pub fn contrast_text(color: &str) -> &'static str {
     let Some((red, green, blue)) = hex_to_rgb(color) else {
         return "#ffffff";
@@ -433,6 +440,7 @@ pub fn contrast_text(color: &str) -> &'static str {
 }
 
 /// Exact, case-sensitive lookup of a node type's configured colour.
+#[allow(dead_code)]
 pub fn color_for<'a>(settings: &'a Settings, kind_type: &str) -> Option<&'a str> {
     settings.node_colors.get(kind_type).map(String::as_str)
 }

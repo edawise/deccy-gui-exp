@@ -74,7 +74,7 @@ fn actions_menu(state: &AppState, t: &Theme) -> Option<El> {
         let note = if state.diff.open {
             "this diff shows a revision — actions need the working tree"
         } else {
-            "the history lens is showing a revision — return to the working tree first"
+            "the history overlay is showing a revision — return to the working tree first"
         };
         menu = menu.child(
             text(note)
