@@ -315,7 +315,7 @@ fn search_select_events(start: f64, query: &str) -> Vec<Value> {
 
 fn assert_actions_withheld(s: &TreeSnapshot) {
     assert_key(s, "actions-menu");
-    assert_key(s, "actions-revision-note");
+    assert_no_key(s, "actions-revision-note");
     for prefix in [
         "action-validate",
         "action-repin",

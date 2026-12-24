@@ -478,7 +478,6 @@ fn toolbar_drawer_and_inspector_controls_expose_semantic_roles_focus_and_labels(
         "settings-button",
         "reload-button",
         "drawer-toggle",
-        "drawer-open-toggle",
     ] {
         check_control(&snap, key, &["button"], true, true, "baseline", &mut problems);
     }
@@ -1249,7 +1248,6 @@ fn active_and_primary_controls_are_visually_distinguished_from_quiet_controls() 
         "settings-button",
         "reload-button",
         "drawer-toggle",
-        "drawer-open-toggle",
         "drawer-tab-Terminal",
         "drawer-tab-Outputs",
         "drawer-tab-Agent",

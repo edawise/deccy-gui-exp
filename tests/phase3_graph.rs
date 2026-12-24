@@ -178,7 +178,12 @@ fn text_of_key(tree: &str, key: &str) -> Option<String> {
 fn texts(tree: &str) -> Vec<String> {
     elements(tree)
         .iter()
-        .filter(|element| element.get("role").and_then(Value::as_str) == Some("text"))
+        .filter(|element| {
+            matches!(
+                element.get("role").and_then(Value::as_str),
+                Some("text" | "heading")
+            )
+        })
         .filter_map(|element| element.get("text").and_then(Value::as_str))
         .map(str::to_string)
         .collect()

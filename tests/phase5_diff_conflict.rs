@@ -819,8 +819,8 @@ fn diff_inspection_never_writes_to_the_repository() {
     );
 }
 
-/// A revision basis withholds the working-tree-only CLI actions: the actions
-/// menu has no action rows and says why instead.
+/// A revision basis withholds the working-tree-only CLI actions from the
+/// actions menu without adding a description row.
 #[test]
 fn a_revision_basis_withholds_the_working_tree_actions() {
     let scratch = Scratch::new("revision-actions");
@@ -840,5 +840,10 @@ fn a_revision_basis_withholds_the_working_tree_actions() {
     );
 
     assert_no_key(&tree, "action-validate");
-    assert_mentions(&tree, "this diff shows a revision");
+    assert_no_key(&tree, "actions-revision-note");
+    assert!(
+        !tree.to_lowercase().contains("this diff shows a revision"),
+        "the actions menu must not carry a revision description\n{}",
+        truncate(&tree, 3000)
+    );
 }

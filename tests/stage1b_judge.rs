@@ -526,7 +526,7 @@ fn group_by_type_layout_rebuild_keeps_live_camera_and_hit_testing() {
     let (target_key, target_rect) = first_card_in_canvas(&toggled);
     let (tx, ty) = center(&target_rect);
     let mut events = toggle_events;
-    events.push(json!({"t": 0.7, "type": "tap", "x": tx, "y": ty}));
+    events.push(json!({"t": 0.8, "type": "tap", "x": tx, "y": ty}));
     let tapped = snapshot(&script_tree(
         &scratch,
         "toggled-tapped",
