@@ -93,7 +93,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
                 terminal_view::paste(s, content);
             }
         })
-        .child(chrome::toolbar(state, &t))
+        .child(chrome::toolbar(state, &t, cx.titlebar_inset()))
         .child(el().w_full().h(1.0).fill(t.border))
         .child(
             col()

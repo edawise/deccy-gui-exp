@@ -210,11 +210,7 @@ pub fn select_next_match(state: &mut AppState, delta: isize) {
 /// current layout and pane size; wheel and drag interactions pin the viewport
 /// and clear this mode.
 pub fn fit_graph(state: &mut AppState) {
-    state.graph.fit_mode = true;
-    if let (Some(pane), Some(layout)) = (state.graph.pane_size, state.layout.as_ref()) {
-        let fitted = crate::graph::Viewport::fit(&layout.bounds, pane, &layout.zoom_to_fit);
-        state.sync_camera_live(fitted);
-    }
+    state.fit_view();
 }
 
 /// `Enter`: bring the selected card into the middle of the pane at the

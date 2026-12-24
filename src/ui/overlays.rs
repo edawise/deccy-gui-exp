@@ -70,20 +70,7 @@ fn actions_menu(state: &AppState, t: &Theme) -> Option<El> {
         return None;
     }
     let mut menu = popover("actions-menu", "actions-button", t, 260.0);
-    if state.on_revision_basis() {
-        let note = if state.diff.open {
-            "this diff shows a revision — actions need the working tree"
-        } else {
-            "the history overlay is showing a revision — return to the working tree first"
-        };
-        menu = menu.child(
-            text(note)
-                .key("actions-revision-note")
-                .font(type_::BODY)
-                .color(t.base.text_secondary)
-                .padding(8.0),
-        );
-    } else {
+    if !state.on_revision_basis() {
         let available = state
             .model
             .as_ref()
@@ -196,7 +183,10 @@ fn hover_card(state: &AppState, t: &Theme) -> Option<El> {
         .child(
             text(node.title.clone())
                 .font(t.text_title())
-                .color(t.text),
+                .color(t.text)
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere(),
         )
         .child(
             row()
@@ -438,6 +428,8 @@ fn settings_modal(state: &AppState, t: &Theme) -> Option<El> {
                 col()
                     .key("settings-dialog")
                     .w(560.0)
+                    .max_w_full()
+                    .min_w(0.0)
                     .max_h_full()
                     .padding(16.0)
                     .gap(8.0)
@@ -540,13 +532,29 @@ fn settings_modal(state: &AppState, t: &Theme) -> Option<El> {
                     .child(divider(t))
                     .child(section_heading("agent command", t))
                     .child(
-                        text(agent)
-                            .font(type_::BODY.mono())
-                            .color(t.base.text)
-                            .w_full(),
+                        col()
+                            .key("settings-agent-command")
+                            .w_full()
+                            .min_w(0.0)
+                            .max_h(140.0)
+                            .min_h(0.0)
+                            .scroll(ScrollSpec::default())
+                            .child(
+                                text(agent)
+                                    .font(type_::BODY.mono())
+                                    .color(t.base.text)
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .wrap_anywhere(),
+                            ),
                     )
                     .child(if let Some(error) = &settings.agent_error {
-                        text(error.clone()).font(type_::BODY).color(t.danger)
+                        text(error.clone())
+                            .font(type_::BODY)
+                            .color(t.danger)
+                            .w_full()
+                            .min_w(0.0)
+                            .wrap_anywhere()
                     } else {
                         el().h(0.0)
                     }),
@@ -638,6 +646,8 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                 col()
                     .key("agent-dialog")
                     .w(620.0)
+                    .max_w_full()
+                    .min_w(0.0)
                     .max_h_full()
                     .padding(16.0)
                     .gap(8.0)
@@ -684,10 +694,21 @@ fn agent_composer(state: &AppState, t: &Theme) -> Option<El> {
                     )
                     .child(section_heading("command", t))
                     .child(
-                        text(command)
-                            .font(type_::BODY.mono())
-                            .color(t.base.text_secondary)
-                            .w_full(),
+                        col()
+                            .key("agent-command-preview")
+                            .w_full()
+                            .min_w(0.0)
+                            .max_h(110.0)
+                            .min_h(0.0)
+                            .scroll(ScrollSpec::default())
+                            .child(
+                                text(command)
+                                    .font(type_::BODY.mono())
+                                    .color(t.base.text_secondary)
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .wrap_anywhere(),
+                            ),
                     )
                     .child(if let Some(blocker) = &blocker {
                         quiet_note(blocker, t.warn, t)

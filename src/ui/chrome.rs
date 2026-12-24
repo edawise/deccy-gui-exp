@@ -1,7 +1,7 @@
 //! Toolbar, rails and status bar.
 
 use rune::tok::type_;
-use rune::{col, el, row, text, text_input, El, ScrollSpec};
+use rune::{col, el, row, text, text_input, Align, El, ScrollSpec};
 
 use crate::app_state::{AppState, DrawerTab};
 
@@ -43,9 +43,9 @@ pub fn store_name(state: &AppState) -> String {
         .unwrap_or_else(|| state.root.display().to_string())
 }
 
-/// Top toolbar: title/store, search, history/diff toggles, actions, filters,
+/// Top toolbar: store folder, search, history/diff toggles, actions, filters,
 /// settings, reload, and (only with manual card positions) reset.
-pub fn toolbar(state: &AppState, t: &Theme) -> El {
+pub fn toolbar(state: &AppState, t: &Theme, titlebar_inset: f32) -> El {
     let mut search = text_input(&state.panels.search_edit.edit, type_::BODY)
         .key("search")
         .label("search nodes")
@@ -58,6 +58,7 @@ pub fn toolbar(state: &AppState, t: &Theme) -> El {
         .fill(t.surface)
         .placeholder("search nodes…", t.text_secondary)
         .color(t.text)
+        .align_y(Align::Center)
         .on_edit(|s: &mut AppState| &mut s.panels.search_edit.edit)
         .on_input_change(|s: &mut AppState, _| {
             s.panels.search = s.panels.search_edit.text().to_string();
@@ -97,7 +98,8 @@ pub fn toolbar(state: &AppState, t: &Theme) -> El {
     row()
         .w_full()
         .h(super::theme::TOOLBAR_H)
-        .px(12.0)
+        .pl(12.0 + titlebar_inset.max(0.0))
+        .pr(12.0)
         .items_center()
         .gap(8.0)
         .fill(t.base.bg)
@@ -107,12 +109,11 @@ pub fn toolbar(state: &AppState, t: &Theme) -> El {
                 .grow(1.0)
                 .items_center()
                 .gap(8.0)
-                .child(text("deccy-gui").font(t.text_body()).color(t.text))
-                .child(el().w(1.0).h(16.0).fill(t.border_subtle))
                 .child(
                     text(store_name(state))
-                        .font(t.text_caption())
-                        .color(t.text_secondary)
+                        .key("store-name")
+                        .font(t.text_body())
+                        .color(t.text)
                         .truncate()
                         .min_w(0.0)
                         .grow(1.0),
@@ -125,11 +126,6 @@ pub fn toolbar(state: &AppState, t: &Theme) -> El {
                 .max_w(460.0)
                 .items_center()
                 .gap(8.0)
-                .child(
-                    text("search")
-                        .font(t.text_caption())
-                        .color(t.text_secondary),
-                )
                 .child(search),
         )
         .child({
@@ -296,23 +292,15 @@ pub fn right_rail(state: &AppState, t: &Theme) -> El {
         None => empty_inspector(t),
     };
 
-    let mut rail = col()
+    let rail = col()
         .w_full()
         .h_full()
         .gap(8.0)
         .padding(10.0)
         .fill(t.base.card)
         .child(tabs);
-    // The status strip belongs under the title in Details; the Rationale tab
-    // has no title row, so it stays between the tabs and the prose.
-    if tab == "rationale" {
-        if let Some((node, _)) = selected {
-            let mark = state.active_mark(&node.id);
-            if let Some(strip) = warning_strip(node, mark, t) {
-                rail = rail.child(strip);
-            }
-        }
-    }
+    // The status strip lives under the Details title only; the Rationale tab
+    // already states missing/unset rationale in its own body.
     rail.child(el().w_full().h(1.0).fill(t.border)).child(body)
 }
 
@@ -379,6 +367,9 @@ fn warning_strip(
     }
     if node.bad.dangling > 0 {
         parts.push((format!("dangling {}", node.bad.dangling), t.danger));
+    }
+    if node.bad.orphan {
+        parts.push(("orphan".to_string(), t.warn));
     }
     if node.bad.missing_claim > 0 {
         parts.push((format!("missing {}", node.bad.missing_claim), t.danger));
@@ -465,20 +456,17 @@ fn details_body(
                     text(format!("{kind} · {}", node.kind_type))
                         .font(type_::LABEL)
                         .color(t.base.text_secondary),
-                )
-                .child(
-                    text(node.short.clone())
-                        .font(type_::MONO_CAPTION)
-                        .color(t.accent),
                 ),
         )
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(8.0)
                 .items_center()
                 .child(
                     super::widgets::truncating(&node.id, t.text_caption(), t.text_secondary)
+                        .key("inspector-id")
                         .grow(1.0),
                 )
                 .child(
@@ -585,22 +573,91 @@ fn details_body(
             .child(pin_section("inspector-tail", "Tail", &node.tail, model, t));
     }
 
-    if !node.findings.is_empty() {
+    let findings = concise_findings(node, model);
+    if !findings.is_empty() {
         inspector = inspector.child(section_heading("findings", t));
-        for index in &node.findings {
-            if let Some(finding) = model.findings.get(*index) {
-                inspector =
-                    inspector.child(text(finding.line.clone()).font(type_::MONO_CAPTION).color(
-                        if finding.level == crate::model::Level::Problem {
-                            t.danger
-                        } else {
-                            t.warn
-                        },
-                    ));
-            }
+        for (line, is_problem) in findings {
+            inspector = inspector.child(
+                text(line)
+                    .font(type_::MONO_CAPTION)
+                    .color(if is_problem { t.danger } else { t.warn })
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+            );
         }
     }
     inspector
+}
+
+/// Findings that add detail beyond the status strip and claim/pin rows:
+/// aggregate flags already shown there are dropped, the selected node's own
+/// full id is removed, other node ids are abbreviated, and duplicates collapse.
+fn concise_findings(
+    node: &crate::model::VisNode,
+    model: &crate::model::Model,
+) -> Vec<(String, bool)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for index in &node.findings {
+        let Some(finding) = model.findings.get(*index) else {
+            continue;
+        };
+        if matches!(
+            finding.code.as_str(),
+            "no-rationale"
+                | "orphan"
+                | "missing_rationale"
+                | "missing-rationale"
+                | "missing_claim"
+                | "missing-claim"
+        ) {
+            continue;
+        }
+        let mut line = finding.line.clone();
+        let colon_prefix = format!("{}: ", finding.code);
+        if let Some(rest) = line.strip_prefix(&colon_prefix) {
+            line = rest.to_string();
+        }
+        if !node.id.is_empty() {
+            line = line.replace(&node.id, "");
+        }
+        for (id, other) in model.nodes.iter() {
+            if id != &node.id && line.contains(id.as_str()) {
+                line = line.replace(id.as_str(), &other.short);
+            }
+        }
+        for (id, ghost) in model.ghosts.iter() {
+            if id != &node.id && line.contains(id.as_str()) {
+                line = line.replace(id.as_str(), &ghost.short);
+            }
+        }
+        let cleaned = line
+            .lines()
+            .map(|part| {
+                let words: Vec<String> = part
+                    .split_whitespace()
+                    .map(|word| {
+                        if word.len() == 32 && word.chars().all(|c| c.is_ascii_alphanumeric()) {
+                            word.chars().take(8).collect()
+                        } else {
+                            word.to_string()
+                        }
+                    })
+                    .collect();
+                words.join(" ")
+            })
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if cleaned.is_empty() {
+            continue;
+        }
+        if seen.insert(cleaned.clone()) {
+            out.push((cleaned, finding.level == crate::model::Level::Problem));
+        }
+    }
+    out
 }
 
 fn pin_section(
@@ -712,7 +769,9 @@ fn rationale_body(state: &AppState, node: &crate::model::VisNode, t: &Theme) -> 
                 .font(type_::BODY.mono())
                 .color(t.base.text)
                 .selectable(true)
-                .w_full(),
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere(),
         ),
         Some(Err(error)) => body.child(
             text(error.clone())
@@ -737,20 +796,21 @@ fn meta_row(label: &str, value: usize, t: &Theme) -> El {
             text(label)
                 .font(t.text_section())
                 .color(t.text_secondary)
+                .role("heading")
                 .grow(1.0),
         )
         .child(super::widgets::count_label(value, t.text, t))
 }
 
-/// Bottom status bar: store identity (or load error), read-only scope warning,
-/// transient notices and the drawer toggle.
+/// Bottom status bar: load error (when no store is loaded), read-only scope
+/// warning, transient notices and the single drawer arrow toggle.
 pub fn status_bar(state: &AppState, t: &Theme) -> El {
-    let identity = if state.model.is_some() {
-        store_name(state)
+    let load_state = if state.model.is_some() {
+        None
     } else if let Some(error) = &state.load_error {
-        error.clone()
+        Some(error.clone())
     } else {
-        "no store loaded".to_string()
+        Some("no store loaded".to_string())
     };
 
     row()
@@ -760,15 +820,17 @@ pub fn status_bar(state: &AppState, t: &Theme) -> El {
         .items_center()
         .gap(12.0)
         .fill(t.base.bg)
-        .child(
-            text(identity)
+        .child(match load_state {
+            Some(label) => text(label)
                 .font(type_::MONO_CAPTION)
                 .color(t.base.text_secondary)
                 .truncate()
+                .min_w(0.0)
                 .grow(1.0),
-        )
+            None => el().grow(1.0),
+        })
         .child(if state.on_revision_basis() {
-            status_text("read-only", t.warn, t)
+            status_text("revision · read-only", t.warn, t)
         } else {
             el().w(0.0)
         })
@@ -792,23 +854,29 @@ pub fn status_bar(state: &AppState, t: &Theme) -> El {
         } else {
             el().w(0.0)
         })
-        .child(
+        .child(tooltip(
             compact_button(
-                if state.panels.drawer_open {
-                    "▾ drawer"
-                } else {
-                    "▴ drawer"
-                },
+                if state.panels.drawer_open { "▾" } else { "▴" },
                 ButtonVariant::Ghost,
                 t,
             )
             .key("drawer-toggle")
-            .label("toggle drawer")
+            .label(if state.panels.drawer_open {
+                "close drawer"
+            } else {
+                "open drawer"
+            })
             .on_press(|s: &mut AppState| {
                 s.panels.drawer_open = !s.panels.drawer_open;
                 if s.panels.drawer_open {
                     s.panels.drawer_tab = DrawerTab::Terminal;
                 }
             }),
-        )
+            if state.panels.drawer_open {
+                "close drawer"
+            } else {
+                "open drawer"
+            },
+            t,
+        ))
 }

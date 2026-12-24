@@ -6,7 +6,7 @@ use rune::{col, el, row, text, El, Phase, ScrollSpec};
 use crate::app_state::{AppState, DrawerTab};
 
 use super::theme::{Theme, DRAWER_HEADER_H, MAX_DRAWER_H, MIN_DRAWER_H};
-use super::widgets::{button, tab_button, ButtonVariant};
+use super::widgets::{quiet_note, tab_button};
 
 /// The whole drawer strip: a resize grip, the tab header, and (when open) the
 /// active tab's body.
@@ -47,21 +47,7 @@ pub fn drawer(state: &AppState, t: &Theme) -> El {
                 .color(t.warn)
         } else {
             el().w(0.0)
-        })
-        .child(
-            button(
-                if state.panels.drawer_open {
-                    "▾ close"
-                } else {
-                    "▴ open"
-                },
-                ButtonVariant::Ghost,
-                t,
-            )
-            .key("drawer-open-toggle")
-            .label("toggle drawer")
-            .on_press(|s: &mut AppState| s.panels.drawer_open = !s.panels.drawer_open),
-        );
+        });
 
     // A 5 pt grip on the drawer's top edge; `drag_start` remembers the height
     // at press so `d.dy` (total travel) is applied exactly once.
@@ -113,11 +99,7 @@ fn outputs_tab(state: &AppState, t: &Theme) -> El {
             .padding(6.0)
             .radius(5.0)
             .fill(t.canvas)
-            .child(
-                text("no output yet")
-                    .font(type_::BODY)
-                    .color(t.base.text_secondary),
-            );
+            .child(quiet_note("no output yet", t.base.text_secondary, t));
     }
     let mut log = col()
         .w_full()

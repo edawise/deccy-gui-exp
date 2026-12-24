@@ -848,19 +848,22 @@ impl AppState {
             .history_auto
             .iter()
             .any(|id| !self.history_collapsed.contains(id));
-        if !base_nonempty && !auto_to_collapse {
-            return;
+        if base_nonempty || auto_to_collapse {
+            self.expansion.collapse_all();
+            // Recompute the temporary reveal over the now-collapsed base, then
+            // override every auto-revealed card so "collapse all" collapses the
+            // effective view too without disposing of the reveal itself.
+            self.update_history_reveal();
+            if !self.history_auto.is_empty() {
+                let collapsed = self.history_auto.clone();
+                self.set_history_collapsed(collapsed);
+            }
+            self.rebuild_layout();
         }
-        self.expansion.collapse_all();
-        // Recompute the temporary reveal over the now-collapsed base, then
-        // override every auto-revealed card so "collapse all" collapses the
-        // effective view too without disposing of the reveal itself.
-        self.update_history_reveal();
-        if !self.history_auto.is_empty() {
-            let collapsed = self.history_auto.clone();
-            self.set_history_collapsed(collapsed);
-        }
-        self.rebuild_layout();
+        // Collapsing the graph changes its bounds dramatically; always refit so
+        // the collapsed cards stay inside the viewport even after a manual
+        // pan/zoom pinned the camera.
+        self.fit_view();
     }
 
     /// How many unresolved VCS conflicts the loaded store reported.
@@ -1320,6 +1323,16 @@ impl AppState {
         self.graph.zoom = viewport.zoom;
         self.graph.pan = viewport.pan;
         self.sync_camera_live(viewport);
+    }
+
+    /// Put the camera back into fit mode and publish the fitted viewport when
+    /// the pane and layout are already measured.
+    pub(crate) fn fit_view(&mut self) {
+        self.graph.fit_mode = true;
+        if let (Some(pane), Some(layout)) = (self.graph.pane_size, self.layout.as_ref()) {
+            let fitted = crate::graph::Viewport::fit(&layout.bounds, pane, &layout.zoom_to_fit);
+            self.sync_camera_live(fitted);
+        }
     }
 
     /// Whether the inspector is showing the Rationale tab.

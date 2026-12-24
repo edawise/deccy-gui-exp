@@ -14,7 +14,7 @@ use crate::revisions::HistoryEntry;
 
 use super::theme::Theme;
 use super::vcs_graph::{self, ROW_H};
-use super::widgets::{button, compact_button, ButtonVariant};
+use super::widgets::{button, compact_button, tooltip, ButtonVariant};
 
 const WORKTREE_ROW_H: f32 = ROW_H;
 const HANDLE_SIZE: f32 = 12.0;
@@ -233,6 +233,15 @@ fn worktree_row(state: &AppState, lane_count: usize, t: &Theme) -> El {
 }
 
 fn handle_drag(state: &mut AppState, drag: &mut Drag, branch: &str, _tx: &mut Tx) {
+    // The slider being used becomes the active (primary) branch, so its solid
+    // handle follows the slider the user is actually moving rather than the
+    // last branch head clicked.
+    if drag.phase == Phase::Down
+        && state.replay.primary() != Some(branch)
+        && state.replay.promote_branch(branch)
+    {
+        state.replay_changed();
+    }
     let jj = is_jj(state);
     let scroll_y = state.history_scroll_y;
     match drag.phase {
@@ -487,19 +496,21 @@ pub fn history_overlay(state: &AppState, t: &Theme) -> El {
                 .items_center()
                 .gap(8.0)
                 .child(
-                    text("read-only")
+                    text("revision · read-only")
                         .key("history-readonly")
                         .font(t.text_caption())
                         .color(t.warn),
                 )
-                .child(
-                    compact_button("working tree", ButtonVariant::Secondary, t)
+                .child(tooltip(
+                    compact_button("return to working tree", ButtonVariant::Secondary, t)
                         .key("history-return-working-tree")
                         .label("return to working tree")
                         .on_press(|s: &mut AppState, _tx: &mut Tx| {
                             s.return_to_working_tree();
                         }),
-                ),
+                    "return to the current branch's working tree",
+                    t,
+                )),
         );
     }
     overlay = overlay.child(el().w_full().h(1.0).fill(t.border));

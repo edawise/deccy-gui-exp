@@ -76,8 +76,13 @@ pub fn button(label: &str, variant: ButtonVariant, t: &Theme) -> El {
 
     let is_icon = matches!(variant, ButtonVariant::Icon);
     let px = if is_icon { 0.0 } else { t.space_3 };
+    let label_style = if is_icon {
+        TextStyle::new(17.0, 500.0)
+    } else {
+        t.text_body()
+    };
     let label_el = text(label)
-        .font(t.text_body())
+        .font(label_style)
         .color(fg)
         .truncate()
         .min_w(0.0);
@@ -85,7 +90,7 @@ pub fn button(label: &str, variant: ButtonVariant, t: &Theme) -> El {
     let mut el = el()
         .min_h(min_h)
         .px(px)
-        .py(t.space_1)
+        .py(if is_icon { 0.0 } else { t.space_1 })
         .items_center()
         .justify_center()
         .gap(t.space_1)
@@ -426,7 +431,7 @@ pub fn compact_button(label: &str, variant: ButtonVariant, t: &Theme) -> El {
     let mut el = button(label, variant, t)
         .h(22.0)
         .min_h(22.0)
-        .py(1.0)
+        .py(if is_icon { 0.0 } else { 1.0 })
         .px(if is_icon { 0.0 } else { t.space_2 });
     if is_icon {
         el = el.w(22.0);
