@@ -1,88 +1,65 @@
-# History Lens, Version Stacks and Compare
+# History Overlay
 
-History browsing is part of the graph, not a separate diff mode. The graph stays
-interactive while a persistent, collapsible history panel selects branches and a
-revision cursor; the previous two-side diff experience remains available as an
-explicit **Compare** tool.
+History browsing lives in a non-modal **history overlay** mounted in the shared left overlay slot over the full-width graph. It is not a separate mode and not a layout column: the canvas keeps its full width and cards stay in place while the overlay opens, closes, or scrolls. Toggle it with **`h`** or the toolbar `history` button; the overlay's close `✕` button closes it too. The overlay opens by default at launch, floats over the left edge of the graph, and can be closed to inspect the graph unobstructed.
 
-## History panel
+The same left overlay slot also hosts [Compare](diff-view.md) (`d`/toolbar `diff`) and the [conflict list](conflicts.md) (`c`/toolbar `conflicts N`). Opening Compare or conflict mode replaces the history overlay in the slot; closing that tool restores the history overlay when it was open. Only one of the three is mounted at a time.
 
-- The panel lists real git branches/heads or jj bookmarks/heads. Use **`b`** or
-  the branch control to search branches (case-insensitive). The primary branch
-  stays pinned while filtering; selecting another branch makes it primary and
-  gives it its own cursor.
-- Each branch has a focus cursor and an optional anchor. A focus without an
-  anchor shows that change against its parent; pinning an anchor shows the
-  layered range `(anchor, focus]`. Working tree is a distinct pseudo-focus whose
-  uncommitted change is computed against the current head.
-- Previous/next change use **`[`** and **`]`**. With follow enabled, stepping
-  centres the focused change without changing zoom; with follow off the viewport
-  is left alone.
-- The panel is collapsible and its scope is always visible. A revision focus is
-  read-only: validate, repin, refresh claims and agent mutations are withheld,
-  editor saves are refused, and **return to working tree** restores the normal
-  writing scope. Compare and conflict mode take over the left area; the history
-  panel returns when they close.
+## The Shared VCS Graph
 
-## Progressive layers and caching
+The overlay renders the repository's revisions with the shared VCS graph component (also reused by Compare):
 
-Each parent→child history edge has a precomputed change layer containing node
-versions, added/removed/changed facts, affected paths and origin provenance.
-Only metadata is precomputed; prose and claim text diffs stay lazy.
+- **Revision rows**: one `28px` row per listed revision, newest first, from the full git or jj history. Each row shows the 8-character jj change id (or git commit id) and the first description line (`(no description)` when blank). Under git, a pinned **`working tree`** row sits above the revision rows; under jj there is no separate row because the `@` working-copy row is the working-tree position.
+- **Lane gutter**: every row paints the pure lanes from the history graph — through lanes running vertically, converging curves into the row's dot, branching curves out of it, and a diamond dot — coloured from a cycling four-colour lane palette. The gutter width grows with the lane count.
+- **Row state**: the primary selected branch's focus row gets the accent-selected fill; another selected branch's focus row gets a subtle hover fill. Branch heads render their branch name at the head row as a clickable label.
 
-- An anchored range requests missing edges nearest the focus first. Answers may
-  arrive in any order and are composed in DAG order; the nearest edge's fact
-  wins. Cached seeks start no compute.
-- While edges are still loading, counts and coverage are marked provisional.
-  Final counts appear only when every edge is answered. A failed layer shows a
-  local error and leaves other layers browsable, keeping the range provisional.
-  A successful retry clears its error.
-- Stale answers and conflicting revisits never paint over the cached truth.
-  Working-tree layers are keyed by both head and content generation: a store
-  reload invalidates them and recomputes, while immutable revision layers stay
-  cached. Switching heads also never reuses another head's working layer.
-- Merges compose through version state rather than adding parent deltas, so a
-  branch change already present at the merge is never double-counted and an
-  ancestor cannot overwrite a descendant or resurrect a removed node.
+## Branch Heads and Replay Tracks
 
-## Reveal, paths and stacks
+A branch is selected from its **branch head** label on the revision row (`main`, `feature`, …). Clicking a branch head toggles or promotes that branch:
 
-Changed nodes are revealed automatically by temporarily composing the ancestor
-paths needed to show them with your own expansion state. Your base expansion is
-not edited, expansion remains usable during history browsing, and the temporary
-reveal is restored when the focus changes. Large ranges are capped.
+- selecting an unselected branch appends it to the selection and makes it **primary** (the last selected branch wins);
+- clicking the primary branch while other branches remain selected deselects it and promotes the previous last-selected branch;
+- clicking an already selected non-primary branch promotes it to primary (for the current branch) or toggles it off;
+- the default selection on a fresh listing is only the current branch, with its focus on the working tree and its base at the computed fork/root.
 
-The focused change and range list changed node paths. Clicking a path reveals
-its node and opens the existing lazy, capped text-diff viewer in the centre pane.
+Each **selected branch** keeps its own replay track: a thin lane-coloured slider track from its base row to its focus row, one hollow **base marker** at the base row, and one draggable **focus handle** (a **slider** for that branch) at the focus row. The handle and marker are positioned over the virtualised revision rows and clip inside the overlay as the list scrolls.
 
-A node with two or more distinct versions across the selected version set is a
-**stack**: distinctness is by content digest, so identical content across
-copied/rebased commits collapses to one version, and reverting content makes the
-repeated digest current again without growing the stack. The front is the
-primary focus version; the graph badge shows the count and opens the **Versions**
-rail, which lists branch/commit origin, an introduced-in line, version
-selection, and compare-with-focus. Compare opens the explicit two-side tool and
-does not move the history cursor. Expansion state is shared by node identity.
+- **Focus handle**: drag the handle vertically to the nearest replay position along that branch (from base up to head, plus the working tree position for the current branch). Clicking a revision row focuses the primary branch on that revision; clicking the `working tree` row (or jj's `@` row) focuses the primary branch on the working tree, selecting/promoting the current branch when needed.
+- **Base marker and override**: the base is computed by default as the branch fork point: the parent of the first commit on the branch's first-parent path that is not reachable from other branch heads, falling back to the root commit when the whole path is shared (or the head itself when it has no parent). Secondary-click (right-click) a revision row to **set base** there for the primary branch; only commits on that branch's first-parent path are accepted. When the primary base is overridden, the overlay header shows a `reset base` button that restores the fork/root base; the base marker moves with it.
+- **Stepping**: **`[`** and **`]`** move the primary branch's focus one replay position backward or forward, clamped at the ends of its track. Other selected branches keep their own independent foci.
 
-Keyboard controls include **`l`** to toggle layer display, **`o`** to toggle
-origin/provenance display, **`b`** for the branch picker, and **`[`** / **`]`**
-for previous/next change. These do not fire with modifiers and keep their typing
-meaning in search, editor, terminal and the branch filter.
+## Accumulated Diff Across Selected Branches
 
-## Compare
+Every selected branch computes its own range from its base marker to its focus handle. The graph shows the **accumulated** union of those ranges across all **selected branches** in selection order, with the primary (last selected) branch winning per node. The primary branch's focus also chooses the displayed snapshot: the working tree when its focus is working tree, otherwise that revision's snapshot.
 
-Press **`d`** or the toolbar control to open Compare for arbitrary A/B snapshots.
-Compare keeps its own from/to sides, swap, side pickers, impact summary, text
-diff viewer and revision-basis behaviour, independent of the history cursor.
-Leaving Compare returns to the history panel.
+The accumulated result updates the **normal view** directly, **outside Compare**:
 
-## Conflict versions
+- added, removed and changed **cards** carry solid green/amber/red outer rings; removed cards also get a red title and are backfilled from the contributing base snapshots so they appear as real cards even when the working tree no longer contains them;
+- added, removed and changed **cards** are always visible in the normal graph view, regardless of the default collapsed expansion (marked cards are forced into the visible set; other cards still obey expansion);
+- marked edges are solid and thick in the mark colour with priority Removed > Added > Changed; unmarked cards and edges dim like the diff overlay;
+- the inspector status strip names an inspected node's mark as plain text (`+ added`, `~ changed`, `− removed`), and selecting a marked node shows its accumulated provenance sides in a clickable rationale/claim content diff in the capped centre text viewer.
 
-The same version-stack model serves conflict resolution. A conflicted node shows
-base and VCS sides in their native labels (git stage names or jj side labels),
-including absent sides. Record conflicts map to the node; rationale and claim
-conflicts remain path-scoped in the conflict workspace. **take this version**
-appears only in conflict context with a loaded document and routes through the
-existing guarded resolution path. History and Compare stacks are read-only and
-never offer it. Resolving a conflict clears its stack and updates the conflict
-list and count.
+The overlay header stays minimal: the `History` title, a `reset base` action only when the primary base was overridden, and the close `✕` button. The accumulated diff itself is shown on the graph and in the inspector, not as a changelist inside the overlay.
+
+## Read-Only Historical Scope
+
+The scope follows the primary branch's focus (the displayed snapshot):
+
+- When the primary focus is the working tree, the view is writable as usual: CLI actions, editor saves, and the agent are available if other conditions allow.
+- When the primary focus is a revision, the scope is **read-only**. The status bar shows `read-only`; the overlay header shows a `read-only` line with a **`working tree`** button (label `return to working tree`); the `actions ▾` menu replaces action rows with the note `the history overlay is showing a revision — return to the working tree first`; CLI actions and agent starts are refused; the card context menu omits `ask agent`; and saving an open editor buffer is refused with the same notice. Clicking **return to working tree** selects/promotes the current branch, moves its focus to the working tree, and restores the writable scope. `[`/`]` can also step the primary focus back to the working-tree position.
+
+## Compare Stays Separate
+
+Pressing **`d`** or the toolbar `diff` button opens **Compare**, the explicit two-side A/B tool in the same overlay slot. Compare has its own From/To sides, swap, refresh, changelist, centre text diffs and revision-basis rules, and reuses the shared VCS graph rows and lane gutters without replay handles or branch selection. Compare clicks never move the history overlay's branch selection, bases or foci; closing Compare returns to the history overlay.
+
+## Removed Legacy Controls
+
+The overlay replaces the older history controls, which are gone:
+
+- The legacy `b` shortcut for the branch-picker was removed.
+- The follow toggle was removed.
+- The layers toggle was removed.
+- The origins/provenance toggle was removed.
+- The legacy anchor pin was removed.
+- The Versions rail was removed.
+
+There is no branch filter list, scope/breadcrumb/range strip, changed-path button wall, or expandable panel chrome; those were removed with the old controls. Use the branch heads, replay handles, `reset base`, `[`/`]`, and the read-only return action described above.

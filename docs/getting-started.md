@@ -62,21 +62,22 @@ Every candidate must be an existing executable file (directories and non-executa
 
 If no `deccy` binary is found:
 - The window still opens and renders the store normally.
-- All CLI action buttons in the `Details` tab are disabled.
-- Both the `actions` dropdown and the bottom feedback bar display:
-  `deccy binary not found; set DECCY_BIN`
+- The `actions ▾` menu still opens with its `deccy` actions; triggering one (or pressing `v`) does not run a subprocess and instead shows the status-bar notice:
+  `no deccy binary found; pass --deccy-bin or set $DECCY_BIN`
+- Viewing, searching, history, Compare, conflict listing/inspection, the editor, terminal and agent (if separately configured) still work.
 
 ## Opening a Store
 
 When `deccy-gui` opens a directory:
 
-- **Window Title**: Set to `deccy-gui — <store basename>`.
-- **Toolbar Label**: Displays `<parent>/<store basename>` (for example, `verrific/deccy-new`) next to `deccy-gui` so you can distinguish stores with similar directory names.
-- **Initial Viewport**: On the first successful load, the graph automatically zooms and pans to fit the center pane.
+- **Window Title**: `deccy-gui`.
+- **Toolbar Label**: Shows `deccy-gui` followed by the store directory's basename (for example `deccy-new`), truncated when narrow so the toolbar controls stay visible.
+- **Initial Viewport**: On the first successful load, the graph automatically zooms and pans to fit the center canvas.
+- **Initial Overlay**: The non-modal history overlay starts open at launch in the shared left overlay slot over the graph; with no repository revisions it shows its empty/listing state, and `h` or the toolbar `history` button toggles it closed or open.
+- **Initial Selection / Inspector**: Nothing is selected at launch; the right inspector rail is still present and shows `no node selected`.
 
 ### Missing or Uninitialized Stores
 
 If the target directory does not contain a readable `.deccy/nodes` directory, `deccy-gui` opens in an empty refusal state rather than exiting:
-- The center pane displays the CLI refusal reason and evidence in red monospace text, followed by:
-  `run `deccy init` in this directory to create a store`
-- You can initialize the store right away by opening the built-in terminal drawer (`⌃``), running `deccy init`, and pressing `r` (or clicking `reload`).
+- The center workspace shows the loader's own refusal text (`no store loaded` with the CLI's reason/evidence) plus the resolved store name.
+- You can initialize the store right away by opening the built-in terminal drawer (`⌃``), running `deccy init`, and pressing `r` (or clicking `↻` reload).
