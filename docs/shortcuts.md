@@ -155,18 +155,18 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 | **Graph Pane** | Scroll wheel / two-finger vertical scroll | Zoom in (scroll up) or zoom out (scroll down) anchored at the cursor. |
 | **Graph Pane** | `Shift` + scroll wheel, or horizontal scroll | Pan the graph viewport. |
 | **History Overlay Branch Head** | Left-click | Select/toggle the branch, or promote it to primary; the primary has one focus handle and base marker. |
-| **History Overlay Revision Row** | Left-click | Focus the primary branch on that revision (or the working tree). |
+| **History Overlay Revision Row** | Left-click | Select/promote the branch that owns that revision and focus that change — any listed row works, including other branches and rows below the current base (the base extends to its parent, resettable with `reset base`). The working-tree row focuses the current branch on the working tree. |
 | **History Overlay Revision Row** | Right-click | Set the primary branch's base to that revision (base override; reset with `reset base` in the overlay header). |
 | **History Overlay Focus Handle** | Drag | Move that branch's replay focus to the nearest position along its track; the dragged branch becomes primary so its handle is the solid/active one. |
 | **History Overlay `✕`** | Left-click | Close the history overlay. |
-| **History Overlay `return to working tree` (read-only)** | Left-click | Return to the working tree (selects/promotes the current branch, restores writable scope). |
+| **History Overlay `return to working tree`** | Left-click | Return to the working tree (selects/promotes the current branch, restores writable scope). |
 | **Compare From / To** | Left-click | Arm the marker for that side, or disarm it if already armed. |
 | **Compare History Row** | Left-click | Relocate the armed marker to that side, or preview the change/parent comparison when no marker is armed. |
 | **Compare `⇄` / `↻` / `✕`** | Left-click | Swap sides and recompute, refresh history and recompute, or close Compare. |
 | **Claim Path (`Details` Tab)** | Left-click | Open the claimed file in the built-in code editor on a plain working tree; in Compare, on a historical/revision basis, or for an accumulated-marked node, open its content diff in the centre viewer instead. |
 | **Claim Path (`Details` Tab)** | Right-click | Open context menu (`open in editor`, `copy claim path`). |
 | **Rationale Tab `edit`** | Left-click | Open the rationale in the editor on a plain working tree; in Compare, on a historical/revision basis, or for an accumulated-marked node, open the rationale content diff in the centre viewer instead. |
-| **Right Inspector / Drawer Divider** | Left-drag | Resize the right inspector rail or bottom drawer height. |
+| **Right Inspector / Drawer Grip** | Left-drag | Resize the right inspector rail or the open bottom drawer height (the drawer grip only exists while open). |
 | **Terminal Pane** | Left-click | Capture keyboard focus for the PTY shell. |
 | **Terminal Pane** | Drag | Select text (highlighted while dragging); copy with `⌘c` / `Ctrl+C`. |
 | **Terminal Pane** | Scroll wheel / trackpad scroll | Scroll through the 1,000-line terminal scrollback buffer (wheel down goes back in history). |
@@ -176,4 +176,4 @@ Because `Esc` is used across several contexts, `deccy-gui` resolves it in a dete
 | **Conflict Overlay `✕` Button** | Left-click | Leave conflict mode entirely. |
 | **Conflict Workspace `✕` Button** | Left-click | Close the workspace only; conflict mode (the overlay list) stays open. |
 | **`take side` / `mark resolved` / `apply regions` Buttons** | Left-click | Resolve the selected conflict whole-side, after a manual edit, or by the chosen regions. Disabled while a `deccy` action, agent run, or resolution is in progress; `apply regions` also stays disabled until every region is chosen. See [Conflicts](conflicts.md#resolving-conflicts). |
-| **Status Bar Drawer Arrow** | Left-click | The single `▴` / `▾` arrow at the right end of the status bar toggles the bottom drawer; there is no separate `open`/`close` button in the drawer header. |
+| **Drawer Header Arrow** | Left-click | The single `▴` / `▾` arrow at the right end of the drawer header line (with the `Terminal` / `Outputs` / `Agent` tabs) toggles the bottom drawer; there is no separate `open`/`close` button in the status bar. |

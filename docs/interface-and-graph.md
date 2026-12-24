@@ -1,6 +1,6 @@
 # Interface & Graph Navigation
 
-`deccy-gui` uses a dark-themed single-window layout: a top toolbar, a full-width center graph (or editor/workspace) with one shared left overlay slot, a right inspector rail, an always-present bottom drawer strip, and the status bar. There is no side rail or node list beside the graph.
+`deccy-gui` uses a dark-themed single-window layout: a top toolbar, a full-width center graph (or editor/workspace) with one shared left overlay slot, a right inspector rail, an always-present bottom drawer header with an overlay panel, and the status bar. There is no side rail or node list beside the graph.
 
 ## Window Regions & Resizing
 
@@ -10,20 +10,20 @@
 | **Center Graph / Workspace** | Flexible | Minimum `320px` wide, `120px` tall | Renders the full-width graph canvas, or the built-in editor, a conflict workspace, or a centre text-diff viewer. The shared left **overlay slot** (default `300px`, shrinking beside a workspace when needed) floats over the canvas and never shifts it. |
 | **Shared Left Overlay Slot** | `300px` wide | Clamped to the canvas / workspace | Hosts exactly one of the **history overlay** (shared VCS graph and replay controls), **Compare** (`diff`), or the **conflict list**. The history overlay starts open; Compare and conflict mode are mutually exclusive and closing either restores the history overlay when it was open. The slot floats over the graph and leaves its canvas geometry unchanged. |
 | **Right Inspector Rail** | `380px` wide | Minimum `180px`, maximum `620px` | Always present; holds the full-width `Details` and `Rationale` tabs and the plain-text warning status strip. With no selection it shows `no node selected`. |
-| **Bottom Drawer** | `240px` tall (closed on launch) | `120px` to `620px` | The header strip with `Terminal`, `Outputs`, `Agent` tabs is always visible (no separate open/close button); the body appears only while open. Remembers its height across open/close toggles during a session. |
-| **Status Bar** | `26px` tall | Fixed | Load error only when no store is loaded (the store folder name is not repeated here), `revision · read-only` scope warning when historical, `running agent`, `running <action>…`, `computing diff`, one transient toast/notice line, and the single `▴` / `▾` arrow drawer toggle. |
+| **Bottom Drawer** | `240px` tall (closed on launch) | `120px` to `620px` | The header strip with `Terminal`, `Outputs`, `Agent` tabs and the single `▴` / `▾` open/close arrow on that same line is always visible. While open, the panel floats over the lower workspace without resizing the graph, and its top resize grip appears only then. Remembers its height across open/close toggles during a session. |
+| **Status Bar** | `26px` tall | Fixed | Load error only when no store is loaded (the store folder name is not repeated here), `running agent`, `running <action>…`, `computing diff`, and one transient toast/notice line. No read-only badge and no drawer arrow. |
 
 ### Resizing Rules
 
 - Drag the vertical divider between the center pane and the right inspector rail to adjust the inspector width. The graph canvas spans the remaining width; toggling the shared overlay or resizing the inspector never shifts the canvas itself.
-- When the drawer is open, drag its top border to adjust its height.
+- When the drawer is open, drag its top grip to adjust its height; the grip is absent while the drawer is closed.
 - **Viewport Stability**: Dragging a pane divider, toggling the drawer, or opening/closing the history overlay never alters graph zoom or pan. The graph viewport changes only when you explicitly fit (`f`), centre (`Enter`), reset moved cards (`reset`), toggle `hide connectors`, toggle `group by type`, switch between `lanes` and `clusters`, load the store for the first time, or change the displayed model (entering/leaving Compare, selecting another branch focus, or changing a Compare side). A change of arrangement refits while the view is in fit mode and preserves a manually pinned viewport otherwise. Expanding or collapsing individual cards never refits — a single-card toggle pans so the card stays anchored on screen. `collapse all` refits the collapsed graph into the viewport so it cannot disappear after a manual pan/zoom.
-- Both `f` (fit) and `Enter` (centre on selection) account for the current positions of the right inspector rail and bottom drawer splitters.
+- Both `f` (fit) and `Enter` (centre on selection) account for the current position of the right inspector rail; opening the bottom drawer overlays the graph rather than changing the canvas fitted view.
 - Pane sizes are session-only and reset to their defaults on restart.
 
 ### Bottom Status Bar
 
-The `26px` bottom bar keeps its left side clear when a store is loaded (only a load error or `no store loaded` appears there; the store folder name is not repeated), then shows the `revision · read-only` scope warning when the primary history focus (or Compare `to` side) is a revision, `running agent` while an agent starts or runs, `running <action>…` while a `deccy` CLI command executes, `computing diff` while a comparison is loading, and one transient toast/notice (copy/edit/save confirmations, `wrap on`/`wrap off`, read-only refusals, watch/settings messages, reload failures, diff refusals). The single `▴` / `▾` arrow toggle sits at the far right and opens or closes the bottom drawer.
+The `26px` bottom bar keeps its left side clear when a store is loaded (only a load error or `no store loaded` appears there; the store folder name is not repeated), then shows `running agent` while an agent starts or runs, `running <action>…` while a `deccy` CLI command executes, `computing diff` while a comparison is loading, and one transient toast/notice (copy/edit/save confirmations, `wrap on`/`wrap off`, refusals, watch/settings messages, reload failures, diff refusals). There is no read-only badge; a revision basis is read-only through its withheld actions and refused writes. The single `▴` / `▾` arrow toggle lives on the drawer header line with the tabs, not in the status bar.
 
 ---
 
