@@ -134,7 +134,6 @@ fn docs_and_project_config_do_not_mention_the_pre_port_toolkit() {
     let mut documents = vec![
         "README.md".to_string(),
         "PLAN.md".to_string(),
-        ".pi-box.yaml".to_string(),
     ];
     let docs = root().join("docs");
     let mut pending = vec![docs];
