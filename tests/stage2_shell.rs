@@ -659,7 +659,6 @@ fn toolbar_exposes_canonical_controls_and_conditional_ones() {
         "settings-button",
         "reload-button",
         "right-grip",
-        "drawer-grip",
         "drawer-toggle",
     ] {
         assert_key(&base, key);
@@ -1193,8 +1192,8 @@ fn overlay_and_canvas_geometry_hold_across_viewports_and_right_rail_resize() {
             "{size}: canvas width must be window minus right rail and grip: {canvas:?}"
         );
         assert!(
-            (canvas.bottom() - (height - 62.0)).abs() < 1.0,
-            "{size}: canvas height must sit between toolbar and drawer/status: {canvas:?}"
+            (canvas.bottom() - (height - 57.0)).abs() < 1.0,
+            "{size}: canvas height must sit between toolbar and the drawer header/status: {canvas:?}"
         );
         assert!((slot.x - 0.0).abs() < 0.5 && (slot.y - canvas.y).abs() < 0.5);
         assert!((overlay.x - canvas.x).abs() < 0.5 && (overlay.y - canvas.y).abs() < 0.5);

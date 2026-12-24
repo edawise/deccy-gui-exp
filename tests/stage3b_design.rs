@@ -1444,8 +1444,36 @@ fn status_bar_is_quiet_and_drawer_toggle_fits_its_strip_at_three_viewports() {
             problems.push(format!("{size}: missing drawer-toggle"));
             continue;
         };
-        let Some(status) = snap.parent_of(toggle) else {
-            problems.push(format!("{size}: drawer-toggle has no status bar parent"));
+        let Some(header) = snap.parent_of(toggle) else {
+            problems.push(format!("{size}: drawer-toggle has no drawer header parent"));
+            continue;
+        };
+        if header.key.as_deref() != Some("drawer-header") {
+            problems.push(format!(
+                "{size}: drawer-toggle must sit in drawer-header, got {:?}",
+                header.key
+            ));
+        }
+        if !(24.0..=36.0).contains(&header.rect.h) {
+            problems.push(format!(
+                "{size}: drawer header height {} is not compact (24..36): {:?}",
+                header.rect.h, header.rect
+            ));
+        }
+        if !header.rect.contains(&toggle.rect, 0.5) {
+            problems.push(format!(
+                "{size}: drawer-toggle {:?} must sit inside drawer header {:?}",
+                toggle.rect, header.rect
+            ));
+        }
+        if toggle.rect.h > header.rect.h + 0.5 {
+            problems.push(format!(
+                "{size}: drawer-toggle height {} exceeds drawer header height {}",
+                toggle.rect.h, header.rect.h
+            ));
+        }
+        let Some(status) = snap.element_by_key("status-bar") else {
+            problems.push(format!("{size}: missing status-bar"));
             continue;
         };
         if !(18.0..=34.0).contains(&status.rect.h) {
@@ -1458,18 +1486,6 @@ fn status_bar_is_quiet_and_drawer_toggle_fits_its_strip_at_three_viewports() {
             problems.push(format!(
                 "{size}: status bar {:?} overflows viewport height {}",
                 status.rect, snap.viewport.1
-            ));
-        }
-        if !status.rect.contains(&toggle.rect, 0.5) {
-            problems.push(format!(
-                "{size}: drawer-toggle {:?} must sit inside status bar {:?}",
-                toggle.rect, status.rect
-            ));
-        }
-        if toggle.rect.h > status.rect.h + 0.5 {
-            problems.push(format!(
-                "{size}: drawer-toggle height {} exceeds status bar height {}",
-                toggle.rect.h, status.rect.h
             ));
         }
         let status_prefix = format!("{}/", status.path);

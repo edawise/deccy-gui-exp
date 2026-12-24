@@ -192,10 +192,11 @@ fn assert_inside_overlay(s: &TreeSnapshot, key: &str, overlay: &Rect) {
 }
 
 fn assert_read_only(s: &TreeSnapshot) {
+    assert_no_key(s, "history-readonly");
     let joined = joined_texts(s).to_lowercase();
     assert!(
-        joined.contains("read-only") || joined.contains("read only"),
-        "historical focus must show the read-only scope warning\ntexts:\n{}",
+        !joined.contains("read-only") && !joined.contains("read only"),
+        "the revision read-only indicator must stay removed\ntexts:\n{}",
         joined_texts(s)
     );
 }
@@ -204,7 +205,7 @@ fn assert_not_read_only(s: &TreeSnapshot) {
     let joined = joined_texts(s).to_lowercase();
     assert!(
         !joined.contains("read-only") && !joined.contains("read only"),
-        "working-tree focus must not show the read-only warning\ntexts:\n{}",
+        "no revision read-only text may appear\ntexts:\n{}",
         joined_texts(s)
     );
 }
@@ -602,7 +603,7 @@ fn branch_heads_toggle_primary_and_keep_per_branch_replay_handles() {
     );
 
     // A non-current primary branch is historical and read-only.
-    assert_key(&feature, "history-readonly");
+    assert_no_key(&feature, "history-readonly");
     assert_key(&feature, "history-return-working-tree");
     assert_read_only(&feature);
 
@@ -775,7 +776,7 @@ fn focus_handle_drag_moves_snapshot_range_and_readonly_guards() {
     assert_card_visible(&main_snap, &fixture, "A");
     assert_card_title(&main_snap, &fixture, "A", "storage: graph snapshots v2");
     assert_card_has_no_title(&main_snap, &fixture, "A", "storage: graph snapshots (working)");
-    assert_key(&main_snap, "history-readonly");
+    assert_no_key(&main_snap, "history-readonly");
     assert_key(&main_snap, "history-return-working-tree");
     assert_read_only(&main_snap);
     assert_actions_withheld(&main_snap);
@@ -834,7 +835,7 @@ fn focus_handle_drag_moves_snapshot_range_and_readonly_guards() {
         "card-B must be selectable as a normal present card, got {details_b:?}"
     );
     assert_no_mark_text(&base_range);
-    assert_key(&base_range, "history-readonly");
+    assert_no_key(&base_range, "history-readonly");
     assert_key(&base_range, "history-return-working-tree");
 
     // The read-only return action restores working-tree focus and actions.

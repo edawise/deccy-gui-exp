@@ -203,8 +203,44 @@ fn toolbar_control_problems(snap: &TreeSnapshot, context: &str) -> Vec<String> {
         }
     }
 
-    let Some(status) = snap.parent_of(toggle) else {
-        failures.push(format!("{context}: drawer-toggle has no parent status bar"));
+    let Some(header) = snap.parent_of(toggle) else {
+        failures.push(format!(
+            "{context}: drawer-toggle has no parent drawer header"
+        ));
+        return failures;
+    };
+    if header.key.as_deref() != Some("drawer-header") {
+        failures.push(format!(
+            "{context}: drawer-toggle parent must be drawer-header, got key {:?}",
+            header.key
+        ));
+    }
+    if !(24.0..=36.0).contains(&header.rect.h) {
+        failures.push(format!(
+            "{context}: drawer header height {} is outside the expected compact range: {:?}",
+            header.rect.h, header.rect
+        ));
+    }
+    if header.rect.bottom() > snap.viewport.1 + 0.5 {
+        failures.push(format!(
+            "{context}: drawer header {:?} overflows the {}px viewport",
+            header.rect, snap.viewport.1
+        ));
+    }
+    if !header.rect.contains(&toggle.rect, 0.5) {
+        failures.push(format!(
+            "{context}: drawer-toggle {:?} must stay inside its drawer header {:?}",
+            toggle.rect, header.rect
+        ));
+    }
+    if toggle.rect.h < 18.0 || toggle.rect.h > header.rect.h + 0.5 {
+        failures.push(format!(
+            "{context}: drawer-toggle height {} does not fit drawer header height {} (rect {:?})",
+            toggle.rect.h, header.rect.h, toggle.rect
+        ));
+    }
+    let Some(status) = snap.element_by_key("status-bar") else {
+        failures.push(format!("{context}: missing status-bar"));
         return failures;
     };
     if !(18.0..=34.0).contains(&status.rect.h) {
@@ -217,18 +253,6 @@ fn toolbar_control_problems(snap: &TreeSnapshot, context: &str) -> Vec<String> {
         failures.push(format!(
             "{context}: status bar {:?} overflows the {}px viewport",
             status.rect, snap.viewport.1
-        ));
-    }
-    if !status.rect.contains(&toggle.rect, 0.5) {
-        failures.push(format!(
-            "{context}: drawer-toggle {:?} must stay inside its status bar {:?}",
-            toggle.rect, status.rect
-        ));
-    }
-    if toggle.rect.h < 18.0 || toggle.rect.h > status.rect.h + 0.5 {
-        failures.push(format!(
-            "{context}: drawer-toggle height {} does not fit status bar height {} (rect {:?})",
-            toggle.rect.h, status.rect.h, toggle.rect
         ));
     }
 
@@ -465,7 +489,12 @@ fn scene_required_keys(scene: &str) -> Vec<&'static str> {
         "drawer-tab-Outputs",
     ];
     match scene {
-        "drawer" => keys.extend(["drawer-tab-Terminal", "drawer-tab-Agent"]),
+        "drawer" => keys.extend([
+            "drawer-panel",
+            "drawer-grip",
+            "drawer-tab-Terminal",
+            "drawer-tab-Agent",
+        ]),
         "history" | "accumulated-diff" => {
             keys.extend(["history-overlay", "vcs-graph", "vcs-scroll"])
         }

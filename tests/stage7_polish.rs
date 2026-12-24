@@ -184,10 +184,9 @@ fn toolbar_status_drawer_and_icons_are_cleaned_up() {
     );
 
     // The status bar no longer repeats the project folder at bottom left.
-    let toggle = snap
-        .element_by_key("drawer-toggle")
-        .expect("single status-bar drawer arrow toggle");
-    let status = snap.parent_of(toggle).expect("drawer-toggle is in status bar");
+    let status = snap
+        .element_by_key("status-bar")
+        .expect("status bar keyed element");
     let status_prefix = format!("{}/", status.path);
     for element in &snap.elements {
         if element.path.starts_with(&status_prefix)
@@ -199,6 +198,40 @@ fn toolbar_status_drawer_and_icons_are_cleaned_up() {
             );
         }
     }
+
+    // The single drawer arrow lives on the drawer header row alongside the
+    // Terminal/Outputs/Agent tabs, not in the status bar.
+    let toggle = snap
+        .element_by_key("drawer-toggle")
+        .expect("single drawer arrow toggle");
+    let header = snap
+        .parent_of(toggle)
+        .expect("drawer-toggle sits in the drawer header");
+    assert_eq!(header.key.as_deref(), Some("drawer-header"));
+    let tabs = snap
+        .element_by_key("drawer-tabs")
+        .expect("drawer tabs row");
+    assert!(
+        (center_y(&toggle.rect) - center_y(&tabs.rect)).abs() <= 2.0
+            && toggle.rect.y >= header.rect.y - 0.5
+            && toggle.rect.bottom() <= header.rect.bottom() + 0.5,
+        "drawer toggle {:?} must share the header line with tabs {:?} in header {:?}",
+        toggle.rect,
+        tabs.rect,
+        header.rect
+    );
+    assert!(
+        !snap.elements.iter().any(|element| {
+            element.path.starts_with(&status_prefix)
+                && element.key.as_deref() == Some("drawer-toggle")
+        }),
+        "the status bar must not carry the drawer arrow"
+    );
+    assert!(
+        snap.element_by_key("drawer-panel").is_none()
+            && snap.element_by_key("drawer-grip").is_none(),
+        "closed drawer must not mount its panel or resize grip"
+    );
 
     // No separate "search" caption beside the search field.
     assert!(
@@ -232,13 +265,13 @@ fn toolbar_status_drawer_and_icons_are_cleaned_up() {
         })
         .expect("settings button has a gear glyph");
     assert!(
-        gear.text_size.unwrap_or(0.0) >= 16.0,
+        gear.text_size.unwrap_or(0.0) >= 20.0,
         "settings gear text size is too small: {:?}",
         gear.text_size
     );
 
-    // Exactly one drawer toggle: the status bar arrow; no drawer-header open
-    // button and no text word beside the arrow.
+    // Exactly one drawer toggle: the drawer-header arrow; no text word beside
+    // the arrow.
     assert!(
         snap.element_by_key("drawer-open-toggle").is_none(),
         "the duplicate drawer-header open button must be gone"
@@ -262,14 +295,93 @@ fn toolbar_status_drawer_and_icons_are_cleaned_up() {
     ));
     assert_eq!(texts_of(&opened, "drawer-toggle"), vec!["▾".to_string()]);
     assert!(opened.element_by_key("drawer-open-toggle").is_none());
+    assert!(opened.element_by_key("drawer-panel").is_some());
+    assert!(opened.element_by_key("drawer-grip").is_some());
+}
+
+#[test]
+fn opening_the_bottom_drawer_overlays_without_resizing_the_graph() {
+    let scratch = TempDir::new("stage7-drawer-overlay");
+    let closed = parse(&gui_tree(
+        &scratch,
+        "drawer-closed.json",
+        Path::new(STORE),
+        "1440x900",
+        &[],
+    ));
+    let closed_canvas = closed
+        .element_by_key("graph-canvas")
+        .expect("closed graph canvas")
+        .rect;
+    let closed_cards: Vec<(String, Rect)> = closed
+        .elements
+        .iter()
+        .filter_map(|element| {
+            let key = element.key.as_deref()?;
+            (key.starts_with("card-") && !key.contains(':'))
+                .then(|| (key.to_string(), element.rect))
+        })
+        .collect();
+    assert!(!closed_cards.is_empty());
+    assert!(closed.element_by_key("drawer-grip").is_none());
+    assert!(closed.element_by_key("drawer-panel").is_none());
+
+    let opened = parse(&script_tree(
+        &scratch,
+        Path::new(STORE),
+        "drawer-opened",
+        vec![json!({"t": 0.1, "type": "tap", "key": "drawer-tab-Outputs"})],
+        &[],
+        "1440x900",
+        false,
+    ));
+    let open_canvas = opened
+        .element_by_key("graph-canvas")
+        .expect("open graph canvas")
+        .rect;
+    assert_eq!(
+        closed_canvas, open_canvas,
+        "opening the drawer must not change the graph canvas rect"
+    );
+    for (key, rect) in &closed_cards {
+        let now = opened
+            .element_by_key(key)
+            .unwrap_or_else(|| panic!("card {key} vanished when drawer opened"))
+            .rect;
+        assert_eq!(
+            rect, &now,
+            "opening the drawer must not resize or move card {key}"
+        );
+    }
+    let header = opened
+        .element_by_key("drawer-header")
+        .expect("drawer header");
+    let panel = opened
+        .element_by_key("drawer-panel")
+        .expect("open drawer panel");
+    let grip = opened
+        .element_by_key("drawer-grip")
+        .expect("open drawer resize grip");
+    assert!(
+        panel.rect.bottom() <= header.rect.y + 0.5,
+        "drawer panel {:?} must overlay the workspace above the header {:?}",
+        panel.rect,
+        header.rect
+    );
+    assert!(
+        grip.rect.y >= panel.rect.y - 0.5 && grip.rect.h <= 6.0,
+        "open drawer exposes its top resize grip: {:?} in {:?}",
+        grip.rect,
+        panel.rect
+    );
 }
 
 // ---------------------------------------------------------------------------
-// 2. Read-only labels and the actions menu without a description
+// 2. Revision scope noise removed and actions menu without a description/divider
 // ---------------------------------------------------------------------------
 
 #[test]
-fn read_only_labels_are_clear_and_actions_menu_has_no_description() {
+fn revision_scope_has_no_read_only_noise_and_actions_menu_is_clean() {
     let fixture = GitFixture::new();
     let scratch = TempDir::new("stage7-readonly");
     let main_row = format!("vcs-row-{}", short(&fixture.main_commit));
@@ -287,15 +399,19 @@ fn read_only_labels_are_clear_and_actions_menu_has_no_description() {
     );
     let snap = parse(&tree);
 
-    assert_eq!(
-        texts_of(&snap, "history-readonly"),
-        vec!["revision · read-only".to_string()],
-        "history scope indicator must say what the scope is"
+    assert!(
+        snap.element_by_key("history-readonly").is_none(),
+        "the revision read-only indicator must be deleted"
+    );
+    let joined = texts(&snap).join("\n").to_lowercase();
+    assert!(
+        !joined.contains("read-only") && !joined.contains("read only"),
+        "no revision read-only text may remain in the shell:\n{joined}"
     );
     assert_eq!(
         texts_of(&snap, "history-return-working-tree"),
         vec!["return to working tree".to_string()],
-        "the return button must name its destination"
+        "the return button stays as the single way back"
     );
 
     let actions = snap.element_by_key("actions-menu").expect("actions menu");
@@ -317,6 +433,21 @@ fn read_only_labels_are_clear_and_actions_menu_has_no_description() {
     assert!(snap.element_by_key("action-validate").is_none());
     assert!(action_texts.contains(&"expand all"));
     assert!(action_texts.contains(&"collapse all"));
+
+    // No divider rule directly above expand all (or anywhere in the menu).
+    let direct_children: Vec<Rect> = snap
+        .elements
+        .iter()
+        .filter(|element| {
+            element.path.starts_with(&prefix)
+                && !element.path[prefix.len()..].contains('/')
+        })
+        .map(|element| element.rect)
+        .collect();
+    assert!(
+        direct_children.iter().all(|rect| rect.h > 2.0),
+        "actions menu must not contain a divider rule above expand all: {direct_children:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -736,8 +867,15 @@ fn dragging_another_branch_slider_promotes_that_branch_and_solidifies_its_handle
         main_after.rect
     );
     assert!(
-        dragged.element_by_key("history-readonly").is_some(),
-        "promoting the non-current feature branch makes the displayed snapshot historical/read-only"
+        dragged.element_by_key("history-return-working-tree").is_some(),
+        "promoting the non-current feature branch makes the displayed snapshot historical"
+    );
+    assert!(
+        !texts(&dragged)
+            .join(" ")
+            .to_lowercase()
+            .contains("read-only"),
+        "the historical scope must not print a read-only indicator"
     );
     let base_row_after = dragged
         .element_by_key(&base_row_key)
@@ -747,5 +885,106 @@ fn dragging_another_branch_slider_promotes_that_branch_and_solidifies_its_handle
         "dragged feature handle must land on the base row: handle {:?} row {:?}",
         feature_after.rect,
         base_row_after.rect
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// 8. Any revision row can be focused (including other branches / deep history)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn clicking_a_revision_row_on_another_branch_focuses_that_change() {
+    let fixture = GitFixture::new();
+    let scratch = TempDir::new("stage7-focus-row");
+    let base_row = format!("vcs-row-{}", short(&fixture.base_commit));
+    let feature_row = format!("vcs-row-{}", short(&fixture.feature_commit));
+    let events = vec![
+        json!({"t": 0.1, "type": "move", "key": base_row, "wait_s": 4.0}),
+        json!({"t": 0.3, "type": "move", "key": "history-overlay"}),
+        json!({"t": 0.5, "type": "tap", "key": feature_row, "wait_s": 2.0}),
+        json!({"t": 0.8, "type": "mark", "name": "settled", "wait_s": 1.0}),
+    ];
+    let snap = parse(&script_tree(
+        &scratch,
+        fixture.root(),
+        "focus-feature-row",
+        events,
+        &[],
+        "1440x900",
+        false,
+    ));
+    let row = snap
+        .element_by_key(&feature_row)
+        .expect("feature revision row");
+    let handle = snap
+        .element_by_key("replay-handle-feature")
+        .expect("feature replay handle after row click");
+    assert!(
+        handle.rect.w >= 15.0,
+        "clicking a feature revision row must promote/focus feature with the solid handle: {:?}",
+        handle.rect
+    );
+    assert!(
+        (center_y(&handle.rect) - center_y(&row.rect)).abs() <= row.rect.h,
+        "feature handle {:?} must land on clicked row {:?}",
+        handle.rect,
+        row.rect
+    );
+    assert!(snap.element_by_key("history-return-working-tree").is_some());
+    assert!(snap.element_by_key("history-readonly").is_none());
+}
+
+#[test]
+fn jj_unreferenced_current_line_is_head_and_deep_rows_are_focusable() {
+    let scratch = TempDir::new("stage7-jj-focus");
+    let tree = script_tree(
+        &scratch,
+        Path::new(STORE),
+        "jj-focus-deep",
+        vec![
+            json!({"t": 0.1, "type": "move", "key": "history-overlay", "wait_s": 2.0}),
+            json!({"t": 0.4, "type": "tap", "key": "vcs-row-a33c5d84", "wait_s": 4.0}),
+            json!({"t": 0.8, "type": "mark", "name": "settled", "wait_s": 1.0}),
+        ],
+        &[],
+        "1440x900",
+        false,
+    );
+    let snap = parse(&tree);
+    assert!(
+        snap.element_by_key("vcs-branch-HEAD").is_some(),
+        "the unbookmarked working-copy line must be labelled HEAD"
+    );
+    assert!(
+        snap.element_by_key("vcs-branch-working tree").is_none(),
+        "no synthetic branch may be named 'working tree'"
+    );
+    let row = snap
+        .element_by_key("vcs-row-a33c5d84")
+        .expect("deep revision row");
+    let handle = snap
+        .elements
+        .iter()
+        .find(|element| {
+            element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("replay-handle-") && element.rect.w >= 15.0)
+        })
+        .expect("an active replay handle after clicking the deep row");
+    assert!(
+        (center_y(&handle.rect) - center_y(&row.rect)).abs() <= row.rect.h,
+        "clicked deep row {:?} must move the active handle there: {:?}",
+        row.rect,
+        handle.rect
+    );
+    assert!(snap.element_by_key("history-return-working-tree").is_some());
+    assert!(
+        !texts(&snap)
+            .join(" ")
+            .to_lowercase()
+            .contains("read-only"),
+        "historical focus must not print a read-only indicator"
     );
 }

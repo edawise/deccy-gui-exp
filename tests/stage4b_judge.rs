@@ -419,15 +419,15 @@ fn jj_at_row_click_focuses_working_tree_not_a_read_only_revision() {
     let snap = snapshot(&tree);
     assert!(
         snap.element_by_key("history-readonly").is_none(),
-        "clicking jj's @ working-copy row must keep the working-tree scope, not a read-only revision"
+        "the revision read-only indicator must stay removed"
     );
     let joined = texts(&snap).join("\n").to_lowercase();
     assert!(
         !joined.contains("read-only") && !joined.contains("read only"),
-        "jj @ row click must not paint the read-only warning"
+        "jj @ row click must not paint a read-only warning"
     );
     assert!(
-        snap.element_by_key("replay-handle-working tree").is_some()
+        snap.element_by_key("replay-handle-HEAD").is_some()
             || snap.element_by_key("replay-handle-main").is_some(),
         "the current jj branch keeps a replay handle"
     );
@@ -455,7 +455,8 @@ fn historical_focus_respects_collapsed_expansion_for_unmarked_nodes() {
     let tree = script_tree(&scratch, fixture.root().to_path_buf().as_path(), "hist-expand", events, false);
     let snap = snapshot(&tree);
 
-    assert_key_exists(&snap, "history-readonly");
+    assert_key_exists(&snap, "history-return-working-tree");
+    assert!(!texts(&snap).join(" ").to_lowercase().contains("read-only"));
     assert_key_exists(&snap, &format!("card-{}", fixture.id("C")));
     assert!(
         snap.element_by_key(&format!("card-{}", fixture.id("D"))).is_none(),
@@ -586,7 +587,8 @@ fn bracket_keys_step_the_primary_replay_focus_into_and_out_of_history() {
     events.push(json!({"t": 0.6, "type": "move", "key": "history-overlay"}));
     let tree = script_tree(&scratch, fixture.root(), "step-prev", events, false);
     let snap = snapshot(&tree);
-    assert_key_exists(&snap, "history-readonly");
+    assert_key_exists(&snap, "history-return-working-tree");
+    assert!(!texts(&snap).join(" ").to_lowercase().contains("read-only"));
     assert_key_exists(&snap, &main_row);
     let handle = assert_rect(&snap, "replay-handle-main");
     let row = element(&snap, &main_row).rect;
@@ -604,8 +606,8 @@ fn bracket_keys_step_the_primary_replay_focus_into_and_out_of_history() {
     let tree = script_tree(&scratch, fixture.root(), "step-next", events, false);
     let snap = snapshot(&tree);
     assert!(
-        snap.element_by_key("history-readonly").is_none(),
-        "`]` must return the focus to the working tree (no read-only warning)"
+        snap.element_by_key("history-return-working-tree").is_none(),
+        "`]` must return the focus to the working tree (no historical return action)"
     );
     let handle = assert_rect(&snap, "replay-handle-main");
     let worktree = assert_rect(&snap, "vcs-worktree-row");
@@ -878,7 +880,8 @@ fn historical_focus_can_expand_an_unmarked_card_absent_from_the_working_tree() {
     let events = historical_chain_base_events(&fixture);
     let before_tree = script_tree(&scratch, &fixture.root, "chain-before", events.clone(), false);
     let before = snapshot(&before_tree);
-    assert_key_exists(&before, "history-readonly");
+    assert_key_exists(&before, "history-return-working-tree");
+    assert!(!texts(&before).join(" ").to_lowercase().contains("read-only"));
     assert_key_exists(&before, &format!("card-{}", fixture.r));
     assert_key_exists(&before, &format!("card-{}", fixture.x));
     assert!(

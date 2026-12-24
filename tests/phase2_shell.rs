@@ -364,7 +364,6 @@ fn toolbar_drawer_and_status_bar_expose_the_planned_chrome() {
         "drawer-tab-Agent",
         "drawer-toggle",
         "right-grip",
-        "drawer-grip",
         "history-overlay",
     ] {
         assert_key(&tree, key);
@@ -372,6 +371,10 @@ fn toolbar_drawer_and_status_bar_expose_the_planned_chrome() {
     assert!(
         !has_key(&tree, "left-grip"),
         "the left rail and its grip must be removed"
+    );
+    assert!(
+        !has_key(&tree, "drawer-grip"),
+        "the drawer resize grip is only mounted while the drawer is open"
     );
     assert!(
         !has_key(&tree, "reset-button"),
