@@ -4,7 +4,8 @@
 //! only projects one row's lanes into a Rune [`Shape`]. Compare and the history
 //! overlay both paint the same revision gutters from the same pure row data.
 
-use rune::{Color, Shape, StrokeStyle};
+use rune::tok::type_;
+use rune::{el, row, text, Color, El, Shape, StrokeStyle};
 
 use crate::revisions::{branch_curve_controls, HistoryRowGraph};
 
@@ -168,6 +169,100 @@ pub(crate) fn row_gutter_shape(
         [centre[0] - radius, centre[1]],
     ];
     shape.fill(diamond, lane_color(row.dot_lane, t))
+}
+
+/// The 8-character short id used in row keys, labels and compare sides.
+pub(crate) fn short8(text: &str) -> String {
+    text.chars().take(8).collect()
+}
+
+/// The shared key of one revision row.
+pub(crate) fn revision_row_key(revision: &str) -> String {
+    format!("vcs-row-{}", short8(revision))
+}
+
+/// The shared key of one revision row's lane gutter.
+pub(crate) fn revision_gutter_key(revision: &str) -> String {
+    format!("vcs-gutter-{}", short8(revision))
+}
+
+/// One shared revision row: lane gutter plus short-id/subject label.
+///
+/// Callers own interaction (history overlay selects replay focus/rows;
+/// Compare chooses diff sides) and may append extra children such as branch
+/// heads, so both modes render the exact same gutter and row geometry.
+pub(crate) fn revision_row(
+    row_key: &str,
+    gutter_key: &str,
+    label: String,
+    row_graph: Option<&HistoryRowGraph>,
+    lane_count: usize,
+    fill: Color,
+    text_color: Color,
+    t: &Theme,
+) -> El {
+    row()
+        .key(row_key.to_string())
+        .w_full()
+        .h(ROW_H)
+        .min_w(0.0)
+        .items_center()
+        .gap(6.0)
+        .fill(fill)
+        .child(
+            el().key(gutter_key.to_string())
+                .w(gutter_width(lane_count))
+                .h(ROW_H)
+                .shape(
+                    row_graph
+                        .map(|row| row_gutter_shape(row, lane_count, ROW_H, t))
+                        .unwrap_or_default(),
+                ),
+        )
+        .child(
+            text(label)
+                .font(type_::MONO_CAPTION)
+                .color(text_color)
+                .truncate()
+                .min_w(0.0)
+                .grow(1.0),
+        )
+}
+
+/// The pinned working-tree row shared by history and Compare (non-jj).
+pub(crate) fn worktree_row(
+    row_key: &str,
+    gutter_key: &str,
+    selected: bool,
+    lane_count: usize,
+    t: &Theme,
+) -> El {
+    row()
+        .key(row_key.to_string())
+        .w_full()
+        .h(ROW_H)
+        .min_w(0.0)
+        .items_center()
+        .gap(6.0)
+        .fill(if selected {
+            t.accent_selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(
+            el().key(gutter_key.to_string())
+                .w(gutter_width(lane_count))
+                .h(ROW_H)
+                .shape(worktree_gutter_shape(ROW_H, t)),
+        )
+        .child(
+            text("working tree")
+                .font(type_::MONO_CAPTION)
+                .color(t.base.text)
+                .truncate()
+                .min_w(0.0)
+                .grow(1.0),
+        )
 }
 
 /// The working-tree row's gutter: a quiet lane stub and accent dot.

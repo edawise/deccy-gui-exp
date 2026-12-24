@@ -116,7 +116,6 @@ fn commit_row(state: &AppState, index: usize, lane_count: usize, jj: bool, t: &T
     };
     let short = row_label_short(entry);
     let row_graph = state.history_graph.rows.get(index);
-    let gutter_width = vcs_graph::gutter_width(lane_count);
 
     let any_focus = state.replay.merge_order().iter().any(|track| {
         row_matches_focus(entry, &track.focus, jj)
@@ -141,43 +140,29 @@ fn commit_row(state: &AppState, index: usize, lane_count: usize, jj: bool, t: &T
 
     let revision2 = entry.revision.clone();
     let working_copy_row = jj && entry.working_copy;
-    let mut row_el = row()
-        .key(row_key)
-        .w_full()
-        .h(ROW_H)
-        .min_w(0.0)
-        .items_center()
-        .gap(6.0)
-        .fill(fill)
-        .on_press({
-            let revision = entry.revision.clone();
-            move |s: &mut AppState, _tx: &mut Tx| {
-                if working_copy_row {
-                    s.click_replay_worktree_row();
-                } else {
-                    s.click_replay_row(&revision);
-                }
+    let mut row_el = vcs_graph::revision_row(
+        &row_key,
+        &gutter_key,
+        label,
+        row_graph,
+        lane_count,
+        fill,
+        t.base.text,
+        t,
+    )
+    .on_press({
+        let revision = entry.revision.clone();
+        move |s: &mut AppState, _tx: &mut Tx| {
+            if working_copy_row {
+                s.click_replay_worktree_row();
+            } else {
+                s.click_replay_row(&revision);
             }
-        })
-        .on_secondary_press(move |s: &mut AppState, _press, _tx: &mut Tx| {
-            s.set_replay_base_at(&revision2);
-        })
-        .child(
-            el().key(gutter_key)
-                .w(gutter_width)
-                .h(ROW_H)
-                .shape(row_graph
-                    .map(|row| vcs_graph::row_gutter_shape(row, lane_count, ROW_H, t))
-                    .unwrap_or_default()),
-        )
-        .child(
-            text(label)
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text)
-                .truncate()
-                .min_w(0.0)
-                .grow(1.0),
-        );
+        }
+    })
+    .on_secondary_press(move |s: &mut AppState, _press, _tx: &mut Tx| {
+        s.set_replay_base_at(&revision2);
+    });
 
     // Branch heads live on the row of the commit they point at.
     for head in state
@@ -224,37 +209,20 @@ fn commit_row(state: &AppState, index: usize, lane_count: usize, jj: bool, t: &T
 }
 
 fn worktree_row(state: &AppState, lane_count: usize, t: &Theme) -> El {
-    let fill = state
+    let selected = state
         .replay
         .primary_track()
-        .is_some_and(|track| track.is_working_tree_focus())
-        .then_some(t.accent_selected)
-        .unwrap_or(rune::Color::TRANSPARENT);
-    row()
-        .key("vcs-worktree-row")
-        .w_full()
-        .h(WORKTREE_ROW_H)
-        .min_w(0.0)
-        .items_center()
-        .gap(6.0)
-        .fill(fill)
-        .on_press(|s: &mut AppState, _tx: &mut Tx| {
-            s.click_replay_worktree_row();
-        })
-        .child(
-            el().key("vcs-gutter-worktree")
-                .w(vcs_graph::gutter_width(lane_count))
-                .h(WORKTREE_ROW_H)
-                .shape(vcs_graph::worktree_gutter_shape(WORKTREE_ROW_H, t)),
-        )
-        .child(
-            text("working tree")
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text)
-                .truncate()
-                .min_w(0.0)
-                .grow(1.0),
-        )
+        .is_some_and(|track| track.is_working_tree_focus());
+    vcs_graph::worktree_row(
+        "vcs-worktree-row",
+        "vcs-gutter-worktree",
+        selected,
+        lane_count,
+        t,
+    )
+    .on_press(|s: &mut AppState, _tx: &mut Tx| {
+        s.click_replay_worktree_row();
+    })
 }
 
 fn handle_drag(state: &mut AppState, drag: &mut Drag, branch: &str, _tx: &mut Tx) {

@@ -188,49 +188,75 @@ pub fn workspace(state: &AppState, t: &Theme) -> El {
     let editor_path = path.clone();
 
     pane = pane.child(
-        row()
+        col()
             .key("conflict-workspace-header")
             .w_full()
-            .h(32.0)
+            .min_w(0.0)
+            .min_h(32.0)
             .px(10.0)
-            .items_center()
-            .gap(8.0)
+            .py(6.0)
+            .gap(4.0)
             .fill(t.base.bg)
             .child(
-                text(path.clone())
-                    .font(type_::SECTION)
-                    .color(t.base.text)
-                    .truncate()
-                    .grow(1.0),
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text(path.clone())
+                            .font(type_::SECTION)
+                            .color(t.base.text)
+                            .truncate()
+                            .min_w(0.0)
+                            .grow(1.0),
+                    )
+                    .child(
+                        text(role)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.accent)
+                            .truncate()
+                            .min_w(0.0),
+                    )
+                    .child(
+                        text(backend_label(state))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.base.text_secondary)
+                            .truncate()
+                            .min_w(0.0),
+                    )
+                    .child(
+                        toolbar_button("✕", t)
+                            .key("conflict-workspace-close")
+                            .on_press(close_workspace),
+                    ),
             )
-            .child(text(role).font(type_::MONO_CAPTION).color(t.accent))
             .child(
-                text(backend_label(state))
-                    .font(type_::MONO_CAPTION)
-                    .color(t.base.text_secondary),
-            )
-            .child(
-                toolbar_button("open in editor", t)
-                    .key("conflict-open-editor")
-                    .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-                        open_working_file(s, tx, &editor_path);
+                row()
+                    .key("conflict-workspace-actions")
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .flex_wrap()
+                    .gap(4.0)
+                    .child(
+                        compact_button("open editor", t)
+                            .key("conflict-open-editor")
+                            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                                open_working_file(s, tx, &editor_path);
+                            }),
+                    )
+                    .child(if state.conflicts.document.is_some() {
+                        resolution_button(
+                            "mark resolved",
+                            "conflict-mark-resolved",
+                            state,
+                            t,
+                            crate::background::ResolveRequest::MarkResolved,
+                        )
+                    } else {
+                        el().w(0.0)
                     }),
-            )
-            .child(if state.conflicts.document.is_some() {
-                resolution_button(
-                    "mark resolved",
-                    "conflict-mark-resolved",
-                    state,
-                    t,
-                    crate::background::ResolveRequest::MarkResolved,
-                )
-            } else {
-                el().w(0.0)
-            })
-            .child(
-                toolbar_button("✕", t)
-                    .key("conflict-workspace-close")
-                    .on_press(close_workspace),
             ),
     );
     pane = pane.child(
@@ -303,6 +329,24 @@ fn resolution_busy(state: &AppState) -> bool {
     state.running.is_some() || state.agent.running || state.conflicts.resolving
 }
 
+fn compact_button(label: &str, t: &Theme) -> El {
+    el().h(24.0)
+        .px(6.0)
+        .radius(5.0)
+        .min_w(0.0)
+        .max_w_full()
+        .center()
+        .gap(4.0)
+        .fill(t.raised)
+        .child(
+            text(label)
+                .font(type_::MONO_CAPTION)
+                .color(t.base.text)
+                .truncate()
+                .min_w(0.0),
+        )
+}
+
 /// One whole-side resolution control, disabled while busy.
 fn resolution_button(
     label: &str,
@@ -312,7 +356,7 @@ fn resolution_button(
     request: crate::background::ResolveRequest,
 ) -> El {
     let busy = resolution_busy(state);
-    let mut button = toolbar_button(label, t).key(key.to_string());
+    let mut button = compact_button(label, t).key(key.to_string());
     if busy {
         button = button.disabled(true);
     } else {
@@ -412,6 +456,8 @@ fn document_sides(state: &AppState, document: &ConflictDocument, t: &Theme) -> E
                 text(format!("{}: {}", base.label, present(&base.state)))
                     .font(type_::MONO_CAPTION)
                     .color(t.base.text_secondary)
+                    .truncate()
+                    .min_w(0.0)
                     .grow(1.0),
             ),
         // The VCS materialized no base: say so instead of omitting the row.
@@ -426,6 +472,8 @@ fn document_sides(state: &AppState, document: &ConflictDocument, t: &Theme) -> E
                 text("base: absent")
                     .font(type_::MONO_CAPTION)
                     .color(t.base.text_secondary)
+                    .truncate()
+                    .min_w(0.0)
                     .grow(1.0),
             ),
     });
@@ -436,9 +484,17 @@ fn document_sides(state: &AppState, document: &ConflictDocument, t: &Theme) -> E
             .h(22.0)
             .px(8.0)
             .radius(4.0)
+            .min_w(0.0)
+            .max_w_full()
             .center()
             .fill(t.raised)
-            .child(text("take side").font(type_::MONO_CAPTION).color(t.accent));
+            .child(
+                text("take side")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.accent)
+                    .truncate()
+                    .min_w(0.0),
+            );
         if busy {
             take = take.disabled(true);
         } else {
@@ -453,6 +509,7 @@ fn document_sides(state: &AppState, document: &ConflictDocument, t: &Theme) -> E
             row()
                 .key(format!("conflict-side-{index}"))
                 .w_full()
+                .min_w(0.0)
                 .min_h(28.0)
                 .px(6.0)
                 .gap(8.0)
@@ -463,6 +520,8 @@ fn document_sides(state: &AppState, document: &ConflictDocument, t: &Theme) -> E
                     text(format!("{}: {}", side.label, present(&side.state)))
                         .font(type_::MONO_CAPTION)
                         .color(t.base.text)
+                        .truncate()
+                        .min_w(0.0)
                         .grow(1.0),
                 )
                 .child(take),
@@ -536,7 +595,12 @@ fn region_merge(state: &AppState, document: &ConflictDocument, t: &Theme) -> El 
         .child(heading("merge by region", t).key("conflict-regions-heading"));
     let choices = &state.conflicts.region_choices;
     for (index, region) in document.regions.iter().enumerate() {
-        let mut buttons = row().w_full().gap(4.0).items_center();
+        let mut buttons = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .items_center()
+            .flex_wrap();
         for (side, _) in region.sides.iter().enumerate() {
             let label = document
                 .sides
@@ -549,6 +613,8 @@ fn region_merge(state: &AppState, document: &ConflictDocument, t: &Theme) -> El 
                     .h(22.0)
                     .px(8.0)
                     .radius(4.0)
+                    .min_w(0.0)
+                    .max_w_full()
                     .center()
                     .fill(if chosen { t.selection } else { t.raised })
                     .border(1.0, if chosen { t.accent } else { t.border })
@@ -560,7 +626,9 @@ fn region_merge(state: &AppState, document: &ConflictDocument, t: &Theme) -> El 
                     .child(
                         text(format!("side {side} · {label}"))
                             .font(type_::MONO_CAPTION)
-                            .color(if chosen { t.accent } else { t.base.text }),
+                            .color(if chosen { t.accent } else { t.base.text })
+                            .truncate()
+                            .min_w(0.0),
                     ),
             );
         }
@@ -571,6 +639,8 @@ fn region_merge(state: &AppState, document: &ConflictDocument, t: &Theme) -> El 
                     .h(22.0)
                     .px(8.0)
                     .radius(4.0)
+                    .min_w(0.0)
+                    .max_w_full()
                     .center()
                     .fill(if chosen { t.selection } else { t.raised })
                     .on_press(move |s: &mut AppState| {
@@ -578,7 +648,13 @@ fn region_merge(state: &AppState, document: &ConflictDocument, t: &Theme) -> El 
                             *slot = Some(RegionChoice::Both);
                         }
                     })
-                    .child(text("both").font(type_::MONO_CAPTION).color(t.base.text)),
+                    .child(
+                        text("both")
+                            .font(type_::MONO_CAPTION)
+                            .color(t.base.text)
+                            .truncate()
+                            .min_w(0.0),
+                    ),
             );
         }
         if region.base.is_some() {
@@ -588,6 +664,8 @@ fn region_merge(state: &AppState, document: &ConflictDocument, t: &Theme) -> El 
                     .h(22.0)
                     .px(8.0)
                     .radius(4.0)
+                    .min_w(0.0)
+                    .max_w_full()
                     .center()
                     .fill(if chosen { t.selection } else { t.raised })
                     .on_press(move |s: &mut AppState| {
@@ -595,7 +673,13 @@ fn region_merge(state: &AppState, document: &ConflictDocument, t: &Theme) -> El 
                             *slot = Some(RegionChoice::Base);
                         }
                     })
-                    .child(text("base").font(type_::MONO_CAPTION).color(t.base.text)),
+                    .child(
+                        text("base")
+                            .font(type_::MONO_CAPTION)
+                            .color(t.base.text)
+                            .truncate()
+                            .min_w(0.0),
+                    ),
             );
         }
         section = section.child(
@@ -632,7 +716,9 @@ fn region_merge(state: &AppState, document: &ConflictDocument, t: &Theme) -> El 
         row()
             .key("conflict-regions-apply")
             .w_full()
+            .min_w(0.0)
             .items_center()
+            .flex_wrap()
             .gap(8.0)
             .child(
                 text(if complete {
@@ -642,6 +728,8 @@ fn region_merge(state: &AppState, document: &ConflictDocument, t: &Theme) -> El 
                 })
                 .font(type_::MONO_CAPTION)
                 .color(t.base.text_secondary)
+                .truncate()
+                .min_w(0.0)
                 .grow(1.0),
             )
             .child({
@@ -650,12 +738,16 @@ fn region_merge(state: &AppState, document: &ConflictDocument, t: &Theme) -> El 
                     .h(24.0)
                     .px(10.0)
                     .radius(5.0)
+                    .min_w(0.0)
+                    .max_w_full()
                     .center()
                     .fill(if can_apply { t.accent } else { t.raised })
                     .child(
                         text("apply regions")
                             .font(type_::MONO_CAPTION)
-                            .color(if can_apply { t.base.bg } else { t.base.text }),
+                            .color(if can_apply { t.base.bg } else { t.base.text })
+                            .truncate()
+                            .min_w(0.0),
                     );
                 if can_apply {
                     button = button.on_press(|s: &mut AppState| {

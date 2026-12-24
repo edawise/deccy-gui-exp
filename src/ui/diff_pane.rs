@@ -6,6 +6,8 @@
 //! `crate::background` landed. Marks, sides and the opened fact come from the
 //! answered [`crate::diff_engine::DiffResult`].
 
+use std::borrow::Cow;
+
 use rune::tok::type_;
 use rune::{col, el, row, text, El, ScrollSpec};
 
@@ -13,6 +15,7 @@ use crate::app_state::{AppState, DiffTarget, TextDiffStatus};
 use crate::diff_engine::{DiffSide, LineKind, Mark, MAX_TEXT_BYTES};
 
 use super::theme::Theme;
+use super::vcs_graph::{self, ROW_H};
 use super::widgets::{divider, heading, toolbar_button};
 
 fn mark_slug(mark: Mark) -> &'static str {
@@ -46,14 +49,11 @@ fn side_label(side: &DiffSide) -> String {
     }
 }
 
-fn short(revision: &str) -> String {
-    revision.chars().take(8).collect()
-}
-
 /// The left rail in diff mode.
 pub fn diff_pane(state: &AppState, t: &Theme) -> El {
     let pane = col()
         .key("diff-mode")
+        .instant_changes()
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -176,12 +176,10 @@ fn history(state: &AppState, t: &Theme) -> El {
         .key("diff-history")
         .w_full()
         .h(220.0)
-        .gap(1.0)
-        .scroll(ScrollSpec::default());
+        .min_h(0.0)
+        .min_w(0.0)
+        .gap(0.0);
 
-    // The pinned working-tree row is always usable, even without a VCS. Under
-    // jj the working copy is the active change itself and already has a row
-    // (`@`), so there is no separate working-tree row to add.
     let working_selected = matches!(state.diff.from, DiffSide::WorkingTree)
         || matches!(state.diff.to, DiffSide::WorkingTree);
     // Clicking the working-tree row previews the working tree against HEAD (the
@@ -192,119 +190,142 @@ fn history(state: &AppState, t: &Theme) -> El {
         .iter()
         .find(|entry| entry.working_copy)
         .map(|entry| entry.revision.clone());
-    if state.diff.backend != deccy::vcs::Backend::Jj {
-        list = list.child(
-            history_row(
-                "diff-history-working-tree",
-                "working tree",
-                None,
-                working_selected,
-                t,
-            )
-            .on_press(move |s: &mut AppState| {
-                choose_history(s, DiffSide::WorkingTree, head.clone());
-            }),
-        );
-    }
 
-    if state.diff.backend == deccy::vcs::Backend::None {
-        list = list.child(
-            text("no revisions")
-                .key("diff-history-note")
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text_secondary)
-                .padding(6.0),
-        );
-        return list;
-    }
-    if let Some(error) = &state.diff.history_error {
-        list = list.child(
-            text(error.clone())
-                .key("diff-history-note")
-                .font(type_::MONO_CAPTION)
-                .color(t.danger)
-                .padding(6.0),
-        );
-        return list;
-    }
-    if state.diff.history_loading && state.diff.history.is_empty() {
-        list = list.child(
-            text("listing revisions…")
-                .key("diff-history-note")
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text_secondary)
-                .padding(6.0),
-        );
-        return list;
-    }
-    if state.diff.history.is_empty() {
-        list = list.child(
-            text("no revisions")
-                .key("diff-history-note")
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text_secondary)
-                .padding(6.0),
-        );
-        return list;
-    }
-    for entry in &state.diff.history {
-        let revision = entry.revision.clone();
-        // The row's 8-character id is the jj change id when jj supplied one,
-        // otherwise the commit id; the side itself always names the commit.
-        let row_short = short(entry.change_id.as_deref().unwrap_or(&entry.revision));
-        let selected = matches!(&state.diff.from, DiffSide::Revision(r) if *r == revision)
-            || matches!(&state.diff.to, DiffSide::Revision(r) if *r == revision);
-        let subject = if entry.description.is_empty() {
-            "(no description)".to_string()
-        } else {
-            entry.description.clone()
-        };
-        let parent = entry.parents.first().cloned();
-        let side = DiffSide::Revision(revision.clone());
-        list = list.child(
-            history_row(
-                &format!("diff-history-row-{row_short}"),
-                &row_short,
-                Some(&subject),
-                selected,
-                t,
-            )
-            .on_press(move |s: &mut AppState| {
-                choose_history(s, side.clone(), parent.clone());
-            }),
-        );
-    }
-    list
-}
-
-fn history_row(key: &str, label: &str, subject: Option<&str>, selected: bool, t: &Theme) -> El {
-    let mut content = row()
+    let graph = crate::revisions::history_graph(&state.diff.history);
+    let lane_count = graph.lane_count.max(1);
+    let mut body = col()
+        .key("vcs-graph")
         .w_full()
-        .min_h(24.0)
-        .px(6.0)
-        .gap(6.0)
-        .items_center()
-        .radius(4.0)
-        .fill(if selected { t.selection } else { t.base.bg })
-        .child(
-            text(label.to_string())
-                .font(type_::MONO_CAPTION)
-                .color(if selected {
-                    t.accent
-                } else {
-                    t.base.text_secondary
-                }),
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .gap(0.0);
+
+    // The pinned working-tree row is always usable, even without a VCS. Under
+    // jj the working copy is the active change itself and already has a row
+    // (`@`), so there is no separate working-tree row to add. The legacy
+    // Compare key wraps the shared graph row as its press target.
+    if state.diff.backend != deccy::vcs::Backend::Jj {
+        let shared = vcs_graph::worktree_row(
+            "vcs-worktree-row",
+            "vcs-gutter-worktree",
+            working_selected,
+            lane_count,
+            t,
         );
-    if let Some(subject) = subject {
-        content = content.child(
-            text(subject.to_string())
-                .font(type_::MONO_CAPTION)
-                .color(t.base.text)
-                .truncate()
-                .grow(1.0),
+        body = body.child(
+            el().key("diff-history-working-tree")
+                .w_full()
+                .min_w(0.0)
+                .on_press(move |s: &mut AppState| {
+                    choose_history(s, DiffSide::WorkingTree, head.clone());
+                })
+                .child(shared),
         );
     }
-    content.key(key.to_string())
+
+    let note = if state.diff.backend == deccy::vcs::Backend::None {
+        Some(("no revisions", t.base.text_secondary))
+    } else if let Some(error) = &state.diff.history_error {
+        Some((error.as_str(), t.danger))
+    } else if state.diff.history_loading && state.diff.history.is_empty() {
+        Some(("listing revisions…", t.base.text_secondary))
+    } else if state.diff.history.is_empty() {
+        Some(("no revisions", t.base.text_secondary))
+    } else {
+        None
+    };
+    if let Some((message, color)) = note {
+        return list.child(body.child(
+            text(message)
+                .key("diff-history-note")
+                .font(type_::MONO_CAPTION)
+                .color(color)
+                .padding(6.0),
+        ));
+    }
+
+    let count = state.diff.history.len();
+    let theme_for_rows = t.clone();
+    let graph_for_rows = graph;
+    let rows = col()
+        .key("vcs-rows")
+        .w_full()
+        .min_h(0.0)
+        .min_w(0.0)
+        .gap(0.0)
+        .growth(rune::GrowthSpec::default())
+        .virtual_overscan(0.0, 0.0)
+        .virtual_rows(
+            count,
+            ROW_H,
+            |s: &AppState, index| {
+                s.diff
+                    .history
+                    .get(index)
+                    .map(|entry| {
+                        let row_short = vcs_graph::short8(
+                            entry.change_id.as_deref().unwrap_or(&entry.revision),
+                        );
+                        Cow::Owned(format!("diff-history-row-{row_short}"))
+                    })
+                    .unwrap_or_else(|| Cow::Borrowed("diff-history-row-"))
+            },
+            move |s: &AppState, index| {
+                let Some(entry) = s.diff.history.get(index) else {
+                    return el().key(format!("vcs-row-{index}")).h(ROW_H);
+                };
+                let row_short = vcs_graph::short8(
+                    entry.change_id.as_deref().unwrap_or(&entry.revision),
+                );
+                let row_key = vcs_graph::revision_row_key(&entry.revision);
+                let gutter_key = vcs_graph::revision_gutter_key(&entry.revision);
+                let selected = matches!(&s.diff.from, DiffSide::Revision(r) if *r == entry.revision)
+                    || matches!(&s.diff.to, DiffSide::Revision(r) if *r == entry.revision);
+                let subject = if entry.description.is_empty() {
+                    "(no description)".to_string()
+                } else {
+                    entry.description.clone()
+                };
+                let label = format!("{row_short} {subject}");
+                let fill = if selected {
+                    theme_for_rows.selection
+                } else {
+                    theme_for_rows.base.bg
+                };
+                let shared = vcs_graph::revision_row(
+                    &row_key,
+                    &gutter_key,
+                    label,
+                    graph_for_rows.rows.get(index),
+                    lane_count,
+                    fill,
+                    theme_for_rows.base.text,
+                    &theme_for_rows,
+                );
+                let side = DiffSide::Revision(entry.revision.clone());
+                let parent = entry.parents.first().cloned();
+                el().key(format!("diff-history-row-{row_short}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .on_press(move |s: &mut AppState| {
+                        choose_history(s, side.clone(), parent.clone());
+                    })
+                    .child(shared)
+            },
+        );
+
+    let scroll = col()
+        .key("vcs-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .scroll(ScrollSpec::default())
+        .child(rows);
+    body = body.child(scroll);
+    list = list.child(body);
+    list
 }
 
 /// A history click: relocate the armed marker, or preview that change.
@@ -1056,6 +1077,7 @@ pub fn text_viewer(state: &AppState, t: &Theme) -> Option<El> {
             .child(
                 row()
                     .w_full()
+                    .min_w(0.0)
                     .h(30.0)
                     .px(10.0)
                     .items_center()
@@ -1064,7 +1086,10 @@ pub fn text_viewer(state: &AppState, t: &Theme) -> Option<El> {
                     .child(
                         text(view.title.clone())
                             .font(type_::SECTION)
-                            .color(t.base.text),
+                            .color(t.base.text)
+                            .truncate()
+                            .min_w(0.0)
+                            .grow(1.0),
                     )
                     .child(
                         text(format!(
@@ -1073,17 +1098,18 @@ pub fn text_viewer(state: &AppState, t: &Theme) -> Option<El> {
                             side_label(&view.to)
                         ))
                         .font(type_::MONO_CAPTION)
-                        .color(t.base.text_secondary),
+                        .color(t.base.text_secondary)
+                        .truncate()
+                        .min_w(0.0),
                     )
-                    .child(el().grow(1.0))
                     .child(toolbar_button(wrap, t).key("diff-text-wrap").on_press(
                         |s: &mut AppState| {
                             if s.diff.open {
                                 if let Some(view) = s.diff.text.as_mut() {
                                     view.wrap = !view.wrap;
                                 }
-                            } else if let Some(view) = s.history_text.as_mut() {
-                                view.wrap = !view.wrap;
+                            } else if let Some(text_view) = s.history_text.as_mut() {
+                                text_view.wrap = !text_view.wrap;
                             }
                         },
                     ))
