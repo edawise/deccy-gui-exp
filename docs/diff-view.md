@@ -32,7 +32,7 @@ The top half of the Compare overlay is the history list (a bounded `220px` scrol
 The changelist fills the lower half of the overlay (its own scroll area). At its top:
 
 - an error/refusal in red replaces everything else; otherwise
-- while a compute is pending with no prior result, it says `computing diff…` in muted text;
+- while a compute is pending with no prior result, it says `computing diff…` in muted text, and the centre graph shows the same muted `computing diff…` note instead of an empty-store state while a revision basis has no answered snapshot yet;
 - with no comparison yet it says `no comparison yet`;
 - with an answered result it shows a counts row: the added, removed and changed totals in green, red and amber.
 

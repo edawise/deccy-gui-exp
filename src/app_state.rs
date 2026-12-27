@@ -966,6 +966,20 @@ impl AppState {
         }
     }
 
+    /// Whether the canvas has no model to paint only because a diff for the
+    /// selected revision basis is still loading. A loaded store whose revision
+    /// snapshot has not answered yet must not present its empty-store state.
+    pub(crate) fn awaiting_diff_model(&self) -> bool {
+        if self.load_error.is_some() || self.model.is_none() {
+            return false;
+        }
+        if self.diff.open {
+            self.diff.loading && self.active_model().is_none()
+        } else {
+            self.active_model().is_none()
+        }
+    }
+
     /// Which side the canvas is showing: Compare names its requested `to` side
     /// immediately (the landed result describes that same side once it arrives),
     /// and the history lens names its focused revision immediately.

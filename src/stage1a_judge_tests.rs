@@ -1645,6 +1645,34 @@ fn diff_loading_state_clears_stale_artifacts_and_keeps_basis_consistent() {
         !state.can_mutate(),
         "revision-basis actions must be withheld while loading"
     );
+    assert!(
+        state.awaiting_diff_model(),
+        "a loading revision comparison must paint a loading note, not the empty state"
+    );
+}
+
+#[test]
+fn awaiting_diff_model_is_false_for_a_missing_store_or_an_answered_revision() {
+    use crate::diff_engine::DiffSide;
+
+    let mut state = AppState::default();
+    assert!(
+        !state.awaiting_diff_model(),
+        "no loaded store is an empty state, not a loading diff"
+    );
+    state.model = Some(simple_chain_model());
+    state.diff.open = true;
+    state.diff.to = DiffSide::Revision("r-old".to_string());
+    state.diff.loading = true;
+    // No answered display model: Compare's revision basis is still loading.
+    assert!(state.awaiting_diff_model());
+
+    state.diff.loading = false;
+    state.diff.display_model = Some(simple_chain_model());
+    assert!(
+        !state.awaiting_diff_model(),
+        "once the revision answer arrives the graph has a model to paint"
+    );
 }
 
 #[test]

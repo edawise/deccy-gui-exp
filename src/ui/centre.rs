@@ -157,6 +157,9 @@ pub fn centre(state: &AppState, cx: &mut rune::Cx<AppState>, t: &Theme) -> El {
             );
     }
     let Some(layout) = &state.layout else {
+        if state.awaiting_diff_model() {
+            return loading_state("computing diff…", t);
+        }
         return empty_state(state, t);
     };
     let model = state.active_model();
@@ -1074,6 +1077,22 @@ fn rounded_points(rect: &Rect, radius: f32) -> Vec<[f32; 2]> {
         }
     }
     points
+}
+
+/// A quiet centred note while the displayed revision's diff is still loading.
+fn loading_state(label: &str, t: &Theme) -> El {
+    col()
+        .key("centre-loading")
+        .w_full()
+        .h_full()
+        .center()
+        .padding(24.0)
+        .fill(t.canvas)
+        .child(
+            text(label.to_string())
+                .font(type_::MONO_CAPTION)
+                .color(t.base.text_secondary),
+        )
 }
 
 /// Missing store, empty store, or no matches: always says which.
